@@ -46,6 +46,7 @@ export type QuickSwitcherMode = "all" | "branches" | "upstream";
 
 export type QuickSwitcherSectionId =
   | "repositories"
+  | "branches-recent"
   | "branches-local"
   | "branches-remote"
   | "branch-actions"
@@ -55,8 +56,17 @@ export type QuickSwitcherSectionId =
   | "go-to"
   | "commands";
 
-/** Remote branch rows shown until the user types a query. */
+export type BranchSwitcherScope = "all" | "local" | "remote";
+export type BranchSwitcherSort = "recent" | "name";
+
+/** Remote branch rows shown until the user types a query or expands them. */
 export const REMOTE_BRANCH_ROW_LIMIT = 100;
+/** Minimum number of local branches before branch mode separates a top Recent group. */
+export const RECENT_BRANCH_GROUP_THRESHOLD = 6;
+/** Maximum branches shown in the top Recent group (including the current branch). */
+export const RECENT_BRANCH_GROUP_LIMIT = 4;
+/** Remote branches previewed above the full local list in 'all' scope when local branches are numerous. */
+export const ALL_SCOPE_REMOTE_PREVIEW_LIMIT = 4;
 
 export type BranchAction =
   | "new-branch"
@@ -100,7 +110,7 @@ export interface QuickSwitcherPayloads {
   "toggle-hidden-repositories": { showHidden: boolean };
   "organize-repositories": null;
   branch: { item: BranchItem; choice: BranchChoice | null };
-  "branch-action": { action: BranchAction };
+  "branch-action": { action: BranchAction; initialName?: string | undefined };
   upstream: { upstream: string | null };
   "open-remote": { url: string | null };
   "manage-remotes": null;
@@ -157,9 +167,13 @@ export interface QuickSwitcherSection {
   key: string;
   /** The visible section heading. */
   label: string;
+  /** Optional subtle right-aligned note on the section heading. */
+  note?: string | undefined;
   items: QuickSwitcherItem[];
-  /** Rows left out until the user types a query (remote branches only). */
+  /** Rows left out until the user types a query or switches scope (remote branches only). */
   omittedCount?: number;
+  /** When true, omitted remote rows can be revealed by switching to the Remote scope. */
+  omittedInPreview?: boolean;
 }
 
 export interface RepositoryItemsInput {
@@ -184,6 +198,8 @@ export interface BranchSectionInput {
   summary: RepoSummary | null;
   /** True while an operation runs. An unfinished merge or rebase comes from summary.operationState. */
   running: boolean;
+  /** Recently visited branch names for this repository, most recent first. */
+  recentBranches?: readonly string[] | undefined;
 }
 
 export interface GoToInput {
@@ -419,6 +435,9 @@ export function buildBranchSectionItems({ repoPath, summary, running }: BranchSe
     : getOperationBlockedReason({ running, operationState: summary.operationState }) ?? undefined;
   const blocked = blockedReason !== undefined;
   const ahead = summary.ahead ?? 0;
+  const behind = summary.behind ?? 0;
+  const knownRemotes = [...new Set(summary.remotes.map((remote) => remote.name))]
+    .sort((left, right) => right.length - left.length);
 
   for (const item of buildBranchItems({
     repoPath,
@@ -426,22 +445,26 @@ export function buildBranchSectionItems({ repoPath, summary, running }: BranchSe
     branches: summary.branches,
     remoteBranches: summary.remoteBranches
   })) {
-    const detail = item.detail;
+    const detail = item.kind === "local" && !item.current && !item.worktreePath
+      ? compactUpstreamDetail(item.branch.name, item.branch.upstream, knownRemotes)
+      : item.detail;
     const aheadLabel = item.current && ahead > 0 ? formatCommitCountLabel(ahead, "ahead") : "";
+    const behindLabel = item.current && behind > 0 ? formatCommitCountLabel(behind, "behind") : "";
+    const syncMeta = [aheadLabel ? `↑${ahead}` : "", behindLabel ? `↓${behind}` : ""].filter(Boolean).join(" ");
     const section = item.kind === "local" ? "branches-local" : "branches-remote";
     result[section].push({
       id: `branch:${item.value}`,
       section,
       kind: "branch",
-      label: [item.label, detail, aheadLabel].filter(Boolean).join(", "),
+      label: [item.label, detail, aheadLabel, behindLabel].filter(Boolean).join(", "),
       title: item.label,
       detail,
-      meta: aheadLabel ? `↑${ahead}` : undefined,
+      meta: syncMeta || undefined,
       current: item.current,
       disabled: blocked,
       disabledReason: blockedReason,
       keywords: item.kind === "remote"
-        ? [item.remoteBranch.name]
+        ? [item.remoteBranch.name, item.remoteBranch.remote]
         : [item.branch.upstream ?? "", item.worktreePath ?? ""].filter(Boolean),
       payload: { item, choice: resolveBranchChoice(item) }
     });
@@ -890,6 +913,13 @@ export interface QuickSwitcherFilterOptions {
   remoteBranchLimit?: number;
 }
 
+export interface BranchSwitcherFilterOptions extends QuickSwitcherFilterOptions {
+  scope?: BranchSwitcherScope | undefined;
+  sort?: BranchSwitcherSort | undefined;
+  recentBranches?: readonly string[] | undefined;
+  showAllRemote?: boolean | undefined;
+}
+
 const searchTextCache = new WeakMap<QuickSwitcherItem, string>();
 
 /**
@@ -929,6 +959,240 @@ export function filterQuickSwitcherItems(
   }
 
   return result;
+}
+
+/**
+ * Filters, sorts, scopes and organizes sections for branch switcher mode.
+ * - Supports 'all', 'local', and 'remote' scopes.
+ * - Sorts local and remote branches by recency (MRU + lastCommitAt) or name.
+ * - When local branches are numerous and not searching, surfaces a compact 'Recent' section and previews recent
+ *   remote branches above the full local list so remote branches stay discoverable without scrolling past every local branch.
+ */
+export function filterBranchSwitcherSections(
+  sections: readonly QuickSwitcherSection[],
+  query: string,
+  {
+    scope = "all",
+    sort = "recent",
+    recentBranches = [],
+    showAllRemote = false,
+    remoteBranchLimit = REMOTE_BRANCH_ROW_LIMIT
+  }: BranchSwitcherFilterOptions = {}
+): QuickSwitcherSection[] {
+  const tokens = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const searching = tokens.length > 0;
+  const mruRank = new Map(recentBranches.map((name, index) => [name, index]));
+
+  const localSection = sections.find((section) => section.id === "branches-local") ?? null;
+  const remoteSection = sections.find((section) => section.id === "branches-remote") ?? null;
+  const actionSections = sections.filter(
+    (section) => section.id !== "branches-local" && section.id !== "branches-remote" && section.id !== "branches-recent"
+  );
+
+  const sortedLocal = localSection ? sortBranchItems(localSection.items, sort, mruRank) : [];
+  const sortedRemote = remoteSection ? sortBranchItems(remoteSection.items, sort, mruRank) : [];
+
+  const filterAndRank = (items: readonly QuickSwitcherItem[]): QuickSwitcherItem[] => {
+    if (!searching) return [...items];
+    const matched = items.filter((item) => {
+      const text = getSearchText(item);
+      return tokens.every((token) => text.includes(token));
+    });
+    return matched.sort((left, right) => scoreBranchMatch(right, tokens) - scoreBranchMatch(left, tokens));
+  };
+
+  if (scope === "local") {
+    const items = filterAndRank(sortedLocal);
+    if (!items.length) return [];
+    if (!searching && items.length >= RECENT_BRANCH_GROUP_THRESHOLD) {
+      const { recent, remaining } = splitRecentLocalBranches(items, mruRank);
+      const out: QuickSwitcherSection[] = [];
+      if (recent.length) out.push({ id: "branches-recent", key: "branches-recent", label: "Recent", items: recent });
+      if (remaining.length) {
+        out.push({
+          id: "branches-local",
+          key: "branches-local",
+          label: localSection?.label ?? "Local",
+          note: `${remaining.length}`,
+          items: remaining
+        });
+      }
+      return out;
+    }
+    return [{
+      id: "branches-local",
+      key: "branches-local",
+      label: localSection?.label ?? "Local",
+      items
+    }];
+  }
+
+  if (scope === "remote") {
+    const items = filterAndRank(sortedRemote);
+    if (!items.length) return [];
+    const cap = !searching && !showAllRemote ? remoteBranchLimit : items.length;
+    const omittedCount = items.length > cap ? items.length - cap : undefined;
+    return [{
+      id: "branches-remote",
+      key: "branches-remote",
+      label: remoteSection?.label ?? "Remote",
+      note: "Enter to checkout & track",
+      items: items.slice(0, cap),
+      ...(omittedCount ? { omittedCount } : {})
+    }];
+  }
+
+  // scope === "all"
+  const filteredLocal = filterAndRank(sortedLocal);
+  const filteredRemote = filterAndRank(sortedRemote);
+  const filteredActions = actionSections
+    .map((section) => {
+      if (!searching) return section;
+      const items = section.items.filter((item) => {
+        const text = getSearchText(item);
+        return tokens.every((token) => text.includes(token));
+      });
+      return items.length ? { ...section, items } : null;
+    })
+    .filter((section): section is QuickSwitcherSection => section !== null && section.items.length > 0);
+
+  if (searching) {
+    const out: QuickSwitcherSection[] = [];
+    if (filteredLocal.length) out.push({ id: "branches-local", key: "branches-local", label: localSection?.label ?? "Local", items: filteredLocal });
+    if (filteredRemote.length) out.push({ id: "branches-remote", key: "branches-remote", label: remoteSection?.label ?? "Remote", items: filteredRemote });
+    out.push(...filteredActions);
+    return out;
+  }
+
+  const out: QuickSwitcherSection[] = [];
+  if (filteredLocal.length >= RECENT_BRANCH_GROUP_THRESHOLD) {
+    const { recent, remaining } = splitRecentLocalBranches(filteredLocal, mruRank);
+    if (recent.length) {
+      out.push({ id: "branches-recent", key: "branches-recent", label: "Recent", items: recent });
+    }
+    if (filteredRemote.length) {
+      const previewItems = filteredRemote.slice(0, ALL_SCOPE_REMOTE_PREVIEW_LIMIT);
+      const omittedCount = filteredRemote.length - previewItems.length;
+      out.push({
+        id: "branches-remote",
+        key: "branches-remote",
+        label: remoteSection?.label ?? "Remote",
+        note: "not checked out",
+        items: previewItems,
+        ...(omittedCount > 0 ? { omittedCount, omittedInPreview: true } : {})
+      });
+    }
+    if (remaining.length) {
+      out.push({
+        id: "branches-local",
+        key: "branches-local",
+        label: localSection?.label ?? "Local",
+        note: `${remaining.length}`,
+        items: remaining
+      });
+    }
+  } else {
+    if (filteredLocal.length) {
+      out.push({ id: "branches-local", key: "branches-local", label: localSection?.label ?? "Local", items: filteredLocal });
+    }
+    if (filteredRemote.length) {
+      const cap = showAllRemote ? filteredRemote.length : remoteBranchLimit;
+      const omittedCount = filteredRemote.length > cap ? filteredRemote.length - cap : undefined;
+      out.push({
+        id: "branches-remote",
+        key: "branches-remote",
+        label: remoteSection?.label ?? "Remote",
+        items: filteredRemote.slice(0, cap),
+        ...(omittedCount ? { omittedCount } : {})
+      });
+    }
+  }
+
+  out.push(...filteredActions);
+  return out;
+}
+
+/** Counts local and checkoutable remote branches across the raw switcher sections. */
+export function getBranchSectionCounts(sections: readonly QuickSwitcherSection[]): { local: number; remote: number; total: number } {
+  const local = sections.find((section) => section.id === "branches-local")?.items.length ?? 0;
+  const remote = sections.find((section) => section.id === "branches-remote")?.items.length ?? 0;
+  return { local, remote, total: local + remote };
+}
+
+/** Returns a compact tracking label when the upstream matches <remote>/<branchName>, else the full upstream. */
+function compactUpstreamDetail(branchName: string, upstream: string | null, knownRemotes: readonly string[]): string | undefined {
+  if (!upstream) return undefined;
+  const suffix = `/${branchName}`;
+  if (upstream.endsWith(suffix)) {
+    const candidateRemote = upstream.slice(0, upstream.length - suffix.length);
+    if (candidateRemote && (knownRemotes.includes(candidateRemote) || !candidateRemote.includes("/"))) {
+      return candidateRemote;
+    }
+  }
+  return upstream;
+}
+
+function getBranchLastCommitAt(item: QuickSwitcherItem): number {
+  if (item.kind !== "branch") return 0;
+  return item.payload.item.kind === "local"
+    ? item.payload.item.branch.lastCommitAt ?? 0
+    : item.payload.item.remoteBranch.lastCommitAt ?? 0;
+}
+
+function sortBranchItems(
+  items: readonly QuickSwitcherItem[],
+  sort: BranchSwitcherSort,
+  mruRank: ReadonlyMap<string, number>
+): QuickSwitcherItem[] {
+  return [...items].sort((left, right) => {
+    if (left.current !== right.current) {
+      return left.current ? -1 : 1;
+    }
+    if (sort === "recent") {
+      const leftMru = mruRank.get(left.title);
+      const rightMru = mruRank.get(right.title);
+      if (leftMru !== undefined || rightMru !== undefined) {
+        if (leftMru === undefined) return 1;
+        if (rightMru === undefined) return -1;
+        if (leftMru !== rightMru) return leftMru - rightMru;
+      }
+      const leftTime = getBranchLastCommitAt(left);
+      const rightTime = getBranchLastCommitAt(right);
+      if (leftTime !== rightTime) {
+        return rightTime - leftTime;
+      }
+    }
+    return left.title.localeCompare(right.title);
+  });
+}
+
+function splitRecentLocalBranches(
+  sortedLocal: readonly QuickSwitcherItem[],
+  mruRank: ReadonlyMap<string, number>
+): { recent: QuickSwitcherItem[]; remaining: QuickSwitcherItem[] } {
+  // Always rank candidates by recency even if the user switched the main list to A-Z.
+  const recentCandidates = sortBranchItems(sortedLocal, "recent", mruRank);
+  const recent = recentCandidates.slice(0, RECENT_BRANCH_GROUP_LIMIT);
+  const recentIds = new Set(recent.map((item) => item.id));
+  const remaining = sortedLocal.filter((item) => !recentIds.has(item.id));
+  return { recent, remaining };
+}
+
+function scoreBranchMatch(item: QuickSwitcherItem, tokens: readonly string[]): number {
+  const title = item.title.toLocaleLowerCase();
+  const slashIndex = title.lastIndexOf("/");
+  const leaf = slashIndex >= 0 ? title.slice(slashIndex + 1) : title;
+  const fullQuery = tokens.join(" ");
+  let score = 0;
+  if (title === fullQuery || leaf === fullQuery) score += 100;
+  else if (leaf.startsWith(fullQuery)) score += 60;
+  else if (title.startsWith(fullQuery)) score += 45;
+  for (const token of tokens) {
+    if (leaf.startsWith(token)) score += 20;
+    else if (leaf.includes(token)) score += 10;
+    else if (title.includes(token)) score += 5;
+  }
+  return score;
 }
 
 function getSearchText(item: QuickSwitcherItem): string {

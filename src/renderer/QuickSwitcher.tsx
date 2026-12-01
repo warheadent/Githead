@@ -1,4 +1,5 @@
 import {
+  ArrowUpDown,
   Check,
   Cloud,
   EyeOff,
@@ -13,6 +14,7 @@ import {
   Navigation,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   SlidersHorizontal,
@@ -22,7 +24,17 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { filterQuickSwitcherItems, type QuickSwitcherItem, type QuickSwitcherMode, type QuickSwitcherSection } from "./quickSwitcherItems";
+import {
+  filterBranchSwitcherSections,
+  filterQuickSwitcherItems,
+  getBranchSectionCounts,
+  type BranchSwitcherScope,
+  type BranchSwitcherSort,
+  type QuickSwitcherItem,
+  type QuickSwitcherMode,
+  type QuickSwitcherSection
+} from "./quickSwitcherItems";
+import { formatCompactRelativeUnix, formatShortElapsedMs } from "./relativeTime";
 import { RecentRepositoryVcsIcon, RepoSyncStatusChips } from "./SyncCountChip";
 import { WORKSPACE_VIEW_ICONS } from "./workspaceViews";
 
@@ -34,6 +46,15 @@ const PLACEHOLDERS: Readonly<Record<QuickSwitcherMode, string>> = {
   branches: "Branches",
   upstream: "Change upstream"
 };
+
+export interface QuickSwitcherBranchFetchControl {
+  canFetch: boolean;
+  fetching: boolean;
+  disabled: boolean;
+  disabledReason?: string | undefined;
+  lastFetchedAt: number | null;
+  onFetch: () => void;
+}
 
 export interface QuickSwitcherProps {
   mode: QuickSwitcherMode;
@@ -48,6 +69,10 @@ export interface QuickSwitcherProps {
   renderItemContextMenu?: ((item: QuickSwitcherItem, row: ReactElement) => ReactNode) | undefined;
   /** Shown as an alert in upstream mode only. */
   upstreamError?: string | undefined;
+  /** Recently visited local branch names for the open repository, most recent first. */
+  recentBranches?: readonly string[] | undefined;
+  /** Inline fetch control shown in branch mode when the repository supports fetching. */
+  branchFetch?: QuickSwitcherBranchFetchControl | undefined;
   /**
    * Moves focus after the switcher closed and dropped it. Returns whether it placed focus; otherwise focus returns to
    * the control that had it when the switcher opened.
@@ -69,6 +94,8 @@ export function QuickSwitcher({
   onModeChange,
   renderItemContextMenu,
   upstreamError,
+  recentBranches,
+  branchFetch,
   restoreFocus
 }: QuickSwitcherProps): ReactNode {
   const id = useId();
@@ -80,13 +107,56 @@ export function QuickSwitcher({
     return focused instanceof HTMLElement && focused !== document.body ? focused : null;
   });
   const [activeId, setActiveId] = useState<string | null>(null);
-  const visibleSections = useMemo(() => filterQuickSwitcherItems(sections, query), [query, sections]);
+  const [branchScope, setBranchScope] = useState<BranchSwitcherScope>("all");
+  const [branchSort, setBranchSort] = useState<BranchSwitcherSort>("recent");
+  const [showAllRemote, setShowAllRemote] = useState(false);
+
+  useEffect(() => {
+    setBranchScope("all");
+    setShowAllRemote(false);
+    setActiveId(null);
+  }, [mode]);
+
+  const branchMode = mode === "branches";
+  const branchCounts = useMemo(() => getBranchSectionCounts(sections), [sections]);
+  const showRemoteScope = branchCounts.remote > 0 || Boolean(branchFetch?.canFetch);
+  const effectiveBranchScope: BranchSwitcherScope = branchScope === "remote" && !showRemoteScope ? "all" : branchScope;
+
+  const queryTokens = useMemo(
+    () => query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean),
+    [query]
+  );
+
+  const visibleSections = useMemo(
+    () => branchMode
+      ? filterBranchSwitcherSections(sections, query, {
+          scope: effectiveBranchScope,
+          sort: branchSort,
+          recentBranches,
+          showAllRemote
+        })
+      : filterQuickSwitcherItems(sections, query),
+    [branchMode, branchSort, effectiveBranchScope, query, recentBranches, sections, showAllRemote]
+  );
   const items = useMemo(() => visibleSections.flatMap((section) => section.items), [visibleSections]);
   const optionIds = useMemo(() => new Map(items.map((item, index) => [item.id, `${listId}-option-${index}`])), [items, listId]);
-  const searching = query.trim().length > 0;
+  const searching = queryTokens.length > 0;
   const activeIndex = resolveActiveIndex(items, activeId, mode, searching);
   const activeItem = activeIndex >= 0 ? items[activeIndex] ?? null : null;
   const activeOptionId = activeItem ? optionIds.get(activeItem.id) : undefined;
+
+  const branchActionItems = useMemo(() => {
+    if (!branchMode) return { newBranch: null, manageBranches: null };
+    const actionsSection = sections.find((section) => section.id === "branch-actions");
+    const newBranch = actionsSection?.items.find((item) => item.kind === "branch-action" && item.payload.action === "new-branch") ?? null;
+    const manageBranches = actionsSection?.items.find((item) => item.kind === "branch-action" && item.payload.action === "manage-branches") ?? null;
+    return { newBranch, manageBranches };
+  }, [branchMode, sections]);
+
+  const hasAllScopeMatches = useMemo(() => {
+    if (!branchMode || !searching || effectiveBranchScope === "all" || items.length > 0) return false;
+    return filterBranchSwitcherSections(sections, query, { scope: "all", sort: branchSort, recentBranches }).length > 0;
+  }, [branchMode, branchSort, effectiveBranchScope, items.length, query, recentBranches, searching, sections]);
 
   useEffect(() => {
     if (!activeOptionId) return;
@@ -103,8 +173,26 @@ export function QuickSwitcher({
     if (item) setActiveId(item.id);
   };
 
+  const selectScope = (nextScope: BranchSwitcherScope): void => {
+    setBranchScope(nextScope);
+    setShowAllRemote(false);
+    setActiveId(null);
+    inputRef.current?.focus();
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (event.nativeEvent.isComposing) return;
+    if (event.key === "Tab" && branchMode) {
+      event.preventDefault();
+      const scopes: BranchSwitcherScope[] = showRemoteScope ? ["all", "local", "remote"] : ["all", "local"];
+      const currentIdx = scopes.indexOf(effectiveBranchScope);
+      const delta = event.shiftKey ? -1 : 1;
+      const nextScope = scopes[(currentIdx + delta + scopes.length) % scopes.length] ?? "all";
+      setBranchScope(nextScope);
+      setShowAllRemote(false);
+      setActiveId(null);
+      return;
+    }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (!items.length) return;
@@ -134,6 +222,16 @@ export function QuickSwitcher({
       clientX: bounds.left + Math.min(32, bounds.width / 2),
       clientY: bounds.bottom
     }));
+  };
+
+  const fetchedLabel = branchFetch?.lastFetchedAt ? formatShortElapsedMs(branchFetch.lastFetchedAt) : "";
+  const createBranchFromQuery = (): void => {
+    const newBranch = branchActionItems.newBranch;
+    if (!newBranch || newBranch.disabled || newBranch.kind !== "branch-action") return;
+    onSelect({
+      ...newBranch,
+      payload: { action: "new-branch", initialName: query.trim() }
+    });
   };
 
   return (
@@ -195,50 +293,238 @@ export function QuickSwitcher({
             <kbd>Esc</kbd>
           </button>
         </div>
+        {branchMode ? (
+          <div className="quick-switcher-toolbar" role="toolbar" aria-label="Branch filters">
+            <div className="quick-switcher-scope-group">
+              <button
+                type="button"
+                className="quick-switcher-scope-btn"
+                aria-pressed={effectiveBranchScope === "all"}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => selectScope("all")}
+              >
+                <span>All</span>
+                <span className="quick-switcher-scope-count">{branchCounts.total}</span>
+              </button>
+              <button
+                type="button"
+                className="quick-switcher-scope-btn"
+                aria-pressed={effectiveBranchScope === "local"}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => selectScope("local")}
+              >
+                <span>Local</span>
+                <span className="quick-switcher-scope-count">{branchCounts.local}</span>
+              </button>
+              {showRemoteScope ? (
+                <button
+                  type="button"
+                  className="quick-switcher-scope-btn"
+                  aria-pressed={effectiveBranchScope === "remote"}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => selectScope("remote")}
+                >
+                  <span>Remote</span>
+                  <span className="quick-switcher-scope-count">{branchCounts.remote}</span>
+                </button>
+              ) : null}
+            </div>
+            <div className="quick-switcher-toolbar-actions">
+              <button
+                type="button"
+                className="quick-switcher-tool-btn"
+                aria-label={branchSort === "recent" ? "Sort branches alphabetically" : "Sort branches by recent activity"}
+                title={branchSort === "recent" ? "Sorted by recent activity. Click to sort A–Z." : "Sorted A–Z. Click to sort by recent activity."}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  setBranchSort((current) => current === "recent" ? "name" : "recent");
+                  setActiveId(null);
+                  inputRef.current?.focus();
+                }}
+              >
+                <ArrowUpDown aria-hidden="true" />
+                <span>{branchSort === "recent" ? "Recent" : "A–Z"}</span>
+              </button>
+              {branchFetch?.canFetch ? (
+                <button
+                  type="button"
+                  className="quick-switcher-tool-btn"
+                  data-fetching={branchFetch.fetching ? "true" : undefined}
+                  disabled={branchFetch.disabled || branchFetch.fetching}
+                  title={branchFetch.disabledReason ?? (fetchedLabel ? `Last fetched ${fetchedLabel}` : "Fetch remote branches")}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    branchFetch.onFetch();
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <RefreshCw className={branchFetch.fetching ? "quick-switcher-spin" : undefined} aria-hidden="true" />
+                  <span>{branchFetch.fetching ? "Fetching…" : fetchedLabel ? `Fetch · ${fetchedLabel}` : "Fetch"}</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         {mode === "upstream" && upstreamError ? <p className="quick-switcher-error" role="alert">{upstreamError}</p> : null}
         <div id={listId} className="quick-switcher-list" role="listbox" aria-label="Quick switcher results">
           {visibleSections.map((section) => {
             const labelId = `${id}-section-${section.key}`;
             return (
               <div key={section.key} className="quick-switcher-section" role="group" aria-labelledby={labelId}>
-                <div id={labelId} className="quick-switcher-section-label">{section.label}</div>
+                <div className="quick-switcher-section-header">
+                  <div id={labelId} className="quick-switcher-section-label">{section.label}</div>
+                  {section.note ? <span className="quick-switcher-section-note" aria-hidden="true">{section.note}</span> : null}
+                </div>
                 {section.items.map((item) => {
                   const row = renderOption({
                     id: optionIds.get(item.id) ?? item.id,
                     item,
                     active: item.id === activeItem?.id,
+                    queryTokens,
                     onActivate: () => setActiveId(item.id),
                     onChoose: () => choose(item)
                   });
                   return <Fragment key={item.id}>{renderItemContextMenu ? renderItemContextMenu(item, row) : row}</Fragment>;
                 })}
                 {section.omittedCount ? (
-                  <div className="quick-switcher-more" role="none">
-                    {section.omittedCount === 1 ? "1 more remote branch. Type to search." : `${section.omittedCount} more remote branches. Type to search.`}
-                  </div>
+                  section.omittedInPreview ? (
+                    <div className="quick-switcher-more" role="none">
+                      <button
+                        type="button"
+                        className="quick-switcher-more-btn"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => selectScope("remote")}
+                      >
+                        Show all {branchCounts.remote} remote branches →
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="quick-switcher-more" role="none">
+                      <span>
+                        {section.omittedCount === 1
+                          ? "1 more remote branch. Type to search."
+                          : `${section.omittedCount} more remote branches. Type to search.`}
+                      </span>
+                      {branchMode ? (
+                        <button
+                          type="button"
+                          className="quick-switcher-more-btn"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => {
+                            setShowAllRemote(true);
+                            inputRef.current?.focus();
+                          }}
+                        >
+                          Show all
+                        </button>
+                      ) : null}
+                    </div>
+                  )
                 ) : null}
               </div>
             );
           })}
-          {items.length === 0 ? <p className="quick-switcher-empty" role="none">{searching ? "No matches." : "Nothing to show."}</p> : null}
+          {items.length === 0 ? (
+            <div className="quick-switcher-empty" role="none">
+              <p>
+                {searching
+                  ? effectiveBranchScope !== "all" && branchMode
+                    ? `No matching ${effectiveBranchScope} branches.`
+                    : "No matches."
+                  : effectiveBranchScope === "remote" && branchMode
+                    ? "No unchecked-out remote branches."
+                    : "Nothing to show."}
+              </p>
+              {branchMode ? (
+                <div className="quick-switcher-empty-actions">
+                  {hasAllScopeMatches ? (
+                    <button
+                      type="button"
+                      className="quick-switcher-empty-btn"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => selectScope("all")}
+                    >
+                      Search all branches
+                    </button>
+                  ) : null}
+                  {searching && branchActionItems.newBranch && !branchActionItems.newBranch.disabled ? (
+                    <button
+                      type="button"
+                      className="quick-switcher-empty-btn"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={createBranchFromQuery}
+                    >
+                      <Plus aria-hidden="true" />
+                      <span>Create branch “{query.trim()}”…</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
+        {branchMode && (branchActionItems.newBranch || branchActionItems.manageBranches) ? (
+          <div className="quick-switcher-footer">
+            <div className="quick-switcher-footer-actions">
+              {branchActionItems.newBranch ? (
+                <button
+                  type="button"
+                  className="quick-switcher-footer-btn"
+                  disabled={branchActionItems.newBranch.disabled}
+                  title={branchActionItems.newBranch.disabledReason}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(branchActionItems.newBranch)}
+                >
+                  <Plus aria-hidden="true" />
+                  <span>New branch</span>
+                </button>
+              ) : null}
+              {branchActionItems.manageBranches ? (
+                <button
+                  type="button"
+                  className="quick-switcher-footer-btn"
+                  disabled={branchActionItems.manageBranches.disabled}
+                  title={branchActionItems.manageBranches.disabledReason}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(branchActionItems.manageBranches)}
+                >
+                  <SlidersHorizontal aria-hidden="true" />
+                  <span>Manage…</span>
+                </button>
+              ) : null}
+            </div>
+            <div className="quick-switcher-footer-hints" aria-hidden="true">
+              <span><kbd>Tab</kbd> scope</span>
+              <span><kbd>↵</kbd> switch</span>
+            </div>
+          </div>
+        ) : null}
       </DialogContent>
     </Dialog>
   );
 }
 
 /** Builds a row as a plain element so a context menu trigger can merge its props into it. */
-function renderOption({ id, item, active, onActivate, onChoose }: {
+function renderOption({ id, item, active, queryTokens, onActivate, onChoose }: {
   id: string;
   item: QuickSwitcherItem;
   active: boolean;
+  queryTokens: readonly string[];
   onActivate: () => void;
   onChoose: () => void;
 }): ReactElement {
   const Icon = getItemIcon(item);
   const repository = item.kind === "repository" || item.kind === "repair" ? item.payload : null;
+  const branch = item.kind === "branch" ? item.payload.item : null;
   const kbd = item.kbd ? formatKbd(item.kbd) : null;
   const showReason = active && item.disabled && item.disabledReason;
+  const lastCommitAt = branch
+    ? (branch.kind === "local" ? branch.branch.lastCommitAt : branch.remoteBranch.lastCommitAt)
+    : undefined;
+  const branchAge = lastCommitAt ? formatCompactRelativeUnix(lastCommitAt) : "";
+  const isRemoteBranch = branch?.kind === "remote";
+  const isCurrentBranch = Boolean(branch && item.current);
+
   return (
     <div
       id={id}
@@ -250,6 +536,7 @@ function renderOption({ id, item, active, onActivate, onChoose }: {
       aria-keyshortcuts={item.kbd ? toAriaKeyShortcuts(item.kbd) : undefined}
       data-depth={item.depth ?? 0}
       data-kind={item.kind}
+      data-remote-branch={isRemoteBranch ? "true" : undefined}
       className="quick-switcher-option"
       title={item.disabled ? item.disabledReason : undefined}
       onMouseMove={() => { if (!active) onActivate(); }}
@@ -262,18 +549,60 @@ function renderOption({ id, item, active, onActivate, onChoose }: {
           : <Icon />}
       </span>
       <span className="quick-switcher-option-copy">
-        <span className="quick-switcher-option-title">{item.title}</span>
+        <span className="quick-switcher-option-title">
+          {branch ? renderBranchTitle(item.title, queryTokens) : item.title}
+        </span>
         {repository?.labelDetail && !repository.worktree ? <span className="quick-switcher-option-label-detail">{repository.labelDetail}</span> : null}
-        {item.detail ? <span className="quick-switcher-option-detail">{item.detail}</span> : null}
+        {item.detail ? (
+          isCurrentBranch || isRemoteBranch ? (
+            <span className={`quick-switcher-option-chip ${isCurrentBranch ? "quick-switcher-option-chip-current" : "quick-switcher-option-chip-remote"}`}>
+              {item.detail}
+            </span>
+          ) : (
+            <span className="quick-switcher-option-detail">{item.detail}</span>
+          )
+        ) : null}
         {repository?.hidden ? <EyeOff className="quick-switcher-option-hidden" aria-hidden="true" /> : null}
       </span>
       {repository ? <RepoSyncStatusChips status={repository.syncStatus} /> : null}
       {showReason ? <span className="quick-switcher-option-reason">{item.disabledReason}</span> : null}
       {item.meta && !showReason ? <span className="quick-switcher-option-meta">{item.meta}</span> : null}
+      {branchAge && !showReason ? <span className="quick-switcher-option-age" aria-hidden="true">{branchAge}</span> : null}
       {item.selected ? <Check className="quick-switcher-option-check" aria-hidden="true" /> : null}
       {kbd ? <kbd className="quick-switcher-option-kbd" aria-hidden="true">{kbd}</kbd> : null}
     </div>
   );
+}
+
+function renderBranchTitle(title: string, queryTokens: readonly string[]): ReactNode {
+  const slashIndex = title.lastIndexOf("/");
+  if (slashIndex > 0 && slashIndex < title.length - 1) {
+    const prefix = title.slice(0, slashIndex + 1);
+    const leaf = title.slice(slashIndex + 1);
+    return (
+      <>
+        <span className="quick-switcher-branch-prefix">{highlightMatches(prefix, queryTokens)}</span>
+        {highlightMatches(leaf, queryTokens)}
+      </>
+    );
+  }
+  return highlightMatches(title, queryTokens);
+}
+
+function highlightMatches(text: string, tokens: readonly string[]): ReactNode {
+  if (!tokens.length || !text) return text;
+  const escaped = tokens
+    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .filter(Boolean);
+  if (!escaped.length) return text;
+  const pattern = new RegExp(`(${escaped.join("|")})`, "ig");
+  const parts = text.split(pattern);
+  if (parts.length === 1) return text;
+  return parts.map((part, index) => (
+    index % 2 === 1
+      ? <mark key={index} className="quick-switcher-match">{part}</mark>
+      : <Fragment key={index}>{part}</Fragment>
+  ));
 }
 
 /**

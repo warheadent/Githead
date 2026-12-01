@@ -386,13 +386,16 @@ export class GitService {
   }
 
   async getRepoMetadata(request: RepoSectionRequest): Promise<RepoMetadataSection> {
-    const [upstream, remotesResult, branchesResult, remoteBranchesResult, root] = await runEffect(Effect.all([
+    const [upstream, remotesResult, branchesResult, remoteBranchesWithDateResult, root] = await runEffect(Effect.all([
       this.runGitEffect(request.repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
       this.runGitEffect(request.repoPath, ["remote", "-v"]),
-      this.runGitEffect(request.repoPath, ["branch", "--format=%(refname:short)%09%(upstream:short)%09%(HEAD)%09%(worktreepath)"]),
-      this.runGitEffect(request.repoPath, ["for-each-ref", "--format=%(refname)%09%(refname:short)%09%(symref)", "refs/remotes"]),
+      this.runGitEffect(request.repoPath, ["branch", "--format=%(refname:short)%09%(upstream:short)%09%(HEAD)%09%(worktreepath)%09%(committerdate:unix)"]),
+      this.runGitEffect(request.repoPath, ["for-each-ref", "--format=%(refname)%09%(refname:short)%09%(symref)%09%(committerdate:unix)", "refs/remotes"]),
       this.runGitEffect(request.repoPath, ["rev-parse", "--show-toplevel"])
     ], { concurrency: "unbounded" }));
+    const remoteBranchesResult = remoteBranchesWithDateResult.exitCode === 0
+      ? remoteBranchesWithDateResult
+      : await this.runGit(request.repoPath, ["for-each-ref", "--format=%(refname)%09%(refname:short)%09%(symref)", "refs/remotes"]);
     const remotes = parseRemotes(remotesResult.stdout);
     const remoteBranches = remoteBranchesResult.exitCode === 0 ? parseRemoteBranches(remoteBranchesResult.stdout, remotes) : [];
     const defaultRemoteBranch = remoteBranchesResult.exitCode === 0 ? parseRemoteDefaultBranch(remoteBranchesResult.stdout, remotes) : null;
@@ -5548,22 +5551,34 @@ function formatRepositoryValidationError(stderr: string): string {
   return "Selected folder is not a git repository.";
 }
 
+function parseUnixTimestamp(value: string): number | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 function parseBranches(text: string, currentBranch: string | null): GitBranch[] {
   const branchesByName = new Map<string, GitBranch>();
 
   for (const line of splitLines(text)) {
-    const [name = "", upstream = "", head = "", worktreePath = ""] = line.split("\t");
+    const [name = "", upstream = "", head = "", worktreePath = "", committerDate = ""] = line.split("\t");
     const branchName = name.trim();
 
     if (!branchName) {
       continue;
     }
 
+    const lastCommitAt = parseUnixTimestamp(committerDate);
     branchesByName.set(branchName, {
       name: branchName,
       current: head.trim() === "*" || branchName === currentBranch,
       upstream: upstream.trim() || null,
-      ...(worktreePath.trim() ? { worktreePath: worktreePath.trim() } : {})
+      ...(worktreePath.trim() ? { worktreePath: worktreePath.trim() } : {}),
+      ...(lastCommitAt !== undefined ? { lastCommitAt } : {})
     });
   }
 
@@ -5653,7 +5668,7 @@ function parseRemoteBranches(text: string, remotes: GitRemote[]): GitRemoteBranc
   const branchesByName = new Map<string, GitRemoteBranch>();
 
   for (const line of splitLines(text)) {
-    const [refName = "", shortName = "", symref = ""] = line.split("\t");
+    const [refName = "", shortName = "", symref = "", committerDate = ""] = line.split("\t");
     if (!refName.startsWith("refs/remotes/") || !shortName.trim() || symref.trim()) {
       continue;
     }
@@ -5668,10 +5683,12 @@ function parseRemoteBranches(text: string, remotes: GitRemote[]): GitRemoteBranc
       continue;
     }
 
+    const lastCommitAt = parseUnixTimestamp(committerDate);
     branchesByName.set(shortName.trim(), {
       name: shortName.trim(),
       remote,
-      branch
+      branch,
+      ...(lastCommitAt !== undefined ? { lastCommitAt } : {})
     });
   }
 

@@ -14,6 +14,9 @@ import {
 } from "../shared/types";
 import { OPERATION_RUNNING_REASON, REPOSITORY_UNAVAILABLE_REASON } from "./branchOptions";
 import {
+  ALL_SCOPE_REMOTE_PREVIEW_LIMIT,
+  RECENT_BRANCH_GROUP_LIMIT,
+  RECENT_BRANCH_GROUP_THRESHOLD,
   REMOTE_BRANCH_ROW_LIMIT,
   buildBranchSectionItems,
   buildCommandItems,
@@ -21,7 +24,9 @@ import {
   buildQuickSwitcherSections,
   buildRepositoryActionItems,
   buildRepositoryItems,
+  filterBranchSwitcherSections,
   filterQuickSwitcherItems,
+  getBranchSectionCounts,
   type QuickSwitcherInput,
   type QuickSwitcherItem,
   type QuickSwitcherSection,
@@ -807,5 +812,120 @@ describe("filterQuickSwitcherItems", () => {
     const typed = filterQuickSwitcherItems(large, "topic-12").find((section) => section.id === "branches-remote");
     expect(labels(typed?.items ?? [])).toEqual(["topic-12, origin", "topic-120, origin", "topic-121, origin", "topic-122, origin", "topic-123, origin", "topic-124, origin"]);
     expect(typed?.omittedCount).toBeUndefined();
+  });
+});
+
+describe("branch switcher scoping, sorting, compact upstreams and recent grouping", () => {
+  it("compacts same-name upstreams to the remote name while keeping full upstream searchable and preserving divergent upstreams", () => {
+    const sections = buildBranchSectionItems({
+      repoPath,
+      running: false,
+      summary: createSummary({
+        branches: [
+          { name: "main", current: true, upstream: "origin/main" },
+          { name: "feat/camera-scroll-zoom", current: false, upstream: "origin/feat/camera-scroll-zoom" },
+          { name: "release", current: false, upstream: "upstream/main" }
+        ],
+        remotes: [
+          { name: "origin", url: "https://github.com/acme/githead.git", direction: "fetch" },
+          { name: "upstream", url: "https://github.com/upstream/githead.git", direction: "fetch" }
+        ]
+      })
+    });
+
+    const camera = find(sections["branches-local"], /^feat\/camera-scroll-zoom/);
+    expect(camera.detail).toBe("origin");
+    expect(camera.keywords).toContain("origin/feat/camera-scroll-zoom");
+
+    const release = find(sections["branches-local"], /^release/);
+    expect(release.detail).toBe("upstream/main");
+  });
+
+  it("separates Recent and previews Remote branches above Local when local branches are numerous", () => {
+    const branches = Array.from({ length: RECENT_BRANCH_GROUP_THRESHOLD + 2 }, (_, index) => ({
+      name: index === 0 ? "feat/current" : `feat/topic-${String(index).padStart(2, "0")}`,
+      current: index === 0,
+      upstream: null,
+      lastCommitAt: 1_700_000_000 + index * 100
+    }));
+    const remoteBranches = Array.from({ length: ALL_SCOPE_REMOTE_PREVIEW_LIMIT + 3 }, (_, index) => ({
+      name: `origin/remote-${index}`,
+      remote: "origin",
+      branch: `remote-${index}`,
+      lastCommitAt: 1_700_001_000 + index * 100
+    }));
+    const raw = buildQuickSwitcherSections("branches", createInput({ summary: createSummary({ branch: "feat/current", branches, remoteBranches }) }));
+
+    expect(getBranchSectionCounts(raw)).toEqual({
+      local: branches.length,
+      remote: remoteBranches.length,
+      total: branches.length + remoteBranches.length
+    });
+
+    const allView = filterBranchSwitcherSections(raw, "", {
+      scope: "all",
+      sort: "recent",
+      recentBranches: ["feat/current", "feat/topic-02"]
+    });
+
+    expect(allView.map((section) => section.id)).toEqual([
+      "branches-recent",
+      "branches-remote",
+      "branches-local",
+      "branch-actions",
+      "remotes"
+    ]);
+    const recent = allView.find((section) => section.id === "branches-recent")!;
+    expect(recent.items).toHaveLength(RECENT_BRANCH_GROUP_LIMIT);
+    expect(recent.items.map((item) => item.title)).toEqual([
+      "feat/current",
+      "feat/topic-02",
+      "feat/topic-07",
+      "feat/topic-06"
+    ]);
+
+    const remotePreview = allView.find((section) => section.id === "branches-remote")!;
+    expect(remotePreview.items).toHaveLength(ALL_SCOPE_REMOTE_PREVIEW_LIMIT);
+    expect(remotePreview.omittedCount).toBe(3);
+    expect(remotePreview.omittedInPreview).toBe(true);
+    expect(remotePreview.items[0]?.title).toBe("remote-6");
+
+    const remoteOnly = filterBranchSwitcherSections(raw, "", { scope: "remote", sort: "name" });
+    expect(remoteOnly.map((section) => section.id)).toEqual(["branches-remote"]);
+    expect(remoteOnly[0]?.items.map((item) => item.title)).toEqual([
+      "remote-0",
+      "remote-1",
+      "remote-2",
+      "remote-3",
+      "remote-4",
+      "remote-5",
+      "remote-6"
+    ]);
+
+    const localOnly = filterBranchSwitcherSections(raw, "", { scope: "local", sort: "name" });
+    expect(localOnly.map((section) => section.id)).toEqual(["branches-recent", "branches-local"]);
+  });
+
+  it("flattens sections and ranks stronger leaf matches first while searching", () => {
+    const raw = buildQuickSwitcherSections("branches", createInput({
+      summary: createSummary({
+        branches: [
+          { name: "main", current: true, upstream: null },
+          { name: "feat/zoom-camera-helper", current: false, upstream: null },
+          { name: "feat/camera-scroll-zoom", current: false, upstream: null },
+          { name: "feat/camera", current: false, upstream: null },
+          { name: "feat/other-1", current: false, upstream: null },
+          { name: "feat/other-2", current: false, upstream: null }
+        ]
+      })
+    }));
+
+    const matched = filterBranchSwitcherSections(raw, "camera", { scope: "local" });
+    expect(matched.map((section) => section.id)).toEqual(["branches-local"]);
+    expect(matched[0]?.items.map((item) => item.title)).toEqual([
+      "feat/camera",
+      "feat/camera-scroll-zoom",
+      "feat/zoom-camera-helper"
+    ]);
   });
 });

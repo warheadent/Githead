@@ -289,7 +289,9 @@ import {
 import { getAheadBehindCounts, getPrimaryCommitAction, getPushableCommitCount, hasStagedChanges, hasUnpushedCommits } from "./commitActions";
 import type { ConfiguredActionOutcome, ConfiguredActionRun } from "./configuredActionMenu";
 import { confirmAppUpdateInstall } from "./AppUpdateControl";
-import { QuickSwitcher } from "./QuickSwitcher";
+import { getOperationBlockedReason } from "./branchOptions";
+import { QuickSwitcher, type QuickSwitcherBranchFetchControl } from "./QuickSwitcher";
+import { readRecentBranches, recordRecentBranch } from "./recentBranches";
 import { focusActiveViewTab, RepositoryHeader, type AddViewOption, type ConfiguredActionCancelTarget } from "./RepositoryHeader";
 import { buildGoToItems, buildQuickSwitcherSections, type QuickSwitcherItem, type QuickSwitcherMode } from "./quickSwitcherItems";
 import { useAppShortcuts, useZoomShortcuts } from "./useAppShortcuts";
@@ -3282,6 +3284,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         return completedResult;
       }
       activityLogStore.completeRun(lastResult);
+      if (action === "fetch" && lastResult.exitCode === 0) {
+        const repoKey = getRepoPathKey(repoPath);
+        if (repoKey) {
+          setLastFetchedAtByRepo((prev) => ({ ...prev, [repoKey]: Date.now() }));
+        }
+      }
       updateState({
         lastResult,
         operationButtonFeedback: createOperationButtonFeedbackEvent(
@@ -3403,6 +3411,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         operationId: operation.operationId
       });
       completedResult = lastResult;
+      if (lastResult.exitCode === 0) {
+        const repoKey = getRepoPathKey(repoPath);
+        if (repoKey) {
+          setLastFetchedAtByRepo((prev) => ({ ...prev, [repoKey]: Date.now() }));
+        }
+      }
       if (
         isActiveOperationCurrent(operation.token) &&
         isSameRepoPath(repoPath, stateRef.current.summary?.repoPath ?? "")
@@ -4319,7 +4333,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     });
   }, [runIndependentOperation]);
 
-  const openBranchDialog = useCallback((): void => {
+  const openBranchDialog = useCallback((initialName?: string): void => {
     const current = stateRef.current;
     if (!current.summary?.isValid || isOperationRunning(current)) {
       return;
@@ -4327,7 +4341,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     updateState({
       branchDialogOpen: true,
-      branchNameDraft: "",
+      branchNameDraft: typeof initialName === "string" ? initialName : "",
       branchError: "",
       branchCheckoutTarget: null
     });
@@ -7445,7 +7459,21 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const [quickSwitcherMode, setQuickSwitcherMode] = useState<QuickSwitcherMode | null>(null);
   const [quickSwitcherQuery, setQuickSwitcherQuery] = useState("");
   const [showHiddenRepositories, setShowHiddenRepositories] = useState(false);
+  const [recentBranches, setRecentBranches] = useState<string[]>([]);
+  const [lastFetchedAtByRepo, setLastFetchedAtByRepo] = useState<Record<string, number>>({});
   const pendingSwitcherNavigationRef = useRef<"back" | "forward" | null>(null);
+
+  useEffect(() => {
+    if (!state.repoPath) {
+      setRecentBranches([]);
+      return;
+    }
+    if (state.summary?.branch) {
+      setRecentBranches(recordRecentBranch(state.repoPath, state.summary.branch));
+    } else {
+      setRecentBranches(readRecentBranches(state.repoPath));
+    }
+  }, [state.repoPath, state.summary?.branch]);
   // Set when the chosen switcher item changes the view, so focus lands on the active tab instead of the opener.
   const switcherFocusesViewRef = useRef(false);
   const navigationRef = useRef(navigation);
@@ -7616,7 +7644,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       case "branch-action":
         switch (item.payload.action) {
           case "new-branch":
-            openBranchDialog();
+            openBranchDialog(item.payload.initialName ?? "");
             return;
           case "merge":
             setIntegrationDialog({ kind: "merge" });
@@ -7709,6 +7737,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     setWorkspaceView,
     switchBranch
   ]);
+
+  const quickSwitcherBranchFetch = useMemo((): QuickSwitcherBranchFetchControl | undefined => {
+    if (quickSwitcherMode !== "branches" || !state.summary) return undefined;
+    const canFetch = Boolean(state.summary.isValid && state.summary.capabilities.fetch && hasFetchRemote(state.summary));
+    const fetching = state.runningAction === "fetch";
+    const blockedReason = getOperationBlockedReason({
+      running,
+      operationState: state.summary.operationState
+    }) ?? undefined;
+    const repoKey = getRepoPathKey(state.repoPath);
+    return {
+      canFetch,
+      fetching,
+      disabled: !canFetch || running || repositoryOperationActive,
+      disabledReason: blockedReason,
+      lastFetchedAt: repoKey ? (lastFetchedAtByRepo[repoKey] ?? null) : null,
+      onFetch: () => { void runAction("fetch", undefined, "action-bar"); }
+    };
+  }, [lastFetchedAtByRepo, quickSwitcherMode, repositoryOperationActive, runAction, running, state.repoPath, state.runningAction, state.summary]);
 
   const restoreQuickSwitcherFocus = useCallback(
     (): boolean => switcherFocusesViewRef.current && focusActiveViewTab(),
@@ -8514,6 +8561,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           onClose={closeQuickSwitcher}
           onModeChange={openQuickSwitcher}
           renderItemContextMenu={renderQuickSwitcherContextMenu}
+          recentBranches={recentBranches}
+          branchFetch={quickSwitcherBranchFetch}
           restoreFocus={restoreQuickSwitcherFocus}
           upstreamError={state.upstreamError}
         />

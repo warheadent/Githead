@@ -20,3 +20,23 @@ export function formatDateTime(value: string, fallback = "unknown time"): string
   if (!Number.isFinite(parsed.getTime())) return value;
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(parsed);
 }
+
+/** Formats a Unix timestamp in seconds as a compact age such as "now", "12m", "3h", "4d", "2w", "5mo", or "1y". */
+export function formatCompactRelativeUnix(unixSeconds: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - unixSeconds * 1_000) / 1_000));
+  if (elapsedSeconds < 60) return "now";
+  if (elapsedSeconds < 3_600) return `${Math.floor(elapsedSeconds / 60)}m`;
+  if (elapsedSeconds < 86_400) return `${Math.floor(elapsedSeconds / 3_600)}h`;
+  if (elapsedSeconds < 1_209_600) return `${Math.floor(elapsedSeconds / 86_400)}d`;
+  if (elapsedSeconds < 5_184_000) return `${Math.floor(elapsedSeconds / 604_800)}w`;
+  if (elapsedSeconds < 31_536_000) return `${Math.floor(elapsedSeconds / 2_592_000)}mo`;
+  return `${Math.floor(elapsedSeconds / 31_536_000)}y`;
+}
+
+/** Formats a millisecond timestamp as a short elapsed label for status controls such as "just now" or "5m ago". */
+export function formatShortElapsedMs(timestampMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "";
+  const compact = formatCompactRelativeUnix(Math.floor(timestampMs / 1_000), nowMs);
+  return compact === "now" ? "just now" : compact ? `${compact} ago` : "";
+}
