@@ -2258,6 +2258,33 @@ describe("GitService", () => {
     ]);
   });
 
+  it("parses lastCommitAt timestamps for local and remote branches in metadata", async () => {
+    const runner = new FakeRunner([
+      ok("origin/main\n"),
+      ok("origin\thttps://example.test/repo.git (fetch)\n"),
+      ok("main\torigin/main\t*\t\t1700000500\nfeature/nav\t\t \t\t1700000200\n"),
+      ok([
+        "refs/remotes/origin/HEAD\torigin\trefs/remotes/origin/main\t1700000500",
+        "refs/remotes/origin/main\torigin/main\t\t1700000500",
+        "refs/remotes/origin/feature/remote\torigin/feature/remote\t\t1700000400"
+      ].join("\n")),
+      ok("D:\\Repo\n"),
+      ok("0\n")
+    ]);
+    const service = new GitService(runner);
+
+    const metadata = await service.getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+    expect(metadata.branches).toEqual([
+      { name: "main", current: true, upstream: "origin/main", lastCommitAt: 1700000500 },
+      { name: "feature/nav", current: false, upstream: null, lastCommitAt: 1700000200 }
+    ]);
+    expect(metadata.remoteBranches).toEqual([
+      { name: "origin/feature/remote", remote: "origin", branch: "feature/remote", lastCommitAt: 1700000400 },
+      { name: "origin/main", remote: "origin", branch: "main", lastCommitAt: 1700000500 }
+    ]);
+  });
+
   it("reads local ahead and behind counts from refs without scanning the working tree", async () => {
     const runner = new FakeRunner([
       ok("true\n"),

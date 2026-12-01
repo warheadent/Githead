@@ -66,6 +66,8 @@ export interface GitRemoteBranch {
   name: string;
   remote: string;
   branch: string;
+  /** Tip committer timestamp in Unix seconds, when available. */
+  lastCommitAt?: number;
 }
 
 export interface GitHubRepository {
@@ -291,6 +293,8 @@ export interface GitBranch {
   upstream: string | null;
   /** Absolute path of the worktree currently checking out this branch. */
   worktreePath?: string | null;
+  /** Tip committer timestamp in Unix seconds, when available. */
+  lastCommitAt?: number;
 }
 
 export interface GitWorktree {

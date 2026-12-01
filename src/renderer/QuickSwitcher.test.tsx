@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { gitCapabilities, type AppUpdateState, type RepoSummary } from "../shared/types";
-import { QuickSwitcher, toAriaKeyShortcuts } from "./QuickSwitcher";
+import { QuickSwitcher, toAriaKeyShortcuts, type QuickSwitcherBranchFetchControl } from "./QuickSwitcher";
 import {
   buildQuickSwitcherSections,
   type QuickSwitcherInput,
@@ -102,10 +102,12 @@ interface HarnessProps {
   mode?: QuickSwitcherMode;
   input?: QuickSwitcherInput;
   upstreamError?: string;
+  recentBranches?: readonly string[];
+  branchFetch?: QuickSwitcherBranchFetchControl;
   renderItemContextMenu?: (item: QuickSwitcherItem, row: ReactElement) => ReactNode;
 }
 
-function renderSwitcher({ mode: initialMode = "all", input = createInput(), upstreamError, renderItemContextMenu }: HarnessProps = {}) {
+function renderSwitcher({ mode: initialMode = "all", input = createInput(), upstreamError, recentBranches, branchFetch, renderItemContextMenu }: HarnessProps = {}) {
   const onSelect = vi.fn<(item: QuickSwitcherItem) => void>();
   const onClose = vi.fn<() => void>();
   const onModeChange = vi.fn<(mode: QuickSwitcherMode) => void>();
@@ -127,6 +129,8 @@ function renderSwitcher({ mode: initialMode = "all", input = createInput(), upst
           setMode(next);
         }}
         renderItemContextMenu={renderItemContextMenu}
+        recentBranches={recentBranches}
+        branchFetch={branchFetch}
         upstreamError={upstreamError}
       />
     );
@@ -322,5 +326,94 @@ describe("QuickSwitcher", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close quick switcher" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("cycles branch scopes with Tab, toggles sort, and triggers inline Fetch without closing", () => {
+    const onFetch = vi.fn();
+    const { onClose } = renderSwitcher({
+      mode: "branches",
+      input: createInput({
+        summary: createSummary({
+          branches: [
+            { name: "main", current: true, upstream: "origin/main", lastCommitAt: 1_700_000_500 },
+            { name: "feat/zeta", current: false, upstream: null, lastCommitAt: 1_700_000_400 },
+            { name: "feat/alpha", current: false, upstream: null, lastCommitAt: 1_700_000_100 }
+          ],
+          remoteBranches: [
+            { name: "origin/main", remote: "origin", branch: "main", lastCommitAt: 1_700_000_500 },
+            { name: "origin/release/next", remote: "origin", branch: "release/next", lastCommitAt: 1_700_000_450 }
+          ]
+        })
+      }),
+      branchFetch: {
+        canFetch: true,
+        fetching: false,
+        disabled: false,
+        lastFetchedAt: null,
+        onFetch
+      }
+    });
+
+    const toolbar = screen.getByRole("toolbar", { name: "Branch filters" });
+    expect(within(toolbar).getByRole("button", { name: /All/ }).getAttribute("aria-pressed")).toBe("true");
+
+    // Recent sort puts feat/zeta ahead of feat/alpha.
+    const localOptionsRecent = within(screen.getByRole("group", { name: "Local" })).getAllByRole("option");
+    expect(localOptionsRecent.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "main, current",
+      "feat/zeta",
+      "feat/alpha"
+    ]);
+
+    // Toggle sort to A-Z.
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Sort branches alphabetically" }));
+    const localOptionsAlpha = within(screen.getByRole("group", { name: "Local" })).getAllByRole("option");
+    expect(localOptionsAlpha.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "main, current",
+      "feat/alpha",
+      "feat/zeta"
+    ]);
+
+    // Tab cycles All -> Local -> Remote.
+    fireEvent.keyDown(searchField(), { key: "Tab" });
+    expect(within(toolbar).getByRole("button", { name: /Local/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("group", { name: "Remote" })).toBeNull();
+
+    fireEvent.keyDown(searchField(), { key: "Tab" });
+    expect(within(toolbar).getByRole("button", { name: /Remote/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("group", { name: "Local" })).toBeNull();
+    expect(screen.getByRole("option", { name: "release/next, origin" })).toBeTruthy();
+
+    // Fetch triggers callback and keeps dialog open.
+    fireEvent.click(within(toolbar).getByRole("button", { name: "Fetch" }));
+    expect(onFetch).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("offers cross-scope search and Create branch fallback on empty branch search, plus footer actions", () => {
+    const { onSelect } = renderSwitcher({ mode: "branches" });
+
+    // Switch to Local scope and search for a remote branch name.
+    fireEvent.click(screen.getByRole("button", { name: /Local/ }));
+    fireEvent.change(searchField(), { target: { value: "release" } });
+    expect(screen.getByText("No matching local branches.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Search all branches" }));
+    expect(screen.getByRole("option", { name: "release, origin" })).toBeTruthy();
+
+    // Search for a nonexistent branch name -> Create branch fallback.
+    fireEvent.change(searchField(), { target: { value: "feat/new-idea" } });
+    fireEvent.click(screen.getByRole("button", { name: /Create branch “feat\/new-idea”…/ }));
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "branch-action",
+      payload: { action: "new-branch", initialName: "feat/new-idea" }
+    }));
+
+    // Footer Manage button dispatches manage-branches.
+    fireEvent.click(screen.getByRole("button", { name: "Manage…" }));
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "branch-action",
+      payload: { action: "manage-branches" }
+    }));
   });
 });
