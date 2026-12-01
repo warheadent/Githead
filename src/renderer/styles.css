@@ -6348,16 +6348,30 @@ textarea,
   white-space: nowrap;
 }
 
+/* The pull request a merge or squash commit came from, ahead of the text so truncation keeps it. */
+.history-subject-pr {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.history-merge-target {
+  color: var(--muted-foreground);
+}
+
 /* A narrow line 1 keeps the subject readable: the type badge and the scope go first (the tooltip still shows the full subject). */
 @container history-row-content (max-width: 260px) {
   .history-refs + .history-subject-tooltip .commit-type-badge,
+  .history-refs + .history-subject-tooltip .history-subject-pr,
   .history-refs + .history-subject-tooltip .history-scope {
     display: none;
   }
 }
 
 @container history-row-content (max-width: 160px) {
-  .history-subject-tooltip .commit-type-badge {
+  .history-subject-tooltip .commit-type-badge,
+  .history-subject-tooltip .history-subject-pr {
     display: none;
   }
 }

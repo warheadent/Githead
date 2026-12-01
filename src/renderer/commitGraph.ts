@@ -36,6 +36,9 @@ export interface CommitGraphLayout {
   edges: CommitGraphEdge[];
 }
 
+// Keeps a lane reserved for an edge after the chain it followed moved to another lane.
+const HELD_LANE = "\0held";
+
 interface PendingEdge {
   from: CommitGraphNode;
   parent: string;
@@ -54,14 +57,23 @@ export function buildCommitGraphLayout(
     (ref.kind === "branch" || ref.kind === "remote") && ref.name === name
   )))).find((commit) => commit !== undefined);
   const activeLanes: Array<string | null> = mainTip ? [mainTip.hash] : [];
+  // Last row an edge riding each lane still needs, so the lane is not reused before it.
+  const laneHoldRows: number[] = [];
+  // Lanes a merge edge opened. Only these may carry later merges from the same branch.
+  const mergeLanes: boolean[] = [];
+  const { rowByHash, chainByHash } = indexFirstParentChains(commits);
   const nodes: CommitGraphNode[] = [];
   const pendingEdges: PendingEdge[] = [];
   const nodeByHash = new Map<string, CommitGraphNode>();
   let maxLane = 0;
 
   commits.forEach((commit, row) => {
+    for (let index = 0; index < activeLanes.length; index += 1) {
+      if (activeLanes[index] === HELD_LANE && laneHoldRows[index]! <= row) activeLanes[index] = null;
+    }
     const existingLane = activeLanes.indexOf(commit.hash);
     const lane = existingLane === -1 ? getFirstEmptyLane(activeLanes) : existingLane;
+    if (existingLane === -1) mergeLanes[lane] = false;
     const parents = [...new Set(commit.parents)];
     const node: CommitGraphNode = {
       hash: commit.hash,
@@ -78,15 +90,38 @@ export function buildCommitGraphLayout(
     // Keep incoming tracks reserved until their common ancestor is reached.
     // Joining earlier hides the branch's color and makes crossings ambiguous.
     for (let index = 0; index < activeLanes.length; index += 1) {
-      if (activeLanes[index] === commit.hash) activeLanes[index] = null;
+      if (activeLanes[index] === commit.hash) {
+        activeLanes[index] = (laneHoldRows[index] ?? -1) > row ? HELD_LANE : null;
+      }
     }
 
     parents.forEach((parent, index) => {
+      if (index === 0) {
+        activeLanes[lane] = parent;
+        pendingEdges.push({ from: node, parent, lane });
+        return;
+      }
       const existingParentLane = activeLanes.indexOf(parent);
-      const parentLane = index === 0
-        ? lane
-        : existingParentLane === -1 ? getFirstEmptyLane(activeLanes) : existingParentLane;
+      if (existingParentLane !== -1) {
+        pendingEdges.push({ from: node, parent, lane: existingParentLane });
+        return;
+      }
+      // Repeated merges from one branch name different commits on its
+      // first-parent chain. Ride the lane an earlier merge opened down that
+      // chain instead of opening a parallel lane for every merge. The edge
+      // then passes the newer commits it shares that lane with. A branch's
+      // own lane is never shared, so a merge of an older main commit cannot
+      // look like a merge of main's tip. Reuse needs the parent among the
+      // loaded rows, so loading more history can narrow lanes above it.
+      const chainLane = findChainLane(activeLanes, parent, rowByHash, chainByHash);
+      if (chainLane !== -1 && chainLane !== lane && mergeLanes[chainLane]) {
+        laneHoldRows[chainLane] = Math.max(laneHoldRows[chainLane] ?? -1, rowByHash.get(parent)!);
+        pendingEdges.push({ from: node, parent, lane: chainLane });
+        return;
+      }
+      const parentLane = getFirstEmptyLane(activeLanes);
       activeLanes[parentLane] = parent;
+      mergeLanes[parentLane] = true;
       maxLane = Math.max(maxLane, parentLane);
       pendingEdges.push({ from: node, parent, lane: parentLane });
     });
@@ -129,7 +164,8 @@ function createEdgePath(from: CommitGraphNode, lane: number, endX: number, endY:
   const controlOffset = bendHeight / 2;
   let path = `M ${from.x} ${from.y}`;
 
-  // Change tracks between row centers so wide merges never run through a node.
+  // Change tracks between row centers so wide merges never run through a node
+  // that is not on the track's own first-parent chain.
   if (from.x !== trackX) {
     path += ` C ${from.x} ${from.y + controlOffset}, ${trackX} ${from.y + controlOffset}, ${trackX} ${from.y + bendHeight}`;
   }
@@ -140,6 +176,47 @@ function createEdgePath(from: CommitGraphNode, lane: number, endX: number, endY:
     path += ` L ${endX} ${endY}`;
   }
   return path;
+}
+
+// Splits the loaded rows into first-parent chains. Children precede parents in
+// topological order, so the first child to reach a commit claims it. Two commits
+// share a chain only when the older one is a first-parent ancestor of the newer.
+function indexFirstParentChains(commits: GitCommitGraphRow[]): {
+  rowByHash: Map<string, number>;
+  chainByHash: Map<string, number>;
+} {
+  const rowByHash = new Map<string, number>();
+  commits.forEach((commit, row) => rowByHash.set(commit.hash, row));
+  const chainByHash = new Map<string, number>();
+  let nextChain = 0;
+  for (const commit of commits) {
+    let chain = chainByHash.get(commit.hash);
+    if (chain === undefined) {
+      chain = nextChain;
+      nextChain += 1;
+      chainByHash.set(commit.hash, chain);
+    }
+    const firstParent = commit.parents[0];
+    if (firstParent !== undefined && rowByHash.has(firstParent) && !chainByHash.has(firstParent)) {
+      chainByHash.set(firstParent, chain);
+    }
+  }
+  return { rowByHash, chainByHash };
+}
+
+// Finds a lane whose next commit reaches the parent by first parents alone.
+function findChainLane(
+  activeLanes: Array<string | null>,
+  parent: string,
+  rowByHash: Map<string, number>,
+  chainByHash: Map<string, number>
+): number {
+  const chain = chainByHash.get(parent);
+  const parentRow = rowByHash.get(parent);
+  if (chain === undefined || parentRow === undefined) return -1;
+  return activeLanes.findIndex((hash) => (
+    hash != null && chainByHash.get(hash) === chain && rowByHash.get(hash)! < parentRow
+  ));
 }
 
 function getFirstEmptyLane(activeLanes: Array<string | null>): number {

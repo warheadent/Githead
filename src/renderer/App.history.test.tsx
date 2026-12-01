@@ -670,6 +670,44 @@ describe("App", { timeout: 10_000 }, () => {
     expect(detailsPanel.querySelector(".commit-type-badge")).toBeNull();
   });
 
+  it("summarizes merge and squash merge subjects in history rows but not in details", async () => {
+    const user = userEvent.setup();
+    const pullRequestMerge = createCommit({
+      hash: "c".repeat(40),
+      subject: "Merge pull request #677 from octo/feat/ui-collection-review",
+      parents: ["d".repeat(40), "e".repeat(40)]
+    });
+    const branchMerge = createCommit({
+      hash: "d".repeat(40),
+      subject: "Merge branch 'feat/ui-binding' into feat/ui-settings",
+      parents: ["e".repeat(40)]
+    });
+    const squash = createCommit({ hash: "e".repeat(40), subject: "feat(ui): port screens to Vellum (#733)" });
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([pullRequestMerge, branchMerge, squash]);
+    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash, {
+      subject: [pullRequestMerge, branchMerge, squash].find((commit) => commit.hash === hash)!.subject
+    }));
+
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("tab", { name: /^History$/ }));
+
+    const pullRequestRow = await screen.findByRole("option", { name: /feat\/ui-collection-review/ });
+    expect(within(pullRequestRow).getByText("Merge").className).toContain("commit-type-badge");
+    expect(within(pullRequestRow).getByText("#677").className).toContain("history-subject-pr");
+    expect(within(pullRequestRow).queryByText(/Merge pull request/)).toBeNull();
+    const branchRow = screen.getByRole("option", { name: /feat\/ui-binding/ });
+    expect(within(branchRow).getByText("feat/ui-binding", { exact: false }).className).toContain("history-description-text");
+    expect(within(branchRow).getByText("→ feat/ui-settings").className).toContain("history-merge-target");
+    const squashRow = screen.getByRole("option", { name: /port screens to Vellum/ });
+    expect(within(squashRow).getByText("port screens to Vellum")).toBeTruthy();
+    expect(within(squashRow).getByText("#733").className).toContain("history-subject-pr");
+
+    await user.click(pullRequestRow);
+    const detailsPanel = screen.getByRole("region", { name: "Commit details" });
+    await within(detailsPanel).findByRole("heading", { name: "Merge pull request #677 from octo/feat/ui-collection-review" });
+  });
+
   it("keeps graph geometry aligned with virtual rows while scrolling and selecting", async () => {
     const user = userEvent.setup();
     const commits = Array.from({ length: 80 }, (_, index) => createCommit({
