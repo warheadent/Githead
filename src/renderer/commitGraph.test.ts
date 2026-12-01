@@ -2,7 +2,9 @@ import { describe, expect, it } from "vite-plus/test";
 import type { GitCommitGraphRow } from "../shared/types";
 import {
   buildCommitGraphLayout,
+  COMMIT_GRAPH_LANE_WIDTH,
   COMMIT_GRAPH_MIN_WIDTH,
+  COMMIT_GRAPH_PADDING_X,
   COMMIT_GRAPH_ROW_HEIGHT
 } from "./commitGraph";
 
@@ -196,6 +198,64 @@ describe("commit graph layout", () => {
     expect(layout.nodes[1]?.isMerge).toBe(true);
   });
 
+  it("routes repeated merges from one branch along that branch's lane", () => {
+    // feature merged topic three times, each time at a newer topic commit.
+    const layout = buildCommitGraphLayout([
+      createCommit("merge-3", ["merge-2", "topic-3"]),
+      createCommit("merge-2", ["merge-1", "topic-2"]),
+      createCommit("merge-1", ["feature", "topic-1"]),
+      createCommit("feature", ["base"]),
+      createCommit("topic-3", ["topic-2"]),
+      createCommit("topic-2", ["topic-1"]),
+      createCommit("topic-1", ["base"]),
+      createCommit("base")
+    ]);
+    expect(layout.nodes.map((node) => node.lane)).toEqual([0, 0, 0, 0, 1, 1, 1, 0]);
+    expect(layout.edges.filter((edge) => edge.fromHash.startsWith("merge-") && edge.toHash.startsWith("topic-"))
+      .map((edge) => edge.colorLane))
+      .toEqual([1, 1, 1]);
+    expect(layout.width).toBe(COMMIT_GRAPH_PADDING_X * 2 + COMMIT_GRAPH_LANE_WIDTH);
+  });
+
+  it("does not route a merge of an older main commit along main's own lane", () => {
+    const layout = buildCommitGraphLayout([
+      createCommit("feature-merge", ["feature", "main-1"]),
+      { ...createCommit("main-3", ["main-2"]), refs: [{ name: "main", kind: "branch" as const }] },
+      createCommit("main-2", ["main-1"]),
+      createCommit("feature", ["base"]),
+      createCommit("main-1", ["base"]),
+      createCommit("base")
+    ]);
+    expect(layout.edges.find((edge) => edge.id === "feature-merge:main-1")?.colorLane).toBe(2);
+  });
+
+  it("keeps a shared branch lane reserved after its chain moves to another lane", () => {
+    const layout = buildCommitGraphLayout([
+      createCommit("tip", ["main", "side"]),
+      createCommit("side", ["topic-2"]),
+      createCommit("merge", ["other", "topic-1"]),
+      createCommit("main", ["topic-2"]),
+      createCommit("other", ["root"]),
+      createCommit("topic-2", ["topic-1"]),
+      createCommit("late", ["topic-1"]),
+      createCommit("topic-1"),
+      createCommit("root")
+    ]);
+    // merge's edge rides side's lane, which topic-2 leaves for main's lane.
+    // late must not take that lane while the edge still runs down it.
+    expect(layout.nodes.map((node) => node.lane)).toEqual([0, 1, 2, 0, 2, 0, 3, 0, 2]);
+    expect(layout.edges.find((edge) => edge.id === "merge:topic-1")).toMatchObject({ colorLane: 1, toLane: 0 });
+  });
+
+  it("does not hide a merge parent that is already on the merge's own first-parent chain", () => {
+    const layout = buildCommitGraphLayout([
+      createCommit("merge", ["main", "base"]),
+      createCommit("main", ["base"]),
+      createCommit("base")
+    ]);
+    expect(layout.edges.find((edge) => edge.id === "merge:base")?.colorLane).toBe(1);
+  });
+
   it("deduplicates repeated parents without creating false merges or duplicate SVG keys", () => {
     const layout = buildCommitGraphLayout([createCommit("tip", ["base", "base"]), createCommit("base")]);
     expect(layout.edges).toHaveLength(1);
@@ -249,14 +309,23 @@ describe("commit graph layout", () => {
           expect(edge.continues).toBe(true);
           expect(edge.path.endsWith(` ${layout.height}`)).toBe(true);
         }
+        // An edge may share a lane only with the first-parent chain that leads to its target.
         for (const node of layout.nodes.slice(edge.fromRow + 1, edge.toRow)) {
-          expect(node.lane).not.toBe(edge.colorLane);
+          if (node.lane === edge.colorLane) expect(reachesByFirstParents(commits, node.hash, edge.toHash)).toBe(true);
         }
       }
       for (const node of layout.nodes) expect(node.x + 7).toBeLessThan(layout.width);
     }
   });
 });
+
+function reachesByFirstParents(commits: GitCommitGraphRow[], from: string, to: string): boolean {
+  const byHash = new Map(commits.map((commit) => [commit.hash, commit]));
+  for (let hash: string | undefined = from; hash !== undefined; hash = byHash.get(hash)?.parents[0]) {
+    if (hash === to) return true;
+  }
+  return false;
+}
 
 function createCommit(hash: string, parents: string[] = []): GitCommitGraphRow {
   return {

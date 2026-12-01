@@ -236,7 +236,7 @@ import type {
 } from "../shared/types";
 import { AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
 import { isMarkdownPath, isSvgPath } from "../shared/filePreview";
-import { parseCommitSubject, type ParsedCommitSubject } from "../shared/commitSubject";
+import { parseCommitSubject, parseMergeSubject, splitPullRequestSuffix, type ParsedCommitSubject } from "../shared/commitSubject";
 import { parseGitHubReferences } from "../shared/githubReference";
 import { ActivityLogPanel } from "./ActivityLogPanel";
 import { CommitPlanView } from "./CommitPlanView";
@@ -12635,6 +12635,8 @@ const HistoryRow = memo(function HistoryRow({
                       className="history-subject"
                       scopeClassName="history-scope"
                       descriptionClassName="history-description-text"
+                      summarize
+                      linkedPullRequests={association?.pullRequests}
                     />
                   </span>
                 </TooltipTarget>
@@ -12783,25 +12785,57 @@ function CommitSubject({
   className,
   scopeClassName,
   descriptionClassName,
-  showType = true
+  showType = true,
+  summarize = false,
+  linkedPullRequests
 }: {
   subject: string;
   className: string;
   scopeClassName: string;
   descriptionClassName: string;
   showType?: boolean;
+  /** Shortens merge boilerplate and squash suffixes for one-line rows; the caller shows the full subject on hover. */
+  summarize?: boolean;
+  /** Pull requests the row already links. The row badge names the first, so the subject skips only that number. */
+  linkedPullRequests?: ReadonlyArray<{ number: number }> | undefined;
 }): ReactNode {
   const displaySubject = subject || "(no subject)";
+  const pullRequestChip = (pullRequest: number | null): ReactNode => (
+    pullRequest !== null && linkedPullRequests?.[0]?.number !== pullRequest
+      ? <span className="history-subject-pr">#{pullRequest}</span>
+      : null
+  );
+  const merge = summarize && subject ? parseMergeSubject(subject) : null;
+  if (merge) {
+    return (
+      <span className={`${className} is-conventional`}>
+        {showType ? <CommitTypeBadge type="merge" label="Merge" /> : null}
+        {pullRequestChip(merge.pullRequest)}
+        <span className={descriptionClassName}>
+          {merge.source}
+          {merge.target ? <span className="history-merge-target"> → {merge.target}</span> : null}
+        </span>
+      </span>
+    );
+  }
   const parsedSubject = subject ? parseCommitSubject(subject) : null;
+  const squash = summarize ? splitPullRequestSuffix(parsedSubject?.description ?? displaySubject) : null;
   if (!parsedSubject) {
-    return <span className={className}>{displaySubject}</span>;
+    if (squash?.pullRequest == null) return <span className={className}>{displaySubject}</span>;
+    return (
+      <span className={`${className} is-conventional`}>
+        {pullRequestChip(squash.pullRequest)}
+        <span className={descriptionClassName}>{squash.text}</span>
+      </span>
+    );
   }
 
   return (
     <span className={`${className} is-conventional`}>
       {showType ? <CommitTypeBadge {...parsedSubject} /> : null}
+      {pullRequestChip(squash?.pullRequest ?? null)}
       {parsedSubject.scope ? <span className={scopeClassName}>{parsedSubject.scope}:</span> : null}
-      <span className={descriptionClassName}>{parsedSubject.description}</span>
+      <span className={descriptionClassName}>{squash?.text ?? parsedSubject.description}</span>
     </span>
   );
 }
