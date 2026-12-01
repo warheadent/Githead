@@ -32,7 +32,6 @@ Githead is in early development. Use standard backups and repository safeguards 
 - Some layouts can have problems on small windows or with unusually large content.
 - Lore support is experimental and does not have full Git feature parity.
 - Githead currently tests Lore support with Lore CLI 0.8.x.
-- Linux `.deb` packages do not use the in-app updater.
 
 ## Download
 
@@ -144,7 +143,7 @@ chmod +x release/Githead-<version>-x86_64.AppImage
 ./release/Githead-<version>-x86_64.AppImage
 ```
 
-If release metadata is available, packaged Windows and AppImage builds can use in-app updates. Install new `.deb` packages manually.
+If release metadata is available, packaged Windows, AppImage, and `.deb` builds can use in-app updates. Installing a `.deb` update asks for administrator permission through a graphical prompt such as `pkexec`.
 
 ### Change the release version
 

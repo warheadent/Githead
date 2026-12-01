@@ -170,7 +170,7 @@ describe("AppUpdateService", () => {
     });
   });
 
-  it("stays disabled for packaged Linux builds that are not AppImages", async () => {
+  it("stays disabled for packaged Linux builds that are neither AppImages nor deb packages", async () => {
     await withTempDir(async (dir) => {
       await fs.writeFile(path.join(dir, "app-update.yml"), "provider: github\n", "utf8");
       const updater = new FakeUpdater();
@@ -188,7 +188,25 @@ describe("AppUpdateService", () => {
       await expect(service.configure()).resolves.toMatchObject({
         enabled: false,
         status: "disabled",
-        message: "Automatic updates are only available for Linux AppImage builds."
+        message: "Automatic updates are only available for Linux AppImage and .deb builds."
+      });
+      expect(updater.checkForUpdates).not.toHaveBeenCalled();
+      service.stop();
+    });
+  });
+
+  it("stays disabled for Linux packages that electron-updater cannot install as deb", async () => {
+    await withTempDir(async (dir) => {
+      await fs.writeFile(path.join(dir, "package-type"), "rpm\n", "utf8");
+      const { service, updater } = await createServiceFixture(dir, {
+        appImagePath: "/tmp/Githead.AppImage",
+        platform: "linux"
+      });
+
+      expect(service.getState()).toMatchObject({
+        enabled: false,
+        status: "disabled",
+        message: "Automatic updates are only available for Linux AppImage and .deb builds."
       });
       expect(updater.checkForUpdates).not.toHaveBeenCalled();
       service.stop();
@@ -213,7 +231,7 @@ describe("AppUpdateService", () => {
       await expect(service.configure()).resolves.toMatchObject({
         enabled: false,
         status: "disabled",
-        message: "Automatic updates are only available for Windows and Linux AppImage builds."
+        message: "Automatic updates are only available for Windows and Linux builds."
       });
       expect(updater.checkForUpdates).not.toHaveBeenCalled();
       service.stop();
@@ -307,6 +325,55 @@ describe("AppUpdateService", () => {
         currentVersion: "0.1.0"
       });
       expect(send).toHaveBeenCalledWith(IPC_CHANNELS.updateState, service.getState());
+      service.stop();
+    });
+  });
+
+  it("falls back to AppImage updates when the Linux package marker is unrecognized", async () => {
+    await withTempDir(async (dir) => {
+      await fs.writeFile(path.join(dir, "package-type"), "\n", "utf8");
+      const { service } = await createServiceFixture(dir, {
+        appImagePath: "/tmp/Githead.AppImage",
+        platform: "linux"
+      });
+
+      expect(service.getState()).toMatchObject({
+        enabled: true,
+        status: "idle"
+      });
+      service.stop();
+    });
+  });
+
+  it("enables deb updates even when an AppImage path is also present", async () => {
+    await withTempDir(async (dir) => {
+      await fs.writeFile(path.join(dir, "package-type"), "deb\r\n", "utf8");
+      const { service } = await createServiceFixture(dir, {
+        appImagePath: "/tmp/Githead.AppImage",
+        platform: "linux"
+      });
+
+      expect(service.getState()).toMatchObject({
+        enabled: true,
+        status: "idle"
+      });
+      service.stop();
+    });
+  });
+
+  it("configures manual update behavior for Linux deb packages", async () => {
+    await withTempDir(async (dir) => {
+      await fs.writeFile(path.join(dir, "package-type"), "deb\n", "utf8");
+      const { service, updater } = await createServiceFixture(dir, {
+        platform: "linux"
+      });
+
+      expect(updater.autoDownload).toBe(false);
+      expect(updater.autoInstallOnAppQuit).toBe(false);
+      expect(service.getState()).toMatchObject({
+        enabled: true,
+        status: "idle"
+      });
       service.stop();
     });
   });

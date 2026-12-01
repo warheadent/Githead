@@ -39,6 +39,8 @@ const UPDATE_PROVIDER = "generic";
 const UPDATE_FEED_URL = "https://github.com/warheadent/Githead/releases/latest/download";
 const UPDATE_CACHE_DIR_NAME = "githead-updater";
 const UPDATE_CONFIG_FILE_NAME = "app-update.yml";
+// electron-builder writes this marker into resources for deb/rpm/pacman packages; electron-updater reads it to pick its updater.
+const LINUX_PACKAGE_TYPE_FILE_NAME = "package-type";
 const UPDATE_CONFIG_REPAIR_FAILURE_MESSAGE = "Automatic updates are unavailable because the local update configuration is corrupted. Reinstall Githead to repair the installation.";
 const UPDATE_CONFIG_REPAIRED_RESTART_MESSAGE = "Could not check for updates because the local update configuration is corrupted. Githead tried to repair it; restart Githead and check again.";
 const UPDATE_CONFIG_REPAIR_INSTALL_MESSAGE = "Could not check for updates because the local update configuration is corrupted. Reinstall Githead to repair the installation.";
@@ -286,12 +288,12 @@ export class AppUpdateService {
       return "Automatic updates are disabled by GITHEAD_DISABLE_AUTO_UPDATE.";
     }
 
-    if (this.platform === "linux" && !this.appImagePath) {
-      return "Automatic updates are only available for Linux AppImage builds.";
+    if (this.platform === "linux" && !(await this.isUpdatableLinuxPackage())) {
+      return "Automatic updates are only available for Linux AppImage and .deb builds.";
     }
 
     if (this.platform !== "win32" && this.platform !== "linux") {
-      return "Automatic updates are only available for Windows and Linux AppImage builds.";
+      return "Automatic updates are only available for Windows and Linux builds.";
     }
 
     try {
@@ -303,6 +305,17 @@ export class AppUpdateService {
     }
 
     return null;
+  }
+
+  private async isUpdatableLinuxPackage(): Promise<boolean> {
+    // Mirror electron-updater's own selection: a deb/rpm/pacman package-type marker picks that package updater,
+    // and anything else falls back to its AppImage updater. Githead only publishes deb and AppImage packages.
+    const packageType = await readLinuxPackageType(this.resourcesPath);
+    if (packageType === "deb") {
+      return true;
+    }
+
+    return packageType !== "rpm" && packageType !== "pacman" && Boolean(this.appImagePath);
   }
 
   private async checkForUpdatesWithRepair(): Promise<void> {
@@ -466,6 +479,15 @@ export class AppUpdateService {
 
 function getUpdateConfigPath(resourcesPath: string): string {
   return path.join(resourcesPath, UPDATE_CONFIG_FILE_NAME);
+}
+
+async function readLinuxPackageType(resourcesPath: string): Promise<string | null> {
+  try {
+    return (await fs.readFile(path.join(resourcesPath, LINUX_PACKAGE_TYPE_FILE_NAME), "utf8")).trim();
+  } catch {
+    // electron-updater also falls back to its AppImage updater when the marker is missing or unreadable.
+    return null;
+  }
 }
 
 async function ensureHealthyUpdateConfig(resourcesPath: string): Promise<void> {
