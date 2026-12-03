@@ -1,0 +1,580 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-03T04:36:59.077Z",
+  "title": "Design System: Githead",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Workbench Blue",
+        "canonical": "oklch(0.46 0.14 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.035 255)",
+          "oklch(0.26 0.090 255)",
+          "oklch(0.37 0.140 255)",
+          "oklch(0.48 0.140 255)",
+          "oklch(0.6 0.140 255)",
+          "oklch(0.72 0.140 255)",
+          "oklch(0.84 0.090 255)",
+          "oklch(0.95 0.035 255)"
+        ]
+      },
+      "primary-foreground": {
+        "role": "neutral",
+        "displayName": "On Accent",
+        "canonical": "oklch(0.985 0.004 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.001 255)",
+          "oklch(0.26 0.003 255)",
+          "oklch(0.37 0.004 255)",
+          "oklch(0.48 0.004 255)",
+          "oklch(0.6 0.004 255)",
+          "oklch(0.72 0.004 255)",
+          "oklch(0.84 0.003 255)",
+          "oklch(0.95 0.001 255)"
+        ]
+      },
+      "background": {
+        "role": "neutral",
+        "displayName": "Paper Slate",
+        "canonical": "oklch(0.975 0.005 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.003 255)",
+          "oklch(0.26 0.006 255)",
+          "oklch(0.37 0.010 255)",
+          "oklch(0.48 0.010 255)",
+          "oklch(0.6 0.010 255)",
+          "oklch(0.72 0.010 255)",
+          "oklch(0.84 0.006 255)",
+          "oklch(0.95 0.003 255)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Clean Sheet",
+        "canonical": "oklch(1 0 0)",
+        "tonalRamp": [
+          "oklch(0.15 0.000 255)",
+          "oklch(0.26 0.000 255)",
+          "oklch(0.37 0.000 255)",
+          "oklch(0.48 0.000 255)",
+          "oklch(0.6 0.000 255)",
+          "oklch(0.72 0.000 255)",
+          "oklch(0.84 0.000 255)",
+          "oklch(0.95 0.000 255)"
+        ]
+      },
+      "sidebar": {
+        "role": "neutral",
+        "displayName": "Side Shelf",
+        "canonical": "oklch(0.96 0.006 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.003 255)",
+          "oklch(0.26 0.008 255)",
+          "oklch(0.37 0.012 255)",
+          "oklch(0.48 0.012 255)",
+          "oklch(0.6 0.012 255)",
+          "oklch(0.72 0.012 255)",
+          "oklch(0.84 0.008 255)",
+          "oklch(0.95 0.003 255)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Soft Well",
+        "canonical": "oklch(0.94 0.008 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.004 255)",
+          "oklch(0.26 0.010 255)",
+          "oklch(0.37 0.016 255)",
+          "oklch(0.48 0.016 255)",
+          "oklch(0.6 0.016 255)",
+          "oklch(0.72 0.016 255)",
+          "oklch(0.84 0.010 255)",
+          "oklch(0.95 0.004 255)"
+        ]
+      },
+      "hover": {
+        "role": "neutral",
+        "displayName": "Touch Grey",
+        "canonical": "oklch(0.92 0.013 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.005 255)",
+          "oklch(0.26 0.013 255)",
+          "oklch(0.37 0.020 255)",
+          "oklch(0.48 0.020 255)",
+          "oklch(0.6 0.020 255)",
+          "oklch(0.72 0.020 255)",
+          "oklch(0.84 0.013 255)",
+          "oklch(0.95 0.005 255)"
+        ]
+      },
+      "selected": {
+        "role": "neutral",
+        "displayName": "Selection Tint",
+        "canonical": "oklch(0.93 0.034 245)",
+        "tonalRamp": [
+          "oklch(0.15 0.013 245)",
+          "oklch(0.26 0.032 245)",
+          "oklch(0.37 0.050 245)",
+          "oklch(0.48 0.050 245)",
+          "oklch(0.6 0.050 245)",
+          "oklch(0.72 0.050 245)",
+          "oklch(0.84 0.032 245)",
+          "oklch(0.95 0.013 245)"
+        ]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "oklch(0.91 0.008 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.004 255)",
+          "oklch(0.26 0.010 255)",
+          "oklch(0.37 0.016 255)",
+          "oklch(0.48 0.016 255)",
+          "oklch(0.6 0.016 255)",
+          "oklch(0.72 0.016 255)",
+          "oklch(0.84 0.010 255)",
+          "oklch(0.95 0.004 255)"
+        ]
+      },
+      "input": {
+        "role": "neutral",
+        "displayName": "Field Edge",
+        "canonical": "oklch(0.86 0.014 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.005 255)",
+          "oklch(0.26 0.013 255)",
+          "oklch(0.37 0.020 255)",
+          "oklch(0.48 0.020 255)",
+          "oklch(0.6 0.020 255)",
+          "oklch(0.72 0.020 255)",
+          "oklch(0.84 0.013 255)",
+          "oklch(0.95 0.005 255)"
+        ]
+      },
+      "foreground": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "oklch(0.21 0.018 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.006 255)",
+          "oklch(0.26 0.016 255)",
+          "oklch(0.37 0.025 255)",
+          "oklch(0.48 0.025 255)",
+          "oklch(0.6 0.025 255)",
+          "oklch(0.72 0.025 255)",
+          "oklch(0.84 0.016 255)",
+          "oklch(0.95 0.006 255)"
+        ]
+      },
+      "muted-foreground": {
+        "role": "neutral",
+        "displayName": "Pencil",
+        "canonical": "oklch(0.48 0.025 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.007 255)",
+          "oklch(0.26 0.019 255)",
+          "oklch(0.37 0.030 255)",
+          "oklch(0.48 0.030 255)",
+          "oklch(0.6 0.030 255)",
+          "oklch(0.72 0.030 255)",
+          "oklch(0.84 0.019 255)",
+          "oklch(0.95 0.007 255)"
+        ]
+      },
+      "faint-foreground": {
+        "role": "neutral",
+        "displayName": "Faint Pencil",
+        "canonical": "oklch(0.6 0.02 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.007 255)",
+          "oklch(0.26 0.019 255)",
+          "oklch(0.37 0.030 255)",
+          "oklch(0.48 0.030 255)",
+          "oklch(0.6 0.030 255)",
+          "oklch(0.72 0.030 255)",
+          "oklch(0.84 0.019 255)",
+          "oklch(0.95 0.007 255)"
+        ]
+      },
+      "destructive": {
+        "role": "semantic",
+        "displayName": "Deleted Red",
+        "canonical": "oklch(0.51 0.19 27)",
+        "tonalRamp": [
+          "oklch(0.15 0.048 27)",
+          "oklch(0.26 0.122 27)",
+          "oklch(0.37 0.190 27)",
+          "oklch(0.48 0.190 27)",
+          "oklch(0.6 0.190 27)",
+          "oklch(0.72 0.190 27)",
+          "oklch(0.84 0.122 27)",
+          "oklch(0.95 0.048 27)"
+        ]
+      },
+      "status-added": {
+        "role": "semantic",
+        "displayName": "Added Green",
+        "canonical": "oklch(0.46 0.12 155)",
+        "tonalRamp": [
+          "oklch(0.15 0.030 155)",
+          "oklch(0.26 0.077 155)",
+          "oklch(0.37 0.120 155)",
+          "oklch(0.48 0.120 155)",
+          "oklch(0.6 0.120 155)",
+          "oklch(0.72 0.120 155)",
+          "oklch(0.84 0.077 155)",
+          "oklch(0.95 0.030 155)"
+        ]
+      },
+      "status-modified": {
+        "role": "semantic",
+        "displayName": "Modified Ochre",
+        "canonical": "oklch(0.5 0.11 70)",
+        "tonalRamp": [
+          "oklch(0.15 0.028 70)",
+          "oklch(0.26 0.070 70)",
+          "oklch(0.37 0.110 70)",
+          "oklch(0.48 0.110 70)",
+          "oklch(0.6 0.110 70)",
+          "oklch(0.72 0.110 70)",
+          "oklch(0.84 0.070 70)",
+          "oklch(0.95 0.028 70)"
+        ]
+      },
+      "status-renamed": {
+        "role": "semantic",
+        "displayName": "Renamed Blue",
+        "canonical": "oklch(0.46 0.14 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.035 255)",
+          "oklch(0.26 0.090 255)",
+          "oklch(0.37 0.140 255)",
+          "oklch(0.48 0.140 255)",
+          "oklch(0.6 0.140 255)",
+          "oklch(0.72 0.140 255)",
+          "oklch(0.84 0.090 255)",
+          "oklch(0.95 0.035 255)"
+        ]
+      },
+      "status-conflict": {
+        "role": "semantic",
+        "displayName": "Conflict Magenta",
+        "canonical": "oklch(0.5 0.18 330)",
+        "tonalRamp": [
+          "oklch(0.15 0.045 330)",
+          "oklch(0.26 0.115 330)",
+          "oklch(0.37 0.180 330)",
+          "oklch(0.48 0.180 330)",
+          "oklch(0.6 0.180 330)",
+          "oklch(0.72 0.180 330)",
+          "oklch(0.84 0.115 330)",
+          "oklch(0.95 0.045 330)"
+        ]
+      },
+      "warning-surface": {
+        "role": "semantic",
+        "displayName": "Caution Cream",
+        "canonical": "oklch(0.96 0.055 92)",
+        "tonalRamp": [
+          "oklch(0.15 0.025 92)",
+          "oklch(0.26 0.064 92)",
+          "oklch(0.37 0.100 92)",
+          "oklch(0.48 0.100 92)",
+          "oklch(0.6 0.100 92)",
+          "oklch(0.72 0.100 92)",
+          "oklch(0.84 0.064 92)",
+          "oklch(0.95 0.025 92)"
+        ]
+      },
+      "diff-add-bg": {
+        "role": "semantic",
+        "displayName": "Diff Added Fill",
+        "canonical": "oklch(0.94 0.045 150)",
+        "tonalRamp": [
+          "oklch(0.15 0.030 150)",
+          "oklch(0.26 0.077 150)",
+          "oklch(0.37 0.120 150)",
+          "oklch(0.48 0.120 150)",
+          "oklch(0.6 0.120 150)",
+          "oklch(0.72 0.120 150)",
+          "oklch(0.84 0.077 150)",
+          "oklch(0.95 0.030 150)"
+        ]
+      },
+      "diff-delete-bg": {
+        "role": "semantic",
+        "displayName": "Diff Deleted Fill",
+        "canonical": "oklch(0.94 0.035 25)",
+        "tonalRamp": [
+          "oklch(0.15 0.037 25)",
+          "oklch(0.26 0.096 25)",
+          "oklch(0.37 0.150 25)",
+          "oklch(0.48 0.150 25)",
+          "oklch(0.6 0.150 25)",
+          "oklch(0.72 0.150 25)",
+          "oklch(0.84 0.096 25)",
+          "oklch(0.95 0.037 25)"
+        ]
+      },
+      "diff-hunk-bg": {
+        "role": "semantic",
+        "displayName": "Diff Hunk Fill",
+        "canonical": "oklch(0.93 0.034 245)",
+        "tonalRamp": [
+          "oklch(0.15 0.022 245)",
+          "oklch(0.26 0.058 245)",
+          "oklch(0.37 0.090 245)",
+          "oklch(0.48 0.090 245)",
+          "oklch(0.6 0.090 245)",
+          "oklch(0.72 0.090 245)",
+          "oklch(0.84 0.058 245)",
+          "oklch(0.95 0.022 245)"
+        ]
+      },
+      "terminal-bg": {
+        "role": "neutral",
+        "displayName": "Terminal Paper",
+        "canonical": "oklch(0.985 0.003 255)",
+        "tonalRamp": [
+          "oklch(0.15 0.003 255)",
+          "oklch(0.26 0.006 255)",
+          "oklch(0.37 0.010 255)",
+          "oklch(0.48 0.010 255)",
+          "oklch(0.6 0.010 255)",
+          "oklch(0.72 0.010 255)",
+          "oklch(0.84 0.006 255)",
+          "oklch(0.95 0.003 255)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "title": {
+        "displayName": "Title",
+        "purpose": "Dialog and page titles."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Section and panel headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Default interface text, list rows, descriptions."
+      },
+      "body-strong": {
+        "displayName": "Body Strong",
+        "purpose": "Button labels and row titles."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Form labels, dt, eyebrows; sentence case."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Metadata, tooltips, secondary row lines."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Diffs, blame, terminal output, hashes, paths."
+      }
+    },
+    "shadows": [
+      {
+        "name": "overlay",
+        "value": "0 12px 32px rgb(15 23 42 / 0.14), 0 0 0 1px rgb(15 23 42 / 0.06)",
+        "purpose": "Every floating layer (dialogs, popovers, menus, tooltips). Light mode."
+      },
+      {
+        "name": "overlay-dark",
+        "value": "0 12px 32px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.06)",
+        "purpose": "Overlay shadow in dark mode."
+      },
+      {
+        "name": "indicator-bottom",
+        "value": "inset 0 -2px 0 var(--primary)",
+        "purpose": "Active tab underline; state, not elevation."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "purpose": "Default easing for every state transition."
+      },
+      {
+        "name": "duration-hover",
+        "value": "120ms",
+        "purpose": "Hover, press, focus, and tooltip transitions."
+      },
+      {
+        "name": "duration-overlay",
+        "value": "180ms",
+        "purpose": "Dialog, popover, and menu enter/exit."
+      },
+      {
+        "name": "press-scale",
+        "value": "scale(0.98)",
+        "purpose": "Button press on fine pointers; opacity 0.92 under reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact-sm",
+        "value": "540px"
+      },
+      {
+        "name": "compact",
+        "value": "600px"
+      },
+      {
+        "name": "compact-md",
+        "value": "640px"
+      },
+      {
+        "name": "settings",
+        "value": "700px"
+      },
+      {
+        "name": "compact-lg",
+        "value": "760px"
+      },
+      {
+        "name": "short",
+        "value": "max-height: 479px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The single primary action in a view.",
+      "html": "<button class=\"ds-btn-primary\">Create branch</button>",
+      "css": ".ds-btn-primary{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:6px;font:500 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);white-space:nowrap;cursor:default;transition:color 120ms cubic-bezier(0.23,1,0.32,1),background-color 120ms cubic-bezier(0.23,1,0.32,1),transform 120ms cubic-bezier(0.23,1,0.32,1);border:0;background:var(--primary, oklch(0.46 0.14 255));color:var(--primary-foreground, oklch(0.985 0.004 255));}.ds-btn-primary:hover{background:color-mix(in oklch, var(--primary, oklch(0.46 0.14 255)) 90%, transparent);}.ds-btn-primary:active{transform:scale(0.98);}.ds-btn-primary:focus-visible{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:2px;}"
+    },
+    {
+      "name": "Outline Button",
+      "kind": "button",
+      "refersTo": "button-outline",
+      "description": "Default toolbar and dialog command (Actions, Commit, Done).",
+      "html": "<button class=\"ds-btn-outline\">Done</button>",
+      "css": ".ds-btn-outline{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:6px;font:500 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);white-space:nowrap;cursor:default;transition:color 120ms cubic-bezier(0.23,1,0.32,1),background-color 120ms cubic-bezier(0.23,1,0.32,1),transform 120ms cubic-bezier(0.23,1,0.32,1);border:1px solid var(--input, oklch(0.86 0.014 255));background:var(--surface, oklch(1 0 0));color:var(--foreground, oklch(0.21 0.018 255));}.ds-btn-outline:hover{background:var(--hover, oklch(0.92 0.013 255));}.ds-btn-outline[aria-pressed=true]{background:var(--selected, oklch(0.93 0.034 245));}.ds-btn-outline:active{transform:scale(0.98);}.ds-btn-outline:focus-visible{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:2px;}"
+    },
+    {
+      "name": "Ghost Icon Button",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Icon-only toolbar buttons and menu triggers.",
+      "html": "<button class=\"ds-btn-ghost\" aria-label=\"Fetch\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/></svg></button>",
+      "css": ".ds-btn-ghost{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:6px;font:500 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);white-space:nowrap;cursor:default;transition:color 120ms cubic-bezier(0.23,1,0.32,1),background-color 120ms cubic-bezier(0.23,1,0.32,1),transform 120ms cubic-bezier(0.23,1,0.32,1);width:32px;padding:0;border:0;background:transparent;color:var(--muted-foreground, oklch(0.48 0.025 255));}.ds-btn-ghost:hover{background:var(--hover, oklch(0.92 0.013 255));color:var(--foreground, oklch(0.21 0.018 255));}.ds-btn-ghost:active{transform:scale(0.98);}.ds-btn-ghost:focus-visible{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:2px;}"
+    },
+    {
+      "name": "Sync Button Group",
+      "kind": "custom",
+      "description": "Fetch / Pull / Push as one outline group with count badges.",
+      "html": "<div class=\"ds-sync\" role=\"group\" aria-label=\"Sync\"><button><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/></svg>Fetch</button><button><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 5v14\"/><path d=\"m19 12-7 7-7-7\"/></svg>Pull<span class=\"ds-sync-count\">3</span></button><button><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m5 12 7-7 7 7\"/><path d=\"M12 19V5\"/></svg>Push<span class=\"ds-sync-count\">1</span></button></div>",
+      "css": ".ds-sync{display:inline-flex;border:1px solid var(--input, oklch(0.86 0.014 255));border-radius:6px;background:var(--surface, oklch(1 0 0));overflow:hidden;}.ds-sync button{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:6px;font:500 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);white-space:nowrap;cursor:default;transition:color 120ms cubic-bezier(0.23,1,0.32,1),background-color 120ms cubic-bezier(0.23,1,0.32,1),transform 120ms cubic-bezier(0.23,1,0.32,1);border:0;border-radius:0;background:transparent;color:var(--foreground, oklch(0.21 0.018 255));}.ds-sync button+button{border-left:1px solid var(--input, oklch(0.86 0.014 255));}.ds-sync button:hover{background:var(--hover, oklch(0.92 0.013 255));}.ds-sync button:focus-visible{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:2px;}.ds-sync-count{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--muted, oklch(0.94 0.008 255));color:var(--muted-foreground, oklch(0.48 0.025 255));font:500 12px/1 var(--font-ui, sans-serif);font-variant-numeric:tabular-nums;}"
+    },
+    {
+      "name": "Search Input",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "32px field with leading icon; ring on focus.",
+      "html": "<label class=\"ds-input\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/></svg><input placeholder=\"Search branches\"></label>",
+      "css": ".ds-input{display:flex;align-items:center;gap:8px;height:32px;width:280px;padding:0 10px;border:1px solid var(--input, oklch(0.86 0.014 255));border-radius:6px;background:var(--surface, oklch(1 0 0));color:var(--muted-foreground, oklch(0.48 0.025 255));}.ds-input input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--foreground, oklch(0.21 0.018 255));font:400 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);}.ds-input input::placeholder{color:var(--muted-foreground, oklch(0.48 0.025 255));}.ds-input:focus-within{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:2px;}"
+    },
+    {
+      "name": "View Switch",
+      "kind": "nav",
+      "refersTo": "segmented-track",
+      "description": "Segmented control used for Changes / History and layout toggles.",
+      "html": "<div class=\"ds-seg\" role=\"group\" aria-label=\"View\"><button aria-pressed=\"true\">Changes</button><button aria-pressed=\"false\">History</button></div>",
+      "css": ".ds-seg{display:inline-flex;gap:2px;padding:2px;border-radius:6px;background:var(--muted, oklch(0.94 0.008 255));}.ds-seg button{height:28px;padding:0 10px;border:0;border-radius:4px;background:transparent;color:var(--muted-foreground, oklch(0.48 0.025 255));font:500 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);transition:color 120ms cubic-bezier(0.23,1,0.32,1),background-color 120ms cubic-bezier(0.23,1,0.32,1);}.ds-seg button:hover{color:var(--foreground, oklch(0.21 0.018 255));}.ds-seg button[aria-pressed=true]{background:var(--surface, oklch(1 0 0));color:var(--foreground, oklch(0.21 0.018 255));box-shadow:0 0 0 1px var(--border, oklch(0.91 0.008 255));}.ds-seg button:focus-visible{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:2px;}"
+    },
+    {
+      "name": "Badges",
+      "kind": "chip",
+      "refersTo": "badge",
+      "description": "Count pill and state badge (Current).",
+      "html": "<span class=\"ds-badges\"><span class=\"ds-badge\">8 branches</span><span class=\"ds-badge ds-badge-primary\">Current</span></span>",
+      "css": ".ds-badges{display:inline-flex;gap:8px;align-items:center;}.ds-badge{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--muted, oklch(0.94 0.008 255));color:var(--muted-foreground, oklch(0.48 0.025 255));font:500 12px/1 var(--font-ui, sans-serif);font-variant-numeric:tabular-nums;white-space:nowrap;}.ds-badge-primary{background:var(--primary, oklch(0.46 0.14 255));color:var(--primary-foreground, oklch(0.985 0.004 255));}"
+    },
+    {
+      "name": "History Row",
+      "kind": "custom",
+      "refersTo": "list-row",
+      "description": "Two-line 48px list row with hover and selected fills.",
+      "html": "<div class=\"ds-rows\"><button class=\"ds-row is-selected\"><span class=\"ds-row-title\">Fix crash on start</span><span class=\"ds-row-cap\">Ada · 2 hours ago · a1b2c3d</span></button><button class=\"ds-row\"><span class=\"ds-row-title\">Update dependencies</span><span class=\"ds-row-cap\">Lin · yesterday · 9f8e7d6</span></button></div>",
+      "css": ".ds-rows{display:grid;gap:2px;width:340px;}.ds-row{display:flex;flex-direction:column;justify-content:center;height:48px;padding:4px 8px;border:0;border-radius:6px;background:transparent;text-align:left;color:var(--foreground, oklch(0.21 0.018 255));transition:background-color 120ms cubic-bezier(0.23,1,0.32,1);}.ds-row:hover{background:var(--hover, oklch(0.92 0.013 255));}.ds-row.is-selected{background:var(--selected, oklch(0.93 0.034 245));}.ds-row:focus-visible{outline:2px solid var(--ring, oklch(0.46 0.14 255));outline-offset:-2px;}.ds-row-title{font:500 13px/20px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);}.ds-row-cap{font:400 12px/16px var(--font-ui, 'IBM Plex Sans Variable', system-ui, sans-serif);color:var(--muted-foreground, oklch(0.48 0.025 255));}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Workbench",
+    "overview": "Githead is a well-lit workbench. The tools stay out of the way, and the repository's state is what the eye lands on. Surfaces are near-neutral and tinted toward the active theme's hue. Each theme has a single accent colour for the primary action, focus, and selection. Every other colour carries meaning: file status, diff lines, terminal output. Nothing is colourful for its own sake.\n\nThe mood is **calm, precise, and friendly**. It is calm because chroma stays low and the content leads. It is precise because the type scale is a strict 13/20 grid, controls share one 32px height, edges are crisp 1px lines, and counts use tabular numerals. It is friendly because labels are plain, corners are softly rounded (6px on controls, 12px on dialogs), and the interface has to make sense to artists and designers as well as engineers. Controls feel **tactile and confident**. They are clearly bounded, they respond to hover within 120ms, and they press in slightly under the pointer. None of them animate for show.\n\nGithead is not a neon \"hacker\" tool with glowing gradients, and it is not dark-only. It is not a playful SaaS product with big rounded cards, illustrations, or marketing colour. It is not an enterprise IDE with toolbars full of tiny icons and every command exposed at once.\n\nThe values in the frontmatter are the **Githead (default) theme in light mode**. Eleven more themes and a dark mode override the same semantic custom properties in `src/renderer/styles.css`. Build against the semantic tokens, never against these literal values.",
+    "keyCharacteristics": [
+      "Twelve user-selectable hue themes (Githead, Tidepool, Ember, Orchid, Evergreen, Rosewood, Miku, Sunbeam, Graphite, Copper, Sakura, Midnight), each in light, dark, or system mode, all built on one set of semantic tokens.",
+      "A compact desktop density: 13px body text, 32px controls, and 48px two-line list rows.",
+      "Flat panels separated by 1px borders and tonal steps. Shadows mark floating overlays, with only a faint lift allowed elsewhere.",
+      "Status colours stay the same across hue themes and are reserved for repository meaning.",
+      "The user chooses the interface font, code font, and zoom, so every layout has to survive those choices."
+    ],
+    "rules": [
+      {
+        "name": "The One Accent Rule",
+        "body": "Each theme has exactly one accent hue for actions, focus, and selection. A second hue (`--theme-accent-hue`) may tint `secondary` and `accent` fills, but never competes for the primary action.",
+        "section": "colors"
+      },
+      {
+        "name": "The Status-Is-Meaning Rule",
+        "body": "Green, ochre, red, blue, and magenta are reserved for repository status. Never use them for decoration, branding, or emphasis.",
+        "section": "colors"
+      },
+      {
+        "name": "The AA Floor Rule",
+        "body": "Every text and background pair must meet WCAG 2.2 AA in all twelve themes and both modes. Destructive text sits at lightness 0.51 because that keeps it at 4.5:1 or better on `hover`, `selected`, and `muted` everywhere. Recheck the contrast on every theme before you change a lightness.",
+        "section": "colors"
+      },
+      {
+        "name": "The 13/20 Rule",
+        "body": "Body text is 13px on a 20px line. Line heights are unitless ratios, so text that changes size keeps a proportional pitch. Don't add sizes outside the scale (`text-sm`, `text-title`, `text-heading`, `text-body`, `text-body-strong`, `text-caption`, `text-label`, `text-code`, `text-code-meta`).",
+        "section": "typography"
+      },
+      {
+        "name": "The Keys-Are-Labels Rule",
+        "body": "`kbd` key hints use the interface font, not the code font.",
+        "section": "typography"
+      },
+      {
+        "name": "The Survive-Every-Setting Rule",
+        "body": "Every layout has to hold up in every theme, interface and code font, zoom level, and file layout, at 1920 × 1080 with 125% scaling as well as in small windows. Use `min-width: 0`, ellipsis, and wrapping, never fixed widths that only fit one font.",
+        "section": "layout"
+      },
+      {
+        "name": "The Lift-Is-Faint Rule",
+        "body": "Only floating layers get a real shadow. Anything resting in the workspace is at most faintly lifted, and a border is the first choice.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** use the semantic tokens (`--surface`, `--hover`, `--selected`, `--primary`, `--status-*`) so a screen works in all twelve themes and both modes automatically.",
+      "**Do** keep controls at 32px and body text at 13/20, and use the existing `text-*` scale steps.",
+      "**Do** use `hover` for hover and `selected` for selection, and never swap them.",
+      "**Do** use tabular numerals for counts and wrap or truncate with `min-width: 0` and ellipsis rather than fixed widths.",
+      "**Do** give every interactive element the 2px `ring` focus outline and keep it visible under `forced-colors`.",
+      "**Do** keep motion between 120 and 180ms with `--ease-out`, and provide a reduced-motion path for each animation.",
+      "**Do** use Lucide icons at 16px with a visible label or tooltip."
+    ],
+    "donts": [
+      "**Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look).",
+      "**Don't** add big rounded marketing cards, illustrations, or decorative colour (the playful SaaS look).",
+      "**Don't** add toolbars packed with unlabeled tiny icons or expose every Git command at once (the enterprise IDE look).",
+      "**Don't** use status hues for anything except repository status.",
+      "**Don't** put `--shadow-overlay` on resting surfaces. Lift there stays faint or becomes a border.",
+      "**Don't** uppercase labels or add type sizes outside the scale.",
+      "**Don't** hard-code colours that bypass the theme tokens. They break eleven of the twelve themes."
+    ]
+  }
+}
