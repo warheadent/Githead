@@ -63,6 +63,20 @@ describe("GitAnalyticsLogParser", () => {
     }
   });
 
+  it("reads a commit with many changes delivered in small chunks", () => {
+    const count = 20_000;
+    const raw = Array.from({ length: count }, (_, index) => `:000000 100644 ${ZERO} ${BLOB} A\0dir/file-${index}.ts\0`).join("");
+    const numstat = Array.from({ length: count }, (_, index) => `${index % 7}\t0\tdir/file-${index}.ts\0`).join("");
+    const text = `\x1e${HASH_A}\x1f\x1fAda\x1fada@example.test\x1f2026-08-31T16:43:31-07:00\n\0${raw}\n${numstat}\x1e${HASH_B}\x1f\x1fAda\x1fada@example.test\x1f2026-08-31T16:43:31-07:00\n`;
+    const commits: ParsedCommit[] = [];
+    const parser = new GitAnalyticsLogParser((commit) => commits.push(commit));
+    for (let start = 0; start < text.length; start += 4096) parser.push(text.slice(start, start + 4096));
+    parser.end();
+    expect(commits.map((commit) => commit.hash)).toEqual([HASH_A, HASH_B]);
+    expect(commits[0]!.changes).toHaveLength(count);
+    expect(commits[0]!.changes[count - 1]).toEqual({ path: `dir/file-${count - 1}.ts`, status: "A", blob: BLOB, added: (count - 1) % 7, removed: 0, binary: false });
+  });
+
   it("parses time zone offsets", () => {
     expect(parseTimezoneOffset("2026-01-01T00:00:00Z")).toBe(0);
     expect(parseTimezoneOffset("2026-01-01T00:00:00-09:30")).toBe(-570);

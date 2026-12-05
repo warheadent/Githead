@@ -67,22 +67,28 @@ export const ANALYTICS_LOG_FORMAT = `${RECORD_SEPARATOR}%H${FIELD_SEPARATOR}%P${
 
 /** Parses `git log -z --raw --numstat --no-renames` output incrementally. */
 export class GitAnalyticsLogParser {
-  private buffer = "";
+  /** Output of the open record, which may span many chunks. */
+  private pending: string[] = [];
 
   constructor(private readonly onCommit: (commit: ParsedCommit) => void) {}
 
   push(text: string): void {
-    this.buffer += text;
-    const last = this.buffer.lastIndexOf(RECORD_SEPARATOR);
-    if (last <= 0) return;
-    const complete = this.buffer.slice(0, last);
-    this.buffer = this.buffer.slice(last);
+    // Only new text can close the open record. Rescanning buffered output made
+    // a commit with megabytes of changes quadratic to read.
+    const last = text.lastIndexOf(RECORD_SEPARATOR);
+    if (last === -1) {
+      this.pending.push(text);
+      return;
+    }
+    this.pending.push(text.slice(0, last));
+    const complete = this.pending.join("");
+    this.pending = [text.slice(last)];
     for (const record of complete.split(RECORD_SEPARATOR)) this.parseRecord(record);
   }
 
   end(): void {
-    const rest = this.buffer;
-    this.buffer = "";
+    const rest = this.pending.join("");
+    this.pending = [];
     for (const record of rest.split(RECORD_SEPARATOR)) this.parseRecord(record);
   }
 
