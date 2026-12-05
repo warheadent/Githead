@@ -40,11 +40,21 @@ export interface RepoWatchServiceOptions {
   watchFactory?: RepoWatchFactory;
   isDirectory?: (absolutePath: string) => Promise<boolean>;
   debounceMs?: number;
+  /** Debounce for the start of a burst of working-tree changes; see scheduleChange. */
+  quickDebounceMs?: number;
   maxWaitMs?: number;
   clock?: () => Date;
+  /** Monotonic milliseconds used to tell bursts apart. */
+  now?: () => number;
 }
 
 const REPO_CHANGE_DEBOUNCE_MS = 750;
+// A save produces a few events within milliseconds. Report it this soon after
+// the last event, instead of after the full debounce.
+const REPO_CHANGE_QUICK_DEBOUNCE_MS = 100;
+// A burst still active after this long is treated as a storm (a checkout, a
+// build, an install) and gets the full debounce.
+const REPO_CHANGE_QUICK_BURST_MS = 300;
 const REPO_CHANGE_MAX_WAIT_MS = 5_000;
 // New-directory checks are a cheap stat each; cap them so a bulk write
 // (for example a package install) costs a bounded amount per burst.
@@ -60,8 +70,13 @@ export class RepoWatchService {
   private readonly watchFactory: RepoWatchFactory;
   private readonly isDirectory: (absolutePath: string) => Promise<boolean>;
   private readonly debounceMs: number;
+  private readonly quickDebounceMs: number;
   private readonly maxWaitMs: number;
   private readonly clock: () => Date;
+  private readonly now: () => number;
+  private lastEventAt = Number.NEGATIVE_INFINITY;
+  private burstStartedAt = Number.NEGATIVE_INFINITY;
+  private burstFlushed = false;
   private metadataWatchers: RepoWatcherLike[] = [];
   private contentWatcher: RepoWatcherLike | null = null;
   private contentTarget: RepoWatchTarget | null = null;
@@ -85,8 +100,10 @@ export class RepoWatchService {
     this.watchFactory = options.watchFactory ?? defaultWatchFactory;
     this.isDirectory = options.isDirectory ?? defaultIsDirectory;
     this.debounceMs = options.debounceMs ?? REPO_CHANGE_DEBOUNCE_MS;
+    this.quickDebounceMs = options.quickDebounceMs ?? REPO_CHANGE_QUICK_DEBOUNCE_MS;
     this.maxWaitMs = options.maxWaitMs ?? REPO_CHANGE_MAX_WAIT_MS;
     this.clock = options.clock ?? (() => new Date());
+    this.now = options.now ?? Date.now;
   }
 
   /**
@@ -154,6 +171,9 @@ export class RepoWatchService {
       this.ignoreCheckTimer = null;
     }
     this.pendingReason = null;
+    this.lastEventAt = Number.NEGATIVE_INFINITY;
+    this.burstStartedAt = Number.NEGATIVE_INFINITY;
+    this.burstFlushed = false;
 
     const watchers = this.contentWatcher ? [...this.metadataWatchers, this.contentWatcher] : this.metadataWatchers;
     this.metadataWatchers = [];
@@ -368,10 +388,21 @@ export class RepoWatchService {
     if (this.pendingReason === null || this.pendingReason === "filesystem" || reason === "filesystem-unknown") {
       this.pendingReason = reason;
     }
+    const now = this.now();
+    if (now - this.lastEventAt >= this.debounceMs) {
+      this.burstStartedAt = now;
+      this.burstFlushed = false;
+    }
+    this.lastEventAt = now;
+    // The first report of a short burst of working-tree changes (typically a
+    // save) is quick. Metadata changes, long bursts, and later reports in the
+    // same burst use the full debounce, so a storm costs at most one extra
+    // status-only refresh.
+    const quick = this.pendingReason === "filesystem" && !this.burstFlushed && now - this.burstStartedAt < REPO_CHANGE_QUICK_BURST_MS;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.flushChange(generation);
-    }, this.debounceMs);
+    }, quick ? Math.min(this.quickDebounceMs, this.debounceMs) : this.debounceMs);
     this.maxWaitTimer ??= setTimeout(() => {
       this.flushChange(generation);
     }, this.maxWaitMs);
@@ -385,6 +416,7 @@ export class RepoWatchService {
     this.maxWaitTimer = null;
     const reason = this.pendingReason;
     this.pendingReason = null;
+    this.burstFlushed = true;
     if (reason) this.emitChange(reason);
   }
 
