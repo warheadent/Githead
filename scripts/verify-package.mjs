@@ -11,6 +11,7 @@ export const PACKAGE_LIMITS = Object.freeze({
 });
 
 const REQUIRED_ASAR_ENTRIES = Object.freeze([
+  "dist/main/main/bootstrap.js",
   "dist/main/main/main.js",
   "dist/main/main/preload.js",
   "dist/main/main/process-host.js",
