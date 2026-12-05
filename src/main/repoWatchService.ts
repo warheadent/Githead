@@ -1,13 +1,16 @@
-import { watch, type FSWatcher, type WatchOptions } from "node:fs";
+import { watch, type WatchOptions } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { IPC_CHANNELS } from "../shared/ipc";
 import type { RepoChangedEvent, RepoChangedReason } from "../shared/types";
+import { AsyncRecursiveWatcher } from "./asyncRecursiveWatcher";
 
 export interface RepoWatcherLike {
   close(): void;
   on(eventName: "error", listener: (error: Error) => void): this;
+  /** Resolves when a watcher that walks the tree in the background has finished its first walk. */
+  readonly ready?: Promise<void>;
 }
 
 export type RepoWatchFactory = (
@@ -212,9 +215,9 @@ export class RepoWatchService {
     if (!this.createContentWatcher(generation)) this.emitChange("watcher-error");
   }
 
-  private createContentWatcher(generation: number): boolean {
+  private createContentWatcher(generation: number): RepoWatcherLike | null {
     const target = this.contentTarget;
-    if (!target) return false;
+    if (!target) return null;
 
     const ignoredDirectories = this.ignoredDirectories;
     const isIgnored = (filename: string): boolean => isIgnoredContentPath(normalizeWatchPath(filename), ignoredDirectories);
@@ -225,7 +228,7 @@ export class RepoWatchService {
         this.handleContentEvent(eventType, filename, ignoredDirectories, generation);
       });
     } catch {
-      return false;
+      return null;
     }
 
     const created = watcher;
@@ -237,7 +240,7 @@ export class RepoWatchService {
       this.emitChange("watcher-error");
       closeWatcher(created);
     });
-    return true;
+    return created;
   }
 
   private handleContentEvent(
@@ -344,12 +347,19 @@ export class RepoWatchService {
     // Close first so the old and new watchers never hold watches together.
     this.contentWatcher = null;
     closeWatcher(previous);
-    if (!this.createContentWatcher(generation)) {
+    const created = this.createContentWatcher(generation);
+    if (!created) {
       this.emitChange("watcher-error");
       return;
     }
     // A write that landed while the new watcher walked the tree has no event.
-    this.scheduleChange("filesystem", generation);
+    if (created.ready) {
+      void created.ready.then(() => {
+        if (this.contentWatcher === created) this.scheduleChange("filesystem", generation);
+      });
+    } else {
+      this.scheduleChange("filesystem", generation);
+    }
   }
 
   private scheduleChange(reason: RepoChangedReason, generation: number): void {
@@ -415,7 +425,15 @@ function defaultWatchFactory(
   repoPath: string,
   options: WatchOptions,
   listener: (eventType: string, filename: string | Buffer | null) => void
-): FSWatcher {
+): RepoWatcherLike {
+  if (options.recursive && process.platform === "linux") {
+    // Node walks the tree synchronously on Linux; this walks it in the background.
+    const ignore = typeof options.ignore === "function" ? options.ignore : undefined;
+    return new AsyncRecursiveWatcher(repoPath, {
+      ...(options.persistent === undefined ? {} : { persistent: options.persistent }),
+      ...(ignore ? { ignore } : {})
+    }, listener);
+  }
   return watch(repoPath, options, listener);
 }
 
