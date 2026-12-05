@@ -6,6 +6,7 @@ import path from "node:path";
 import type { BinaryProcessResult, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { NodeProcessRunner } from "./processRunner";
 import { createTerminalColorEnv, GitService, parsePorcelainStatus, parseWorktrees } from "./gitService";
+import { readActionsConfig } from "./actionsConfig";
 import { createCommitPlanChanges } from "./commitPlanChanges";
 import { completeStatusRecords } from "./gitStatusOutput";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
@@ -2606,6 +2607,73 @@ describe("GitService", () => {
           shell: "bash"
         }
       });
+
+      expect(result.exitCode).toBe(-1);
+      expect(result.stderr).toContain("changed after it was displayed");
+      expect(runner.calls).toHaveLength(2);
+    });
+  });
+
+  it("runs script actions with validated input values as separate arguments", async () => {
+    await withTempDir(async (dir) => {
+      const githeadDir = path.join(dir, ".githead");
+      await fs.mkdir(githeadDir);
+      await fs.mkdir(path.join(dir, "scripts"));
+      await fs.writeFile(path.join(dir, "scripts", "notes.mjs"), [
+        "// @param {string} --from Since tag",
+        "// @param {main|beta} [channel=main] Channel",
+        ""
+      ].join("\n"), "utf8");
+      await fs.writeFile(path.join(githeadDir, "actions.toml"), [
+        "[[actions]]",
+        "name = \"Notes\"",
+        "script = \"scripts/notes.mjs\"",
+        ""
+      ].join("\n"), "utf8");
+      const expectedAction = (await readActionsConfig(dir)).actions[0]!;
+      const outputs: string[] = [];
+
+      const runner = new FakeRunner([ok("true\n"), ok(`${dir}\n`), ok("done\n")]);
+      const result = await new GitService(runner).runConfiguredAction({
+        repoPath: dir,
+        name: "Notes",
+        expectedAction,
+        inputValues: { from: "v1.0 && rm -rf /", channel: "beta" }
+      }, (event) => outputs.push(event.text));
+
+      expect(result.exitCode).toBe(0);
+      expect(runner.calls.at(-1)).toMatchObject({
+        command: "node",
+        args: ["scripts/notes.mjs", "--from", "v1.0 && rm -rf /", "beta"],
+        options: expect.objectContaining({ cwd: dir })
+      });
+      expect(outputs[0]).toBe('> node scripts/notes.mjs --from "v1.0 && rm -rf /" beta\n');
+
+      const invalidRunner = new FakeRunner([ok("true\n"), ok(`${dir}\n`)]);
+      const invalid = await new GitService(invalidRunner).runConfiguredAction({
+        repoPath: dir,
+        name: "Notes",
+        expectedAction,
+        inputValues: { from: "", channel: "nightly" }
+      });
+      expect(invalid.exitCode).toBe(-1);
+      expect(invalid.stderr).toContain("From is required.");
+      expect(invalid.stderr).toContain("Channel must be one of main, beta.");
+      expect(invalidRunner.calls).toHaveLength(2);
+    });
+  });
+
+  it("refuses to run a script action whose parameters changed after they were displayed", async () => {
+    await withTempDir(async (dir) => {
+      await fs.mkdir(path.join(dir, ".githead"));
+      await fs.writeFile(path.join(dir, "run.sh"), "# @param --name\n", "utf8");
+      await fs.writeFile(path.join(dir, ".githead", "actions.toml"), "[[actions]]\nname = \"Run\"\nscript = \"run.sh\"\n", "utf8");
+      const expectedAction = (await readActionsConfig(dir)).actions[0]!;
+      await fs.writeFile(path.join(dir, "run.sh"), "# @param --name\n# @param --force\n", "utf8");
+      await fs.utimes(path.join(dir, "run.sh"), new Date(), new Date(Date.now() + 5_000));
+
+      const runner = new FakeRunner([ok("true\n"), ok(`${dir}\n`)]);
+      const result = await new GitService(runner).runConfiguredAction({ repoPath: dir, name: "Run", expectedAction, inputValues: { name: "x" } });
 
       expect(result.exitCode).toBe(-1);
       expect(result.stderr).toContain("changed after it was displayed");

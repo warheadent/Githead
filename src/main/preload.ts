@@ -38,6 +38,7 @@ import type {
   GitCloneRequest,
   GitConfiguredActionRunRequest,
   GitConfiguredActionSaveRequest,
+  GitConfiguredActionScriptInspectRequest,
   GitConflictResolutionRequest,
   GitConflictResolutionSaveRequest,
   GitCommitDetailsRequest,
@@ -440,6 +441,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.runConfiguredAction, request) as ReturnType<GitheadApi["runConfiguredAction"]>,
   saveConfiguredActions: (request: CoordinatedRequest<GitConfiguredActionSaveRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.saveConfiguredActions, request) as ReturnType<GitheadApi["saveConfiguredActions"]>,
+  inspectConfiguredActionScript: (request: GitConfiguredActionScriptInspectRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.inspectConfiguredActionScript, request) as ReturnType<GitheadApi["inspectConfiguredActionScript"]>,
   getUpdateState: () =>
     ipcRenderer.invoke(IPC_CHANNELS.getUpdateState) as ReturnType<GitheadApi["getUpdateState"]>,
   checkForUpdates: () =>

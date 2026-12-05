@@ -54,6 +54,7 @@ import type {
   GitCloneRequest,
   GitConfiguredActionRunRequest,
   GitConfiguredActionSaveRequest,
+  GitConfiguredActionScriptInspectRequest,
   GitConflictResolutionRequest,
   GitConflictResolutionSaveRequest,
   GitConflictResolutionSaveResult,
@@ -1737,6 +1738,11 @@ ipcMain.handle(IPC_CHANNELS.saveConfiguredActions, async (event, request: Coordi
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).saveConfiguredActions(request),
     { ...repositoryOperationOptions(event, request.operationId, request.repoPath), access: "actions-config" }
   );
+});
+
+ipcMain.handle(IPC_CHANNELS.inspectConfiguredActionScript, async (_event, request: GitConfiguredActionScriptInspectRequest) => {
+  await assertTrustedRepo(request.repoPath);
+  return (await vcsRouter.serviceForRepo(request.repoPath)).inspectConfiguredActionScript(request);
 });
 
 ipcMain.handle(IPC_CHANNELS.getUpdateState, async () => {

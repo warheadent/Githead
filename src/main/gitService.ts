@@ -28,6 +28,8 @@ import type {
   GitConfiguredAction,
   GitConfiguredActionRunRequest,
   GitConfiguredActionSaveRequest,
+  GitConfiguredActionScriptInspectRequest,
+  GitScriptActionResolution,
   GitConflictResolution,
   GitConflictResolutionRequest,
   GitConflictResolutionSaveRequest,
@@ -125,6 +127,8 @@ import type {
 import { getSupportedGitHubOrigin, parseGitHubRemoteUrl } from "../shared/githubRemote";
 import { DEFAULT_TAG_PUSH_BEHAVIOR, gitCapabilities, isGitAction, type TagPushBehavior } from "../shared/types";
 import { createEmptyActionsConfig, getActionKey, readActionsConfig, saveActionsConfigFile } from "./actionsConfig";
+import { resolveScriptAction } from "./scriptParameters";
+import { buildScriptInputArguments, formatInvocation, serializeConfiguredActionForComparison } from "../shared/scriptActions";
 import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import { mapWithConcurrency } from "./asyncMap";
 import { validateCloneRequest } from "./cloneValidation";
@@ -3293,8 +3297,17 @@ export class GitService {
       });
     }
 
-    const shellCommand = getShellCommand(configuredAction);
-    const displayCommand = `${shellCommand.command} ${shellCommand.args.map(formatCommandArgument).join(" ")}`;
+    const shellCommand = getConfiguredActionCommand(configuredAction, request.inputValues);
+    if ("error" in shellCommand) {
+      return this.createImmediateFailure({
+        runId,
+        action: configuredAction.name,
+        repoPath: request.repoPath,
+        startedAt,
+        message: shellCommand.error
+      });
+    }
+    const displayCommand = formatInvocation([shellCommand.command, ...shellCommand.args]);
     onOutput?.(this.createOutputEvent(runId, configuredAction.name, "system", `> ${displayCommand}\n`));
 
     const result = await this.runner.run(shellCommand.command, shellCommand.args, {
@@ -3326,6 +3339,18 @@ export class GitService {
       startedAt,
       endedAt
     };
+  }
+
+  async inspectConfiguredActionScript(request: GitConfiguredActionScriptInspectRequest): Promise<GitScriptActionResolution> {
+    const rootResult = await this.runGit(request.repoPath, [
+      "rev-parse",
+      "--show-toplevel"
+    ]);
+    if (rootResult.exitCode !== 0) {
+      return createScriptInspectionFailure(rootResult.stderr.trim() || "Unable to locate repository root.");
+    }
+
+    return resolveScriptAction(rootResult.stdout.trim(), request);
   }
 
   async saveConfiguredActions(request: GitConfiguredActionSaveRequest): Promise<GitOperationResult> {
@@ -4785,11 +4810,11 @@ function normalizeSafeDirectoryPath(repoPath: string): { path: string } | { erro
 
 function areConfiguredActionsEqual(left: GitConfiguredAction, right: GitConfiguredAction | undefined): boolean {
   if (!right) return false;
-  return getActionKey(left.name) === getActionKey(right.name)
-    && left.description === right.description
-    && left.command === right.command
-    && left.shell === right.shell
-    && Boolean(left.bindToPull) === Boolean(right.bindToPull);
+  return serializeConfiguredActionForComparison(left) === serializeConfiguredActionForComparison(right);
+}
+
+function createScriptInspectionFailure(error: string): GitScriptActionResolution {
+  return { runner: null, runnerInferred: true, invocation: [], inputs: [], detectedFrom: null, detectedCount: 0, error };
 }
 
 /**
@@ -5082,6 +5107,32 @@ function appendIndexLockGuidance(stderr: string): string {
   return `${stderr.trimEnd()}\n\n${INDEX_LOCK_GUIDANCE}`;
 }
 
+/**
+ * The program and argv for a configured action. Script input values are validated against the action's resolved
+ * inputs and passed as separate argv entries; they are never joined into a shell command string.
+ */
+function getConfiguredActionCommand(
+  action: GitConfiguredAction,
+  inputValues: GitConfiguredActionRunRequest["inputValues"]
+): { command: string; args: string[] } | { error: string } {
+  if (action.script === undefined) return getShellCommand(action);
+
+  const resolution = action.resolution;
+  if (!resolution) return { error: "Script action has not been resolved." };
+  if (resolution.error) return { error: resolution.error };
+  const [command, ...fixedArgs] = resolution.invocation;
+  if (!command) return { error: "Script action has no runner." };
+  const inputs = buildScriptInputArguments(resolution.inputs, inputValues, resolution.runner);
+  const errors = Object.values(inputs.errors);
+  if (errors.length > 0) {
+    return {
+      error: `${errors.join(" ")}${action.bindToPull && !inputValues ? " Pull-bound actions run with input defaults." : ""}`
+    };
+  }
+
+  return { command, args: [...fixedArgs, ...inputs.args] };
+}
+
 function getShellCommand(action: GitConfiguredAction): { command: string; args: string[] } {
   if (action.shell === "powershell") {
     return {
@@ -5114,10 +5165,6 @@ function getShellCommand(action: GitConfiguredAction): { command: string; args: 
       action.command
     ]
   };
-}
-
-function formatCommandArgument(argument: string): string {
-  return /^[A-Za-z0-9_./:=+-]+$/.test(argument) ? argument : JSON.stringify(argument);
 }
 
 async function readTextIfExists(filePath: string): Promise<string> {

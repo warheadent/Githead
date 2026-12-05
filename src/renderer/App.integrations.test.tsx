@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { gitCapabilities } from "../shared/types";
+import type { GitActionInputDefinition, GitConfiguredAction } from "../shared/types";
 import {
   closeQuickSwitcher,
   createCommit,
@@ -1818,6 +1819,77 @@ describe("App", { timeout: 10_000 }, () => {
     expect(screen.getByRole("tab", { name: /^Activity log/ }).getAttribute("aria-selected")).toBe("true");
   });
 
+  it("prompts for script action inputs on click and runs with the entered values", async () => {
+    const user = userEvent.setup();
+    window.localStorage.removeItem("githead.script-action-values.v1");
+    const input = (overrides: Partial<GitActionInputDefinition> & Pick<GitActionInputDefinition, "id" | "label">): GitActionInputDefinition => ({
+      description: "",
+      type: "string",
+      flag: `-${overrides.id}`,
+      position: null,
+      options: [],
+      default: null,
+      required: false,
+      prompt: true,
+      booleanStyle: "switch",
+      source: "detected",
+      ...overrides
+    });
+    const action: GitConfiguredAction = {
+      name: "Release > Deploy",
+      description: "",
+      command: "",
+      shell: "powershell",
+      script: "scripts/deploy.ps1",
+      resolution: {
+        runner: "powershell",
+        runnerInferred: true,
+        invocation: ["pwsh", "-NoLogo", "-NoProfile", "-File", "scripts/deploy.ps1"],
+        inputs: [
+          input({ id: "Environment", label: "Environment", type: "choice", options: ["dev", "staging", "prod"], default: "staging", required: true }),
+          input({ id: "Version", label: "Version", required: true }),
+          input({ id: "DryRun", label: "Dry run", type: "boolean" }),
+          input({ id: "Internal", label: "Internal", default: "x", prompt: false })
+        ],
+        detectedFrom: "param-block",
+        detectedCount: 4,
+        error: ""
+      }
+    };
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      actionsConfig: { hasGitheadDir: true, actions: [action], error: "" }
+    }));
+    vi.mocked(githead.runConfiguredAction).mockResolvedValue(createRunResult(action.name));
+
+    render(<App />);
+
+    await screen.findByRole("tab", { name: "History" });
+    await user.click(await screen.findByRole("button", { name: "Repository actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Deploy…, 3 inputs" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Release > Deploy" });
+    expect(within(dialog).getByText("Auto-detected from param()")).toBeTruthy();
+    const preview = within(dialog).getByLabelText("Resolved invocation");
+    expect(preview.textContent).toBe("pwsh -NoLogo -NoProfile -File scripts/deploy.ps1 -Environment staging -Internal x");
+
+    await user.click(within(dialog).getByRole("button", { name: /Run script/ }));
+    expect(within(dialog).getByText("Version is required.")).toBeTruthy();
+    expect(githead.runConfiguredAction).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "prod" }));
+    await user.type(within(dialog).getByLabelText(/^Version/), "v2 beta{Enter}");
+
+    await waitFor(() => expect(githead.runConfiguredAction).toHaveBeenCalledWith({
+      repoPath,
+      name: action.name,
+      expectedAction: action,
+      inputValues: { Environment: "prod", Version: "v2 beta", DryRun: false },
+      operationId: expect.any(String)
+    }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Release > Deploy" })).toBeNull());
+    expect(window.localStorage.getItem("githead.script-action-values.v1")).toBeNull();
+  });
+
   it("does not retarget a configured action when the repository changes during trust lookup", async () => {
     const user = userEvent.setup();
     const otherRepo = "D:\\Work\\Other";
@@ -2092,6 +2164,60 @@ describe("App", { timeout: 10_000 }, () => {
         operationId: expect.any(String)
       });
     });
+  });
+
+  it("switches an action to a script file, lists detected inputs, and saves prompt overrides", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      actionsConfig: {
+        hasGitheadDir: true,
+        shared: {
+          exists: true,
+          actions: [{ name: "Deploy", description: "", command: "npm run deploy", shell: "powershell" }]
+        }
+      }
+    }));
+    vi.mocked(githead.inspectConfiguredActionScript).mockResolvedValue({
+      runner: "powershell",
+      runnerInferred: true,
+      invocation: ["pwsh", "-File", "scripts/deploy.ps1"],
+      inputs: [
+        { id: "Environment", label: "Environment", description: "", type: "choice", flag: "-Environment", position: null, options: ["dev", "prod"], default: "dev", required: true, prompt: true, booleanStyle: "switch", source: "detected" },
+        { id: "Verbose", label: "Verbose", description: "", type: "boolean", flag: "-Verbose", position: null, options: [], default: null, required: false, prompt: true, booleanStyle: "switch", source: "detected" }
+      ],
+      detectedFrom: "param-block",
+      detectedCount: 2,
+      error: ""
+    });
+
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Repository actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Manage repository actions…" }));
+    await user.click(await screen.findByRole("button", { name: /Script file/ }));
+    expect(screen.queryByLabelText("Command")).toBeNull();
+    await user.type(screen.getByLabelText("Script path"), "scripts/deploy.ps1");
+    expect((screen.getByLabelText("Runner") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("Auto (PowerShell)");
+
+    await waitFor(() => expect(githead.inspectConfiguredActionScript).toHaveBeenLastCalledWith({ repoPath, script: "scripts/deploy.ps1" }));
+    expect(await screen.findByText("2 detected from param()")).toBeTruthy();
+    const verboseRow = screen.getByText("Verbose").closest("li")!;
+    await user.click(within(verboseRow).getByRole("checkbox", { name: "Prompt on click" }));
+    await user.click(screen.getByRole("button", { name: "Save Shared" }));
+
+    await waitFor(() => expect(githead.saveConfiguredActions).toHaveBeenCalledWith({
+      repoPath,
+      target: "shared",
+      actions: [{
+        name: "Deploy",
+        description: "",
+        command: "",
+        shell: "powershell",
+        script: "scripts/deploy.ps1",
+        inputs: [{ id: "Verbose", prompt: false }]
+      }],
+      operationId: expect.any(String)
+    }));
   });
 
   it("shows blocked Repository Action files without enabling structured edits", async () => {

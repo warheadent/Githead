@@ -84,4 +84,5 @@ export type VcsService = Pick<
   | "runGitAction"
   | "runConfiguredAction"
   | "saveConfiguredActions"
+  | "inspectConfiguredActionScript"
 > & Partial<Pick<GitService, "getCommitPlanDiffs">>;

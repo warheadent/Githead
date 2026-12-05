@@ -20,12 +20,103 @@ export const GIT_CONFIGURED_ACTION_SHELLS = [
 
 export type GitConfiguredActionShell = (typeof GIT_CONFIGURED_ACTION_SHELLS)[number];
 
+/** Programs that can run a repository script file. `powershell` uses Windows PowerShell on Windows and pwsh elsewhere. */
+export const GIT_CONFIGURED_ACTION_RUNNERS = [
+  "powershell",
+  "pwsh",
+  "cmd",
+  "bash",
+  "sh",
+  "node",
+  "python"
+] as const;
+
+export type GitConfiguredActionRunner = (typeof GIT_CONFIGURED_ACTION_RUNNERS)[number];
+
+export const GIT_CONFIGURED_ACTION_INPUT_TYPES = [
+  "string",
+  "choice",
+  "number",
+  "boolean"
+] as const;
+
+export type GitConfiguredActionInputType = (typeof GIT_CONFIGURED_ACTION_INPUT_TYPES)[number];
+
+export const GIT_CONFIGURED_ACTION_INPUT_MODES = [
+  "auto",
+  "explicit"
+] as const;
+
+export type GitConfiguredActionInputMode = (typeof GIT_CONFIGURED_ACTION_INPUT_MODES)[number];
+
+export type GitConfiguredActionInputValue = string | number | boolean;
+
+/**
+ * One `[[actions.inputs]]` table as written in the actions file. Only `id` is required; every other
+ * field overrides the matching detected parameter, or falls back to a default for a config-only input.
+ */
+export interface GitConfiguredActionInput {
+  id: string;
+  label?: string;
+  description?: string;
+  type?: GitConfiguredActionInputType;
+  flag?: string;
+  position?: number;
+  options?: string[];
+  default?: GitConfiguredActionInputValue;
+  required?: boolean;
+  prompt?: boolean;
+}
+
+/** A script input after detected parameters and `[[actions.inputs]]` overrides are merged. */
+export interface GitActionInputDefinition {
+  id: string;
+  label: string;
+  description: string;
+  type: GitConfiguredActionInputType;
+  /** Flag written before the value, such as `-Environment` or `--from`. Null for positional inputs. */
+  flag: string | null;
+  /** 1-based position among positional arguments. Null for flag inputs. */
+  position: number | null;
+  options: string[];
+  default: GitConfiguredActionInputValue | null;
+  required: boolean;
+  prompt: boolean;
+  /** PowerShell `[bool]` parameters take `-Name:$true`; every other boolean flag is a presence switch. */
+  booleanStyle: "switch" | "colon";
+  source: "detected" | "config" | "merged";
+}
+
+/** What Githead resolved for a script action when it read the actions files. */
+export interface GitScriptActionResolution {
+  runner: GitConfiguredActionRunner | null;
+  runnerInferred: boolean;
+  /** The program, its fixed arguments and the repo-relative script, shown before input arguments. */
+  invocation: string[];
+  inputs: GitActionInputDefinition[];
+  detectedFrom: "param-block" | "annotations" | null;
+  detectedCount: number;
+  error: string;
+}
+
 export interface GitConfiguredAction {
   name: string;
   description: string;
+  /** Inline command. Empty for script actions. */
   command: string;
+  /** Shell for inline commands. Script actions use `runner` instead and keep this value only for the editor. */
   shell: GitConfiguredActionShell;
   bindToPull?: boolean;
+  /** Repo-relative script file. Present only for script actions. */
+  script?: string;
+  /** Explicit script runner. Absent means Githead infers it from the script extension. */
+  runner?: GitConfiguredActionRunner;
+  /** `explicit` skips static parameter detection. Absent means `auto`. */
+  inputsMode?: GitConfiguredActionInputMode;
+  /** `[[actions.inputs]]` tables. */
+  inputs?: GitConfiguredActionInput[];
+  /** Read-time resolution for script actions. Not written to the actions file. */
+  resolution?: GitScriptActionResolution;
 }
 
 export type GitConfiguredActionFile = "shared" | "local";
@@ -627,6 +718,16 @@ export interface GitConfiguredActionRunRequest {
   repoPath: string;
   name: string;
   expectedAction: GitConfiguredAction;
+  /** Script input values by input id. Missing inputs use their defaults. */
+  inputValues?: Record<string, GitConfiguredActionInputValue>;
+}
+
+export interface GitConfiguredActionScriptInspectRequest {
+  repoPath: string;
+  script: string;
+  runner?: GitConfiguredActionRunner;
+  inputsMode?: GitConfiguredActionInputMode;
+  inputs?: GitConfiguredActionInput[];
 }
 
 export interface GitConfiguredActionSaveRequest {
@@ -2848,6 +2949,7 @@ export interface GitheadApi {
   runGitAction(request: CoordinatedRequest<GitRunRequest>): Promise<GitRunResult>;
   runConfiguredAction(request: CoordinatedRequest<GitConfiguredActionRunRequest>): Promise<GitRunResult>;
   saveConfiguredActions(request: CoordinatedRequest<GitConfiguredActionSaveRequest>): Promise<GitOperationResult>;
+  inspectConfiguredActionScript(request: GitConfiguredActionScriptInspectRequest): Promise<GitScriptActionResolution>;
   getUpdateState(): Promise<AppUpdateState>;
   checkForUpdates(): Promise<AppUpdateCheckResult>;
   downloadUpdate(): Promise<AppUpdateActionResult>;

@@ -166,6 +166,7 @@ export const IPC_CHANNELS = {
   runGitAction: "git:run",
   runConfiguredAction: "git:configured-action-run",
   saveConfiguredActions: "git:configured-actions-save",
+  inspectConfiguredActionScript: "git:configured-action-script-inspect",
   gitOutput: "git:output",
   getUpdateState: "update:state:get",
   checkForUpdates: "update:check",
