@@ -4,7 +4,7 @@ import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { IPC_CHANNELS } from "../shared/ipc";
-import { RepoWatchService, type RepoWatchFactory, type RepoWatcherLike, type RepoWatchTarget } from "./repoWatchService";
+import { RepoWatchService, type RepoWatchFactory, type RepoWatcherLike, type RepoWatchServiceOptions, type RepoWatchTarget } from "./repoWatchService";
 
 class FakeWatcher extends EventEmitter implements RepoWatcherLike {
   close = vi.fn();
@@ -63,16 +63,17 @@ async function settle(): Promise<void> {
 }
 
 describe("RepoWatchService", () => {
-  it("emits one debounced change for a burst of repository file events", async () => {
+  it("reports a short burst of working-tree changes, such as a save, quickly", async () => {
     const fixture = createWatchFixture();
 
     fixture.service.watchRepo(repoPath);
     await settle();
     fixture.emitChange();
     fixture.emitChange();
+    await vi.advanceTimersByTimeAsync(20);
     fixture.emitChange();
 
-    await vi.advanceTimersByTimeAsync(749);
+    await vi.advanceTimersByTimeAsync(99);
     expect(fixture.send).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(1);
@@ -84,8 +85,59 @@ describe("RepoWatchService", () => {
     });
   });
 
-  it("bounds sustained activity with max wait and emits one final settled notification", async () => {
+  it("reports a burst quickly at most once and debounces the rest of it in full", async () => {
     const fixture = createWatchFixture();
+
+    fixture.service.watchRepo(repoPath);
+    await settle();
+    fixture.emitChange();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+
+    // Still the same burst: the full debounce applies.
+    fixture.emitChange();
+    await vi.advanceTimersByTimeAsync(749);
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fixture.send).toHaveBeenCalledTimes(2);
+
+    // A new burst after a quiet period is quick again.
+    await vi.advanceTimersByTimeAsync(750);
+    fixture.emitChange();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fixture.send).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses the full debounce for a storm that outlasts the quick window", async () => {
+    const fixture = createWatchFixture();
+
+    fixture.service.watchRepo(repoPath);
+    await settle();
+    for (let elapsed = 0; elapsed < 400; elapsed += 50) {
+      fixture.emitChange();
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    expect(fixture.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(699);
+    expect(fixture.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the full debounce for repository metadata changes", async () => {
+    const fixture = createWatchFixture();
+    fixture.service.watchRepo(repoPath, metadataTargets);
+    await settle();
+
+    fixture.metadata(gitDir).listener("change", "HEAD");
+    await vi.advanceTimersByTimeAsync(749);
+    expect(fixture.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fixture.send).toHaveBeenLastCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem-metadata" }));
+  });
+
+  it("bounds sustained activity with max wait and emits one final settled notification", async () => {
+    const fixture = createWatchFixture({ quickDebounceMs: 750 });
 
     fixture.service.watchRepo(repoPath);
     await settle();
@@ -145,7 +197,7 @@ describe("RepoWatchService", () => {
   });
 
   it("preserves metadata invalidation when sustained content activity reaches max wait", async () => {
-    const fixture = createWatchFixture();
+    const fixture = createWatchFixture({ quickDebounceMs: 750 });
     fixture.service.watchRepo(repoPath, metadataTargets);
     await settle();
     fixture.emitChange();
@@ -602,7 +654,7 @@ describe("RepoWatchService", () => {
   });
 });
 
-function createWatchFixture(): WatchFixture {
+function createWatchFixture(options: Partial<RepoWatchServiceOptions> = {}): WatchFixture {
   const send = vi.fn();
   const window = {
     webContents: {
@@ -622,7 +674,8 @@ function createWatchFixture(): WatchFixture {
     isDirectory,
     debounceMs: 750,
     maxWaitMs: 2_000,
-    clock: () => new Date("2026-05-31T10:00:00Z")
+    clock: () => new Date("2026-05-31T10:00:00Z"),
+    ...options
   });
 
   const content = (): FakeWatcher => {
