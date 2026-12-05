@@ -188,8 +188,11 @@ export class RepositoryAnalyticsService {
       return cached;
     }
     let history: AnalyticsHistory | null = null;
-    if (cached && await this.isAncestor(repoPath, cached.head, head)) {
-      history = await this.readIncrementalHistory(repoPath, head, cached, onProgress);
+    if (cached) {
+      history = await this.isAncestor(repoPath, cached.head, head)
+        ? await this.readIncrementalHistory(repoPath, head, cached, onProgress)
+        // A branch switch, rebase, amend, or reset: most commits are still cached.
+        : await this.readReusedHistory(repoPath, head, cached, onProgress);
     }
     history ??= await this.readFullHistory(repoPath, head, onProgress);
     this.remember(key, history);
@@ -222,6 +225,44 @@ export class RepositoryAnalyticsService {
     while (commits.length > this.maxCommits || (changes > this.maxFileChanges && commits.length > 0)) {
       changes -= commits.pop()!.changes.length / CHANGE_STRIDE;
       truncated = true;
+    }
+    return { head, commits, paths: builder.paths, identities: builder.identities, truncated };
+  }
+
+  /**
+   * Reads the history of `head`, reusing the statistics of every commit that
+   * `cached` already holds; a commit's statistics never change. The commits
+   * keep the order of a full read. Returns null when a full read is required.
+   */
+  private async readReusedHistory(
+    repoPath: string,
+    head: string,
+    cached: AnalyticsHistory,
+    onProgress?: AnalyticsProgressReporter
+  ): Promise<AnalyticsHistory | null> {
+    const known = new Map(cached.commits.map((commit) => [commit.hash, commit]));
+    const builder = new AnalyticsHistoryBuilder(cached);
+    const result = await readAnalyticsHistory(this.runner, repoPath, builder, {
+      ...this.historyOptions([head], this.maxFileChanges, onProgress),
+      skip: known
+    });
+    // A read stopped by the change limit needs the full read's truncation rules.
+    if (result.commits.length !== result.hashes.filter((hash) => !known.has(hash)).length) return null;
+    builder.applyLfsSizes(await readLfsPointerSizes(this.runner, repoPath, builder.lfsCandidates.keys()));
+    const read = new Map(result.commits.map((commit) => [commit.hash, commit]));
+    const commits: HistoryCommit[] = [];
+    let changes = 0;
+    let truncated = result.listTruncated;
+    for (const hash of result.hashes) {
+      const commit = read.get(hash) ?? known.get(hash);
+      if (!commit) return null;
+      const commitChanges = commit.changes.length / CHANGE_STRIDE;
+      if (changes + commitChanges > this.maxFileChanges) {
+        truncated = true;
+        break;
+      }
+      changes += commitChanges;
+      commits.push(commit);
     }
     return { head, commits, paths: builder.paths, identities: builder.identities, truncated };
   }

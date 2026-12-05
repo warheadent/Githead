@@ -246,12 +246,19 @@ export interface ReadHistoryOptions {
   chunkSize?: number;
   onTotal?: (total: number) => void;
   onCommits?: (count: number) => void;
+  /** Listed commits that are already known; they are not read again. */
+  skip?: { has(hash: string): boolean };
 }
 
 export interface ReadHistoryResult {
+  /** The commits read, newest first. Skipped commits are not included. */
   commits: HistoryCommit[];
   changeCount: number;
   truncated: boolean;
+  /** Every listed commit, newest first, including skipped ones. */
+  hashes: string[];
+  /** Whether the listing stopped at `maxCommits`. */
+  listTruncated: boolean;
 }
 
 const MIN_CHUNK_COMMITS = 50;
@@ -279,9 +286,12 @@ export async function readAnalyticsHistory(
     maxOutputBytes: (options.maxCommits + 1) * 66 + 4096
   });
   if (list.exitCode !== 0) throw new Error(list.error || list.stderr.trim() || "Unable to list commits.");
-  let hashes = list.stdout.split("\n").filter(Boolean);
-  let truncated = hashes.length > options.maxCommits;
-  if (truncated) hashes = hashes.slice(0, options.maxCommits);
+  let listed = list.stdout.split("\n").filter(Boolean);
+  const listTruncated = listed.length > options.maxCommits;
+  let truncated = listTruncated;
+  if (listTruncated) listed = listed.slice(0, options.maxCommits);
+  const skip = options.skip;
+  const hashes = skip ? listed.filter((hash) => !skip.has(hash)) : listed;
   options.onTotal?.(hashes.length);
 
   const concurrency = Math.max(1, options.concurrency ?? defaultHistoryConcurrency());
@@ -382,7 +392,7 @@ export async function readAnalyticsHistory(
     });
   }
   options.onCommits?.(commits.length);
-  return { commits, changeCount, truncated };
+  return { commits, changeCount, truncated, hashes: listed, listTruncated };
 }
 
 /** Returns the stored size of each blob that is a Git LFS pointer. Missing objects are skipped. */

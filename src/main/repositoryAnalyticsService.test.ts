@@ -9,10 +9,13 @@ import { fileExtension, RepositoryAnalyticsService } from "./repositoryAnalytics
 
 class RecordingRunner implements ProcessRunner {
   readonly commands: string[][] = [];
+  /** Standard input of each `git log` command, in order. */
+  readonly stdins: Array<string | undefined> = [];
   private readonly delegate = new NodeProcessRunner();
 
   run(command: string, args: string[], options?: ProcessRunOptions) {
     this.commands.push(args);
+    if (args.includes("log")) this.stdins.push(typeof options?.stdin === "string" ? options.stdin : undefined);
     return this.delegate.run(command, args, options);
   }
 
@@ -175,6 +178,40 @@ describe("RepositoryAnalyticsService with real Git", () => {
       git("reset", "-q", "--hard", "HEAD~1");
       expect((await service.getAnalytics({ repoPath: repo, excludePaths: false, excludedPathPatterns: [] })).history.commits).toBe(1);
       expect(runner.revisionLists().at(-1)?.some((arg) => arg.startsWith("^"))).toBe(false);
+    });
+  }, 30_000);
+
+  it("reuses cached commits after switching to a diverged branch and matches a full read", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await fs.writeFile(path.join(repo, "a.txt"), "one\n");
+      git("add", ".");
+      git("commit", "-qm", "First");
+      git("branch", "feature");
+      for (const line of ["two", "three"]) {
+        await fs.appendFile(path.join(repo, "a.txt"), `${line}\n`);
+        git("commit", "-qam", line);
+      }
+      const runner = new RecordingRunner();
+      const service = new RepositoryAnalyticsService(runner, { cacheDirectory });
+      expect((await service.getAnalytics({ repoPath: repo, excludePaths: false, excludedPathPatterns: [] })).history.commits).toBe(3);
+
+      git("switch", "-q", "feature");
+      await fs.writeFile(path.join(repo, "b.txt"), "feature\n");
+      git("add", ".");
+      git("commit", "-qm", "Feature");
+      const featureHead = git("rev-parse", "HEAD").trim();
+      const reused = await service.getAnalytics({ repoPath: repo, excludePaths: false, excludedPathPatterns: [] });
+
+      // Only the commit the cache lacks is read.
+      const logs = runner.logCommands();
+      expect(logs).toHaveLength(2);
+      const stdin = runner.stdins.at(-1);
+      expect(stdin?.trim().split("\n")).toEqual([featureHead]);
+
+      const fresh = await new RepositoryAnalyticsService(new RecordingRunner()).getAnalytics({ repoPath: repo, excludePaths: false, excludedPathPatterns: [] });
+      expect(reused.history).toEqual(fresh.history);
+      expect(reused.ranges).toEqual(fresh.ranges);
+      expect(reused.history.commits).toBe(2);
     });
   }, 30_000);
 
