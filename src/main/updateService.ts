@@ -1,5 +1,4 @@
 import { app, type BrowserWindow } from "electron";
-import { autoUpdater } from "electron-updater";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { IPC_CHANNELS } from "../shared/ipc";
@@ -90,6 +89,8 @@ type ReleaseNotesFetch = (
 export interface AppUpdateServiceOptions {
   runtime?: AppUpdateRuntime;
   updater?: AutoUpdaterLike;
+  /** Loads the updater on first use. Defaults to electron-updater's `autoUpdater`. */
+  loadUpdater?: () => AutoUpdaterLike;
   releaseNotesFetch?: ReleaseNotesFetch;
   getWindows: () => BrowserWindow[];
   startupDelayMs?: number;
@@ -103,7 +104,8 @@ export interface AppUpdateServiceOptions {
 
 export class AppUpdateService {
   private readonly runtime: AppUpdateRuntime;
-  private readonly updater: AutoUpdaterLike;
+  private readonly loadUpdater: () => AutoUpdaterLike;
+  private updaterInstance: AutoUpdaterLike | null = null;
   private readonly releaseNotesFetch: ReleaseNotesFetch;
   private readonly getWindows: () => BrowserWindow[];
   private readonly startupDelayMs: number;
@@ -126,7 +128,8 @@ export class AppUpdateService {
 
   constructor(options: AppUpdateServiceOptions) {
     this.runtime = options.runtime ?? app;
-    this.updater = options.updater ?? autoUpdater;
+    const injectedUpdater = options.updater;
+    this.loadUpdater = injectedUpdater ? () => injectedUpdater : options.loadUpdater ?? loadElectronAutoUpdater;
     this.releaseNotesFetch = options.releaseNotesFetch ?? fetchReleaseNotesResponse;
     this.getWindows = options.getWindows;
     this.startupDelayMs = options.startupDelayMs ?? STARTUP_CHECK_DELAY_MS;
@@ -150,10 +153,7 @@ export class AppUpdateService {
       return this.getState();
     }
 
-    this.updater.autoDownload = false;
-    this.updater.autoInstallOnAppQuit = false;
-    this.updater.allowPrerelease = false;
-    this.registerUpdaterEvents();
+    // The updater itself loads on first use (the startup check or a user action).
     this.configured = true;
     this.setState(enableAppUpdateState(this.state));
     this.startPollers();
@@ -351,8 +351,25 @@ export class AppUpdateService {
     }
   }
 
+  /**
+   * electron-updater and its dependencies take tens of milliseconds to load,
+   * so they load when an update action first needs them, not at startup.
+   */
+  private get updater(): AutoUpdaterLike {
+    if (this.updaterInstance) return this.updaterInstance;
+    const updater = this.loadUpdater();
+    updater.autoDownload = false;
+    updater.autoInstallOnAppQuit = false;
+    updater.allowPrerelease = false;
+    updater.updateConfigPath = getUpdateConfigPath(this.resourcesPath);
+    this.updaterInstance = updater;
+    this.registerUpdaterEvents();
+    return updater;
+  }
+
   private refreshUpdaterConfigPath(): void {
-    this.updater.updateConfigPath = getUpdateConfigPath(this.resourcesPath);
+    // An updater that has not loaded yet reads the path when it loads.
+    if (this.updaterInstance) this.updaterInstance.updateConfigPath = getUpdateConfigPath(this.resourcesPath);
   }
 
   private registerUpdaterEvents(): void {
@@ -757,4 +774,8 @@ function readStringProperty(value: unknown, property: string): string | null {
 
   const propertyValue = (value as Record<string, unknown>)[property];
   return typeof propertyValue === "string" && propertyValue.trim() ? propertyValue : null;
+}
+
+function loadElectronAutoUpdater(): AutoUpdaterLike {
+  return (require("electron-updater") as typeof import("electron-updater")).autoUpdater;
 }

@@ -31,6 +31,8 @@ interface ServiceFixture {
 }
 
 interface ServiceFixtureOptions {
+  /** Runs one update check first, which loads the updater and attaches its listeners. */
+  checkFirst?: boolean;
   appImagePath?: string;
   platform?: NodeJS.Platform;
   releaseNotesFetch?: AppUpdateServiceOptions["releaseNotesFetch"];
@@ -91,6 +93,12 @@ async function createServiceFixture(
   });
 
   await service.configure();
+  if (options.checkFirst) {
+    // The updater loads on first use; events follow a check in the app.
+    await service.checkForUpdates();
+    updater.checkForUpdates.mockClear();
+    send.mockClear();
+  }
   return {
     service,
     updater,
@@ -164,8 +172,9 @@ describe("AppUpdateService", () => {
         message: null
       });
       await expect(fs.readFile(path.join(dir, "app-update.yml"), "utf8")).resolves.toBe(EXPECTED_UPDATE_CONFIG);
-      expect(updater.updateConfigPath).toBe(path.join(dir, "app-update.yml"));
       expect(updater.checkForUpdates).not.toHaveBeenCalled();
+      await service.checkForUpdates();
+      expect(updater.updateConfigPath).toBe(path.join(dir, "app-update.yml"));
       service.stop();
     });
   });
@@ -238,19 +247,50 @@ describe("AppUpdateService", () => {
     });
   });
 
+  it("loads the updater on first use rather than during startup", async () => {
+    await withTempDir(async (dir) => {
+      await writeExpectedUpdateConfig(dir);
+      const updater = new FakeUpdater();
+      const loadUpdater = vi.fn(() => updater);
+      const service = new AppUpdateService({
+        runtime: { getVersion: () => "0.1.0", isPackaged: true },
+        loadUpdater,
+        getWindows: () => [],
+        resourcesPath: dir,
+        platform: "win32",
+        startupDelayMs: 60_000,
+        pollIntervalMs: 60_000
+      });
+
+      await expect(service.configure()).resolves.toMatchObject({ enabled: true, status: "idle" });
+      expect(loadUpdater).not.toHaveBeenCalled();
+
+      await service.checkForUpdates();
+      await service.checkForUpdates();
+      expect(loadUpdater).toHaveBeenCalledTimes(1);
+      expect(updater.checkForUpdates).toHaveBeenCalledTimes(2);
+      expect(updater.listenerCount("update-available")).toBe(1);
+      service.stop();
+    });
+  });
+
   it("configures manual update behavior and emits initial state", async () => {
     await withTempDir(async (dir) => {
       const { service, updater, send } = await createServiceFixture(dir);
 
-      expect(updater.autoDownload).toBe(false);
-      expect(updater.autoInstallOnAppQuit).toBe(false);
-      expect(updater.allowPrerelease).toBe(false);
       expect(service.getState()).toMatchObject({
         enabled: true,
         status: "idle",
         currentVersion: "0.1.0"
       });
       expect(send).toHaveBeenCalledWith(IPC_CHANNELS.updateState, service.getState());
+
+      // The updater loads and is configured on first use.
+      expect(updater.autoDownload).toBe(true);
+      await service.checkForUpdates();
+      expect(updater.autoDownload).toBe(false);
+      expect(updater.autoInstallOnAppQuit).toBe(false);
+      expect(updater.allowPrerelease).toBe(false);
       service.stop();
     });
   });
@@ -278,6 +318,7 @@ describe("AppUpdateService", () => {
         message: null
       });
       await expect(fs.readFile(path.join(dir, "app-update.yml"), "utf8")).resolves.toBe(EXPECTED_UPDATE_CONFIG);
+      await service.checkForUpdates();
       expect(updater.updateConfigPath).toBe(path.join(dir, "app-update.yml"));
       service.stop();
     });
@@ -316,15 +357,19 @@ describe("AppUpdateService", () => {
         platform: "linux"
       });
 
-      expect(updater.autoDownload).toBe(false);
-      expect(updater.autoInstallOnAppQuit).toBe(false);
-      expect(updater.allowPrerelease).toBe(false);
       expect(service.getState()).toMatchObject({
         enabled: true,
         status: "idle",
         currentVersion: "0.1.0"
       });
       expect(send).toHaveBeenCalledWith(IPC_CHANNELS.updateState, service.getState());
+
+      // The updater loads and is configured on first use.
+      expect(updater.autoDownload).toBe(true);
+      await service.checkForUpdates();
+      expect(updater.autoDownload).toBe(false);
+      expect(updater.autoInstallOnAppQuit).toBe(false);
+      expect(updater.allowPrerelease).toBe(false);
       service.stop();
     });
   });
@@ -368,12 +413,13 @@ describe("AppUpdateService", () => {
         platform: "linux"
       });
 
-      expect(updater.autoDownload).toBe(false);
-      expect(updater.autoInstallOnAppQuit).toBe(false);
       expect(service.getState()).toMatchObject({
         enabled: true,
         status: "idle"
       });
+      await service.checkForUpdates();
+      expect(updater.autoDownload).toBe(false);
+      expect(updater.autoInstallOnAppQuit).toBe(false);
       service.stop();
     });
   });
@@ -491,7 +537,7 @@ describe("AppUpdateService", () => {
             body: "Newer notes"
           })
         });
-      const { service, updater } = await createServiceFixture(dir, { releaseNotesFetch });
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true, releaseNotesFetch });
 
       updater.emit("update-available", {
         version: "0.1.1"
@@ -536,7 +582,7 @@ describe("AppUpdateService", () => {
         name: "Githead 0.1.1",
         body: "Downloaded notes"
       });
-      const { service, updater } = await createServiceFixture(dir, { releaseNotesFetch });
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true, releaseNotesFetch });
       updater.emit("update-available", {
         version: "0.1.1"
       });
@@ -587,7 +633,7 @@ describe("AppUpdateService", () => {
 
   it("tracks download progress and downloaded updates", async () => {
     await withTempDir(async (dir) => {
-      const { service, updater } = await createServiceFixture(dir);
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true });
       updater.emit("update-available", {
         version: "0.1.1"
       });
@@ -751,7 +797,7 @@ describe("AppUpdateService", () => {
 
   it("keeps a failed download retryable when the update remains available", async () => {
     await withTempDir(async (dir) => {
-      const { service, updater } = await createServiceFixture(dir);
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true });
       updater.emit("update-available", {
         version: "0.1.1"
       });
@@ -774,7 +820,7 @@ describe("AppUpdateService", () => {
 
   it("keeps a failed install retryable from the downloaded state", async () => {
     await withTempDir(async (dir) => {
-      const { service, updater } = await createServiceFixture(dir);
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true });
       updater.emit("update-downloaded", {
         version: "0.1.1"
       });
