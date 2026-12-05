@@ -384,12 +384,47 @@
       {
         "name": "overlay",
         "value": "0 12px 32px rgb(15 23 42 / 0.14), 0 0 0 1px rgb(15 23 42 / 0.06)",
-        "purpose": "Every floating layer (dialogs, popovers, menus, tooltips). Light mode."
+        "purpose": "Every floating layer (dialogs, popovers, menus, tooltips). Light mode, Visual effects Off."
       },
       {
         "name": "overlay-dark",
         "value": "0 12px 32px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.06)",
-        "purpose": "Overlay shadow in dark mode."
+        "purpose": "Overlay shadow in dark mode, Visual effects Off."
+      },
+      {
+        "name": "overlay-shaded",
+        "value": "0 0 0 1px rgb(15 23 42 / 0.07), 0 3px 6px rgb(15 23 42 / 0.08), 0 22px 48px -8px rgb(15 23 42 / 0.26), inset 0 1px 0 var(--light-edge)",
+        "purpose": "Overlay shadow at Standard and Full: adds a contact shadow and a lit top rim. Light mode."
+      },
+      {
+        "name": "key",
+        "value": "inset 0 1px 0 var(--light-edge), inset 0 -1px 0 var(--shade-soft), 0 1px 0 var(--shade), 0 2px 4px -1px var(--shade), 0 6px 10px -6px var(--shade-deep)",
+        "purpose": "Bordered buttons, button groups, and the active segment at rest. Standard and Full only."
+      },
+      {
+        "name": "key-hover",
+        "value": "inset 0 1px 0 var(--light-edge), inset 0 -1px 0 var(--shade-soft), 0 1px 0 var(--shade), 0 4px 8px -2px var(--shade), 0 10px 16px -8px var(--shade-deep)",
+        "purpose": "A hovered key lifts."
+      },
+      {
+        "name": "key-pressed",
+        "value": "inset 0 1px 3px var(--shade-deep), inset 0 0 0 1px var(--shade-soft)",
+        "purpose": "A held key or a latched toggle."
+      },
+      {
+        "name": "enamel",
+        "value": "inset 0 1px 0 rgb(255 255 255 / 0.34), inset 0 -1px 0 rgb(0 0 0 / 0.2), 0 1px 0 var(--shade-deep), 0 3px 6px -1px var(--shade), 0 8px 14px -8px var(--shade-deep)",
+        "purpose": "Filled primary and destructive buttons. Standard and Full only."
+      },
+      {
+        "name": "well",
+        "value": "inset 0 2px 4px var(--shade), inset 0 0 0 1px var(--shade-soft), 0 1px 0 var(--light-sheen)",
+        "purpose": "Fields and segmented tracks, cut into the surface. Light mode."
+      },
+      {
+        "name": "panel",
+        "value": "0 1px 1px var(--shade-soft), 0 4px 10px -4px var(--shade-soft), 0 20px 36px -22px var(--shade-deep)",
+        "purpose": "The diff card and commit details resting on the canvas."
       },
       {
         "name": "indicator-bottom",
@@ -416,7 +451,12 @@
       {
         "name": "press-scale",
         "value": "scale(0.98)",
-        "purpose": "Button press on fine pointers; opacity 0.92 under reduced motion."
+        "purpose": "Ghost button press on fine pointers, and every button press when Visual effects is Off; opacity 0.92 under reduced motion."
+      },
+      {
+        "name": "press-travel",
+        "value": "translateY(1px)",
+        "purpose": "Bordered and filled button press at Standard and Full; no movement under reduced motion."
       }
     ],
     "breakpoints": [
@@ -513,11 +553,11 @@
   ],
   "narrative": {
     "northStar": "The Quiet Workbench",
-    "overview": "Githead is a well-lit workbench. The tools stay out of the way, and the repository's state is what the eye lands on. Surfaces are near-neutral and tinted toward the active theme's hue. Each theme has a single accent colour for the primary action, focus, and selection. Every other colour carries meaning: file status, diff lines, terminal output. Nothing is colourful for its own sake.\n\nThe mood is **calm, precise, and friendly**. It is calm because chroma stays low and the content leads. It is precise because the type scale is a strict 13/20 grid, controls share one 32px height, edges are crisp 1px lines, and counts use tabular numerals. It is friendly because labels are plain, corners are softly rounded (6px on controls, 12px on dialogs), and the interface has to make sense to artists and designers as well as engineers. Controls feel **tactile and confident**. They are clearly bounded, they respond to hover within 120ms, and they press in slightly under the pointer. None of them animate for show.\n\nGithead is not a neon \"hacker\" tool with glowing gradients, and it is not dark-only. It is not a playful SaaS product with big rounded cards, illustrations, or marketing colour. It is not an enterprise IDE with toolbars full of tiny icons and every command exposed at once.\n\nThe values in the frontmatter are the **Githead (default) theme in light mode**. Eleven more themes and a dark mode override the same semantic custom properties in `src/renderer/styles.css`. Build against the semantic tokens, never against these literal values.",
+    "overview": "Githead is a well-lit workbench. The tools stay out of the way, and the repository's state is what the eye lands on. Surfaces are near-neutral and tinted toward the active theme's hue. Each theme has a single accent colour for the primary action, focus, and selection. Every other colour carries meaning: file status, diff lines, terminal output. Nothing is colourful for its own sake.\n\nThe mood is **calm, precise, and friendly**. It is calm because chroma stays low and the content leads. It is precise because the type scale is a strict 13/20 grid, controls share one 32px height, edges are crisp 1px lines, and counts use tabular numerals. It is friendly because labels are plain, corners are softly rounded (6px on controls, 12px on dialogs), and the interface has to make sense to artists and designers as well as engineers. Controls feel **tactile and confident**. They are clearly bounded, they respond to hover within 120ms, and they press in under the pointer. One light from above gives them a lit top edge and a shaded lower lip. None of them animate for show.\n\nGithead is not a neon \"hacker\" tool with glowing gradients, and it is not dark-only. It is not a playful SaaS product with big rounded cards, illustrations, or marketing colour. It is not an enterprise IDE with toolbars full of tiny icons and every command exposed at once.\n\nThe values in the frontmatter are the **Githead (default) theme in light mode**. Eleven more themes and a dark mode override the same semantic custom properties in `src/renderer/styles.css`. Build against the semantic tokens, never against these literal values.",
     "keyCharacteristics": [
       "Twelve user-selectable hue themes (Githead, Tidepool, Ember, Orchid, Evergreen, Rosewood, Miku, Sunbeam, Graphite, Copper, Sakura, Midnight), each in light, dark, or system mode, all built on one set of semantic tokens.",
       "A compact desktop density: 13px body text, 32px controls, and 48px two-line list rows.",
-      "Flat panels separated by 1px borders and tonal steps. Shadows mark floating overlays, with only a faint lift allowed elsewhere.",
+      "Panels separated by 1px borders and tonal steps, shaded by one light from above: controls are keys, tracks and fields are wells, and the reading surface casts a soft shadow. The shading belongs to the Standard and Full visual-effect levels. Off renders every surface flat.",
       "Status colours stay the same across hue themes and are reserved for repository meaning.",
       "The user chooses the interface font, code font, and zoom, so every layout has to survive those choices."
     ],
@@ -553,8 +593,23 @@
         "section": "layout"
       },
       {
-        "name": "The Lift-Is-Faint Rule",
-        "body": "Only floating layers get a real shadow. Anything resting in the workspace is at most faintly lifted, and a border is the first choice.",
+        "name": "The One Light Rule",
+        "body": "The light comes from above, everywhere. Highlights sit on top edges, shade sits below, and wells shade from the top inward. Never light a control from the side or from below, and never tint a shadow.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Off-Stays-Flat Rule",
+        "body": "Visual effects Off must render exactly as the flat interface does. Every shaded rule sits inside the \"Light and shading\" layer. A layout must not depend on a shadow to separate two surfaces.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Highlight-Costs-Nothing Rule",
+        "body": "The pointer highlight may not lower the contrast of the text under it. It changes chroma, not lightness, on neutral fills, and it only brightens a filled button by an amount the hover shift has already paid for.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Overlay-Is-For-Floating Rule",
+        "body": "`--shadow-overlay` belongs to floating layers only. Resting surfaces use the key, well, and panel tokens.",
         "section": "elevation"
       }
     ],
@@ -565,14 +620,15 @@
       "**Do** use tabular numerals for counts and wrap or truncate with `min-width: 0` and ellipsis rather than fixed widths.",
       "**Do** give every interactive element the 2px `ring` focus outline and keep it visible under `forced-colors`.",
       "**Do** keep motion between 120 and 180ms with `--ease-out`, and provide a reduced-motion path for each animation.",
-      "**Do** use Lucide icons at 16px with a visible label or tooltip."
+      "**Do** use Lucide icons at 16px with a visible label or tooltip.",
+      "**Do** build depth from the shading tokens (`--shadow-key`, `--shadow-well`, `--shadow-panel`), keep it inside the \"Light and shading\" layer, and check the result with Visual effects Off."
     ],
     "donts": [
-      "**Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look).",
+      "**Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look). Shading is neutral, and the pointer highlight is a change of chroma, not a glow.",
       "**Don't** add big rounded marketing cards, illustrations, or decorative colour (the playful SaaS look).",
       "**Don't** add toolbars packed with unlabeled tiny icons or expose every Git command at once (the enterprise IDE look).",
       "**Don't** use status hues for anything except repository status.",
-      "**Don't** put `--shadow-overlay` on resting surfaces. Lift there stays faint or becomes a border.",
+      "**Don't** put `--shadow-overlay` on resting surfaces. They use the key, well, and panel tokens.",
       "**Don't** uppercase labels or add type sizes outside the scale.",
       "**Don't** hard-code colours that bypass the theme tokens. They break eleven of the twelve themes."
     ]

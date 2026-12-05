@@ -9744,6 +9744,220 @@ textarea,
   backdrop-filter: blur(8px);
 }
 
+/*
+ * Light and shading (Standard and Full). One light sits above the window: controls are keys with a lit top
+ * edge and a shaded lower lip, tracks and fields are cut into the bench, and resting panels cast a soft
+ * shadow. Off keeps every surface flat. Forced colours remove shadows, so the whole layer steps aside there.
+ */
+@property --pointer-x { syntax: "<length>"; inherits: false; initial-value: -999px; }
+@property --pointer-y { syntax: "<length>"; inherits: false; initial-value: -999px; }
+
+@media (forced-colors: none) {
+  :root:is([data-visual-effects="standard"], [data-visual-effects="full"]) {
+    --shade-ink: var(--foreground);
+    --light-edge: rgb(255 255 255);
+    --light-sheen: rgb(255 255 255 / 0.65);
+    --shade-soft: color-mix(in oklch, var(--shade-ink) 8%, transparent);
+    --shade: color-mix(in oklch, var(--shade-ink) 15%, transparent);
+    --shade-deep: color-mix(in oklch, var(--shade-ink) 24%, transparent);
+    /* The faces are overlays, so a key keeps whatever fill its state gives it (surface, hover, selected). */
+    --key-face: linear-gradient(to bottom, transparent 10%, color-mix(in oklch, var(--shade-ink) 7%, transparent));
+    --key-lip: color-mix(in oklch, var(--input) 72%, var(--shade-ink));
+    --enamel-face: linear-gradient(to bottom, rgb(255 255 255 / 0.22), rgb(255 255 255 / 0.04) 48%, rgb(0 0 0 / 0.14));
+    --shadow-key: inset 0 1px 0 var(--light-edge), inset 0 -1px 0 var(--shade-soft), 0 1px 0 var(--shade), 0 2px 4px -1px var(--shade), 0 6px 10px -6px var(--shade-deep);
+    --shadow-key-hover: inset 0 1px 0 var(--light-edge), inset 0 -1px 0 var(--shade-soft), 0 1px 0 var(--shade), 0 4px 8px -2px var(--shade), 0 10px 16px -8px var(--shade-deep);
+    --shadow-key-pressed: inset 0 1px 3px var(--shade-deep), inset 0 0 0 1px var(--shade-soft);
+    --shadow-enamel: inset 0 1px 0 rgb(255 255 255 / 0.34), inset 0 -1px 0 rgb(0 0 0 / 0.2), 0 1px 0 var(--shade-deep), 0 3px 6px -1px var(--shade), 0 8px 14px -8px var(--shade-deep);
+    --shadow-enamel-pressed: inset 0 2px 4px rgb(0 0 0 / 0.34);
+    --shadow-well: inset 0 2px 4px var(--shade), inset 0 0 0 1px var(--shade-soft), 0 1px 0 var(--light-sheen);
+    --shadow-panel: 0 1px 1px var(--shade-soft), 0 4px 10px -4px var(--shade-soft), 0 20px 36px -22px var(--shade-deep);
+    --shadow-overlay: 0 0 0 1px rgb(15 23 42 / 0.07), 0 3px 6px rgb(15 23 42 / 0.08), 0 22px 48px -8px rgb(15 23 42 / 0.26), inset 0 1px 0 var(--light-edge);
+    /*
+     * The highlight is the hover fill with more of the theme's chroma and no extra weight, so text under
+     * the pointer keeps the contrast it has on a plain hover. On a filled button it may only brighten.
+     */
+    --pointer-highlight: oklch(from var(--hover) calc(l + 0.01) calc(c * 3.5) h);
+    --pointer-highlight-on-fill: rgb(255 255 255 / 0.1);
+    /* Hover moves a filled button away from its label colour, which leaves room for the highlight. */
+    --fill-hover-shift: black;
+
+    &.dark {
+      --shade-ink: black;
+      --light-edge: rgb(255 255 255 / 0.13);
+      --light-sheen: rgb(255 255 255 / 0.06);
+      --shade-soft: rgb(0 0 0 / 0.32);
+      --shade: rgb(0 0 0 / 0.5);
+      --shade-deep: rgb(0 0 0 / 0.7);
+      --key-face: linear-gradient(to bottom, rgb(255 255 255 / 0.1), transparent 90%);
+      --key-lip: color-mix(in oklch, var(--input) 60%, black);
+      --shadow-well: inset 0 2px 4px rgb(0 0 0 / 0.55), inset 0 0 0 1px rgb(0 0 0 / 0.3), 0 1px 0 rgb(255 255 255 / 0.05);
+      --shadow-overlay: 0 0 0 1px rgb(255 255 255 / 0.08), 0 3px 6px rgb(0 0 0 / 0.45), 0 22px 48px -8px rgb(0 0 0 / 0.75), inset 0 1px 0 var(--light-edge);
+      --pointer-highlight: oklch(from var(--hover) calc(l - 0.01) calc(c * 3.5) h);
+      --pointer-highlight-on-fill: rgb(255 255 255 / 0.28);
+      --fill-hover-shift: white;
+    }
+
+    /* Keys: every bordered button and button group. */
+    button:is([data-variant="outline"], [data-variant="secondary"]),
+    .remote-actions,
+    .commit-submit-group:not([data-primary]),
+    .branch-pill,
+    .quick-switcher-tool-btn,
+    .quick-switcher-footer-btn {
+      border-bottom-color: var(--key-lip);
+      background-image: var(--key-face);
+      box-shadow: var(--shadow-key);
+    }
+
+    button:is([data-variant="outline"], [data-variant="secondary"]):enabled:hover,
+    .branch-pill:hover {
+      box-shadow: var(--shadow-key-hover);
+    }
+
+    /* A held key and a latched toggle both sit below the bench. Only the held key travels. */
+    button:is([data-variant="outline"], [data-variant="secondary"]):is(:enabled:active, [aria-pressed="true"]),
+    .branch-pill:active {
+      background-image: none;
+      box-shadow: var(--shadow-key-pressed);
+    }
+
+    /* The filled action is enamel. */
+    button:is([data-variant="default"], [data-variant="destructive"]),
+    .commit-submit-group[data-primary] {
+      background-image: var(--enamel-face);
+      box-shadow: var(--shadow-enamel);
+    }
+
+    button[data-variant="default"]:enabled:hover {
+      background-color: color-mix(in oklch, var(--primary) 90%, var(--fill-hover-shift));
+    }
+
+    button[data-variant="destructive"]:enabled:hover {
+      background-color: color-mix(in oklch, var(--destructive) 90%, var(--fill-hover-shift));
+    }
+
+    button:is([data-variant="default"], [data-variant="destructive"]):enabled:active {
+      background-image: linear-gradient(to bottom, rgb(0 0 0 / 0.16), transparent 70%);
+      box-shadow: var(--shadow-enamel-pressed);
+    }
+
+    button:is([data-variant="outline"], [data-variant="secondary"], [data-variant="default"], [data-variant="destructive"]):enabled:active,
+    .branch-pill:active {
+      transform: translateY(1px);
+    }
+
+    /* With Reduce motion on, the pressed shading alone marks the press. */
+    &[data-reduce-motion="true"] :is(button:is([data-variant="outline"], [data-variant="secondary"], [data-variant="default"], [data-variant="destructive"]):enabled, .branch-pill):active {
+      transform: none;
+    }
+
+    /*
+     * Tracks and fields are cut into the bench. Fields inside a bordered wrapper leave the well to it,
+     * and vertical tab lists are navigation, not tracks. The view switch wraps its tab list in its own track.
+     */
+    [data-slot="input"]:not(.status-file-search *),
+    [data-slot="textarea"]:not(.commit-compose-box *),
+    [data-slot="segmented"],
+    [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"]:not(.view-switch-list),
+    .view-switch,
+    .status-file-search,
+    .commit-compose-box,
+    .form-select {
+      box-shadow: var(--shadow-well);
+    }
+
+    [data-slot="segmented"]:not(.status-file-view-mode),
+    [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"]:not(.view-switch-list),
+    .view-switch {
+      background-image: linear-gradient(to bottom, var(--shade-soft), transparent 70%);
+    }
+
+    /* The active segment is a raised key. The file layout toggle keeps its flat selected fill. */
+    [data-slot="segmented"]:not(.status-file-view-mode) > [data-slot="segmented-item"][data-state="active"],
+    [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"] > [data-slot="tabs-trigger"][data-state="active"] {
+      background-image: var(--key-face);
+      box-shadow: var(--shadow-key);
+    }
+
+    [data-slot="badge"][data-variant="secondary"],
+    .status-file-count,
+    .quick-switcher-kbd,
+    .quick-switcher-option-kbd {
+      box-shadow: inset 0 1px 1px var(--shade), 0 1px 0 var(--light-sheen);
+    }
+
+    /* Status letters are enamel badges in their own status hue. */
+    .status-chip {
+      background: color-mix(in oklch, currentColor 14%, var(--surface));
+      box-shadow: inset 0 1px 0 var(--light-sheen), inset 0 0 0 1px color-mix(in oklch, currentColor 26%, transparent), 0 1px 1px var(--shade-soft);
+    }
+
+    /* Panels have weight, and the header is the lit top of the bench. */
+    .detail-surface,
+    .commit-details-panel {
+      box-shadow: var(--shadow-panel);
+    }
+
+    .repository-header {
+      z-index: 1;
+      background-image: linear-gradient(to bottom, var(--light-sheen), transparent);
+      box-shadow: inset 0 -1px 0 var(--light-sheen), 0 12px 20px -16px var(--shade-deep);
+    }
+
+    .diff-panel-header,
+    .commit-file-list-header {
+      background-image: linear-gradient(to bottom, transparent, color-mix(in oklch, var(--shade-ink) 2.5%, transparent));
+    }
+
+    .diff-hunk-toolbar {
+      background-image: linear-gradient(to bottom, var(--light-sheen), transparent 75%);
+      box-shadow: inset 0 1px 0 var(--light-sheen), inset 0 -1px 0 color-mix(in oklch, var(--diff-hunk-border) 28%, transparent);
+    }
+
+    .repo-switcher-tile {
+      background-image: linear-gradient(to bottom, rgb(255 255 255 / 0.3), rgb(255 255 255 / 0.04) 50%, rgb(0 0 0 / 0.2));
+      box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.36), 0 1px 0 var(--shade-deep), 0 3px 5px -1px var(--shade);
+    }
+
+    /* A selected row is a lit plate. The rim is drawn above the row's own hover actions. */
+    :is(.file-row, .history-row, .commit-file-row, .commit-plan-file, .stash-list-row, .stash-file-row, .file-history-row, .activity-run-row, .github-row).is-selected {
+      position: relative;
+    }
+
+    :is(.file-row, .history-row, .commit-file-row, .commit-plan-file, .stash-list-row, .stash-file-row, .file-history-row, .activity-run-row, .github-row).is-selected::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      box-shadow: inset 0 1px 0 var(--light-edge), inset 0 0 0 1px color-mix(in oklch, var(--primary) 24%, transparent), 0 1px 2px var(--shade);
+      pointer-events: none;
+    }
+
+    /*
+     * The pointer leaves a soft highlight on what it is over. pointerHighlight.ts writes --pointer-x and
+     * --pointer-y on the hovered element; its target list has to cover every selector painted here.
+     */
+    @media (hover: hover) and (pointer: fine) {
+      :is(.file-row, .history-row, .commit-file-row, .quick-switcher-option):hover {
+        background-image: radial-gradient(150px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight), transparent 72%);
+      }
+
+      button[data-variant="ghost"]:enabled:hover {
+        background-image: radial-gradient(72px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight), transparent 72%);
+      }
+
+      button:is([data-variant="outline"], [data-variant="secondary"]):enabled:hover:not(:active, [aria-pressed="true"]),
+      .branch-pill:hover:not(:active) {
+        background-image: var(--key-face), radial-gradient(72px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight), transparent 72%);
+      }
+
+      button:is([data-variant="default"], [data-variant="destructive"]):enabled:hover:not(:active) {
+        background-image: radial-gradient(90px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight-on-fill), transparent 70%), var(--enamel-face);
+      }
+    }
+  }
+}
+
 .visual-effects-settings { display: grid; gap: 20px; }
 .visual-effects-settings fieldset { min-width: 0; }
 .visual-effects-settings fieldset > p { margin: 4px 0 10px; }

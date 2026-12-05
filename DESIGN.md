@@ -158,7 +158,7 @@ components:
 
 Githead is a well-lit workbench. The tools stay out of the way, and the repository's state is what the eye lands on. Surfaces are near-neutral and tinted toward the active theme's hue. Each theme has a single accent colour for the primary action, focus, and selection. Every other colour carries meaning: file status, diff lines, terminal output. Nothing is colourful for its own sake.
 
-The mood is **calm, precise, and friendly**. It is calm because chroma stays low and the content leads. It is precise because the type scale is a strict 13/20 grid, controls share one 32px height, edges are crisp 1px lines, and counts use tabular numerals. It is friendly because labels are plain, corners are softly rounded (6px on controls, 12px on dialogs), and the interface has to make sense to artists and designers as well as engineers. Controls feel **tactile and confident**. They are clearly bounded, they respond to hover within 120ms, and they press in slightly under the pointer. None of them animate for show.
+The mood is **calm, precise, and friendly**. It is calm because chroma stays low and the content leads. It is precise because the type scale is a strict 13/20 grid, controls share one 32px height, edges are crisp 1px lines, and counts use tabular numerals. It is friendly because labels are plain, corners are softly rounded (6px on controls, 12px on dialogs), and the interface has to make sense to artists and designers as well as engineers. Controls feel **tactile and confident**. They are clearly bounded, they respond to hover within 120ms, and they press in under the pointer. One light from above gives them a lit top edge and a shaded lower lip. None of them animate for show.
 
 Githead is not a neon "hacker" tool with glowing gradients, and it is not dark-only. It is not a playful SaaS product with big rounded cards, illustrations, or marketing colour. It is not an enterprise IDE with toolbars full of tiny icons and every command exposed at once.
 
@@ -167,7 +167,7 @@ The values in the frontmatter are the **Githead (default) theme in light mode**.
 **Key Characteristics:**
 - Twelve user-selectable hue themes (Githead, Tidepool, Ember, Orchid, Evergreen, Rosewood, Miku, Sunbeam, Graphite, Copper, Sakura, Midnight), each in light, dark, or system mode, all built on one set of semantic tokens.
 - A compact desktop density: 13px body text, 32px controls, and 48px two-line list rows.
-- Flat panels separated by 1px borders and tonal steps. Shadows mark floating overlays, with only a faint lift allowed elsewhere.
+- Panels separated by 1px borders and tonal steps, shaded by one light from above: controls are keys, tracks and fields are wells, and the reading surface casts a soft shadow. The shading belongs to the Standard and Full visual-effect levels. Off renders every surface flat.
 - Status colours stay the same across hue themes and are reserved for repository meaning.
 - The user chooses the interface font, code font, and zoom, so every layout has to survive those choices.
 
@@ -240,16 +240,42 @@ The layout responds through **container queries** on the header (`container: rep
 
 ## Elevation & Depth
 
-Depth comes mostly from tonal steps and 1px borders. The sidebar sits darker than the canvas, the canvas sits below `surface`, and `surface` holds cards, inputs, and dialogs. Floating overlays (dialogs, popovers, dropdown and context menus, and tooltips) cast `--shadow-overlay`. A faint lift is allowed on raised cards when a border alone does not separate them, but it must stay clearly lighter than the overlay shadow. No such token exists yet. Add one to the sidecar before using it, and do not reuse `--shadow-overlay` for it.
+Depth starts with tonal steps and 1px borders. The sidebar sits darker than the canvas, the canvas sits below `surface`, and `surface` holds cards, inputs, and dialogs. That is the whole of the depth model when Visual effects is Off.
+
+At Standard and Full, one light sits above the window and every surface answers to it:
+
+- **Keys.** Bordered buttons, the Fetch/Pull/Push group, the commit group, and the branch pill have a lit top edge, a shaded lower lip, and a short cast shadow. Hover lifts the shadow. A press drops the key 1px and turns the shading inward. A latched toggle (`aria-pressed`) stays shaded inward without moving.
+- **Enamel.** Filled buttons carry a gloss over the accent or destructive fill and the same lip and cast shadow.
+- **Wells.** Inputs, textareas, selects, the search field, the commit box, and segmented tracks are cut into the surface with an inner top shade. The active segment is a raised key inside its well.
+- **Panels.** The diff card and commit details cast a soft, long shadow onto the canvas, and the header casts a short one onto the workspace.
+- **Plates.** A selected row has a lit rim and a hairline shadow. Its fill stays `selected`.
+- **Overlays.** Dialogs, popovers, menus, and tooltips keep `--shadow-overlay`, which gains a contact shadow and a lit top rim.
+
+The whole layer lives in one block of `src/renderer/styles.css`, "Light and shading", gated on `data-visual-effects` and switched off under `forced-colors`. Build depth from its tokens. Do not hand-write a shadow on a component.
 
 Dialogs dim the workspace with a scrim (`rgb(15 23 42 / 0.18)` in light mode and `black / 0.5` in dark mode). Under `forced-colors`, overlays switch to a solid `CanvasText` border because forced colours remove shadows.
 
 ### Shadow Vocabulary
-- **Overlay** (`--shadow-overlay`: `0 12px 32px rgb(15 23 42 / 0.14), 0 0 0 1px rgb(15 23 42 / 0.06)` in light mode, and `0 12px 32px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.06)` in dark mode): every floating layer. The 1px ring does the work of a border.
+- **Overlay** (`--shadow-overlay`): every floating layer. Off uses `0 12px 32px rgb(15 23 42 / 0.14), 0 0 0 1px rgb(15 23 42 / 0.06)` in light mode and `0 12px 32px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.06)` in dark mode. Standard and Full add a contact shadow and an inset top rim. The 1px ring does the work of a border.
+- **Key** (`--shadow-key`, `--shadow-key-hover`, `--shadow-key-pressed`): bordered buttons and the active segment at rest, on hover, and held or latched.
+- **Enamel** (`--shadow-enamel`, `--shadow-enamel-pressed`): filled buttons at rest and held.
+- **Well** (`--shadow-well`): fields and tracks.
+- **Panel** (`--shadow-panel`): the diff card and commit details.
 - **Inset indicators** (`inset 0 -2px 0 var(--primary)` and `inset 0 2px 0 …`): active tab underlines and banner top rules. These mark state and do not add elevation.
 
+The shading tokens are built from `--shade-soft`, `--shade`, and `--shade-deep` (the theme's ink at 8, 15, and 24 percent in light mode, black in dark mode) and from `--light-edge` and `--light-sheen` (white). No shadow carries a hue.
+
+### Pointer highlight
+At Standard and Full, the hovered row or button shows a soft pool of the theme's hue under the pointer. `src/renderer/pointerHighlight.ts` reports the pointer position to the hovered element, and `--pointer-highlight` paints it. The pool is the `hover` fill with more chroma at the same lightness, so it never changes the weight of the fill. On filled buttons the pool is a faint white, and hover shifts the fill 10% away from the label colour to make room for it.
+
 ### Named Rules
-**The Lift-Is-Faint Rule.** Only floating layers get a real shadow. Anything resting in the workspace is at most faintly lifted, and a border is the first choice.
+**The One Light Rule.** The light comes from above, everywhere. Highlights sit on top edges, shade sits below, and wells shade from the top inward. Never light a control from the side or from below, and never tint a shadow.
+
+**The Off-Stays-Flat Rule.** Visual effects Off must render exactly as the flat interface does. Every shaded rule sits inside the "Light and shading" layer. A layout must not depend on a shadow to separate two surfaces.
+
+**The Highlight-Costs-Nothing Rule.** The pointer highlight may not lower the contrast of the text under it. It changes chroma, not lightness, on neutral fills, and it only brightens a filled button by an amount the hover shift has already paid for.
+
+**The Overlay-Is-For-Floating Rule.** `--shadow-overlay` belongs to floating layers only. Resting surfaces use the key, well, and panel tokens.
 
 ## Shapes
 
@@ -267,29 +293,30 @@ Borders are always 1px. Focus is drawn as a 2px `--ring` outline offset by 2px, 
 ### Buttons
 Tactile and confident: clearly bounded, quick to respond, and slightly pressed under the pointer.
 - **Shape:** gently rounded (6px), 32px tall (24px `xs`, 36px `lg`), with 12px side padding (10px with an icon) and a 6px icon gap.
-- **Primary:** a Workbench Blue fill with `primary-foreground` text. Hover goes to 90% opacity. Use one primary button per view at most.
+- **Primary:** a Workbench Blue fill with `primary-foreground` text. Hover goes to 90% opacity when Visual effects is Off. With shading on, hover instead shifts the fill 10% away from the label colour (darker in light mode, lighter in dark mode). Use one primary button per view at most.
 - **Outline / Secondary:** a `surface` fill with a 1px `input` edge. Hover uses `hover`, and `aria-pressed` uses `selected`. This is the default for toolbar commands such as Actions, Commit, and Done.
 - **Ghost:** no fill and `muted-foreground` text, which turns to `foreground` on a `hover` fill. Used for icon buttons and menu triggers. It stays filled while its menu is open.
 - **Destructive:** a red fill used only for confirmed destructive actions.
-- **Motion:** a 120ms `--ease-out` transition, and a press scales to 0.98 on fine pointers. Under reduced motion, the press becomes a 0.92 opacity change instead.
+- **Motion:** a 120ms `--ease-out` transition, and a press scales to 0.98 on fine pointers. With shading on, bordered and filled buttons travel 1px down instead and their shading turns inward. Under reduced motion, the press becomes a 0.92 opacity change with no movement.
 - **Disabled:** 50% opacity and no pointer events. When a disabled button needs a reason, wrap it in `TooltipButton` with a `disabledTooltip`.
 
 ### Button group (sync)
 Fetch, Pull, and Push form one outline group with shared 1px internal dividers and a trailing chevron for more options. Pull and Push show ahead and behind counts in muted pill badges. Labels stay the same while an operation runs; progress is shown without changing the label text.
 
 ### Segmented control / Tabs
-A `muted` track with 2px padding and 6px corners. The active segment sits on `surface` with a 1px `border` ring and `foreground` text, and inactive segments use `muted-foreground`. Tabs reuse the same track. Used for the Changes/History switch and the file layout toggles.
+A `muted` track with 2px padding and 6px corners. The active segment sits on `surface` with a 1px `border` ring and `foreground` text, and inactive segments use `muted-foreground`. Tabs reuse the same track. Used for the Changes/History switch and the file layout toggles. With shading on, the track is a well and the active segment is a raised key. Vertical tab lists are navigation, so they stay flat.
 
 ### Chips / Badges
-Badges are 18px pills with 12px medium tabular numerals. The `secondary` variant (muted fill and muted text) shows counts. The `default` variant (primary fill) marks states such as **Current**. Outline badges switch to 4px corners. File status chips use the fixed status hues.
+Badges are 18px pills with 12px medium tabular numerals. The `secondary` variant (muted fill and muted text) shows counts. The `default` variant (primary fill) marks states such as **Current**. Outline badges switch to 4px corners. File status chips use the fixed status hues. With shading on, each status letter sits on a small enamel badge: its own hue at 14% over `surface`, with a 1px ring of the same hue.
 
 ### Inputs / Fields
 - **Style:** a `surface` fill with a 1px `input` edge, 6px corners, 32px height, 10px side padding, 13px text, and `muted-foreground` placeholder text. Textareas use the same rules with a 64px minimum height that grows with content.
 - **Focus:** a 2px `ring` outline with a 2px offset. The fill does not change.
+- **Depth:** with shading on, fields are wells with an inner top shade. A field inside a bordered wrapper, such as the search field or the commit box, leaves the well to the wrapper.
 - **Error / Disabled:** `aria-invalid` switches the edge and ring to `destructive`. Disabled fields are shown at 50% opacity.
 
 ### List rows
-History and file rows are full-width buttons with 6px corners. History rows are 48px tall with two lines, a subject in body text over a caption, and the commit-graph gutter takes at most 40% of the row. Hover uses `hover`, selection uses `selected`, and focus is an inset 2px ring. Long lists are virtualized.
+History and file rows are full-width buttons with 6px corners. History rows are 48px tall with two lines, a subject in body text over a caption, and the commit-graph gutter takes at most 40% of the row. Hover uses `hover`, selection uses `selected`, and focus is an inset 2px ring. Long lists are virtualized. With shading on, a selected row is a lit plate and a hovered row shows the pointer highlight.
 
 ### Dialogs and overlays
 Dialogs use `surface` (`--popover`), 12px corners, 24px padding, and `--shadow-overlay`, and they fade in over 180ms. The header holds a Title, a muted one-line description, and a context line (for example, the repository path with an icon). The footer holds an info note on the left and the confirming button on the right. Popovers use 8px corners and 16px padding, and tooltips use 6px corners, caption text, and a 1px border.
@@ -307,12 +334,13 @@ The repository switcher shows a 22px inverted tile (foreground fill, background 
 - **Do** give every interactive element the 2px `ring` focus outline and keep it visible under `forced-colors`.
 - **Do** keep motion between 120 and 180ms with `--ease-out`, and provide a reduced-motion path for each animation.
 - **Do** use Lucide icons at 16px with a visible label or tooltip.
+- **Do** build depth from the shading tokens (`--shadow-key`, `--shadow-well`, `--shadow-panel`), keep it inside the "Light and shading" layer, and check the result with Visual effects Off.
 
 ### Don't:
-- **Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look).
+- **Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look). Shading is neutral, and the pointer highlight is a change of chroma, not a glow.
 - **Don't** add big rounded marketing cards, illustrations, or decorative colour (the playful SaaS look).
 - **Don't** add toolbars packed with unlabeled tiny icons or expose every Git command at once (the enterprise IDE look).
 - **Don't** use status hues for anything except repository status.
-- **Don't** put `--shadow-overlay` on resting surfaces. Lift there stays faint or becomes a border.
+- **Don't** put `--shadow-overlay` on resting surfaces. They use the key, well, and panel tokens.
 - **Don't** uppercase labels or add type sizes outside the scale.
 - **Don't** hard-code colours that bypass the theme tokens. They break eleven of the twelve themes.
