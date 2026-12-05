@@ -252,6 +252,108 @@ describe("actionsConfig", () => {
       stderr: "actions.local.toml cannot be edited in Githead because it contains comments or fields Githead does not manage."
     });
   });
+
+  it("reads script actions with inputs, resolves them, and saves them back unchanged", async () => {
+    const repoRoot = await createTempRepoRoot();
+    const githeadDir = path.join(repoRoot, ".githead");
+    await fs.mkdir(path.join(repoRoot, "scripts"), { recursive: true });
+    await fs.mkdir(githeadDir);
+    await fs.writeFile(path.join(repoRoot, "scripts", "bump.mjs"), "// @param {patch|minor|major} [bump=patch] Bump type\n", "utf8");
+    const text = [
+      "[[actions]]",
+      "name = \"Release > Version Bump\"",
+      "description = \"Bump the version\"",
+      "script = \"scripts/bump.mjs\"",
+      "runner = \"node\"",
+      "inputs_mode = \"explicit\"",
+      "",
+      "[[actions.inputs]]",
+      "id = \"bump\"",
+      "label = \"Bump type\"",
+      "type = \"choice\"",
+      "position = 1",
+      "options = [\"patch\", \"minor\", \"major\"]",
+      "default = \"patch\"",
+      "required = true",
+      "",
+      "[[actions.inputs]]",
+      "id = \"retries\"",
+      "default = 2.5",
+      "prompt = false",
+      "",
+      "[[actions]]",
+      "name = \"Build\"",
+      "command = \"vp run build\"",
+      "shell = \"bash\"",
+      ""
+    ].join("\n");
+    await fs.writeFile(path.join(githeadDir, "actions.toml"), text, "utf8");
+
+    const config = await readActionsConfig(repoRoot);
+    expect(config.error).toBe("");
+    expect(config.shared.writable).toBe(true);
+    expect(config.actions[0]).toMatchObject({
+      name: "Release > Version Bump",
+      command: "",
+      script: "scripts/bump.mjs",
+      runner: "node",
+      inputsMode: "explicit",
+      inputs: [
+        { id: "bump", label: "Bump type", type: "choice", position: 1, options: ["patch", "minor", "major"], default: "patch", required: true },
+        { id: "retries", default: 2.5, prompt: false }
+      ],
+      resolution: {
+        runner: "node",
+        invocation: ["node", "scripts/bump.mjs"],
+        detectedCount: 0,
+        error: ""
+      }
+    });
+    expect(config.actions[0]?.resolution?.inputs.map((input) => [input.id, input.type, input.flag, input.position, input.prompt])).toEqual([
+      ["bump", "choice", null, 1, true],
+      ["retries", "number", "--retries", null, false]
+    ]);
+    expect(config.actions[1]).toEqual({ name: "Build", description: "", command: "vp run build", shell: "bash" });
+
+    const result = await saveActionsConfigFile(repoRoot, { repoPath: repoRoot, target: "shared", actions: config.shared.actions });
+    expect(result.exitCode).toBe(0);
+    expect(await fs.readFile(path.join(githeadDir, "actions.toml"), "utf8")).toBe(text);
+  });
+
+  it("validates script action fields", async () => {
+    const cases: [string[], string][] = [
+      [["script = \"a.sh\"", "command = \"x\""], 'Action "A" sets both command and script. Use one of them.'],
+      [["script = \"a.sh\"", "shell = \"bash\""], 'Action "A" sets shell on a script action. Use runner to choose how the script runs.'],
+      [["command = \"x\"", "shell = \"bash\"", "runner = \"node\""], 'Action "A" sets runner, inputs_mode or inputs without a script.'],
+      [["script = \"../a.sh\""], 'Action "A": Script path must stay inside the repository.'],
+      [["script = \"a.sh\"", "runner = \"ruby\""], 'Action "A" has an invalid runner.'],
+      [["script = \"a.sh\"", "inputs_mode = \"magic\""], 'Action "A" has an invalid inputs_mode. Use "auto" or "explicit".'],
+      [["script = \"a.sh\"", "", "[[actions.inputs]]", "id = \"1x\""], 'Action "A" input "1x" has an invalid id. Use letters, digits, - and _, starting with a letter or _.'],
+      [["script = \"a.sh\"", "", "[[actions.inputs]]", "id = \"x\"", "flag = \"--x\"", "position = 1"], 'Action "A" input "x" sets both flag and position. Use one of them.'],
+      [["script = \"a.sh\"", "", "[[actions.inputs]]", "id = \"x\"", "type = \"date\""], 'Action "A" input "x" has an invalid type. Use string, choice, number or boolean.'],
+      [["script = \"a.sh\"", "", "[[actions.inputs]]", "id = \"x\"", "", "[[actions.inputs]]", "id = \"X\""], 'Action "A" has a duplicate input "X".'],
+      [["script = \"a.sh\"", "bind_to_pull = true", "", "[[actions.inputs]]", "id = \"x\"", "required = true"], 'Action "A" is bound to pull, so input "x" needs a default because pull-bound actions run without prompting.']
+    ];
+    for (const [lines, error] of cases) {
+      const repoRoot = await createTempRepoRoot();
+      await fs.mkdir(path.join(repoRoot, ".githead"));
+      await fs.writeFile(path.join(repoRoot, ".githead", "actions.toml"), ["[[actions]]", "name = \"A\"", ...lines, ""].join("\n"), "utf8");
+      await expect(readActionsConfig(repoRoot)).resolves.toMatchObject({ error: `actions.toml: ${error}` });
+    }
+  });
+
+  it("keeps files with unmanaged input fields read-only", async () => {
+    const repoRoot = await createTempRepoRoot();
+    await fs.mkdir(path.join(repoRoot, ".githead"));
+    await fs.writeFile(path.join(repoRoot, ".githead", "actions.toml"), [
+      "[[actions]]", "name = \"A\"", "script = \"a.sh\"", "", "[[actions.inputs]]", "id = \"x\"", "secret = true", ""
+    ].join("\n"), "utf8");
+
+    const config = await readActionsConfig(repoRoot);
+    expect(config.error).toBe("");
+    expect(config.shared).toMatchObject({ writable: false, blockedReason: "actions.toml contains action fields Githead does not manage." });
+    expect(config.actions[0]?.resolution?.error).toBe("Script a.sh was not found.");
+  });
 });
 
 async function createTempRepoRoot(): Promise<string> {

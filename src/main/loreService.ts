@@ -25,6 +25,8 @@ import type {
   GitCommitRequest,
   GitConfiguredActionRunRequest,
   GitConfiguredActionSaveRequest,
+  GitConfiguredActionScriptInspectRequest,
+  GitScriptActionResolution,
   GitConflictResolution,
   GitConflictResolutionRequest,
   GitConflictResolutionSaveRequest,
@@ -975,6 +977,10 @@ export class LoreService implements VcsService {
 
   async saveConfiguredActions(request: GitConfiguredActionSaveRequest): Promise<GitOperationResult> {
     return this.failure(request.repoPath, NOT_IMPLEMENTED);
+  }
+
+  async inspectConfiguredActionScript(_request: GitConfiguredActionScriptInspectRequest): Promise<GitScriptActionResolution> {
+    return { runner: null, runnerInferred: true, invocation: [], inputs: [], detectedFrom: null, detectedCount: 0, error: NOT_IMPLEMENTED };
   }
 
   // --- Unsupported on Lore (hidden by capabilities) ----------------------

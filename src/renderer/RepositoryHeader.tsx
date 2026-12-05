@@ -9,6 +9,7 @@ import {
   CircleX,
   CloudUpload,
   Ellipsis,
+  FileCode2,
   GitBranch,
   Loader2,
   Play,
@@ -51,6 +52,7 @@ import type {
   RepoSummary
 } from "../shared/types";
 import type { ActivityLogAttention } from "./activityLogStore";
+import { getConfiguredActionSummary, getPromptedInputs, needsInputPrompt } from "../shared/scriptActions";
 import { AppUpdateControl, resolveAppUpdateAction } from "./AppUpdateControl";
 import { getPullableCommitCount, getPushableCommitCount } from "./commitActions";
 import {
@@ -671,7 +673,7 @@ function RepositoryActionsMenuBody({
         <RunningConfiguredAction
           key={run.id}
           run={run}
-          command={configuredActions.find((action) => action.name === run.name)?.command ?? ""}
+          command={getConfiguredActionSummary(configuredActions.find((action) => action.name === run.name) ?? { command: "" })}
           onCancel={() => onCancelOperation({ kind: "configured", id: run.id, operationId: run.operationId })}
         />
       ))}
@@ -808,24 +810,31 @@ function ConfiguredActionItem({
 }): ReactNode {
   const descriptionId = useId();
   const badgeId = useId();
+  const scriptId = useId();
   const description = item.action.description.trim();
   const afterPull = Boolean(item.action.bindToPull);
-  const describedBy = [description ? descriptionId : "", afterPull ? badgeId : ""].filter(Boolean).join(" ");
+  const promptedCount = getPromptedInputs(item.action).length;
+  const prompts = needsInputPrompt(item.action);
+  const script = item.action.script;
+  const describedBy = [description ? descriptionId : "", script ? scriptId : "", afterPull ? badgeId : ""].filter(Boolean).join(" ");
 
   return (
     <DropdownMenuItem
       className="repo-actions-item"
-      aria-label={[...item.path, item.label].join(CONFIGURED_ACTION_GROUP_SEPARATOR)}
+      aria-label={`${[...item.path, item.label].join(CONFIGURED_ACTION_GROUP_SEPARATOR)}${prompts ? `…, ${promptedCount} ${promptedCount === 1 ? "input" : "inputs"}` : ""}`}
+      aria-haspopup={prompts ? "dialog" : undefined}
       aria-describedby={describedBy || undefined}
+      data-prompts-inputs={prompts ? "true" : undefined}
       onSelect={() => onRun(item.action)}
     >
-      <Play />
+      {script ? <FileCode2 /> : <Play />}
       <span className="repo-actions-item-text">
         <span className="repo-actions-item-title">
           {item.path.length > 0 ? (
             <span className="repo-actions-item-path" aria-hidden="true">{item.path.join(CONFIGURED_ACTION_GROUP_SEPARATOR)} ›</span>
           ) : null}
-          <span className="repo-actions-item-name">{item.label}</span>
+          <span className="repo-actions-item-name">{item.label}{prompts ? "…" : ""}</span>
+          {prompts ? <span className="repo-actions-input-count" aria-hidden="true">{promptedCount}</span> : null}
           {afterPull ? (
             <span id={badgeId} className="repo-actions-after-pull">
               <ArrowDown aria-hidden="true" />
@@ -834,6 +843,7 @@ function ConfiguredActionItem({
           ) : null}
         </span>
         {description ? <MenuItemDescription id={descriptionId} className="repo-actions-item-description" title={description}>{description}</MenuItemDescription> : null}
+        {script ? <span id={scriptId} className="repo-actions-item-script" title={script}>{script}</span> : null}
       </span>
     </DropdownMenuItem>
   );

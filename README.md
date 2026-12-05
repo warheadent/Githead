@@ -186,6 +186,16 @@ command = "npm run package:win:dir"
 shell = "powershell"
 ```
 
+An action can run a repository script file instead of a command. Githead infers the runner from the extension (`.ps1`, `.sh`, `.cmd`/`.bat`, `.js`/`.mjs`/`.cjs`, `.py`), or you can set `runner`.
+
+```toml
+[[actions]]
+name = "Release > Deploy"
+script = "scripts/deploy.ps1"
+```
+
+Githead reads a PowerShell `param(...)` block, or `# @param` comment lines in any script, and asks for those values when you click the action. It never runs a script to inspect it. Add `[[actions.inputs]]` tables to declare inputs, override labels, choices, and defaults, or set `prompt = false` to hide an input. Input values are passed to the runner as separate arguments, not through a shell. See `.agents/skills/githead-actions/SKILL.md` for the full field reference.
+
 Use **Manage Repository Actions** to create, edit, remove, and reorder actions. You can manage shared actions and local actions.
 
 Githead reads local actions from `.githead/actions.local.toml` after it reads shared actions. A local action replaces a shared action with the same name.

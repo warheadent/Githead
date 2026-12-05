@@ -3,10 +3,12 @@ import {
   ArrowUp,
   ChevronDown,
   CircleAlert,
+  FileCode2,
   Loader2,
   Plus,
   RotateCcw,
   Save,
+  Terminal,
   Trash2,
   Workflow
 } from "lucide-react";
@@ -40,11 +42,19 @@ import type {
   RepoSummary
 } from "../shared/types";
 import { GIT_CONFIGURED_ACTION_SHELLS } from "../shared/types";
+import { Segmented } from "@/components/ui/segmented";
+import { serializeConfiguredInput } from "../shared/scriptActions";
 import { EmptyState } from "./EmptyState";
+import { ScriptActionEditor } from "./ScriptActionEditor";
 
 export interface RepositoryActionDraft extends GitConfiguredAction {
   id: string;
 }
+
+/** A change to one draft action. An `undefined` value removes that optional field, such as `script` when switching to a command. */
+export type RepositoryActionDraftPatch = {
+  [K in keyof GitConfiguredAction]?: GitConfiguredAction[K] | undefined;
+};
 
 export interface RepositoryActionManagerDraft {
   shared: RepositoryActionDraft[];
@@ -58,7 +68,7 @@ interface DeletedAction {
 
 interface FileValidation {
   actionId: string | null;
-  field: "name" | "command" | null;
+  field: "name" | "command" | "script" | null;
 }
 
 export function RepositoryActionsDialog({
@@ -81,7 +91,7 @@ export function RepositoryActionsDialog({
   savingTarget: GitConfiguredActionFile | null;
   error: string;
   onOpenChange: (open: boolean) => void;
-  onDraftChange: (target: GitConfiguredActionFile, index: number, patch: Partial<GitConfiguredAction>) => void;
+  onDraftChange: (target: GitConfiguredActionFile, index: number, patch: RepositoryActionDraftPatch) => void;
   onAddAction: (target: GitConfiguredActionFile) => void;
   onDeleteAction: (target: GitConfiguredActionFile, index: number) => void;
   onRestoreAction: (target: GitConfiguredActionFile, index: number, action: RepositoryActionDraft) => void;
@@ -253,6 +263,7 @@ export function RepositoryActionsDialog({
 
               <FilePanel
                 target="shared"
+                repoPath={summary?.repoPath ?? ""}
                 config={sharedConfig}
                 actions={draft.shared}
                 selectedId={selectedIds.shared}
@@ -273,6 +284,7 @@ export function RepositoryActionsDialog({
               />
               <FilePanel
                 target="local"
+                repoPath={summary?.repoPath ?? ""}
                 config={localConfig}
                 actions={draft.local}
                 selectedId={selectedIds.local}
@@ -337,6 +349,7 @@ function FileTab({ target, count, dirty }: { target: GitConfiguredActionFile; co
 
 function FilePanel({
   target,
+  repoPath,
   config,
   actions,
   selectedId,
@@ -356,6 +369,7 @@ function FilePanel({
   onSave
 }: {
   target: GitConfiguredActionFile;
+  repoPath: string;
   config: GitConfiguredActionFileConfig;
   actions: RepositoryActionDraft[];
   selectedId: string | null;
@@ -367,7 +381,7 @@ function FilePanel({
   error: string;
   nameInputRef?: React.RefObject<HTMLInputElement | null>;
   onSelect: (id: string) => void;
-  onDraftChange: (target: GitConfiguredActionFile, index: number, patch: Partial<GitConfiguredAction>) => void;
+  onDraftChange: (target: GitConfiguredActionFile, index: number, patch: RepositoryActionDraftPatch) => void;
   onAdd: (target: GitConfiguredActionFile) => void;
   onDelete: (target: GitConfiguredActionFile, index: number) => void;
   onUndo: (target: GitConfiguredActionFile) => void;
@@ -437,8 +451,10 @@ function FilePanel({
                         <span className="grid size-6 shrink-0 place-content-center rounded-sm bg-muted text-xs tabular-nums text-muted-foreground">{index + 1}</span>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm font-medium">{action.name.trim() || "Untitled action"}</span>
-                          <span className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <span>{action.shell}</span>
+                          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                            {action.script !== undefined
+                              ? <span className="flex min-w-0 items-center gap-1"><FileCode2 className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{action.script.trim() || "Script"}</span></span>
+                              : <span>{action.shell}</span>}
                             {overridden ? <><span aria-hidden="true">·</span><span>Overrides shared</span></> : null}
                             {action.bindToPull ? <><span aria-hidden="true">·</span><span>Bound to pull</span></> : null}
                           </span>
@@ -488,15 +504,43 @@ function FilePanel({
                     <p className="text-xs text-muted-foreground">Displayed in the repository Actions menu. Use &gt; to create nested menus.</p>
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor={`${target}-action-${selectedAction.id}-command`}>Command</Label>
-                    <Textarea id={`${target}-action-${selectedAction.id}-command`} value={selectedAction.command} disabled={disabled} aria-invalid={validation.actionId === selectedAction.id && validation.field === "command"} className="min-h-28 resize-y font-mono text-sm" onChange={(event) => onDraftChange(target, selectedIndex, { command: event.target.value })} />
-                    <p className="text-xs text-muted-foreground">Runs from the repository root.</p>
+                    <span className="text-sm font-medium" id={`${target}-action-${selectedAction.id}-target`}>Runs</span>
+                    <Segmented
+                      label="Action target"
+                      options={disabled
+                        ? [{ value: "command", label: "Command", disabled: true }, { value: "script", label: "Script file", disabled: true }]
+                        : [{ value: "command", label: <><Terminal /> Command</> }, { value: "script", label: <><FileCode2 /> Script file</> }]}
+                      value={selectedAction.script !== undefined ? "script" : "command"}
+                      onChange={(mode) => onDraftChange(target, selectedIndex, mode === "script"
+                        ? { script: "", command: "" }
+                        : { script: undefined, runner: undefined, inputsMode: undefined, inputs: undefined, resolution: undefined })}
+                    />
                   </div>
-                  <div className="grid gap-2 sm:grid-cols-[minmax(0,0.45fr)_minmax(0,1fr)] sm:items-start sm:gap-5">
-                    <div className="grid gap-2">
-                      <Label htmlFor={`${target}-action-${selectedAction.id}-shell`}>Shell</Label>
-                      <ActionShellSelect id={`${target}-action-${selectedAction.id}-shell`} value={selectedAction.shell} disabled={disabled} onValueChange={(shell) => onDraftChange(target, selectedIndex, { shell })} />
-                    </div>
+                  {selectedAction.script !== undefined ? (
+                    <ScriptActionEditor
+                      idPrefix={`${target}-action-${selectedAction.id}`}
+                      repoPath={repoPath}
+                      action={selectedAction}
+                      disabled={disabled}
+                      invalidScript={validation.actionId === selectedAction.id && validation.field === "script"}
+                      onChange={(patch) => onDraftChange(target, selectedIndex, patch)}
+                    />
+                  ) : (
+                    <>
+                      <div className="grid gap-2">
+                        <Label htmlFor={`${target}-action-${selectedAction.id}-command`}>Command</Label>
+                        <Textarea id={`${target}-action-${selectedAction.id}-command`} value={selectedAction.command} disabled={disabled} aria-invalid={validation.actionId === selectedAction.id && validation.field === "command"} className="min-h-28 resize-y font-mono text-sm" onChange={(event) => onDraftChange(target, selectedIndex, { command: event.target.value })} />
+                        <p className="text-xs text-muted-foreground">Runs from the repository root.</p>
+                      </div>
+                    </>
+                  )}
+                  <div className={`grid gap-2 ${selectedAction.script === undefined ? "sm:grid-cols-[minmax(0,0.45fr)_minmax(0,1fr)]" : ""} sm:items-start sm:gap-5`}>
+                    {selectedAction.script === undefined ? (
+                      <div className="grid gap-2">
+                        <Label htmlFor={`${target}-action-${selectedAction.id}-shell`}>Shell</Label>
+                        <ActionShellSelect id={`${target}-action-${selectedAction.id}-shell`} value={selectedAction.shell} disabled={disabled} onValueChange={(shell) => onDraftChange(target, selectedIndex, { shell })} />
+                      </div>
+                    ) : null}
                     <div className="grid gap-2">
                       <Label htmlFor={`${target}-action-${selectedAction.id}-description`}>Description <span className="font-normal text-muted-foreground">(optional)</span></Label>
                       <Textarea id={`${target}-action-${selectedAction.id}-description`} value={selectedAction.description} disabled={disabled} className="min-h-16 resize-y" onChange={(event) => onDraftChange(target, selectedIndex, { description: event.target.value })} />
@@ -511,7 +555,7 @@ function FilePanel({
                     />
                     <span>
                       <strong>Bind to pull</strong>
-                      <small>Add this action to the Pull menu. Githead runs it only after Git Pull succeeds.</small>
+                      <small>Add this action to the Pull menu. Githead runs it only after Git Pull succeeds{selectedAction.script !== undefined ? ", using input defaults without prompting" : ""}.</small>
                     </span>
                   </label>
                   {error ? <p className="dialog-error" role="alert">{error}</p> : null}
@@ -560,7 +604,11 @@ function ActionShellSelect({ id, value, disabled, onValueChange }: { id: string;
 }
 
 function serializeActions(actions: GitConfiguredAction[]): string {
-  return JSON.stringify(actions.map(({ name, description, command, shell, bindToPull }) => ({ name, description, command, shell, bindToPull: Boolean(bindToPull) })));
+  return JSON.stringify(actions.map(({ name, description, command, shell, bindToPull, script, runner, inputsMode, inputs }) => (
+    script === undefined
+      ? { name, description, command, shell, bindToPull: Boolean(bindToPull) }
+      : { name, description, bindToPull: Boolean(bindToPull), script, runner: runner ?? null, inputsMode: inputsMode ?? null, inputs: (inputs ?? []).map(serializeConfiguredInput) }
+  )));
 }
 
 function findAvailableSelection(selectedId: string | null, actions: RepositoryActionDraft[]): string | null {
@@ -582,6 +630,11 @@ function getValidation(error: string, actions: RepositoryActionDraft[]): FileVal
   if (named) {
     const key = getRepositoryActionKey(named[1] ?? "");
     return { actionId: actions.find((action) => getRepositoryActionKey(action.name) === key)?.id ?? null, field: "command" };
+  }
+  const script = error.match(/action "([^"]+)"(?: script)?:/i);
+  if (script) {
+    const key = getRepositoryActionKey(script[1] ?? "");
+    return { actionId: actions.find((action) => getRepositoryActionKey(action.name) === key)?.id ?? null, field: "script" };
   }
   return { actionId: null, field: null };
 }

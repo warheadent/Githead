@@ -133,8 +133,11 @@ import { EASE_OUT, MotionPresence, MotionSwap } from "./motion";
 import {
   RepositoryActionsDialog,
   type RepositoryActionDraft,
+  type RepositoryActionDraftPatch,
   type RepositoryActionManagerDraft
 } from "./RepositoryActionsDialog";
+import { ScriptActionPromptDialog } from "./ScriptActionPromptDialog";
+import { needsInputPrompt, normalizeScriptPath } from "../shared/scriptActions";
 import { SettingsDialog as RedesignedSettingsDialog, type SettingsCategory, type SettingsDraft as SettingsDialogDraft } from "./SettingsDialog";
 import { publishTelemetryPreference } from "./telemetryPreference";
 import { RepositorySettingsDialog } from "./RepositorySettingsDialog";
@@ -168,6 +171,7 @@ import type {
   GitAmendResult,
   GitConfiguredActionFile,
   GitConfiguredAction,
+  GitConfiguredActionInputValue,
   GitConfiguredActionFileConfig,
   GitConflictResolutionSaveRequest,
   GitCommitChangedFile,
@@ -1006,6 +1010,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const [workspacePanelStateStore] = useState(() => new WorkspacePanelStateStore());
   const [performanceDiagnosticsOpen, setPerformanceDiagnosticsOpen] = useState(false);
   const [conflictResolverPath, setConflictResolverPath] = useState<string | null>(null);
+  /** The script action whose input prompt is open, with the repository it belongs to. */
+  const [scriptActionPrompt, setScriptActionPrompt] = useState<{ repoPath: string; action: GitConfiguredAction } | null>(null);
   const [statusWorkspaceMode, setStatusWorkspaceMode] = useState<"files" | "plan">("files");
   const [workingTreeChangeVersion, setWorkingTreeChangeVersion] = useState(0);
   const [stashComposer, setStashComposer] = useState<StashComposerState>(emptyStashComposer);
@@ -3492,7 +3498,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   ]);
 
   const runConfiguredAction = useCallback(async (
-    action: GitConfiguredAction
+    action: GitConfiguredAction,
+    inputValues?: Record<string, GitConfiguredActionInputValue>
   ): Promise<void> => {
     const current = stateRef.current;
     if (!current.summary?.isValid) {
@@ -3531,6 +3538,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath,
         name: action.name,
         expectedAction: action,
+        ...(inputValues ? { inputValues } : {}),
         operationId: invocation.operationId
       });
       activityLogStore.completeRun(lastResult);
@@ -3575,6 +3583,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }
     }
   }, [activityLogStore, ensureTrustedRepo, isInvocationCurrent, refreshRepo, updateState]);
+
+  /** Runs an action from a click: script actions with prompted inputs open the input prompt first. */
+  const requestConfiguredActionRun = useCallback((action: GitConfiguredAction): void => {
+    if (needsInputPrompt(action)) {
+      setScriptActionPrompt({ repoPath: stateRef.current.repoPath, action });
+      return;
+    }
+    void runConfiguredAction(action);
+  }, [runConfiguredAction]);
 
   const runPullWithConfiguredAction = useCallback(async (action: GitConfiguredAction): Promise<void> => {
     const result = await runAction("pull", undefined, "action-bar");
@@ -3628,7 +3645,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const updateActionManagerDraft = useCallback((
     target: GitConfiguredActionFile,
     index: number,
-    patch: Partial<GitConfiguredAction>
+    patch: RepositoryActionDraftPatch
   ): void => {
     updateState((current) => ({
       ...current,
@@ -3638,12 +3655,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         draft: {
           ...current.actionManager.draft,
           [target]: current.actionManager.draft[target].map((action, actionIndex) => (
-            actionIndex === index
-              ? {
-                  ...action,
-                  ...patch
-                }
-              : action
+            actionIndex === index ? applyRepositoryActionDraftPatch(action, patch) : action
           ))
         }
       }
@@ -7671,7 +7683,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         openRemoteManager();
         return;
       case "repository-action":
-        void runConfiguredAction(item.payload.action);
+        requestConfiguredActionRun(item.payload.action);
         return;
       case "view":
         switcherFocusesViewRef.current = true;
@@ -7730,7 +7742,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     openSwitcherRepositoryRecovery,
     openTagCheckout,
     openWorktreeDialog,
-    runConfiguredAction,
+    requestConfiguredActionRun,
     selectRecentRepo,
     setBranchUpstream,
     setClonePanelOpen,
@@ -7894,8 +7906,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     void runPullWithConfiguredAction(action);
   }, [runPullWithConfiguredAction]);
   const runHeaderConfiguredAction = useCallback((action: GitConfiguredAction): void => {
-    void runConfiguredAction(action);
-  }, [runConfiguredAction]);
+    requestConfiguredActionRun(action);
+  }, [requestConfiguredActionRun]);
   // Without a target, cancellation picks the running operation the header shows Cancel for.
   const cancelHeaderOperation = useCallback((): void => {
     void cancelRunningOperation();
@@ -8865,6 +8877,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         onSave={(event) => {
           event.preventDefault();
           void saveGitIdentityPrompt();
+        }}
+      />
+
+      <ScriptActionPromptDialog
+        repoPath={scriptActionPrompt?.repoPath ?? state.repoPath}
+        action={scriptActionPrompt && isSameRepoPath(scriptActionPrompt.repoPath, state.repoPath) ? scriptActionPrompt.action : null}
+        onOpenChange={(open) => {
+          if (!open) setScriptActionPrompt(null);
+        }}
+        onRun={(action, values) => {
+          setScriptActionPrompt(null);
+          void runConfiguredAction(action, values);
         }}
       />
 
@@ -14233,8 +14257,22 @@ function createRepositoryActionDraft(action: GitConfiguredAction): RepositoryAct
     description: action.description,
     command: action.command,
     shell: action.shell,
-    bindToPull: Boolean(action.bindToPull)
+    bindToPull: Boolean(action.bindToPull),
+    ...(action.script !== undefined ? { script: action.script } : {}),
+    ...(action.runner ? { runner: action.runner } : {}),
+    ...(action.inputsMode ? { inputsMode: action.inputsMode } : {}),
+    ...(action.inputs ? { inputs: action.inputs.map((input) => ({ ...input })) } : {}),
+    ...(action.resolution ? { resolution: action.resolution } : {})
   };
+}
+
+function applyRepositoryActionDraftPatch(action: RepositoryActionDraft, patch: RepositoryActionDraftPatch): RepositoryActionDraft {
+  const next: Record<string, unknown> = { ...action };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+  }
+  return next as unknown as RepositoryActionDraft;
 }
 
 function createEmptyRepositoryActionDraft(): RepositoryActionDraft {
@@ -14248,13 +14286,25 @@ function createEmptyRepositoryActionDraft(): RepositoryActionDraft {
 }
 
 function stripRepositoryActionDrafts(actions: RepositoryActionDraft[]): GitConfiguredAction[] {
-  return actions.map((action) => ({
-    name: action.name.trim(),
-    description: action.description.trim(),
-    command: action.command.trim(),
-    shell: action.shell,
-    ...(action.bindToPull ? { bindToPull: true } : {})
-  }));
+  return actions.map((action) => action.script === undefined
+    ? {
+        name: action.name.trim(),
+        description: action.description.trim(),
+        command: action.command.trim(),
+        shell: action.shell,
+        ...(action.bindToPull ? { bindToPull: true } : {})
+      }
+    : {
+        name: action.name.trim(),
+        description: action.description.trim(),
+        command: "",
+        shell: action.shell,
+        ...(action.bindToPull ? { bindToPull: true } : {}),
+        script: action.script.trim(),
+        ...(action.runner ? { runner: action.runner } : {}),
+        ...(action.inputsMode === "explicit" ? { inputsMode: "explicit" as const } : {}),
+        ...(action.inputs?.length ? { inputs: action.inputs } : {})
+      });
 }
 
 function validateRepositoryActionDrafts(
@@ -14272,6 +14322,14 @@ function validateRepositoryActionDrafts(
       return `Duplicate ${getActionFileLabel(target)} action name "${action.name}".`;
     }
     seenNames.add(key);
+
+    if (action.script !== undefined) {
+      const script = normalizeScriptPath(action.script);
+      if (script.error) {
+        return `${getActionFileLabel(target)} action "${action.name}" script: ${script.error}`;
+      }
+      continue;
+    }
 
     if (!action.command) {
       return `${getActionFileLabel(target)} action "${action.name}" is missing a command.`;
