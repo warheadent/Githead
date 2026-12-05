@@ -25,6 +25,7 @@ export default defineConfig({
     minify: false,
     rollupOptions: {
       input: {
+        bootstrap: path.resolve(__dirname, "src/main/bootstrap.ts"),
         main: path.resolve(__dirname, "src/main/main.ts"),
         preload: path.resolve(__dirname, "src/main/preload.ts"),
         "process-host": path.resolve(__dirname, "src/main/processHost.ts"),

@@ -7,6 +7,7 @@ import {
 } from "./verify-package.mjs";
 
 const VALID_ENTRIES = [
+  "dist/main/main/bootstrap.js",
   "dist/main/main/main.js",
   "dist/main/main/preload.js",
   "dist/main/main/process-host.js",
