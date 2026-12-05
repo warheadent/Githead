@@ -8,6 +8,7 @@ import { RepoWatchService, type RepoWatchFactory, type RepoWatcherLike, type Rep
 
 class FakeWatcher extends EventEmitter implements RepoWatcherLike {
   close = vi.fn();
+  ready?: Promise<void>;
 
   constructor(
     readonly watchedPath: string,
@@ -346,6 +347,38 @@ describe("RepoWatchService", () => {
     // The restart's own status refresh (covering the walk) coalesces with the
     // .gitignore change.
     expect(fixture.send).toHaveBeenCalledTimes(1);
+    expect(fixture.send).toHaveBeenLastCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem" }));
+  });
+
+  it("refreshes once a restarted background watcher finishes walking the tree", async () => {
+    let ignored = ["dist"];
+    const resolveIgnoredDirectories = vi.fn(async () => ignored);
+    const fixture = createWatchFixture();
+    let finishWalk: (() => void) | undefined;
+    fixture.watchFactory.mockImplementation((watchedPath, options, listener) => {
+      const watcher = new FakeWatcher(path.resolve(watchedPath), options, listener);
+      if (options.ignore !== undefined) {
+        watcher.ready = new Promise((resolve) => {
+          finishWalk = resolve;
+        });
+      }
+      fixture.watchers.push(watcher);
+      return watcher;
+    });
+    fixture.service.watchRepo(repoPath, metadataTargets, { resolveIgnoredDirectories });
+    await settle();
+    const first = fixture.content();
+
+    ignored = ["dist", "node_modules"];
+    fixture.emitChange(".gitignore");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(fixture.content()).not.toBe(first);
+    // Only the .gitignore change itself; the walk is still running.
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+
+    finishWalk?.();
+    await vi.advanceTimersByTimeAsync(750);
+    expect(fixture.send).toHaveBeenCalledTimes(2);
     expect(fixture.send).toHaveBeenLastCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem" }));
   });
 
