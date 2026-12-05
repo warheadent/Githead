@@ -26,3 +26,23 @@ it("follows system changes and keeps Always reduced when the system allows motio
   view.rerender(<VisualEffectsProvider effects="full" motionPreference="system"><Probe /></VisualEffectsProvider>);
   expect(document.documentElement.dataset.reduceMotion).toBe("false");
 });
+
+it("follows the pointer only while effects are on", () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: () => undefined, removeEventListener: () => undefined }));
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+  const view = render(<VisualEffectsProvider effects="standard" motionPreference="system"><button data-variant="ghost">Fetch</button></VisualEffectsProvider>);
+  const button = view.getByRole("button");
+  const move = () => {
+    const event = new MouseEvent("pointermove", { bubbles: true, clientX: 12, clientY: 8 });
+    Object.defineProperty(event, "pointerType", { value: "mouse" });
+    button.dispatchEvent(event);
+    for (const frame of frames.splice(0)) frame(0);
+  };
+  move();
+  expect(button.style.getPropertyValue("--pointer-x")).toBe("12px");
+  button.style.removeProperty("--pointer-x");
+  view.rerender(<VisualEffectsProvider effects="off" motionPreference="system"><button data-variant="ghost">Fetch</button></VisualEffectsProvider>);
+  move();
+  expect(button.style.getPropertyValue("--pointer-x")).toBe("");
+});

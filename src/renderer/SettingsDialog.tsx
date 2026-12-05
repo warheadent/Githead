@@ -523,8 +523,8 @@ function AppearanceSettings({ draft, saving, onDraftChange }: { draft: SettingsD
         <p id="visual-effects-description" className="text-sm text-muted-foreground">Choose how much detail Githead adds to its appearance.</p>
         <div className="visual-effects-options" aria-describedby="visual-effects-description">
           {([
-            { id: "off", label: "Off", description: "Solid panels. No decorative effects." },
-            { id: "standard", label: "Standard", description: "Commit graph hover glow, start screen lighting, and completion feedback." },
+            { id: "off", label: "Off", description: "Flat controls and solid panels. No decorative effects." },
+            { id: "standard", label: "Standard", description: "Shaded controls, pointer and commit graph highlights, start screen lighting, and completion feedback." },
             { id: "full", label: "Full", description: "Standard effects plus glass blur. Uses more graphics power." }
           ] as const).map(({ id, label, description }) => <label key={id} className="choice-card">
             <input type="radio" name="visual-effects" value={id} checked={draft.visualEffects === id} onChange={() => onDraftChange({ ...draft, visualEffects: id })} />

@@ -1,6 +1,7 @@
 import { MotionConfig } from "motion/react";
-import { createContext, useContext, useLayoutEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { DEFAULT_REDUCE_MOTION, DEFAULT_VISUAL_EFFECTS, type AppReduceMotion, type AppVisualEffects } from "../shared/types";
+import { attachPointerHighlight } from "./pointerHighlight";
 
 const motionQuery = "(prefers-reduced-motion: reduce)";
 function subscribeToSystemMotion(onChange: () => void): () => void {
@@ -34,6 +35,8 @@ export function VisualEffectsProvider({ effects, motionPreference, children }: {
   useLayoutEffect(() => {
     applyVisualEffects(effects, motionPreference);
   }, [effects, motionPreference, systemReduce]);
+  const pointerHighlight = effects !== "off";
+  useEffect(() => pointerHighlight ? attachPointerHighlight(document) : undefined, [pointerHighlight]);
 
   const value = useMemo(() => ({ effects, reduceMotion }), [effects, reduceMotion]);
   return (
