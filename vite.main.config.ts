@@ -17,7 +17,7 @@ export default defineConfig({
     __SENTRY_RELEASE__: JSON.stringify(sentryBuildConfig.release)
   },
   build: {
-    target: "node22",
+    target: "node24",
     outDir: "dist/main/main",
     emptyOutDir: true,
     sourcemap: buildSourceMaps,
