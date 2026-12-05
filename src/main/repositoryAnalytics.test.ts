@@ -4,7 +4,7 @@ import {
   type AnalyticsHistory,
   type ParsedFileChange
 } from "./gitAnalyticsHistory";
-import { buildRepositoryAnalytics, groupFolders, mergeIdentities, type TreeSummary } from "./repositoryAnalytics";
+import { buildRepositoryAnalytics, groupFolders, mergeIdentities, topInOrder, type TreeSummary } from "./repositoryAnalytics";
 
 const DAY = 86_400;
 const NOW = Math.floor(new Date(2026, 9, 8, 12, 0, 0).getTime() / 1000);
@@ -184,5 +184,15 @@ describe("groupFolders", () => {
       { folder: "Docs", revisions: [4, 0] },
       { folder: "", revisions: [1, 0] }
     ]);
+  });
+});
+
+describe("topInOrder", () => {
+  it("returns the first items of a stable sort without sorting everything", () => {
+    const items = Array.from({ length: 200 }, (_, index) => ({ index, score: (index * 37) % 11 }));
+    const compare = (a: { score: number }, b: { score: number }) => b.score - a.score;
+    for (const limit of [0, 1, 3, 10, 250]) {
+      expect(topInOrder(items, limit, compare)).toEqual([...items].sort(compare).slice(0, limit));
+    }
   });
 });

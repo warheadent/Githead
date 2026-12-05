@@ -79,7 +79,11 @@ export function buildRepositoryAnalytics(input: BuildRepositoryAnalyticsInput): 
   const lockfile = memoizePathFlags(paths, (path) => LOCKFILES.has(basename(path).toLowerCase()));
   const { people, personOfIdentity } = mergeIdentities(input.history?.identities ?? [], commits);
   const personSlots = people.length <= MAX_PERSON_SLOTS ? people.length : MAX_PERSON_SLOTS - 1;
-  const context: RangeContext = { commits, paths, excludedPath, lockfile, personOfIdentity, personSlots, now: input.now };
+  const context: RangeContext = {
+    commits, paths, excludedPath, lockfile, personOfIdentity, personSlots, now: input.now,
+    stemOf: memoizePathValue(paths, stem),
+    folderPrefixesOf: memoizePathValue(paths, folderPrefixes)
+  };
   const oldest = commits.at(-1)?.time ?? null;
   const newest = commits[0]?.time ?? null;
 
@@ -115,6 +119,8 @@ interface RangeContext {
   personOfIdentity: Int32Array;
   personSlots: number;
   now: number;
+  stemOf: (id: number) => string;
+  folderPrefixesOf: (id: number) => readonly string[];
 }
 
 interface RangeWindow {
@@ -142,7 +148,7 @@ export function rangeWindow(key: AnalyticsRangeKey, now: number, oldestCommit: n
 }
 
 function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange {
-  const { commits, paths, excludedPath, lockfile, personOfIdentity, personSlots } = context;
+  const { commits, paths, excludedPath, lockfile, personOfIdentity, personSlots, stemOf } = context;
   const slotCount = personSlots + 1;
   const slotOf = (person: number) => (person < personSlots ? person : personSlots);
   const binCount = window.bins.length;
@@ -159,9 +165,17 @@ function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange 
   let linesRemoved = 0;
   let assetRevisions = 0;
   const contributors = new Map<number, AnalyticsContributor & { days: Set<number> }>();
-  const files = new Map<number, { commits: number; added: number; removed: number; people: Set<number> }>();
-  const revisionsByPath = new Map<number, number[]>();
-  const pairs = new Map<string, number>();
+  // Per-path totals live in arrays indexed by path id. The order lists record
+  // first use so ties sort exactly as insertion-ordered maps would.
+  const fileCommits = new Int32Array(paths.length);
+  const fileAdded = new Float64Array(paths.length);
+  const fileRemoved = new Float64Array(paths.length);
+  const fileOrder: number[] = [];
+  const revisionCounts = new Int32Array(paths.length * slotCount);
+  const revisionTotals = new Int32Array(paths.length);
+  const revisionOrder: number[] = [];
+  const pairs = new Map<number, number>();
+  const pathCount = paths.length;
 
   for (const commit of commits) {
     const time = commit.time;
@@ -201,12 +215,9 @@ function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange 
       const pathId = changes[offset]!;
       if (excludedPath(pathId)) continue;
       const flags = changes[offset + 3]!;
-      let revisions = revisionsByPath.get(pathId);
-      if (!revisions) {
-        revisions = zeros(slotCount);
-        revisionsByPath.set(pathId, revisions);
-      }
-      revisions[slot]! += 1;
+      if (revisionTotals[pathId] === 0) revisionOrder.push(pathId);
+      revisionTotals[pathId]! += 1;
+      revisionCounts[pathId * slotCount + slot]! += 1;
       if (flags & (CHANGE_BINARY | CHANGE_LFS)) {
         assetRevisions += 1;
         contributor.assetRevisions += 1;
@@ -217,15 +228,10 @@ function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange 
       commitAdded += added;
       commitRemoved += removed;
       if (lockfile(pathId)) continue;
-      let file = files.get(pathId);
-      if (!file) {
-        file = { commits: 0, added: 0, removed: 0, people: new Set() };
-        files.set(pathId, file);
-      }
-      file.commits += 1;
-      file.added += added;
-      file.removed += removed;
-      file.people.add(person);
+      if (fileCommits[pathId] === 0) fileOrder.push(pathId);
+      fileCommits[pathId]! += 1;
+      fileAdded[pathId]! += added;
+      fileRemoved[pathId]! += removed;
       if (!(flags & CHANGE_DELETED)) coupled.push(pathId);
     }
     lines[bin]![0] += commitAdded;
@@ -242,26 +248,32 @@ function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange 
         for (let j = i + 1; j < coupled.length; j += 1) {
           const a = coupled[i]!;
           const b = coupled[j]!;
-          if (stem(paths[a]!) === stem(paths[b]!)) continue;
-          const key = `${a},${b}`;
+          if (stemOf(a) === stemOf(b)) continue;
+          const key = a * pathCount + b;
           pairs.set(key, (pairs.get(key) ?? 0) + 1);
         }
       }
     }
   }
 
-  const hotspots: AnalyticsHotspot[] = [...files.entries()]
-    .sort((a, b) => b[1].commits - a[1].commits || (b[1].added + b[1].removed) - (a[1].added + a[1].removed))
-    .slice(0, TOP_LIST_LIMIT)
-    .map(([pathId, file]) => ({ path: paths[pathId]!, commits: file.commits, linesAdded: file.added, linesRemoved: file.removed, authors: file.people.size }));
+  const hotspotIds = topInOrder(
+    fileOrder,
+    TOP_LIST_LIMIT,
+    (a, b) => fileCommits[b]! - fileCommits[a]! || (fileAdded[b]! + fileRemoved[b]!) - (fileAdded[a]! + fileRemoved[a]!)
+  );
+  const authors = countAuthors(context, window, hotspotIds);
+  const hotspots: AnalyticsHotspot[] = hotspotIds.map((pathId) => ({
+    path: paths[pathId]!, commits: fileCommits[pathId]!, linesAdded: fileAdded[pathId]!, linesRemoved: fileRemoved[pathId]!, authors: authors.get(pathId)?.size ?? 0
+  }));
 
   const coupling: AnalyticsCoupledFiles[] = [...pairs.entries()]
     .filter(([, together]) => together >= COUPLING_MIN_TOGETHER)
     .sort((a, b) => b[1] - a[1])
     .slice(0, COUPLING_LIMIT)
     .map(([key, together]) => {
-      const [a, b] = key.split(",").map(Number) as [number, number];
-      return { pathA: paths[a]!, pathB: paths[b]!, together, commitsA: files.get(a)?.commits ?? 0, commitsB: files.get(b)?.commits ?? 0 };
+      const a = Math.floor(key / pathCount);
+      const b = key - a * pathCount;
+      return { pathA: paths[a]!, pathB: paths[b]!, together, commitsA: fileCommits[a]!, commitsB: fileCommits[b]! };
     });
 
   return {
@@ -288,9 +300,26 @@ function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange 
       .slice(0, CONTRIBUTOR_LIMIT)
       .map(({ days, ...contributor }) => ({ ...contributor, activeDays: days.size })),
     hotspots,
-    ownership: groupFolders(revisionsByPath, paths, slotCount),
+    ownership: groupFolderRevisions(revisionOrder, revisionCounts, slotCount, context.folderPrefixesOf),
     coupling
   };
+}
+
+/** Distinct people who changed each of `pathIds` in the window, counted like the hotspot totals. */
+function countAuthors(context: RangeContext, window: RangeWindow, pathIds: readonly number[]): Map<number, Set<number>> {
+  const authors = new Map<number, Set<number>>(pathIds.map((pathId) => [pathId, new Set<number>()]));
+  if (!authors.size) return authors;
+  for (const commit of context.commits) {
+    const time = commit.time;
+    if (time < window.from || time > window.to || binIndex(window.bins, time) < 0) continue;
+    const changes = commit.changes;
+    for (let offset = 0; offset < changes.length; offset += CHANGE_STRIDE) {
+      const people = authors.get(changes[offset]!);
+      // Hotspots hold no excluded paths or lockfiles; skip asset changes as the totals do.
+      if (people && !(changes[offset + 3]! & (CHANGE_BINARY | CHANGE_LFS))) people.add(context.personOfIdentity[commit.identity] ?? 0);
+    }
+  }
+  return authors;
 }
 
 /**
@@ -299,6 +328,19 @@ function buildRange(context: RangeContext, window: RangeWindow): AnalyticsRange 
  * repository with one dominant folder still shows meaningful areas.
  */
 export function groupFolders(revisionsByPath: ReadonlyMap<number, number[]>, paths: readonly string[], slotCount: number): AnalyticsFolderOwnership[] {
+  const order = [...revisionsByPath.keys()];
+  const counts = new Int32Array(paths.length * slotCount);
+  for (const [pathId, revisions] of revisionsByPath) counts.set(revisions.slice(0, slotCount), pathId * slotCount);
+  return groupFolderRevisions(order, counts, slotCount, (id) => folderPrefixes(paths[id] ?? ""));
+}
+
+/** `groupFolders` over per-path counts stored at `pathId * slotCount`, visiting paths in `order`. */
+function groupFolderRevisions(
+  order: readonly number[],
+  counts: Int32Array,
+  slotCount: number,
+  folderPrefixesOf: (id: number) => readonly string[]
+): AnalyticsFolderOwnership[] {
   const prefixes = new Map<string, { revisions: number[]; children: Set<string>; direct: number[] }>();
   const entry = (prefix: string) => {
     let value = prefixes.get(prefix);
@@ -309,23 +351,25 @@ export function groupFolders(revisionsByPath: ReadonlyMap<number, number[]>, pat
     return value;
   };
   let total = 0;
-  for (const [pathId, revisions] of revisionsByPath) {
-    const segments = (paths[pathId] ?? "").split("/");
-    segments.pop();
-    const depth = Math.min(segments.length, FOLDER_MAX_DEPTH);
-    let parent = "";
-    const rootEntry = entry("");
-    addInto(rootEntry.revisions, revisions);
-    if (depth === 0) addInto(rootEntry.direct, revisions);
+  const rootEntry = entry("");
+  for (const pathId of order) {
+    const base = pathId * slotCount;
+    const prefixes = folderPrefixesOf(pathId);
+    // The last item is the file's own folder depth when it is within FOLDER_MAX_DEPTH.
+    const depth = prefixes.length - 1;
+    const direct = prefixes[depth] === DIRECT_FOLDER;
+    addCounts(rootEntry.revisions, counts, base);
+    if (depth === 0 && direct) addCounts(rootEntry.direct, counts, base);
+    let parent = rootEntry;
     for (let index = 0; index < depth; index += 1) {
-      const prefix = segments.slice(0, index + 1).join("/");
-      entry(parent).children.add(prefix);
+      const prefix = prefixes[index]!;
+      parent.children.add(prefix);
       const folder = entry(prefix);
-      addInto(folder.revisions, revisions);
-      if (index === depth - 1 && depth === segments.length) addInto(folder.direct, revisions);
-      parent = prefix;
+      addCounts(folder.revisions, counts, base);
+      if (index === depth - 1 && direct) addCounts(folder.direct, counts, base);
+      parent = folder;
     }
-    total += sum(revisions);
+    for (let slot = 0; slot < slotCount; slot += 1) total += counts[base + slot]!;
   }
   if (total === 0) return [];
 
@@ -510,12 +554,63 @@ function stem(path: string): string {
   return (dot === -1 ? name : name.slice(0, dot)).toLowerCase();
 }
 
-function zeros(length: number): number[] {
-  return Array.from({ length }, () => 0);
+/**
+ * The first `limit` items of a stable sort of `items` by `compare`, without
+ * sorting them all.
+ */
+export function topInOrder<T>(items: readonly T[], limit: number, compare: (a: T, b: T) => number): T[] {
+  const top: T[] = [];
+  if (limit <= 0) return top;
+  for (const item of items) {
+    if (top.length === limit && compare(item, top[limit - 1]!) >= 0) continue;
+    // Equal items keep their original order, as in a stable sort.
+    let index = top.length;
+    while (index > 0 && compare(item, top[index - 1]!) < 0) index -= 1;
+    top.splice(index, 0, item);
+    if (top.length > limit) top.pop();
+  }
+  return top;
 }
 
-function addInto(target: number[], values: readonly number[]): void {
-  for (let index = 0; index < values.length; index += 1) target[index]! += values[index]!;
+function zeros(length: number): number[] {
+  return Array.from<number>({ length }).fill(0);
+}
+
+const DIRECT_FOLDER = "\0direct";
+const DEEP_FOLDER = "\0deep";
+
+/**
+ * The folder prefixes of a path, outermost first, up to FOLDER_MAX_DEPTH,
+ * followed by a marker that says whether the file sits directly in the last one.
+ */
+function folderPrefixes(path: string): string[] {
+  const segments = path.split("/");
+  segments.pop();
+  const depth = Math.min(segments.length, FOLDER_MAX_DEPTH);
+  const prefixes: string[] = [];
+  let prefix = "";
+  for (let index = 0; index < depth; index += 1) {
+    prefix = index ? `${prefix}/${segments[index]}` : segments[index]!;
+    prefixes.push(prefix);
+  }
+  prefixes.push(depth === segments.length ? DIRECT_FOLDER : DEEP_FOLDER);
+  return prefixes;
+}
+
+function memoizePathValue<T>(paths: readonly string[], compute: (path: string) => T): (id: number) => T {
+  const cache = Array.from<T | undefined>({ length: paths.length });
+  return (id) => {
+    let value = cache[id];
+    if (value === undefined) {
+      value = compute(paths[id] ?? "");
+      cache[id] = value;
+    }
+    return value;
+  };
+}
+
+function addCounts(target: number[], counts: Int32Array, base: number): void {
+  for (let index = 0; index < target.length; index += 1) target[index]! += counts[base + index]!;
 }
 
 function sum(values: readonly number[]): number {
