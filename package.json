@@ -1,6 +1,6 @@
 {
   "name": "githead",
-  "version": "0.67.0",
+  "version": "0.68.0",
   "description": "A lightweight desktop GUI for common git sync commands.",
   "main": "dist/main/main/bootstrap.js",
   "private": true,
