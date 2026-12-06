@@ -213,7 +213,8 @@ describe("repository validation reuse with real Git", () => {
     }
     const worktrees = await service.getWorktrees(repo);
     expect(worktrees.worktrees).toHaveLength(1);
-    expect(path.relative(worktrees.commonDir, path.join(repo, ".git"))).toBe("");
+    // Git reports the long path, while a Windows temp directory may be an 8.3 short path.
+    expect(await fs.realpath(worktrees.commonDir)).toBe(await fs.realpath(path.join(repo, ".git")));
     await expect(service.getFileDiff({ repoPath: repo, path: "file.txt", side: "unstaged" }))
       .resolves.toMatchObject({ kind: "text", text: expect.stringContaining("+changed") });
 

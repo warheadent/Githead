@@ -203,6 +203,10 @@ const dubiousOwnershipError = [
 ].join("\n");
 
 const oid = "0123456789abcdef0123456789abcdef01234567";
+// Read-context reuse is keyed by absolute repository paths, so tests that
+// exercise it need a path that is absolute on every platform.
+const absoluteRepoPath = path.resolve("D:/Repo");
+const absoluteRepoValidation = `true\n${absoluteRepoPath}\n${path.join(absoluteRepoPath, ".git")}\n${path.join(absoluteRepoPath, ".git")}\n`;
 const safeDirectoryRepoPath = path.join(path.parse(process.cwd()).root, "Repo");
 const normalizedSafeDirectoryRepoPath = path.normalize(safeDirectoryRepoPath).replace(/\\/g, "/");
 
@@ -2370,7 +2374,7 @@ describe("GitService", () => {
 
   it("reuses one repository validation across sync status, worktree, and diff reads", async () => {
     const runner = new FakeRunner([
-      ok("true\nD:\\Repo\nD:\\Repo\\.git\nD:\\Repo\\.git\n"),
+      ok(absoluteRepoValidation),
       ok("0\t0\n"),
       ok(`worktree D:/Repo\0HEAD ${oid}\0branch refs/heads/main\0\0`),
       ok(`${trackedRecord("M.", "a.ts")}\0`),
@@ -2378,12 +2382,12 @@ describe("GitService", () => {
     ]);
     const service = new GitService(runner);
 
-    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({ isValid: true });
-    await expect(service.getWorktrees("D:\\Repo")).resolves.toMatchObject({
-      commonDir: path.resolve("D:\\Repo\\.git"),
+    await expect(service.getRepoSyncStatus(absoluteRepoPath)).resolves.toMatchObject({ isValid: true });
+    await expect(service.getWorktrees(absoluteRepoPath)).resolves.toMatchObject({
+      commonDir: path.join(absoluteRepoPath, ".git"),
       worktrees: [expect.objectContaining({ branch: "main" })]
     });
-    await expect(service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" })).resolves.toMatchObject({ kind: "text" });
+    await expect(service.getFileDiff({ repoPath: absoluteRepoPath, path: "a.ts", side: "staged" })).resolves.toMatchObject({ kind: "text" });
 
     // One validation, and the worktree read takes the common directory from it.
     expect(runner.calls.filter((call) => call.args.includes("--is-inside-work-tree"))).toHaveLength(1);
@@ -2401,12 +2405,12 @@ describe("GitService", () => {
     ]);
     const service = new GitService(runner);
 
-    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({ isValid: true });
-    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({
+    await expect(service.getRepoSyncStatus(absoluteRepoPath)).resolves.toMatchObject({ isValid: true });
+    await expect(service.getRepoSyncStatus(absoluteRepoPath)).resolves.toMatchObject({
       isValid: false,
       error: "Repository folder does not exist or is no longer available."
     });
-    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "rev-parse", "--is-inside-work-tree"]);
+    expect(runner.calls.at(-1)?.args).toEqual(["-C", absoluteRepoPath, "rev-parse", "--is-inside-work-tree"]);
   });
 
   it("does not revalidate a reused sync status read for a branch without an upstream", async () => {
@@ -2418,8 +2422,8 @@ describe("GitService", () => {
     ]);
     const service = new GitService(runner);
 
-    await service.getRepoSyncStatus("D:\\Repo");
-    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({ isValid: true, ahead: 0, behind: 0 });
+    await service.getRepoSyncStatus(absoluteRepoPath);
+    await expect(service.getRepoSyncStatus(absoluteRepoPath)).resolves.toMatchObject({ isValid: true, ahead: 0, behind: 0 });
     expect(runner.calls).toHaveLength(4);
   });
 
@@ -2434,8 +2438,8 @@ describe("GitService", () => {
     ]);
     const service = new GitService(runner);
 
-    await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" });
-    await expect(service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" })).resolves.toMatchObject({
+    await service.getFileDiff({ repoPath: absoluteRepoPath, path: "a.ts", side: "staged" });
+    await expect(service.getFileDiff({ repoPath: absoluteRepoPath, path: "a.ts", side: "staged" })).resolves.toMatchObject({
       kind: "error",
       text: "Selected folder is not a git repository."
     });
@@ -4748,16 +4752,16 @@ describe("GitService", () => {
     ]);
     const service = new GitService(runner);
 
-    const staged = await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" });
+    const staged = await service.getFileDiff({ repoPath: absoluteRepoPath, path: "a.ts", side: "staged" });
     expect(staged).toMatchObject({ kind: "text", truncated: true });
     expect(staged.text.length).toBeLessThanOrEqual(250_000);
     expect(staged.text.endsWith("+line\n")).toBe(true);
     expect(runner.calls[2]?.options).toMatchObject(viewerLimit);
 
-    await service.getFileDiff({ repoPath: "D:\\Repo", path: "new.ts", side: "unstaged" });
-    expect(runner.calls[4]?.options).toMatchObject({ ...viewerLimit, cwd: "D:\\Repo" });
+    await service.getFileDiff({ repoPath: absoluteRepoPath, path: "new.ts", side: "unstaged" });
+    expect(runner.calls[4]?.options).toMatchObject({ ...viewerLimit, cwd: absoluteRepoPath });
 
-    await service.getStashFileDiff({ repoPath: "D:\\Repo", stashRef: "stash@{0}", path: "a.ts" });
+    await service.getStashFileDiff({ repoPath: absoluteRepoPath, stashRef: "stash@{0}", path: "a.ts" });
     expect(runner.calls[6]?.options).toMatchObject(viewerLimit);
   });
 
@@ -4985,7 +4989,7 @@ describe("GitService", () => {
     const service = new GitService(runner);
 
     await expect(service.getFileDiff({
-      repoPath: "D:\\Repo",
+      repoPath: absoluteRepoPath,
       path: "a.ts",
       side: "staged"
     })).resolves.toMatchObject({

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { GitService } from "./gitService";
@@ -136,12 +137,16 @@ describe("LaneProcessRunner", () => {
   });
 
   it("does not block a foreground read on an in-flight background validation for the same repo", async () => {
+    // Read-context reuse is keyed by absolute paths, so use one that is absolute on every platform.
+    const repoPath = path.resolve("D:/Repo");
+    const gitDir = path.join(repoPath, ".git");
+    const repoValidation = `true\n${repoPath}\n${gitDir}\n${gitDir}\n`;
     let releaseBackgroundValidation: () => void = () => {};
     const background: ProcessRunner = {
       run: vi.fn((_command, args) => {
         if (args.includes("--is-inside-work-tree")) {
           return new Promise<ProcessResult>((resolve) => {
-            releaseBackgroundValidation = () => resolve(ok("true\nD:\\Repo\nD:\\Repo\\.git\nD:\\Repo\\.git\n"));
+            releaseBackgroundValidation = () => resolve(ok(repoValidation));
           });
         }
         return Promise.resolve(ok("0\t0\n"));
@@ -149,7 +154,7 @@ describe("LaneProcessRunner", () => {
     };
     const foreground: ProcessRunner & { run: ReturnType<typeof vi.fn> } = {
       run: vi.fn(async (_command, args) => {
-        if (args.includes("--is-inside-work-tree")) return ok("true\nD:\\Repo\nD:\\Repo\\.git\nD:\\Repo\\.git\n");
+        if (args.includes("--is-inside-work-tree")) return ok(repoValidation);
         if (args.includes("status")) return ok("");
         return ok("diff --git a/a.ts b/a.ts\n+change\n");
       })
@@ -157,15 +162,15 @@ describe("LaneProcessRunner", () => {
     const lanes = new LaneProcessRunner(foreground, background);
     const service = new GitService(lanes);
 
-    const backgroundSync = lanes.runInBackground(() => service.getRepoSyncStatus("D:\\Repo"));
-    const diff = await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" });
+    const backgroundSync = lanes.runInBackground(() => service.getRepoSyncStatus(repoPath));
+    const diff = await service.getFileDiff({ repoPath: repoPath, path: "a.ts", side: "staged" });
 
     expect(diff).toMatchObject({ kind: "text", text: "diff --git a/a.ts b/a.ts\n+change\n" });
     expect(foreground.run).toHaveBeenCalledWith("git", expect.arrayContaining(["--is-inside-work-tree"]), expect.anything());
 
     // Subsequent foreground reads reuse the settled cache without revalidating.
     foreground.run.mockClear();
-    await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" });
+    await service.getFileDiff({ repoPath: repoPath, path: "a.ts", side: "staged" });
     expect(foreground.run).not.toHaveBeenCalledWith("git", expect.arrayContaining(["--is-inside-work-tree"]), expect.anything());
 
     releaseBackgroundValidation();
