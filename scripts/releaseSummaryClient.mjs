@@ -14,6 +14,18 @@ export class OpenRouterReleaseSummaryError extends Error {
 }
 
 /**
+ * A successful response without usable content. Carries the response
+ * diagnostics so callers can log why the model produced nothing.
+ */
+export class EmptyReleaseSummaryError extends OpenRouterReleaseSummaryError {
+  constructor(status, diagnostics) {
+    super(`OpenRouter returned an empty release summary (${formatDiagnostics(diagnostics)}).`, status);
+    this.name = "EmptyReleaseSummaryError";
+    this.diagnostics = diagnostics;
+  }
+}
+
+/**
  * Request a release summary with Flex first, then default-tier fallback when
  * Flex remains temporarily unavailable.
  */
@@ -129,10 +141,12 @@ async function sendRequest({ apiKey, payload, serviceTier, referer, title, fetch
     throw new OpenRouterReleaseSummaryError(`OpenRouter returned invalid JSON: ${getErrorMessage(error)}`, response.status);
   }
 
-  const body = parsed.choices?.[0]?.message?.content?.trim();
+  const choice = parsed.choices?.[0];
+  const content = choice?.message?.content;
+  const body = typeof content === "string" ? content.trim() : "";
 
   if (!body) {
-    throw new OpenRouterReleaseSummaryError("OpenRouter returned an empty release summary.", response.status);
+    throw new EmptyReleaseSummaryError(response.status, getEmptyResponseDiagnostics(parsed, choice));
   }
 
   return {
@@ -142,6 +156,28 @@ async function sendRequest({ apiKey, payload, serviceTier, referer, title, fetch
       serviceTier: parsed.service_tier ?? null
     }
   };
+}
+
+function getEmptyResponseDiagnostics(parsed, choice) {
+  const refusal = choice?.message?.refusal;
+  const error = choice?.error ?? parsed.error;
+
+  return {
+    finishReason: choice?.finish_reason ?? null,
+    nativeFinishReason: choice?.native_finish_reason ?? null,
+    refusal: typeof refusal === "string" && refusal.length > 0 ? refusal.slice(0, 500) : null,
+    error: error ? JSON.stringify(error).slice(0, 500) : null,
+    provider: parsed.provider ?? null,
+    model: parsed.model ?? null,
+    promptTokens: parsed.usage?.prompt_tokens ?? null,
+    completionTokens: parsed.usage?.completion_tokens ?? null,
+    reasoningTokens: parsed.usage?.completion_tokens_details?.reasoning_tokens ?? null
+  };
+}
+
+function formatDiagnostics(diagnostics) {
+  const entries = Object.entries(diagnostics).filter(([, value]) => value !== null);
+  return entries.length > 0 ? entries.map(([key, value]) => `${key}=${value}`).join(", ") : "no diagnostics reported";
 }
 
 function getFlexRetryDelay({ retry, retryAfter, waitedMs }) {

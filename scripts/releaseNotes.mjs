@@ -382,6 +382,48 @@ export function normalizeRepositoryUrl(rawUrl) {
   }
 }
 
+/**
+ * Request, validate, and render release notes. `requestSummary` resolves to
+ * `{ body, serviceTier }`, or to null when the model returned no content.
+ * A rejected or empty first response gets one more request (a repair when
+ * there was content to correct, otherwise a plain retry); after that the
+ * notes fall back to conventional-commit grouping so a release never ships
+ * without notes because of a bad model response.
+ */
+export async function generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log = console.log }) {
+  const allowedEvidence = evidence.map((commit) => commit.shortHash);
+  let summary = await requestSummary(payload, "Githead Release Summary");
+  let result = summary ? parseAndValidateReleaseNotes(summary.body, allowedEvidence) : null;
+
+  if (!result || result.errors.length > 0) {
+    if (result) {
+      log(`::warning::The first release-note response failed content validation: ${result.errors.join(" ")}`);
+      summary = await requestSummary(buildRepairPayload(payload, summary.body, result.errors), "Githead Release Summary Repair");
+    } else {
+      log("::warning::The first release-note response was empty. Retrying once.");
+      summary = await requestSummary(payload, "Githead Release Summary Retry");
+    }
+
+    result = summary ? parseAndValidateReleaseNotes(summary.body, allowedEvidence) : null;
+  }
+
+  if (!result || result.errors.length > 0) {
+    log(
+      result
+        ? `::warning::The second release-note response failed content validation: ${result.errors.join(" ")}`
+        : "::warning::The second release-note response was empty."
+    );
+    log("::warning::Using the conventional-commit fallback for release notes.");
+    return { body: createFallbackReleaseNotes(evidence, { repositoryUrl }), serviceTier: summary?.serviceTier ?? null, usedFallback: true };
+  }
+
+  return {
+    body: renderReleaseNotes(result.document, { evidence, repositoryUrl }) || createFallbackReleaseNotes(evidence, { repositoryUrl }),
+    serviceTier: summary.serviceTier ?? null,
+    usedFallback: false
+  };
+}
+
 export function buildRepairPayload(payload, invalidBody, errors) {
   return {
     ...payload,
