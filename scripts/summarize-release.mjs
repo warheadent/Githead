@@ -1,15 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { FLEX_SERVICE_TIER, generateReleaseSummary } from "./releaseSummaryClient.mjs";
+import { EmptyReleaseSummaryError, FLEX_SERVICE_TIER, generateReleaseSummary } from "./releaseSummaryClient.mjs";
 import { collectReleaseEvidence, getEvidenceStats } from "./releaseEvidence.mjs";
 import {
   buildReleaseSummaryPayload,
-  buildRepairPayload,
-  createFallbackReleaseNotes,
-  normalizeRepositoryUrl,
-  parseAndValidateReleaseNotes,
-  renderReleaseNotes
+  generateReleaseNotesBody,
+  normalizeRepositoryUrl
 } from "./releaseNotes.mjs";
 
 const DEFAULT_MODEL = "anthropic/claude-haiku-5.5";
@@ -75,48 +72,44 @@ if (!process.env.OPENROUTER_API_KEY) {
   fail("OPENROUTER_API_KEY is required to generate release notes.");
 }
 
-let summary;
-let body;
+const referer = process.env.GITHUB_SERVER_URL
+  ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY ?? ""}`
+  : "https://github.com";
+let notes;
 
 try {
-  summary = await generateReleaseSummary({
-    apiKey: process.env.OPENROUTER_API_KEY,
+  notes = await generateReleaseNotesBody({
     payload,
-    referer: process.env.GITHUB_SERVER_URL
-      ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY ?? ""}`
-      : "https://github.com",
-    title: "Githead Release Summary"
+    evidence,
+    repositoryUrl,
+    requestSummary: async (requestPayload, title) => {
+      try {
+        return await generateReleaseSummary({
+          apiKey: process.env.OPENROUTER_API_KEY,
+          payload: requestPayload,
+          referer,
+          title
+        });
+      } catch (error) {
+        if (error instanceof EmptyReleaseSummaryError) {
+          console.log(`::warning::${error.message}`);
+          return null;
+        }
+
+        throw error;
+      }
+    }
   });
-
-  let result = parseAndValidateReleaseNotes(summary.body, evidence.map((commit) => commit.shortHash));
-
-  if (result.errors.length > 0) {
-    console.log(`::warning::The first release-note response failed content validation: ${result.errors.join(" ")}`);
-    const repairPayload = buildRepairPayload(payload, summary.body, result.errors);
-    summary = await generateReleaseSummary({
-      apiKey: process.env.OPENROUTER_API_KEY,
-      payload: repairPayload,
-      referer: process.env.GITHUB_SERVER_URL
-        ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY ?? ""}`
-        : "https://github.com",
-      title: "Githead Release Summary Repair"
-    });
-    result = parseAndValidateReleaseNotes(summary.body, evidence.map((commit) => commit.shortHash));
-  }
-
-  if (result.errors.length > 0) {
-    console.log(`::warning::The repaired release-note response failed content validation: ${result.errors.join(" ")}`);
-    console.log("::warning::Using the conventional-commit fallback for release notes.");
-    body = createFallbackReleaseNotes(evidence, { repositoryUrl });
-  } else {
-    body = renderReleaseNotes(result.document, { evidence, repositoryUrl }) || createFallbackReleaseNotes(evidence, { repositoryUrl });
-  }
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
 }
 
-writeGithubOutput("body", body);
-console.log(`Generated release summary for ${rangeLabel} with ${payload.model} on ${summary.serviceTier ?? "an unreported"} service tier.`);
+writeGithubOutput("body", notes.body);
+console.log(
+  notes.usedFallback
+    ? `Generated fallback release notes for ${rangeLabel} after ${payload.model} responses could not be used.`
+    : `Generated release summary for ${rangeLabel} with ${payload.model} on ${notes.serviceTier ?? "an unreported"} service tier.`
+);
 
 function resolveRepositoryUrl() {
   if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY) {

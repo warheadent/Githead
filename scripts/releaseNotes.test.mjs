@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   buildReleaseSummaryPayload,
   createFallbackReleaseNotes,
   extractPullRequestNumbers,
+  generateReleaseNotesBody,
   normalizeRepositoryUrl,
   parseAndValidateReleaseNotes,
   renderReleaseNotes,
@@ -271,5 +272,65 @@ describe("release-note generation contract", () => {
     expect(body).toContain("- Githead updates dependencies to latest releases. ([#45](https://github.com/warheadent/Githead/pull/45))");
     expect(body).not.toContain("coverage");
     expect(body).not.toContain("bump version");
+  });
+});
+
+describe("generateReleaseNotesBody", () => {
+  const repositoryUrl = "https://github.com/warheadent/Githead";
+  const payload = { model: "anthropic/claude-haiku-5.5", messages: [{ role: "system", content: "rules" }] };
+  const validBody = JSON.stringify({
+    actionRequired: [],
+    highlights: [{ text: "Githead keeps selected diff text active while syntax colors load.", evidence: ["abc1234"] }],
+    fixes: [],
+    internalChanges: [],
+    dependencyUpdates: []
+  });
+
+  it("renders the first valid response", async () => {
+    const requestSummary = vi.fn().mockResolvedValue({ body: validBody, serviceTier: "flex" });
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log: vi.fn() });
+
+    expect(requestSummary).toHaveBeenCalledTimes(1);
+    expect(notes.usedFallback).toBe(false);
+    expect(notes.serviceTier).toBe("flex");
+    expect(notes.body).toContain("Githead keeps selected diff text active");
+  });
+
+  it("retries the original request once when the first response is empty", async () => {
+    const requestSummary = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ body: validBody, serviceTier: "default" });
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log: vi.fn() });
+
+    expect(requestSummary).toHaveBeenCalledTimes(2);
+    expect(requestSummary.mock.calls[1][0]).toBe(payload);
+    expect(notes.usedFallback).toBe(false);
+    expect(notes.serviceTier).toBe("default");
+  });
+
+  it("falls back to conventional-commit notes when both responses are empty", async () => {
+    const requestSummary = vi.fn().mockResolvedValue(null);
+    const log = vi.fn();
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log });
+
+    expect(requestSummary).toHaveBeenCalledTimes(2);
+    expect(notes.usedFallback).toBe(true);
+    expect(notes.body).toBe(createFallbackReleaseNotes(evidence, { repositoryUrl }));
+    expect(log).toHaveBeenCalledWith("::warning::Using the conventional-commit fallback for release notes.");
+  });
+
+  it("repairs an invalid response and falls back when the repair is empty", async () => {
+    const requestSummary = vi.fn()
+      .mockResolvedValueOnce({ body: "not json", serviceTier: "flex" })
+      .mockResolvedValueOnce(null);
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log: vi.fn() });
+
+    expect(requestSummary).toHaveBeenCalledTimes(2);
+    expect(requestSummary.mock.calls[1][0].messages.at(-2)).toEqual({ role: "assistant", content: "not json" });
+    expect(notes.usedFallback).toBe(true);
   });
 });

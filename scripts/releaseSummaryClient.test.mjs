@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   DEFAULT_SERVICE_TIER,
+  EmptyReleaseSummaryError,
   FLEX_SERVICE_TIER,
   generateReleaseSummary
 } from "./releaseSummaryClient.mjs";
@@ -138,8 +139,33 @@ describe("generateReleaseSummary", () => {
     const emptyFetch = vi.fn().mockResolvedValue(successResponse("", FLEX_SERVICE_TIER));
     const invalidFetch = vi.fn().mockResolvedValue(new Response("not json", { status: 200 }));
 
-    await expect(generateReleaseSummary(createOptions({ fetchImpl: emptyFetch }))).rejects.toThrow("OpenRouter returned an empty release summary.");
+    await expect(generateReleaseSummary(createOptions({ fetchImpl: emptyFetch }))).rejects.toThrow(EmptyReleaseSummaryError);
     await expect(generateReleaseSummary(createOptions({ fetchImpl: invalidFetch }))).rejects.toThrow("OpenRouter returned invalid JSON:");
+  });
+
+  it("reports why a successful response had no content", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      provider: "Anthropic",
+      model: "anthropic/claude-haiku-5.5",
+      choices: [{ finish_reason: "length", native_finish_reason: "max_tokens", message: { content: null } }],
+      usage: { prompt_tokens: 21000, completion_tokens: 1600 }
+    }), { status: 200 }));
+
+    const error = await generateReleaseSummary(createOptions({ fetchImpl })).catch((caught) => caught);
+
+    expect(error).toBeInstanceOf(EmptyReleaseSummaryError);
+    expect(error.diagnostics).toMatchObject({ finishReason: "length", nativeFinishReason: "max_tokens", completionTokens: 1600 });
+    expect(error.message).toBe(
+      "OpenRouter returned an empty release summary (finishReason=length, nativeFinishReason=max_tokens, provider=Anthropic, model=anthropic/claude-haiku-5.5, promptTokens=21000, completionTokens=1600)."
+    );
+  });
+
+  it("reports refusals in empty-response diagnostics", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      choices: [{ finish_reason: "stop", message: { content: "", refusal: "I can't help with that." } }]
+    }), { status: 200 }));
+
+    await expect(generateReleaseSummary(createOptions({ fetchImpl }))).rejects.toThrow("refusal=I can't help with that.");
   });
 });
 
