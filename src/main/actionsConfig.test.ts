@@ -304,7 +304,7 @@ describe("actionsConfig", () => {
       ],
       resolution: {
         runner: "node",
-        invocation: ["node", "scripts/bump.mjs"],
+        invocation: ["node", path.join("scripts", "bump.mjs")],
         detectedCount: 0,
         error: ""
       }

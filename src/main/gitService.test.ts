@@ -2631,6 +2631,7 @@ describe("GitService", () => {
         ""
       ].join("\n"), "utf8");
       const expectedAction = (await readActionsConfig(dir)).actions[0]!;
+      const scriptPath = path.join("scripts", "notes.mjs");
       const outputs: string[] = [];
 
       const runner = new FakeRunner([ok("true\n"), ok(`${dir}\n`), ok("done\n")]);
@@ -2644,10 +2645,10 @@ describe("GitService", () => {
       expect(result.exitCode).toBe(0);
       expect(runner.calls.at(-1)).toMatchObject({
         command: "node",
-        args: ["scripts/notes.mjs", "--from", "v1.0 && rm -rf /", "beta"],
+        args: [scriptPath, "--from", "v1.0 && rm -rf /", "beta"],
         options: expect.objectContaining({ cwd: dir })
       });
-      expect(outputs[0]).toBe('> node scripts/notes.mjs --from "v1.0 && rm -rf /" beta\n');
+      expect(outputs[0]).toBe(`> node ${scriptPath} --from "v1.0 && rm -rf /" beta\n`);
 
       const invalidRunner = new FakeRunner([ok("true\n"), ok(`${dir}\n`)]);
       const invalid = await new GitService(invalidRunner).runConfiguredAction({
