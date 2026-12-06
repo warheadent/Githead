@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, render } from "@testing-library/react";
+import type { CSSProperties } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { VisualEffectsProvider, useVisualEffects } from "./VisualEffects";
 
@@ -31,7 +32,9 @@ it("follows the pointer only while effects are on", () => {
   vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: () => undefined, removeEventListener: () => undefined }));
   const frames: FrameRequestCallback[] = [];
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
-  const view = render(<VisualEffectsProvider effects="standard" motionPreference="system"><button data-variant="ghost">Fetch</button></VisualEffectsProvider>);
+  // styles.css marks lit elements with --pointer-light: 1; the inline marker stands in for it.
+  const lit = { "--pointer-light": 1 } as CSSProperties;
+  const view = render(<VisualEffectsProvider effects="standard" motionPreference="system"><button data-variant="ghost" style={lit}>Fetch</button></VisualEffectsProvider>);
   const button = view.getByRole("button");
   const move = () => {
     const event = new MouseEvent("pointermove", { bubbles: true, clientX: 12, clientY: 8 });
@@ -42,7 +45,7 @@ it("follows the pointer only while effects are on", () => {
   move();
   expect(button.style.getPropertyValue("--pointer-x")).toBe("12px");
   button.style.removeProperty("--pointer-x");
-  view.rerender(<VisualEffectsProvider effects="off" motionPreference="system"><button data-variant="ghost">Fetch</button></VisualEffectsProvider>);
+  view.rerender(<VisualEffectsProvider effects="off" motionPreference="system"><button data-variant="ghost" style={lit}>Fetch</button></VisualEffectsProvider>);
   move();
   expect(button.style.getPropertyValue("--pointer-x")).toBe("");
 });
