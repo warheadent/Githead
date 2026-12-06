@@ -176,10 +176,10 @@ function hostExitedResult(binary: boolean): ProcessResult | BinaryProcessResult 
 }
 
 /** Starts `entryPath` as an Electron utility process once the app is ready. */
-export function createUtilityProcessHostFactory(entryPath: string): ProcessHostFactory {
+export function createUtilityProcessHostFactory(entryPath: string, serviceName = "Githead Process Host"): ProcessHostFactory {
   return async () => {
     await app.whenReady();
-    const child = utilityProcess.fork(entryPath, [], { serviceName: "Githead Process Host", stdio: "ignore" });
+    const child = utilityProcess.fork(entryPath, [], { serviceName, stdio: "ignore" });
     await new Promise<void>((resolve, reject) => {
       const onExit = (code: number) => reject(new Error(`The process host exited during startup with code ${code}.`));
       child.once("exit", onExit);

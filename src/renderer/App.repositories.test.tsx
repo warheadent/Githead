@@ -603,12 +603,12 @@ describe("App", { timeout: 10_000 }, () => {
     expect(githead.getRepoSummary).toHaveBeenCalledTimes(1);
   });
 
-  it("rescans recent repositories at most once per interval when the window is refocused", async () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
-    vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => request.repoPaths.map((path) => ({
+  describe("repository group and sync status refresh scope", () => {
+    const otherRepos = ["D:\\Work\\Other0", "D:\\Work\\Other1"];
+    const groupsFor = (paths: string[]) => paths.map((path) => ({
       id: path, kind: "git" as const, anchorPath: path, lastUsedPath: path,
       recentPaths: [path], commonDir: `${path}\\.git`, worktrees: [], error: ""
-    })));
+    }));
     const refocus = async (): Promise<void> => {
       await act(async () => {
         window.dispatchEvent(new Event("blur"));
@@ -618,29 +618,110 @@ describe("App", { timeout: 10_000 }, () => {
       });
       await flushRendererAsync();
     };
-    try {
+    const groupRequests = () => vi.mocked(githead.getRepositoryGroups).mock.calls.map(([request]) => request.repoPaths);
+    const syncRequests = () => vi.mocked(githead.getRepoSyncStatuses).mock.calls.map(([paths]) => paths);
+    const renderWithRecents = async (): Promise<void> => {
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, ...otherRepos));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths));
+      vi.mocked(githead.getRepoSyncStatuses).mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
       render(<App />);
       await flushRendererAsync();
-      const groupScans = vi.mocked(githead.getRepositoryGroups).mock.calls.length;
-      const syncScans = vi.mocked(githead.getRepoSyncStatuses).mock.calls.length;
+      await waitForRepositoryWorkspace();
+    };
 
-      await refocus();
-      expect(githead.getRepositoryGroups).toHaveBeenCalledTimes(groupScans + 1);
-      // Loading groups refreshes sync statuses once; focus does not request a second scan.
-      expect(githead.getRepoSyncStatuses).toHaveBeenCalledTimes(syncScans + 1);
+    it("refreshes only the active repository's group when the window is refocused, and every repository on a long interval", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        await renderWithRecents();
+        const groupScans = groupRequests().length;
+        const syncScans = syncRequests().length;
+        expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
 
-      now.mockReturnValue(1_029_999);
-      await refocus();
-      expect(githead.getRepositoryGroups).toHaveBeenCalledTimes(groupScans + 1);
-      expect(githead.getRepoSyncStatuses).toHaveBeenCalledTimes(syncScans + 1);
-      expect(githead.getRepoSummary).toHaveBeenCalledTimes(3);
+        await refocus();
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath]]);
+        expect(syncRequests().slice(syncScans)).toEqual([[repoPath]]);
 
-      now.mockReturnValue(1_030_000);
-      await refocus();
-      expect(githead.getRepositoryGroups).toHaveBeenCalledTimes(groupScans + 2);
-    } finally {
-      now.mockRestore();
-    }
+        now.mockReturnValue(1_029_999);
+        await refocus();
+        expect(groupRequests()).toHaveLength(groupScans + 1);
+        expect(syncRequests()).toHaveLength(syncScans + 1);
+
+        now.mockReturnValue(1_030_000);
+        await refocus();
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath]]);
+
+        now.mockReturnValue(1_300_000);
+        await refocus();
+        expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
+        expect(syncRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("does not probe other recent repositories when the active repository's refs change", async () => {
+      await renderWithRecents();
+      const groupScans = groupRequests().length;
+
+      const syncScans = syncRequests().length;
+
+      await act(async () => {
+        emitRepoChanged({ reason: "filesystem-metadata" });
+      });
+      await flushRendererAsync();
+
+      expect(groupRequests().slice(groupScans)).toEqual([[repoPath]]);
+      expect(syncRequests().slice(syncScans)).toEqual([[repoPath]]);
+    });
+
+    it("backs off a failed scan of every recent repository and retries after the failure interval", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        vi.mocked(githead.getRepositoryGroups).mockRejectedValueOnce(new Error("Group scan failed"));
+        await renderWithRecents();
+        const groupScans = groupRequests().length;
+
+        // Immediate events right after failure do not trigger a retry storm.
+        now.mockReturnValue(1_029_999);
+        await act(async () => {
+          emitRepoChanged({ reason: "filesystem-metadata" });
+        });
+        await flushRendererAsync();
+        expect(groupRequests()).toHaveLength(groupScans);
+
+        // Once the failure backoff elapses, the next event retries without waiting 5 minutes.
+        now.mockReturnValue(1_030_000);
+        await act(async () => {
+          emitRepoChanged({ reason: "filesystem-metadata" });
+        });
+        await flushRendererAsync();
+
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath, ...otherRepos]]);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("rescans every recent repository when the repository switcher opens after the last scan is stale", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        await renderWithRecents();
+        const groupScans = groupRequests().length;
+
+        await openQuickSwitcher();
+        await flushRendererAsync();
+        expect(groupRequests()).toHaveLength(groupScans);
+        await closeQuickSwitcher();
+
+        now.mockReturnValue(1_030_000);
+        await openQuickSwitcher();
+        await flushRendererAsync();
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath, ...otherRepos]]);
+        await closeQuickSwitcher();
+      } finally {
+        now.mockRestore();
+      }
+    });
   });
 
   it("restores parent-owned file data and retains the used Commit History panel", async () => {

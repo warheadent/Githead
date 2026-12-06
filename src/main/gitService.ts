@@ -143,6 +143,7 @@ import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
+import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
@@ -267,6 +268,12 @@ interface RepoReadContext {
   reused: boolean;
 }
 
+interface ReadContextEntry {
+  promise: Promise<Omit<RepoReadContext, "reused"> | null>;
+  settled: boolean;
+  background: boolean;
+}
+
 export interface GitServiceOptions {
   immutableReadCache?: ImmutableReadCache;
   /** Overrides the stat used for history-rewriting input fingerprints. */
@@ -283,7 +290,7 @@ export class GitService {
   private readonly immutableReads: ImmutableReadCache;
   private readonly fingerprintStat: StatLike | undefined;
   /** Successful read validations keyed by normalized repository path. */
-  private readonly readContexts = new Map<string, Promise<Omit<RepoReadContext, "reused"> | null>>();
+  private readonly readContexts = new Map<string, ReadContextEntry>();
 
   constructor(runner: ProcessRunner, operationRecovery?: GitOperationRecoveryService, options: GitServiceOptions = {}) {
     this.runner = trackProcessInterruptions(runner);
@@ -449,9 +456,9 @@ export class GitService {
 
   async getRepoSyncStatus(repoPath: string): Promise<RepoSyncStatus> {
     try {
-      const validation = await this.validateRepo(repoPath);
-      if (!validation.isValid) {
-        return createInvalidRepoSyncStatus(repoPath, validation.validationErrors.join(" "));
+      const context = await this.resolveReadContext(repoPath);
+      if ("error" in context) {
+        return createInvalidRepoSyncStatus(repoPath, context.error);
       }
 
       // Compare refs only. Unlike git status, this never scans the working tree,
@@ -464,6 +471,13 @@ export class GitService {
         const upstreamResult = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", "@{upstream}"]);
         if (upstreamResult.exitCode === 0) {
           return createInvalidRepoSyncStatus(repoPath, countsResult.stderr.trim() || countsResult.error || "Unable to read repository sync status.");
+        }
+        // `rev-parse --verify --quiet` exits 1 only for a missing upstream. Any
+        // other failure may mean a reused validation is stale (the folder moved
+        // or stopped being a repository), so the repository is checked again.
+        if (upstreamResult.exitCode !== 1 || upstreamResult.error) {
+          const validationError = await this.revalidateAfterReadFailure(repoPath, context, upstreamResult);
+          if (validationError) return createInvalidRepoSyncStatus(repoPath, validationError);
         }
       }
 
@@ -600,13 +614,13 @@ export class GitService {
   }
 
   async getFileDiff(request: GitFileDiffRequest): Promise<GitFileDiff> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) {
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) {
       return {
         path: request.path,
         side: request.side,
         kind: "error",
-        text: validation.validationErrors.join(" ")
+        text: context.error
       };
     }
 
@@ -646,7 +660,9 @@ export class GitService {
 
     const normalized = normalizeDiffResult(request, diffResult);
     let diff: GitFileDiff = normalized;
-    if (normalized.kind === "empty") {
+    if (normalized.kind === "error") {
+      diff = { ...normalized, text: await this.readFailureMessage(request.repoPath, context, diffResult, normalized.text) };
+    } else if (normalized.kind === "empty") {
       const status = await readPathStatus();
       if (status?.submodule && (status.submodule.trackedChanges || status.submodule.untrackedChanges)) {
         diff = {
@@ -3529,19 +3545,52 @@ export class GitService {
         : { error: validation.validationErrors.join(" ") };
     }
 
-    let pending = this.readContexts.get(repoKey);
+    const isBackground = isInBackgroundProcessLane();
+    const existing = this.readContexts.get(repoKey);
+    // A foreground read never waits on an in-flight background validation, so
+    // background host stalls cannot block interactive reads on first access.
+    const canReuseExisting = existing !== undefined && (existing.settled || isBackground || !existing.background);
+    let pending = canReuseExisting ? existing.promise : undefined;
     const reused = pending !== undefined;
+    let ownLoad: Promise<{ context: Omit<RepoReadContext, "reused"> | null; result: ProcessResult }> | null = null;
     if (!pending) {
-      pending = this.loadReadContext(repoPath, repoKey);
-      this.readContexts.set(repoKey, pending);
-      const settled = pending;
-      const forget = () => {
-        if (this.readContexts.get(repoKey) === settled) this.readContexts.delete(repoKey);
+      ownLoad = this.loadReadContext(repoPath, repoKey);
+      const entry: ReadContextEntry = {
+        promise: ownLoad.then(({ context }) => context),
+        settled: false,
+        background: isBackground
       };
-      void settled.then((context) => { if (!context) forget(); }, forget);
+      pending = entry.promise;
+      if (!existing || (!existing.settled && !isBackground)) {
+        this.readContexts.set(repoKey, entry);
+      }
+      const forget = () => {
+        if (this.readContexts.get(repoKey) === entry) this.readContexts.delete(repoKey);
+      };
+      void entry.promise.then((context) => {
+        if (!context) {
+          forget();
+          return;
+        }
+        entry.settled = true;
+        if (!this.readContexts.get(repoKey)?.settled) {
+          this.readContexts.set(repoKey, entry);
+        }
+      }, forget);
     }
     const context = await pending;
     if (context) return { ...context, reused };
+
+    // A check this request started ran under its own signal, so a normal Git
+    // failure already carries the precise error; reusing it avoids a second
+    // spawn for every invalid repository. Host exits and cancellations still
+    // fall through to validateRepo so a replacement host can retry.
+    if (ownLoad) {
+      const { result } = await ownLoad;
+      if ((result.terminationReason === undefined || result.terminationReason === "exited") && !result.error) {
+        return { error: repositoryValidationFromResult(repoPath, result).validationErrors.join(" ") };
+      }
+    }
 
     // The shared check may have run under another request's cancelled signal,
     // so this request validates on its own to report the precise error.
@@ -3551,7 +3600,10 @@ export class GitService {
       : { error: validation.validationErrors.join(" ") };
   }
 
-  private async loadReadContext(repoPath: string, repoKey: string): Promise<Omit<RepoReadContext, "reused"> | null> {
+  private async loadReadContext(
+    repoPath: string,
+    repoKey: string
+  ): Promise<{ context: Omit<RepoReadContext, "reused"> | null; result: ProcessResult }> {
     const result = await this.runGit(repoPath, [
       "rev-parse",
       "--is-inside-work-tree",
@@ -3561,12 +3613,12 @@ export class GitService {
       "--git-common-dir"
     ]);
     const lines = result.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
-    if (result.exitCode !== 0 || lines[0]?.trim() !== "true") return null;
+    if (result.exitCode !== 0 || lines[0]?.trim() !== "true") return { context: null, result };
     const [, topLevel = "", gitDir = "", commonDir = ""] = lines;
     const paths = lines.length === 4 && [topLevel, gitDir, commonDir].every((value) => path.isAbsolute(value))
       ? { topLevel, gitDir, commonDir }
       : null;
-    return { repoKey, paths };
+    return { context: { repoKey, paths }, result };
   }
 
   private async readFingerprint(context: RepoReadContext): Promise<string | null> {
@@ -3586,11 +3638,24 @@ export class GitService {
     result: Pick<ProcessResult, "terminationReason">,
     message: string
   ): Promise<string> {
+    return await this.revalidateAfterReadFailure(repoPath, context, result) ?? message;
+  }
+
+  /**
+   * Checks the repository again after a failed read that reused an earlier
+   * validation. Returns the validation error, or null when the repository is
+   * still valid or the read was not reused or was interrupted.
+   */
+  private async revalidateAfterReadFailure(
+    repoPath: string,
+    context: RepoReadContext,
+    result: Pick<ProcessResult, "terminationReason">
+  ): Promise<string | null> {
     const interrupted = result.terminationReason === "aborted" || result.terminationReason === "timedOut";
-    if (!context.reused || interrupted) return message;
+    if (!context.reused || interrupted) return null;
     this.readContexts.delete(context.repoKey);
     const validation = await this.validateRepo(repoPath);
-    return validation.isValid ? message : validation.validationErrors.join(" ");
+    return validation.isValid ? null : validation.validationErrors.join(" ");
   }
 
   private async validateRepo(repoPath: string): Promise<Pick<RepoSummary, "isValid" | "validationErrors" | "safeDirectory">> {
@@ -3608,33 +3673,7 @@ export class GitService {
       "rev-parse",
       "--is-inside-work-tree"
     ]);
-
-    if (result.exitCode !== 0 || result.stdout.trim() !== "true") {
-      const safeDirectory = parseSafeDirectoryFailure(result.stderr, repoPath);
-      if (safeDirectory) {
-        return {
-          isValid: false,
-          validationErrors: [
-            safeDirectory.message
-          ],
-          safeDirectory
-        };
-      }
-
-      return {
-        isValid: false,
-        validationErrors: [
-          formatRepositoryValidationError(result.stderr)
-        ],
-        safeDirectory: null
-      };
-    }
-
-    return {
-      isValid: true,
-      validationErrors: [],
-      safeDirectory: null
-    };
+    return repositoryValidationFromResult(repoPath, result);
   }
 
   private async validateWorktreeDestination(repoPath: string, destinationPath: string): Promise<{ path: string } | { error: string }> {
@@ -3824,11 +3863,16 @@ export class GitService {
     ], options);
   }
 
-  /** Runs a diff command whose output is shown in a diff viewer. */
+  /**
+   * Runs a diff command whose output is shown in a diff viewer. Diffs are
+   * read-only, so `--no-optional-locks` keeps Git from taking index.lock to
+   * write back a refreshed index, which would contend with other commands.
+   */
   private runGitDiff(repoPath: string, args: string[]): Promise<ProcessResult> {
     return this.runner.run("git", [
       "-C",
       repoPath,
+      "--no-optional-locks",
       ...args
     ], diffViewRunOptions());
   }
@@ -3848,24 +3892,31 @@ export class GitService {
   }
 
   async getWorktrees(repoPath: string): Promise<GitWorktreeList> {
-    const validation = await this.validateRepo(repoPath);
-    if (!validation.isValid) {
-      throw new Error(validation.validationErrors.join(" "));
+    const context = await this.resolveReadContext(repoPath);
+    if ("error" in context) {
+      throw new Error(context.error);
     }
 
+    // The validated read context already carries the absolute common
+    // directory, so a warm read spawns only `worktree list`.
+    const knownCommonDir = context.paths?.commonDir;
     const [commonDirResult, listResult] = await runEffect(Effect.all([
-      this.runGitEffect(repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      knownCommonDir === undefined
+        ? this.runGitEffect(repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        : Effect.succeed<ProcessResult | null>(null),
       this.runGitEffect(repoPath, ["worktree", "list", "--porcelain", "-z"])
     ], { concurrency: "unbounded" }));
-    if (commonDirResult.exitCode !== 0) {
-      throw new Error(commonDirResult.stderr.trim() || "Unable to locate shared Git metadata.");
+    if (commonDirResult && commonDirResult.exitCode !== 0) {
+      throw new Error(await this.readFailureMessage(repoPath, context, commonDirResult,
+        commonDirResult.stderr.trim() || "Unable to locate shared Git metadata."));
     }
     if (listResult.exitCode !== 0) {
-      throw new Error(listResult.stderr.trim() || "Unable to list worktrees.");
+      throw new Error(await this.readFailureMessage(repoPath, context, listResult,
+        listResult.stderr.trim() || "Unable to list worktrees."));
     }
 
     return {
-      commonDir: path.resolve(repoPath, commonDirResult.stdout.trim()),
+      commonDir: path.resolve(repoPath, commonDirResult ? commonDirResult.stdout.trim() : knownCommonDir!),
       worktrees: parseWorktrees(listResult.stdout)
     };
   }
@@ -4767,6 +4818,39 @@ function splitLines(text: string): string[] {
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
     .filter((line) => line.length > 0);
+}
+
+/** Builds the validateRepo outcome from `rev-parse --is-inside-work-tree` output (first line). */
+function repositoryValidationFromResult(
+  repoPath: string,
+  result: ProcessResult
+): Pick<RepoSummary, "isValid" | "validationErrors" | "safeDirectory"> {
+  if (result.exitCode !== 0 || result.stdout.split(/\r?\n/u, 1)[0]?.trim() !== "true") {
+    const safeDirectory = parseSafeDirectoryFailure(result.stderr, repoPath);
+    if (safeDirectory) {
+      return {
+        isValid: false,
+        validationErrors: [
+          safeDirectory.message
+        ],
+        safeDirectory
+      };
+    }
+
+    return {
+      isValid: false,
+      validationErrors: [
+        formatRepositoryValidationError(result.stderr)
+      ],
+      safeDirectory: null
+    };
+  }
+
+  return {
+    isValid: true,
+    validationErrors: [],
+    safeDirectory: null
+  };
 }
 
 function parseSafeDirectoryFailure(stderr: string, repoPath: string): GitSafeDirectoryInfo | null {

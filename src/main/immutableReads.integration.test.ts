@@ -21,7 +21,8 @@ class CountingRunner implements ProcessRunner {
   }
 
   take(): string[] {
-    return this.calls.splice(0).map((args) => args.slice(0, 2).join(" "));
+    // Global options such as --no-optional-locks precede the subcommand.
+    return this.calls.splice(0).map((args) => args.filter((arg) => arg !== "--no-optional-locks").slice(0, 2).join(" "));
   }
 }
 
@@ -193,5 +194,52 @@ describe("immutable commit reads with real Git", () => {
       .rejects.toThrow("Repository folder does not exist or is no longer available.");
     await expect(service.getCommitFileDiff({ repoPath: repo, hash, path: "file.txt" }))
       .resolves.toMatchObject({ kind: "error", text: "Repository folder does not exist or is no longer available." });
+  });
+});
+
+describe("repository validation reuse with real Git", () => {
+  it("validates once for sync status, worktree, and diff reads and keeps a missing upstream valid", async () => {
+    const { repo, git } = await createRepo();
+    await fs.writeFile(path.join(repo, "file.txt"), "content\n");
+    await git("add", ".");
+    await git("commit", "-qm", "only");
+    await fs.writeFile(path.join(repo, "file.txt"), "changed\n");
+    const runner = new CountingRunner();
+    const service = new GitService(runner);
+
+    // No upstream: the probe exits 1, which must not trigger revalidation.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(service.getRepoSyncStatus(repo)).resolves.toMatchObject({ isValid: true, ahead: 0, behind: 0 });
+    }
+    const worktrees = await service.getWorktrees(repo);
+    expect(worktrees.worktrees).toHaveLength(1);
+    expect(path.relative(worktrees.commonDir, path.join(repo, ".git"))).toBe("");
+    await expect(service.getFileDiff({ repoPath: repo, path: "file.txt", side: "unstaged" }))
+      .resolves.toMatchObject({ kind: "text", text: expect.stringContaining("+changed") });
+
+    const calls = runner.take();
+    expect(calls.filter((call) => call === "rev-parse --is-inside-work-tree")).toHaveLength(1);
+    expect(calls).not.toContain("rev-parse --path-format=absolute");
+  });
+
+  it("reports the repository error from sync status, worktree, and diff reads when a validated folder disappears", async () => {
+    const { repo, git } = await createRepo();
+    await fs.writeFile(path.join(repo, "file.txt"), "content\n");
+    await git("add", ".");
+    await git("commit", "-qm", "only");
+    const missing = "Repository folder does not exist or is no longer available.";
+
+    const syncService = new GitService(new NodeProcessRunner());
+    await expect(syncService.getRepoSyncStatus(repo)).resolves.toMatchObject({ isValid: true });
+    const worktreeService = new GitService(new NodeProcessRunner());
+    await worktreeService.getWorktrees(repo);
+    const diffService = new GitService(new NodeProcessRunner());
+    await diffService.getFileDiff({ repoPath: repo, path: "file.txt", side: "unstaged" });
+
+    await fs.rm(repo, { recursive: true, force: true });
+    await expect(syncService.getRepoSyncStatus(repo)).resolves.toMatchObject({ isValid: false, error: missing });
+    await expect(worktreeService.getWorktrees(repo)).rejects.toThrow(missing);
+    await expect(diffService.getFileDiff({ repoPath: repo, path: "file.txt", side: "unstaged" }))
+      .resolves.toMatchObject({ kind: "error", text: missing });
   });
 });

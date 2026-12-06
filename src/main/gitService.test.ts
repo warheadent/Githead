@@ -2368,6 +2368,79 @@ describe("GitService", () => {
     });
   });
 
+  it("reuses one repository validation across sync status, worktree, and diff reads", async () => {
+    const runner = new FakeRunner([
+      ok("true\nD:\\Repo\nD:\\Repo\\.git\nD:\\Repo\\.git\n"),
+      ok("0\t0\n"),
+      ok(`worktree D:/Repo\0HEAD ${oid}\0branch refs/heads/main\0\0`),
+      ok(`${trackedRecord("M.", "a.ts")}\0`),
+      ok("diff --git a/a.ts b/a.ts\n+added\n")
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({ isValid: true });
+    await expect(service.getWorktrees("D:\\Repo")).resolves.toMatchObject({
+      commonDir: path.resolve("D:\\Repo\\.git"),
+      worktrees: [expect.objectContaining({ branch: "main" })]
+    });
+    await expect(service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" })).resolves.toMatchObject({ kind: "text" });
+
+    // One validation, and the worktree read takes the common directory from it.
+    expect(runner.calls.filter((call) => call.args.includes("--is-inside-work-tree"))).toHaveLength(1);
+    expect(runner.calls.filter((call) => call.args.includes("--git-common-dir"))).toHaveLength(1);
+    expect(runner.calls).toHaveLength(5);
+  });
+
+  it("revalidates a reused sync status read when the upstream probe fails unexpectedly", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok("0\t0\n"),
+      { exitCode: 128, stdout: "", stderr: "fatal: cannot change to 'D:\\Repo': No such file or directory" },
+      { exitCode: 128, stdout: "", stderr: "fatal: cannot change to 'D:\\Repo': No such file or directory" },
+      failure("fatal: cannot change to 'D:\\Repo': No such file or directory")
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({ isValid: true });
+    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({
+      isValid: false,
+      error: "Repository folder does not exist or is no longer available."
+    });
+    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "rev-parse", "--is-inside-work-tree"]);
+  });
+
+  it("does not revalidate a reused sync status read for a branch without an upstream", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok("0\t0\n"),
+      { exitCode: 128, stdout: "", stderr: "fatal: no upstream configured for branch 'main'" },
+      failure("")
+    ]);
+    const service = new GitService(runner);
+
+    await service.getRepoSyncStatus("D:\\Repo");
+    await expect(service.getRepoSyncStatus("D:\\Repo")).resolves.toMatchObject({ isValid: true, ahead: 0, behind: 0 });
+    expect(runner.calls).toHaveLength(4);
+  });
+
+  it("reports the validation error when a reused file diff read fails because the repository is gone", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok(`${trackedRecord("M.", "a.ts")}\0`),
+      ok("diff --git a/a.ts b/a.ts\n+added\n"),
+      failure("fatal: not a git repository"),
+      failure("fatal: not a git repository"),
+      failure("fatal: not a git repository")
+    ]);
+    const service = new GitService(runner);
+
+    await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" });
+    await expect(service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "staged" })).resolves.toMatchObject({
+      kind: "error",
+      text: "Selected folder is not a git repository."
+    });
+  });
+
   it("reports no configured actions without a .githead folder", async () => {
     await withTempDir(async (dir) => {
       const runner = new FakeRunner(repoSummaryResults(dir));
@@ -3055,6 +3128,7 @@ describe("GitService", () => {
       args: [
         "-C",
         "D:\\Repo",
+        "--no-optional-locks",
         "show",
         "--format=",
         "--no-color",
@@ -3817,7 +3891,7 @@ describe("GitService", () => {
       text: diff
     });
     expect(runner.calls.at(-1)?.args).toEqual([
-      "-C", "D:\\Repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "stash@{0}^1", "stash@{0}^3", "--", "new.ts"
+      "-C", "D:\\Repo", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "stash@{0}^1", "stash@{0}^3", "--", "new.ts"
     ]);
   });
 
@@ -4575,6 +4649,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--no-optional-locks",
       "diff",
       "--cached",
       "--submodule=short",
@@ -4607,6 +4682,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--no-optional-locks",
       "diff",
       "--submodule=short",
       "--no-color",
@@ -4628,7 +4704,7 @@ describe("GitService", () => {
     const service = new GitService(runner);
 
     const diff = await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "unstaged" });
-    expect(runner.calls.map((call) => call.args.includes("status") ? "status" : call.args[2])).toEqual(["rev-parse", "status", "diff"]);
+    expect(runner.calls.map((call) => call.args.includes("status") ? "status" : call.args[2] === "--no-optional-locks" ? call.args[3] : call.args[2])).toEqual(["rev-parse", "status", "diff"]);
     expect(diff.fingerprint).toMatch(/^[0-9a-f]{40}$/);
 
     const latest = await service.getFileDiffFingerprint({ repoPath: "D:\\Repo", path: "a.ts", side: "unstaged" });
@@ -4666,7 +4742,8 @@ describe("GitService", () => {
     };
     const runner = new FakeRunner([
       ok("true\n"), ok(`${trackedRecord("M.", "a.ts")}\0`), cutOutput,
-      ok("true\n"), ok("? new.ts\0"), { ...ok("diff --git a/new.ts b/new.ts\n+new\n"), exitCode: 1 },
+      // The second file diff reuses the first read's repository validation.
+      ok("? new.ts\0"), { ...ok("diff --git a/new.ts b/new.ts\n+new\n"), exitCode: 1 },
       ok("true\n"), ok("diff --git a/a.ts b/a.ts\n+stashed\n")
     ]);
     const service = new GitService(runner);
@@ -4678,10 +4755,10 @@ describe("GitService", () => {
     expect(runner.calls[2]?.options).toMatchObject(viewerLimit);
 
     await service.getFileDiff({ repoPath: "D:\\Repo", path: "new.ts", side: "unstaged" });
-    expect(runner.calls[5]?.options).toMatchObject({ ...viewerLimit, cwd: "D:\\Repo" });
+    expect(runner.calls[4]?.options).toMatchObject({ ...viewerLimit, cwd: "D:\\Repo" });
 
     await service.getStashFileDiff({ repoPath: "D:\\Repo", stashRef: "stash@{0}", path: "a.ts" });
-    expect(runner.calls[7]?.options).toMatchObject(viewerLimit);
+    expect(runner.calls[6]?.options).toMatchObject(viewerLimit);
   });
 
   it("reads commit-plan diffs with one repository validation and one File Status call", async () => {
@@ -4889,6 +4966,31 @@ describe("GitService", () => {
     })).resolves.toMatchObject({
       kind: "error",
       text: "fatal: bad path"
+    });
+  });
+
+  it("retries repository validation on a replacement host when the process host exits during read context lookup", async () => {
+    const runner = new FakeRunner([
+      {
+        exitCode: -1,
+        stdout: "",
+        stderr: "",
+        error: "Githead's process host stopped before the command finished. The command's outcome is unknown.",
+        terminationReason: "exited"
+      },
+      ok("true\n"),
+      ok(trackedRecord("M.", "a.ts")),
+      ok("diff --git a/a.ts b/a.ts\n+ok\n")
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.getFileDiff({
+      repoPath: "D:\\Repo",
+      path: "a.ts",
+      side: "staged"
+    })).resolves.toMatchObject({
+      kind: "text",
+      text: "diff --git a/a.ts b/a.ts\n+ok\n"
     });
   });
 });

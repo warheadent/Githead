@@ -278,6 +278,21 @@ import {
 } from "./commitActionMenu";
 import { RepositorySnapshotCache, getRepoPathKey } from "./repositorySnapshotCache";
 import {
+  ACTIVE_GROUP_FOCUS_REFRESH_INTERVAL_MS,
+  ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS,
+  ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS,
+  ALL_REPOSITORIES_SWITCHER_REFRESH_INTERVAL_MS,
+  RefreshSequence,
+  applyRepositoryGroupScan,
+  claimRepoSyncStatuses,
+  createRepoSyncStatusMap,
+  getRepositoryWorkspacePaths,
+  isRefreshDue,
+  mergeRepoSyncStatuses,
+  pruneRepoSyncStatusMap,
+  replaceRepositoryGroup
+} from "./repositoryRefresh";
+import {
   RepositoryRefreshCoordinator,
   RepositoryRefreshDisposedError,
   type RepositoryRefreshRequest
@@ -616,6 +631,7 @@ interface RequestIds {
   repo: number;
   repositoryGroups: number;
   repoSyncStatuses: number;
+  activeRepositoryGroup: number;
   repositorySyncSettings: number;
   diff: number;
   diffFreshness: number;
@@ -876,9 +892,6 @@ const emptyStashComposer: StashComposerState = {
 const REPOSITORY_TRUST_REQUIRED_MESSAGE = "Repository trust is required before Githead can run Git operations that may execute configured hooks or local Git configuration.";
 const OPERATION_RECONCILE_INITIAL_DELAY_MS = 3_000;
 const OPERATION_RECONCILE_INTERVAL_MS = 10_000;
-// Each recent repository costs several Git processes to rescan. Focus changes
-// are frequent, for example clicking the window to move it.
-const FOCUS_RECENTS_REFRESH_INTERVAL_MS = 30_000;
 
 const initialState: AppState = {
   startupStatus: "loading",
@@ -1070,6 +1083,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     repo: 0,
     repositoryGroups: 0,
     repoSyncStatuses: 0,
+    activeRepositoryGroup: 0,
     repositorySyncSettings: 0,
     diff: 0,
     diffFreshness: 0,
@@ -1120,7 +1134,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const startupAttemptRef = useRef(0);
   const refreshDirtyFileStatusRef = useRef<() => Promise<void>>(async () => undefined);
   const windowFocusedRef = useRef(true);
-  const focusRecentsRefreshAtRef = useRef<number | null>(null);
+  // Last focus-driven refresh of the active repository's group, last scan of
+  // every recent repository, and last failed full scan (used for retry backoff).
+  const focusActiveGroupRefreshAtRef = useRef<number | null>(null);
+  const allRepositoriesRefreshAtRef = useRef<number | null>(null);
+  const allRepositoriesFailedAtRef = useRef<number | null>(null);
+  // Orders overlapping group and sync-status refreshes (see RefreshSequence).
+  const repoSyncStatusSequence = useRef(new RefreshSequence());
+  const repositoryGroupSequence = useRef(new RefreshSequence());
   const updateState = useCallback((updater: AppStateUpdater): void => {
     const base = stateRef.current;
     // Every write goes through the guest reconcile, so any path that activates a guest view also puts it in the slot.
@@ -1881,15 +1902,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return;
     }
 
+    const seq = repoSyncStatusSequence.current.next();
     try {
       const statuses = await window.githead.getRepoSyncStatuses(repoPaths);
       if (requestId !== requestIds.current.repoSyncStatuses) {
         return;
       }
 
+      // Statuses a later scoped refresh already updated keep their newer value.
+      const claimed = claimRepoSyncStatuses(repoSyncStatusSequence.current, statuses, seq);
       updateState((current) => ({
         ...current,
-        repoSyncStatuses: createRepoSyncStatusMap(repoPaths, statuses, current.repoSyncStatuses)
+        repoSyncStatuses: createRepoSyncStatusMap(repoPaths, claimed, current.repoSyncStatuses)
       }));
     } catch {
       if (requestId === requestIds.current.repoSyncStatuses) {
@@ -1910,16 +1934,34 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       updateState({ repositoryGroups: [] });
       return;
     }
+    // Stamped at the start so overlapping triggers do not start duplicate
+    // scans; a failed or empty scan clears it and records a retry backoff so
+    // persistent failures cannot restore an unbounded fan-out storm.
+    const startedAt = Date.now();
+    allRepositoriesRefreshAtRef.current = startedAt;
+    const markScanFailed = (): void => {
+      if (allRepositoriesRefreshAtRef.current === startedAt) {
+        allRepositoriesRefreshAtRef.current = null;
+        allRepositoriesFailedAtRef.current = Date.now();
+      }
+    };
+    const seq = repositoryGroupSequence.current.next();
     try {
-      const groups = await window.githead.getRepositoryGroups({
+      const scanned = await window.githead.getRepositoryGroups({
         repoPaths,
         activeRepoPath: stateRef.current.repoPath || null
       });
       if (!isCurrent()) return;
-      if (!groups.length) {
+      if (!scanned.length) {
+        markScanFailed();
         updateState({ repositoryGroups: [] });
         return;
       }
+      allRepositoriesFailedAtRef.current = null;
+      // Groups a later scoped refresh already replaced keep their newer value.
+      const claimed = repositoryGroupSequence.current.claim(scanned.map((group) => group.id), seq);
+      const newerGroupIds = new Set(scanned.map((group) => group.id).filter((id) => !claimed.has(id)));
+      const groups = applyRepositoryGroupScan(scanned, stateRef.current.repositoryGroups, newerGroupIds);
       const anchors = groups.map((group) => group.anchorPath);
       updateState((current) => ({
         ...current,
@@ -1929,9 +1971,101 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }));
       void loadRepoSyncStatuses(getRepositoryWorkspacePaths(groups, anchors));
     } catch {
-      if (isCurrent()) updateState({ repositoryGroups: [] });
+      if (isCurrent()) {
+        markScanFailed();
+        updateState({ repositoryGroups: [] });
+      }
     }
   }, [loadRepoSyncStatuses, updateState]);
+
+  /**
+   * Refreshes sync status for `repoPaths` only, keeping every other
+   * repository's status. Used for events on the active repository.
+   */
+  const loadScopedRepoSyncStatuses = useCallback(async (repoPaths: string[]): Promise<void> => {
+    if (!repoPaths.length) return;
+    const seq = repoSyncStatusSequence.current.next();
+    let statuses: RepoSyncStatus[];
+    try {
+      statuses = await window.githead.getRepoSyncStatuses(repoPaths);
+    } catch {
+      return;
+    }
+    const claimed = claimRepoSyncStatuses(repoSyncStatusSequence.current, statuses, seq);
+    if (!claimed.length) return;
+    updateState((current) => ({
+      ...current,
+      repoSyncStatuses: mergeRepoSyncStatuses(
+        repoPaths,
+        claimed,
+        current.repoSyncStatuses,
+        getRepositoryWorkspacePaths(current.repositoryGroups, current.repoRecents)
+      )
+    }));
+  }, [updateState]);
+
+  /**
+   * Refreshes the active repository's group (its worktrees) and the sync
+   * status of that group's workspaces, without probing other recent
+   * repositories. An event on the active repository cannot change another
+   * group, and a scan of every recent repository spawns several Git commands
+   * per repository.
+   */
+  const refreshActiveRepositoryGroup = useCallback(async (): Promise<void> => {
+    const { repoPath, repositoryGroups, repoRecents } = stateRef.current;
+    if (!repoPath) return;
+    const group = findRepositoryGroup(repositoryGroups, repoPath);
+    if (!group) {
+      // Groups failed to load, or the startup scan is still running: retry
+      // the full scan once the failure backoff elapses, unless one is in flight.
+      if (
+        !repositoryGroups.length
+        && repoRecents.length
+        && allRepositoriesRefreshAtRef.current === null
+        && isRefreshDue(allRepositoriesFailedAtRef.current, Date.now(), ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS)
+      ) {
+        void loadRepositoryGroups();
+      }
+      return;
+    }
+    const requestId = ++requestIds.current.activeRepositoryGroup;
+    const seq = repositoryGroupSequence.current.next();
+    const isCurrent = (): boolean => requestId === requestIds.current.activeRepositoryGroup
+      && isSameRepoPath(stateRef.current.repoPath, repoPath);
+    let scanned: RepositoryGroup[];
+    try {
+      scanned = await window.githead.getRepositoryGroups({ repoPaths: group.recentPaths, activeRepoPath: repoPath });
+    } catch {
+      return;
+    }
+    if (!isCurrent()) return;
+    const [next] = scanned;
+    // A changed anchor or split group changes the saved recents, which only a
+    // full scan reconciles.
+    if (scanned.length !== 1 || !next || next.id !== group.id || !isSameRepoPath(next.anchorPath, group.anchorPath)) {
+      void loadRepositoryGroups();
+      return;
+    }
+    if (!stateRef.current.repositoryGroups.some((candidate) => candidate.id === group.id)) return;
+    if (!repositoryGroupSequence.current.claim([group.id], seq).size) return;
+    updateState((current) => {
+      const groups = replaceRepositoryGroup(current.repositoryGroups, group.id, next);
+      return groups === current.repositoryGroups ? current : {
+        ...current,
+        repositoryGroups: groups,
+        repoSyncStatuses: pruneRepoSyncStatusMap(getRepositoryWorkspacePaths(groups, current.repoRecents), current.repoSyncStatuses)
+      };
+    });
+    void loadScopedRepoSyncStatuses(getRepositoryWorkspacePaths([next], [next.anchorPath]));
+  }, [loadRepositoryGroups, loadScopedRepoSyncStatuses, updateState]);
+
+  /** Refreshes sync status for the active repository's group, or the active repository alone. */
+  const refreshActiveRepoSyncStatuses = useCallback((): void => {
+    const { repoPath, repositoryGroups } = stateRef.current;
+    if (!repoPath) return;
+    const group = findRepositoryGroup(repositoryGroups, repoPath);
+    void loadScopedRepoSyncStatuses(group ? getRepositoryWorkspacePaths([group], [group.anchorPath]) : [repoPath]);
+  }, [loadScopedRepoSyncStatuses]);
 
   const runRepoRefresh = useCallback(async (
     repoPath: string,
@@ -2021,6 +2155,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       const applySection = (section: RepoStatusSection | RepoMetadataSection): boolean => {
         if (!isRefreshCurrent() || section.generation !== requestId || !isSameRepoPath(section.repoPath, repoPath)) return false;
+        // A sync-status scan that started earlier must not overwrite this newer status.
+        repoSyncStatusSequence.current.claim([getRepoPathKey(repoPath)], repoSyncStatusSequence.current.next());
         updateState((current) => {
           const summary = { ...current.summary!, ...section };
           return reconcileGitHubUiState(reconcileSelection({
@@ -2216,12 +2352,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       } else {
         preloadedHistoryRequestId.current = null;
         void refreshRepo({ reason: "repository-change", silent: true });
-        void loadRepositoryGroups();
+        // Refs or worktrees changed in this repository only; other recent repositories are not probed.
+        void refreshActiveRepositoryGroup();
       }
     });
 
     return cleanupRepoChanged;
-  }, [checkSelectedDiffFreshness, loadRepositoryGroups, refreshDirtyFileStatus, refreshRepo]);
+  }, [checkSelectedDiffFreshness, refreshActiveRepositoryGroup, refreshDirtyFileStatus, refreshRepo]);
 
   useEffect(() => {
     setWorkflowQuery({ ...DEFAULT_WORKFLOW_QUERY });
@@ -2259,11 +2396,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         reason: "focus"
       });
       const now = Date.now();
-      const lastRefreshAt = focusRecentsRefreshAtRef.current;
-      if (lastRefreshAt === null || now - lastRefreshAt >= FOCUS_RECENTS_REFRESH_INTERVAL_MS) {
-        focusRecentsRefreshAtRef.current = now;
+      if (
+        isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
+        && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS)
+      ) {
+        focusActiveGroupRefreshAtRef.current = now;
         // Loading groups also refreshes the sync status of every workspace.
         void loadRepositoryGroups();
+      } else if (isRefreshDue(focusActiveGroupRefreshAtRef.current, now, ACTIVE_GROUP_FOCUS_REFRESH_INTERVAL_MS)) {
+        focusActiveGroupRefreshAtRef.current = now;
+        void refreshActiveRepositoryGroup();
       }
     };
 
@@ -2273,7 +2415,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
     };
-  }, [loadRepositoryGroups, refreshDirtyFileStatus]);
+  }, [loadRepositoryGroups, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
 
   const switchRepo = useCallback(async (repoPath: string, options: { addToRecents?: boolean; recentAnchorPath?: string; location?: WorkspaceLocation } = {}): Promise<void> => {
     const nextRepoPath = repoPath.trim();
@@ -2745,9 +2887,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (refreshCurrentRepository) {
       repositorySnapshots.current.delete(stateRef.current.repoPath);
       void refreshRepo({ reason: "operation", silent: true });
-      void loadRepoSyncStatuses();
+      refreshActiveRepoSyncStatuses();
     }
-  }, [loadRepoSyncStatuses, refreshRepo, updateState]);
+  }, [refreshActiveRepoSyncStatuses, refreshRepo, updateState]);
 
   const coordinatedOperationKey = [
     ...(state.activeOperation?.coordinated ? [state.activeOperation.operationId] : []),
@@ -3465,10 +3607,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           reason: "operation",
           silent: true
         });
-        void loadRepoSyncStatuses();
+        // A fetch updates remote refs shared by this repository's worktrees only.
+        refreshActiveRepoSyncStatuses();
       }
     }
-  }, [createActiveOperation, finishActiveOperation, isActiveOperationCurrent, loadRepoSyncStatuses, refreshRepo, updateState]);
+  }, [createActiveOperation, finishActiveOperation, isActiveOperationCurrent, refreshActiveRepoSyncStatuses, refreshRepo, updateState]);
 
   const autoFetchRepoPath = state.summary?.isValid && state.summary.capabilities.fetch && hasFetchRemote(state.summary)
     ? state.summary.repoPath
@@ -4157,21 +4300,21 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const result = await runRepoOperation("Creating worktree", undefined, (operationId) => window.githead.createWorktree({ ...request, repoPath, operationId } as GitWorktreeCreateRequest & { operationId: string }));
     if (!result) return "Another repository operation is already running.";
     if (result.exitCode !== 0) {
-      await loadRepositoryGroups();
+      await refreshActiveRepositoryGroup();
       return result.errorKind === "cancelled"
         ? "Worktree creation was cancelled. Check the destination before retrying. Git may have left a folder or created the branch."
         : result.stderr || "Unable to create worktree.";
     }
     if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return "The active repository changed. Reopen Add worktree and try again.";
     updateState({ worktreeDialogOpen: false });
-    await loadRepositoryGroups();
+    await refreshActiveRepositoryGroup();
     if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return null;
     await switchRepo(request.destinationPath, {
       addToRecents: true,
       ...(repositoryGroup ? { recentAnchorPath: repositoryGroup.anchorPath } : {})
     });
     return null;
-  }, [ensureTrustedRepo, isInvocationCurrent, loadRepositoryGroups, runRepoOperation, switchRepo, updateState]);
+  }, [ensureTrustedRepo, isInvocationCurrent, refreshActiveRepositoryGroup, runRepoOperation, switchRepo, updateState]);
 
   const openWorktreeRemoval = useCallback(async (worktree: GitWorktree): Promise<void> => {
     const repoPath = stateRef.current.repoPath;
@@ -4209,11 +4352,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (result?.exitCode === 0) {
       repositorySnapshots.current.delete(target.path);
       updateState({ worktreeRemoveTarget: null, worktreeRemovalCheck: null, worktreeRemovalChecking: false });
-      await loadRepositoryGroups();
+      await refreshActiveRepositoryGroup();
     } else if (result) {
       updateState({ worktreeRemovalCheck: { ...removalCheck, canRemove: false, reason: result.stderr || "Unable to remove worktree." } });
     }
-  }, [ensureTrustedRepo, isInvocationCurrent, loadRepositoryGroups, runRepoOperation, updateState]);
+  }, [ensureTrustedRepo, isInvocationCurrent, refreshActiveRepositoryGroup, runRepoOperation, updateState]);
 
   const downloadStatusLfsPreview = useCallback(async (): Promise<void> => {
     const snapshot = stateRef.current.selection;
@@ -7500,7 +7643,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     switcherFocusesViewRef.current = false;
     setQuickSwitcherQuery("");
     setQuickSwitcherMode(mode);
-  }, []);
+    // The switcher lists every recent repository with its worktrees and sync
+    // status, so it rescans them on demand when the last scan is not recent.
+    if (mode === "all" && isRefreshDue(allRepositoriesRefreshAtRef.current, Date.now(), ALL_REPOSITORIES_SWITCHER_REFRESH_INTERVAL_MS)) {
+      void loadRepositoryGroups();
+    }
+  }, [loadRepositoryGroups]);
 
   const closeQuickSwitcher = useCallback((): void => {
     setQuickSwitcherMode(null);
@@ -15133,14 +15281,6 @@ function areRepoPathListsEqual(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((repoPath, index) => isSameRepoPath(repoPath, right[index] ?? ""));
 }
 
-function getRepositoryWorkspacePaths(groups: RepositoryGroup[], fallback: string[]): string[] {
-  if (!groups.length) return fallback;
-  const paths = groups.flatMap((group) => group.worktrees.length
-    ? group.worktrees.filter((worktree) => !worktree.isBare && !worktree.prunable).map((worktree) => worktree.path)
-    : [group.anchorPath]);
-  return [...new Map(paths.map((repoPath) => [getRepoPathKey(repoPath), repoPath])).values()];
-}
-
 interface HeaderRepository {
   displayName: string;
   /** The path the repository context menu acts on, with the row it belongs to. */
@@ -15175,44 +15315,6 @@ function findRepositoryGroup(groups: RepositoryGroup[], repoPath: string): Repos
   return groups.find((group) => group.worktrees.some((worktree) => isSameRepoPath(worktree.path, repoPath)) || group.recentPaths.some((recent) => isSameRepoPath(recent, repoPath))) ?? null;
 }
 
-function createRepoSyncStatusMap(
-  repoPaths: string[],
-  statuses: RepoSyncStatus[],
-  previous: Record<string, RepoSyncStatus> = {}
-): Record<string, RepoSyncStatus> {
-  const statusesByKey = new Map(statuses.map((status) => [
-    getRepoPathKey(status.repoPath),
-    status
-  ]));
-  const next: Record<string, RepoSyncStatus> = {};
-
-  for (const repoPath of repoPaths) {
-    const key = getRepoPathKey(repoPath);
-    const status = statusesByKey.get(key) ?? previous[key];
-    if (status) {
-      next[key] = status;
-    }
-  }
-
-  return next;
-}
-
-function pruneRepoSyncStatusMap(
-  repoPaths: string[],
-  statuses: Record<string, RepoSyncStatus>
-): Record<string, RepoSyncStatus> {
-  const next: Record<string, RepoSyncStatus> = {};
-
-  for (const repoPath of repoPaths) {
-    const key = getRepoPathKey(repoPath);
-    const status = statuses[key];
-    if (status) {
-      next[key] = status;
-    }
-  }
-
-  return next;
-}
 
 function createRepoSyncStatusFromSummary(summary: RepoSummary): RepoSyncStatus {
   const counts = getAheadBehindCounts(summary);

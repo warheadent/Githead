@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { serveProcessRunner, type ProcessHostRequest, type ProcessHostResponse } from "./processHostProtocol";
 import type { ProcessInput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
+import { LaneProcessRunner } from "./laneProcessRunner";
 import { UtilityProcessRunner, type ProcessHostConnection } from "./utilityProcessRunner";
 
 interface FakeHost {
@@ -191,5 +192,69 @@ describe("UtilityProcessRunner", () => {
     expect(fallback.runBinary).toHaveBeenCalledWith("git", ["show"], { maxBytes: 4 });
     // A failed start is retried by the next command rather than cached.
     expect(createHost).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("UtilityProcessRunner foreground and background lanes", () => {
+  function createLanes(foregroundRunner: ProcessRunner, backgroundRunner: ProcessRunner) {
+    const foregroundHosts: FakeHost[] = [];
+    const backgroundHosts: FakeHost[] = [];
+    const foreground = new UtilityProcessRunner(async () => {
+      const host = createFakeHost(foregroundRunner);
+      foregroundHosts.push(host);
+      return host.connection;
+    }, unusedFallback());
+    const background = new UtilityProcessRunner(async () => {
+      const host = createFakeHost(backgroundRunner);
+      backgroundHosts.push(host);
+      return host.connection;
+    }, foreground);
+    return { lanes: new LaneProcessRunner(foreground, background), foregroundHosts, backgroundHosts };
+  }
+
+  it("serves foreground reads while a background host is stalled", async () => {
+    const foregroundRunner: ProcessRunner = { run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "diff", stderr: "" }) };
+    const backgroundRunner: ProcessRunner = { run: vi.fn(() => new Promise<ProcessResult>(() => {})) };
+    const { lanes } = createLanes(foregroundRunner, backgroundRunner);
+
+    void lanes.runInBackground(() => Promise.all([lanes.run("git", ["worktree", "list"]), lanes.run("git", ["rev-list"])]));
+    await vi.waitFor(() => expect(backgroundRunner.run).toHaveBeenCalledTimes(2));
+
+    await expect(lanes.run("git", ["diff"])).resolves.toMatchObject({ stdout: "diff" });
+    expect(foregroundRunner.run).toHaveBeenCalledTimes(1);
+    expect(foregroundRunner.run).toHaveBeenCalledWith("git", ["diff"], expect.anything());
+  });
+
+  it("fails only background commands when the background host exits", async () => {
+    const foregroundRunner: ProcessRunner = {
+      run: vi.fn()
+        .mockReturnValueOnce(new Promise<ProcessResult>((resolve) => setTimeout(() => resolve({ exitCode: 0, stdout: "status", stderr: "" }), 10)))
+    };
+    const backgroundRunner: ProcessRunner = {
+      run: vi.fn()
+        .mockReturnValueOnce(new Promise(() => {}))
+        .mockResolvedValue({ exitCode: 0, stdout: "probe", stderr: "" })
+    };
+    const { lanes, backgroundHosts } = createLanes(foregroundRunner, backgroundRunner);
+
+    const foreground = lanes.run("git", ["status"]);
+    const background = lanes.runInBackground(() => lanes.run("git", ["rev-list"]));
+    await vi.waitFor(() => expect(backgroundRunner.run).toHaveBeenCalledTimes(1));
+    backgroundHosts[0]!.exit();
+
+    await expect(background).resolves.toMatchObject({ exitCode: -1, error: expect.stringContaining("process host stopped") });
+    await expect(foreground).resolves.toMatchObject({ exitCode: 0, stdout: "status" });
+    await expect(lanes.runInBackground(() => lanes.run("git", ["rev-list"]))).resolves.toMatchObject({ stdout: "probe" });
+    expect(backgroundHosts).toHaveLength(2);
+  });
+
+  it("runs background commands in the foreground host when the background host cannot start", async () => {
+    const foregroundRunner: ProcessRunner = { run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "shared", stderr: "" }) };
+    const foreground = new UtilityProcessRunner(async () => createFakeHost(foregroundRunner).connection, unusedFallback());
+    const background = new UtilityProcessRunner(vi.fn().mockRejectedValue(new Error("Utility processes are unavailable.")), foreground);
+    const lanes = new LaneProcessRunner(foreground, background);
+
+    await expect(lanes.runInBackground(() => lanes.run("git", ["rev-list"]))).resolves.toMatchObject({ stdout: "shared" });
+    expect(foregroundRunner.run).toHaveBeenCalledWith("git", ["rev-list"], expect.anything());
   });
 });

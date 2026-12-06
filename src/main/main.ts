@@ -165,6 +165,7 @@ import { reportGitHubFailure } from "./githubOperationReporter";
 import { RequestRegistry } from "./requestRegistry";
 import { LoreService } from "./loreService";
 import { InstrumentedProcessRunner } from "./instrumentedProcessRunner";
+import { LaneProcessRunner } from "./laneProcessRunner";
 import {
   reportOperationalFailure,
   reportUnexpectedError
@@ -211,8 +212,16 @@ const hostedProcessRunner = new UtilityProcessRunner(
   createUtilityProcessHostFactory(path.join(__dirname, "process-host.js")),
   new NodeProcessRunner()
 );
+// Background probes across all recent repositories run in a second host, so a
+// stalled process start there never delays interactive reads. If that host
+// cannot start, they share the foreground host rather than this thread.
+const backgroundHostedProcessRunner = new UtilityProcessRunner(
+  createUtilityProcessHostFactory(path.join(__dirname, "process-host.js"), "Githead Background Process Host"),
+  hostedProcessRunner
+);
+const processLanes = new LaneProcessRunner(hostedProcessRunner, backgroundHostedProcessRunner);
 const processRunner = new CancellableProcessRunner(
-  new InstrumentedProcessRunner(hostedProcessRunner, performanceDiagnostics)
+  new InstrumentedProcessRunner(processLanes, performanceDiagnostics)
 );
 const gitService = new GitService(processRunner);
 const gitIndexLockService = new GitIndexLockService(processRunner);
@@ -383,6 +392,7 @@ function getDisplayWorkAreas(): Electron.Rectangle[] {
 app.whenReady().then(async () => {
   app.setAppUserModelId("com.githead.gui");
   hostedProcessRunner.start();
+  backgroundHostedProcessRunner.start();
   const appSettings = await getAppSettingsService().getSettings();
   setSentryTelemetryEnabled(appSettings.privacy.shareAnonymousDiagnostics);
   await createWindow();
@@ -563,10 +573,11 @@ ipcMain.handle(IPC_CHANNELS.getRepoRecents, async () => {
   return getRepoRecentsService().getRecents();
 });
 
-ipcMain.handle(IPC_CHANNELS.getRepoSyncStatuses, async (_event, repoPaths: string[]) => {
+// Multi-repository probes run in the background process lane.
+ipcMain.handle(IPC_CHANNELS.getRepoSyncStatuses, (_event, repoPaths: string[]) => processLanes.runInBackground(async () => {
   const trusted = await Promise.all(repoPaths.map((repoPath) => isTrustedRepo(repoPath)));
   return vcsRouter.getRepoSyncStatuses(repoPaths.filter((_repoPath, index) => trusted[index]));
-});
+}));
 
 ipcMain.handle(IPC_CHANNELS.addRepoRecent, async (_event, request: RepositoryRecentSelectionRequest) => {
   let anchorPath = request.anchorPath;
@@ -599,10 +610,10 @@ ipcMain.handle(IPC_CHANNELS.reorderRepoRecents, async (_event, repoPaths: string
   return getRepoRecentsService().reorderRecents(repoPaths);
 });
 
-ipcMain.handle(IPC_CHANNELS.getRepositoryGroups, async (_event, request: RepositoryGroupsRequest) => {
+ipcMain.handle(IPC_CHANNELS.getRepositoryGroups, (_event, request: RepositoryGroupsRequest) => processLanes.runInBackground(async () => {
   const groups = await vcsRouter.getRepositoryGroups(request.repoPaths, isTrustedRepo);
   return getRepoRecentsService().reconcileGroups(groups, request.activeRepoPath);
-});
+}));
 
 ipcMain.handle(IPC_CHANNELS.getRepoTrust, async (_event, request: RepoTrustRequest) => {
   const trustPath = await vcsRouter.resolveTrustPath(request.repoPath);
