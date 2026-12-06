@@ -1,41 +1,73 @@
 /**
- * Every element the "Light and shading" layer in styles.css paints a pointer highlight on.
- * A selector added there has to be covered here, or its highlight stays off screen.
+ * The "Light and shading" layer in styles.css sets `--pointer-light: 1` on every element it lights, so that
+ * block stays the only list of lit elements. The property does not inherit, so only those elements report 1.
  */
-export const POINTER_HIGHLIGHT_TARGETS = "button[data-variant], .branch-pill, .file-row, .history-row, .commit-file-row, .quick-switcher-option";
+const LIT_PROPERTY = "--pointer-light";
+
+type PendingPoint = { x: number; y: number; target: Element | null };
 
 /**
- * Report the pointer position to the element under it, so its highlight follows the pointer.
- * One passive listener, at most one write per frame, and only on the hovered targets.
+ * Report the pointer position to the lit elements under it, so their light follows the pointer.
+ * Passive listeners only, at most one pass per frame, and only the lit elements under the pointer are written.
+ * Scrolling under a still pointer moves the light onto whatever is now under it.
  */
 export function attachPointerHighlight(root: Document): () => void {
-  const media = window.matchMedia?.("(hover: hover) and (pointer: fine)");
-  if (!media) return () => undefined;
+  const view = root.defaultView;
+  const media = view?.matchMedia?.("(hover: hover) and (pointer: fine)");
+  if (!view || !media) return () => undefined;
   let frame = 0;
-  let pending: PointerEvent | null = null;
+  // The last mouse position, kept so a scroll can re-hit-test it. Cleared when the pointer leaves the window.
+  let point: PendingPoint | null = null;
+
+  const isLit = (element: Element): element is HTMLElement =>
+    element instanceof view.HTMLElement && view.getComputedStyle(element).getPropertyValue(LIT_PROPERTY).trim() === "1";
+
   const flush = (): void => {
     frame = 0;
-    const event = pending;
-    pending = null;
-    if (!event || !(event.target instanceof Element)) return;
-    // A row and a button inside it both follow the pointer.
-    for (let target = event.target.closest<HTMLElement>(POINTER_HIGHLIGHT_TARGETS); target; target = target.parentElement?.closest<HTMLElement>(POINTER_HIGHLIGHT_TARGETS) ?? null) {
-      const bounds = target.getBoundingClientRect();
-      target.style.setProperty("--pointer-x", `${Math.round(event.clientX - bounds.left)}px`);
-      target.style.setProperty("--pointer-y", `${Math.round(event.clientY - bounds.top)}px`);
+    if (!point) return;
+    const start = point.target?.isConnected ? point.target : root.elementFromPoint(point.x, point.y);
+    const { x, y } = point;
+    // A later frame without a move (a scroll) hit-tests again, since the content under the pointer moved.
+    point.target = null;
+    // A row and a button inside it both follow the pointer. Read every box before writing any position,
+    // so the writes cannot force a second layout inside the frame.
+    const targets: HTMLElement[] = [];
+    for (let element = start; element; element = element.parentElement) {
+      if (isLit(element)) targets.push(element);
     }
+    const boxes = targets.map((target) => target.getBoundingClientRect());
+    // --pointer-x-end measures from the right edge, for overlays anchored there, such as a file row's actions.
+    targets.forEach((target, index) => {
+      const box = boxes[index]!;
+      target.style.setProperty("--pointer-x", `${Math.round(x - box.left)}px`);
+      target.style.setProperty("--pointer-x-end", `${Math.round(box.right - x)}px`);
+      target.style.setProperty("--pointer-y", `${Math.round(y - box.top)}px`);
+    });
+  };
+  const schedule = (): void => {
+    frame ||= view.requestAnimationFrame(flush);
   };
   const move = (event: PointerEvent): void => {
     if (!media.matches || event.pointerType !== "mouse") return;
-    pending = event;
-    frame ||= requestAnimationFrame(flush);
+    point = { x: event.clientX, y: event.clientY, target: event.target instanceof Element ? event.target : null };
+    schedule();
+  };
+  const scroll = (): void => {
+    if (point) schedule();
+  };
+  const leave = (event: PointerEvent): void => {
+    if (event.relatedTarget === null) point = null;
   };
 
   root.addEventListener("pointermove", move, { passive: true });
+  root.addEventListener("pointerout", leave, { passive: true });
+  root.addEventListener("scroll", scroll, { capture: true, passive: true });
   return () => {
     root.removeEventListener("pointermove", move);
-    if (frame) cancelAnimationFrame(frame);
+    root.removeEventListener("pointerout", leave);
+    root.removeEventListener("scroll", scroll, { capture: true });
+    if (frame) view.cancelAnimationFrame(frame);
     frame = 0;
-    pending = null;
+    point = null;
   };
 }

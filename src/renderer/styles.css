@@ -9751,6 +9751,13 @@ textarea,
  */
 @property --pointer-x { syntax: "<length>"; inherits: false; initial-value: -999px; }
 @property --pointer-y { syntax: "<length>"; inherits: false; initial-value: -999px; }
+@property --pointer-x-end { syntax: "<length>"; inherits: false; initial-value: -999px; }
+/* How lit the element is: 0 at rest, 1 under the pointer. It eases, so the light fades in and out. */
+@property --pointer-alpha { syntax: "<number>"; inherits: false; initial-value: 0; }
+/* 1 on every element that takes the pointer light. pointerHighlight.ts reads it to find them. */
+@property --pointer-light { syntax: "<integer>"; inherits: false; initial-value: 0; }
+/* The pool image, resolved on each lit element. It does not inherit, so a child never paints its parent's light. */
+@property --pool { syntax: "*"; inherits: false; }
 
 @media (forced-colors: none) {
   :root:is([data-visual-effects="standard"], [data-visual-effects="full"]) {
@@ -9773,11 +9780,23 @@ textarea,
     --shadow-panel: 0 1px 1px var(--shade-soft), 0 4px 10px -4px var(--shade-soft), 0 20px 36px -22px var(--shade-deep);
     --shadow-overlay: 0 0 0 1px rgb(15 23 42 / 0.07), 0 3px 6px rgb(15 23 42 / 0.08), 0 22px 48px -8px rgb(15 23 42 / 0.26), inset 0 1px 0 var(--light-edge);
     /*
-     * The highlight is the hover fill with more of the theme's chroma and no extra weight, so text under
-     * the pointer keeps the contrast it has on a plain hover. On a filled button it may only brighten.
+     * The pointer light on rows. In light mode the pool brightens the fill, which only raises the contrast of
+     * the dark text on it. The glint lights the top edge of a hovered row and never sits behind text.
      */
-    --pointer-highlight: oklch(from var(--hover) calc(l + 0.01) calc(c * 3.5) h);
-    --pointer-highlight-on-fill: rgb(255 255 255 / 0.1);
+    --pointer-pool: oklch(from var(--hover) calc(l + 0.03) calc(c * 3) h);
+    --pointer-pool-selected: oklch(from var(--selected) calc(l + 0.035) calc(c * 1.4) h);
+    --pointer-glint: rgb(255 255 255 / 0.95);
+    /*
+     * A hovered key glows around its edge in the accent: a hairline ring and a short halo that sits 1px low,
+     * like light bouncing off the bench under the key. In light mode the accent is lifted so the halo reads as
+     * light, not ink.
+     */
+    --glow-lift: 0.1;
+    --glow-chroma: 1;
+    --glow-ring-alpha: 0.45;
+    --glow-halo-alpha: 0.45;
+    --glow-blur: 10px;
+    --window-close-hover: var(--destructive);
     /* Hover moves a filled button away from its label colour, which leaves room for the highlight. */
     --fill-hover-shift: black;
 
@@ -9792,8 +9811,21 @@ textarea,
       --key-lip: color-mix(in oklch, var(--input) 60%, black);
       --shadow-well: inset 0 2px 4px rgb(0 0 0 / 0.55), inset 0 0 0 1px rgb(0 0 0 / 0.3), 0 1px 0 rgb(255 255 255 / 0.05);
       --shadow-overlay: 0 0 0 1px rgb(255 255 255 / 0.08), 0 3px 6px rgb(0 0 0 / 0.45), 0 22px 48px -8px rgb(0 0 0 / 0.75), inset 0 1px 0 var(--light-edge);
-      --pointer-highlight: oklch(from var(--hover) calc(l - 0.01) calc(c * 3.5) h);
-      --pointer-highlight-on-fill: rgb(255 255 255 / 0.28);
+      /*
+       * Light text on a dark fill loses contrast as the fill brightens, and muted text (row paths, the Pull
+       * and Push labels) already sits at the AA floor on hover. So the pool only adds the theme's hue there,
+       * the glint and rim carry the light, and only a selected fill, which has room, gets brighter.
+       */
+      --pointer-pool: oklch(from var(--hover) l calc(c * 2.5) h);
+      --pointer-pool-selected: oklch(from var(--selected) calc(l + 0.025) calc(c * 1.3) h);
+      --pointer-glint: rgb(255 255 255 / 0.2);
+      /* High-chroma themes stay calm in the dark. */
+      --glow-lift: 0;
+      --glow-chroma: 0.85;
+      --glow-ring-alpha: 0.55;
+      --glow-halo-alpha: 0.5;
+      /* Dark mode's lighter red leaves the white close glyph short of 3:1, so the hover darkens it. */
+      --window-close-hover: color-mix(in oklch, var(--destructive) 88%, black);
       --fill-hover-shift: white;
     }
 
@@ -9826,6 +9858,19 @@ textarea,
     .commit-submit-group[data-primary] {
       background-image: var(--enamel-face);
       box-shadow: var(--shadow-enamel);
+    }
+
+    /*
+     * The commit group is one enamel key split in two. Its halves tint the gloss instead of covering it, so a
+     * hovered half keeps the gloss and the lower lip, and the split line takes on the gradient beneath it.
+     * Hover shifts away from the label colour like any filled button.
+     */
+    .commit-submit-group[data-primary] button:enabled:hover {
+      background-color: color-mix(in oklch, var(--fill-hover-shift) 10%, transparent);
+    }
+
+    .commit-submit-group[data-primary] > .commit-submit-menu {
+      border-left-color: color-mix(in oklch, var(--primary-foreground) 30%, transparent);
     }
 
     button[data-variant="default"]:enabled:hover {
@@ -9875,7 +9920,7 @@ textarea,
     /* The active segment is a raised key. The file layout toggle keeps its flat selected fill. */
     [data-slot="segmented"]:not(.status-file-view-mode) > [data-slot="segmented-item"][data-state="active"],
     [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"] > [data-slot="tabs-trigger"][data-state="active"] {
-      background-image: var(--key-face);
+      background-image: var(--pool, none), var(--key-face);
       box-shadow: var(--shadow-key);
     }
 
@@ -9933,26 +9978,167 @@ textarea,
       pointer-events: none;
     }
 
-    /*
-     * The pointer leaves a soft highlight on what it is over. pointerHighlight.ts writes --pointer-x and
-     * --pointer-y on the hovered element; its target list has to cover every selector painted here.
-     */
+    /* Close turns solid red with a white glyph. */
+    button.window-control-close:enabled:hover {
+      background-color: var(--window-close-hover);
+    }
+
     @media (hover: hover) and (pointer: fine) {
-      :is(.file-row, .history-row, .commit-file-row, .quick-switcher-option):hover {
-        background-image: radial-gradient(150px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight), transparent 72%);
+      /*
+       * Rows, segments, and tabs take the pointer light inside them: a soft pool under the pointer, and on rows a
+       * glint along the top edge. It fades in and out instead of switching. pointerHighlight.ts finds these
+       * elements by --pointer-light and writes --pointer-x and --pointer-y on them, so this rule is the only
+       * list of them.
+       */
+      :is(.file-row, .history-row, .commit-file-row, .commit-plan-file, .stash-list-row, .stash-file-row, .file-history-row, .activity-run-row, .github-row, .quick-switcher-option:not([aria-disabled="true"])),
+      :is([data-slot="segmented-item"], [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"] > [data-slot="tabs-trigger"]) {
+        --pointer-light: 1;
+        --pool-color: var(--pointer-pool);
+        --pool-size: 150px 60px;
+        /*
+         * An eased falloff, so the pool has no visible edge. The stops and the glint colour are resolved here, at
+         * this element's own strength, and inherit as they are, so an overlay inside it can paint the same light.
+         */
+        --pool-stops:
+          oklch(from var(--pool-color) l c h / calc(alpha * var(--pointer-alpha))),
+          oklch(from var(--pool-color) l c h / calc(alpha * var(--pointer-alpha) * 0.8)) 22%,
+          oklch(from var(--pool-color) l c h / calc(alpha * var(--pointer-alpha) * 0.48)) 44%,
+          oklch(from var(--pool-color) l c h / calc(alpha * var(--pointer-alpha) * 0.2)) 66%,
+          oklch(from var(--pool-color) l c h / calc(alpha * var(--pointer-alpha) * 0.05)) 86%,
+          transparent;
+        --glint-stop: oklch(from var(--pointer-glint) l c h / calc(alpha * var(--pointer-alpha)));
+        --pool: radial-gradient(var(--pool-size) at var(--pointer-x) var(--pointer-y), var(--pool-stops));
+
+        &:hover {
+          --pointer-alpha: 1;
+        }
       }
 
-      button[data-variant="ghost"]:enabled:hover {
-        background-image: radial-gradient(72px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight), transparent 72%);
+      :is(.file-row, .history-row, .commit-file-row, .commit-plan-file, .stash-list-row, .stash-file-row, .file-history-row, .activity-run-row, .github-row, .quick-switcher-option:not([aria-disabled="true"])) {
+        background-image:
+          var(--pool),
+          radial-gradient(120px 2px at var(--pointer-x) 0, var(--glint-stop), transparent);
+        background-repeat: no-repeat;
+        background-size: 100% 100%, 100% 1px;
+        transition: --pointer-alpha 260ms var(--ease-out);
+
+        &:hover {
+          transition-duration: 80ms;
+        }
+
+        &:is(.is-selected, [aria-selected="true"]) {
+          --pool-color: var(--pointer-pool-selected);
+        }
       }
 
-      button:is([data-variant="outline"], [data-variant="secondary"]):enabled:hover:not(:active, [aria-pressed="true"]),
-      .branch-pill:hover:not(:active) {
-        background-image: var(--key-face), radial-gradient(72px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight), transparent 72%);
+      /*
+       * A file row's hover actions cover the end of its path with a solid fade, which would cut the row's light
+       * off in a hard band. They paint the same light under the fade, positioned from the right edge they share
+       * with the row and faded in over the same 12px, so the light runs straight across.
+       */
+      .file-row-actions {
+        --pointer-x-end: inherit;
+        --pointer-y: inherit;
+        isolation: isolate;
+
+        &::before {
+          --pointer-x-end: inherit;
+          --pointer-y: inherit;
+          content: "";
+          position: absolute;
+          inset: 0;
+          z-index: -1;
+          border-radius: inherit;
+          background-image:
+            radial-gradient(var(--pool-size) at calc(100% - var(--pointer-x-end)) var(--pointer-y), var(--pool-stops)),
+            radial-gradient(120px 2px at calc(100% - var(--pointer-x-end)) 0, var(--glint-stop), transparent);
+          background-repeat: no-repeat;
+          background-size: 100% 100%, 100% 1px;
+          mask-image: linear-gradient(to right, transparent, #000 12px);
+          pointer-events: none;
+        }
       }
 
-      button:is([data-variant="default"], [data-variant="destructive"]):enabled:hover:not(:active) {
-        background-image: radial-gradient(90px circle at var(--pointer-x) var(--pointer-y), var(--pointer-highlight-on-fill), transparent 70%), var(--enamel-face);
+      :is([data-slot="segmented-item"], [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"] > [data-slot="tabs-trigger"]) {
+        --pool-size: 72px 44px;
+        transition-property: color, background-color, box-shadow, --pointer-alpha;
+        transition-duration: 120ms, 120ms, 120ms, 260ms;
+
+        &:hover {
+          transition-duration: 120ms, 120ms, 120ms, 80ms;
+        }
+
+        &:not([data-state="active"]) {
+          background-image: var(--pool);
+        }
+      }
+
+      /*
+       * Keys glow around their edge instead: a hairline ring and a short, low halo in the accent (red for a
+       * destructive action) that fade in with the key's own shadow transition. The glow sits outside the key,
+       * so it costs its label no contrast. Filled buttons are already the loudest thing on screen, so theirs is
+       * quieter. Borderless ghost buttons, window controls, and the halves of a split group do not glow; a group
+       * glows as one key.
+       */
+      :is(button:is([data-variant="outline"], [data-variant="secondary"], [data-variant="default"], [data-variant="destructive"]):enabled, .branch-pill, .quick-switcher-tool-btn, .quick-switcher-footer-btn, .remote-actions, .commit-submit-group) {
+        --glow-color: var(--primary);
+        --glow-strength: 1;
+        --glow-tint: oklch(from var(--glow-color) calc(l + var(--glow-lift)) calc(c * var(--glow-chroma)) h);
+        --glow:
+          0 0 0 1px oklch(from var(--glow-tint) l c h / calc(var(--glow-ring-alpha) * var(--glow-strength))),
+          0 1px var(--glow-blur) 0 oklch(from var(--glow-tint) l c h / calc(var(--glow-halo-alpha) * var(--glow-strength)));
+        /* A held key sinks below the bench: the halo goes out and a faint contact ring stays. */
+        --glow-pressed:
+          0 0 0 1px oklch(from var(--glow-tint) l c h / calc(0.18 * var(--glow-strength))),
+          0 0 0 0 transparent;
+
+        /* The focus ring owns the space around a focused key, so the glow steps aside. */
+        &:focus-visible,
+        &:has(:focus-visible) {
+          --glow-strength: 0;
+        }
+      }
+
+      :is(button[data-variant="default"]:enabled, .commit-submit-group[data-primary]) {
+        --glow-strength: 0.8;
+      }
+
+      button[data-variant="destructive"]:enabled {
+        --glow-color: var(--destructive);
+        --glow-strength: 0.8;
+      }
+
+      .remote-actions,
+      .commit-submit-group {
+        transition: box-shadow 120ms var(--ease-out);
+      }
+
+      /* A latched toggle stays seated and unlit. */
+      :is(button:is([data-variant="outline"], [data-variant="secondary"]):enabled, .branch-pill, .quick-switcher-tool-btn, .quick-switcher-footer-btn):not([aria-pressed="true"]):hover {
+        box-shadow: var(--shadow-key-hover), var(--glow);
+      }
+
+      :is(.remote-actions, .commit-submit-group:not([data-primary])):has(button:enabled:hover) {
+        box-shadow: var(--shadow-key), var(--glow);
+      }
+
+      button:is([data-variant="default"], [data-variant="destructive"]):enabled:hover,
+      .commit-submit-group[data-primary]:has(button:enabled:hover) {
+        box-shadow: var(--shadow-enamel), var(--glow);
+      }
+
+      button:is([data-variant="outline"], [data-variant="secondary"]):enabled:not([aria-pressed="true"]):active,
+      .branch-pill:active {
+        box-shadow: var(--shadow-key-pressed), var(--glow-pressed);
+      }
+
+      :is(.remote-actions, .commit-submit-group:not([data-primary])):has(button:enabled:active) {
+        box-shadow: var(--shadow-key), var(--glow-pressed);
+      }
+
+      button:is([data-variant="default"], [data-variant="destructive"]):enabled:active,
+      .commit-submit-group[data-primary]:has(button:enabled:active) {
+        box-shadow: var(--shadow-enamel-pressed), var(--glow-pressed);
       }
     }
   }

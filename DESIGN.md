@@ -245,7 +245,7 @@ Depth starts with tonal steps and 1px borders. The sidebar sits darker than the 
 At Standard and Full, one light sits above the window and every surface answers to it:
 
 - **Keys.** Bordered buttons, the Fetch/Pull/Push group, the commit group, and the branch pill have a lit top edge, a shaded lower lip, and a short cast shadow. Hover lifts the shadow. A press drops the key 1px and turns the shading inward. A latched toggle (`aria-pressed`) stays shaded inward without moving.
-- **Enamel.** Filled buttons carry a gloss over the accent or destructive fill and the same lip and cast shadow.
+- **Enamel.** Filled buttons carry a gloss over the accent or destructive fill and the same lip and cast shadow. The filled commit group is one enamel key split in two: its halves tint the gloss on hover instead of covering it, and the split line is translucent, so the gloss and lip run unbroken across both halves.
 - **Wells.** Inputs, textareas, selects, the search field, the commit box, and segmented tracks are cut into the surface with an inner top shade. The active segment is a raised key inside its well.
 - **Panels.** The diff card and commit details cast a soft, long shadow onto the canvas, and the header casts a short one onto the workspace.
 - **Plates.** A selected row has a lit rim and a hairline shadow. Its fill stays `selected`.
@@ -262,18 +262,36 @@ Dialogs dim the workspace with a scrim (`rgb(15 23 42 / 0.18)` in light mode and
 - **Well** (`--shadow-well`): fields and tracks.
 - **Panel** (`--shadow-panel`): the diff card and commit details.
 - **Inset indicators** (`inset 0 -2px 0 var(--primary)` and `inset 0 2px 0 …`): active tab underlines and banner top rules. These mark state and do not add elevation.
+- **Glow** (`--glow`, `--glow-pressed`): a hovered key and a held one. A hairline accent ring and a short halo set 1px low. It marks hover and does not add elevation.
 
-The shading tokens are built from `--shade-soft`, `--shade`, and `--shade-deep` (the theme's ink at 8, 15, and 24 percent in light mode, black in dark mode) and from `--light-edge` and `--light-sheen` (white). No shadow carries a hue.
+The shading tokens are built from `--shade-soft`, `--shade`, and `--shade-deep` (the theme's ink at 8, 15, and 24 percent in light mode, black in dark mode) and from `--light-edge` and `--light-sheen` (white). No shadow carries a hue. The hover glow (`--glow`) is the one accent-tinted entry in a `box-shadow`, and it is light, not depth.
 
 ### Pointer highlight
-At Standard and Full, the hovered row or button shows a soft pool of the theme's hue under the pointer. `src/renderer/pointerHighlight.ts` reports the pointer position to the hovered element, and `--pointer-highlight` paints it. The pool is the `hover` fill with more chroma at the same lightness, so it never changes the weight of the fill. On filled buttons the pool is a faint white, and hover shifts the fill 10% away from the label colour to make room for it.
+At Standard and Full, hover lights things in two ways, and the light fades in and out instead of switching.
+
+**Rows, segments, and tabs take the light inside them:**
+
+- **Pool** (`--pointer-pool`): a soft, eased pool of light under the pointer. In light mode it brightens the `hover` fill and adds the theme's hue. In dark mode it adds only the hue, because brightening a dark fill would take contrast from muted text. A selected row uses `--pointer-pool-selected`, which has room to brighten in both modes. It fades in over 80ms and out over 260ms.
+- **Glint** (`--pointer-glint`): a hovered row catches the light along its top edge, brightest above the pointer.
+
+`src/renderer/pointerHighlight.ts` writes `--pointer-x` and `--pointer-y` on these elements under the pointer, once per frame. It finds them by `--pointer-light: 1`, which the "Light and shading" block sets, so that block is the only list of them. Scrolling under a still pointer moves the light onto whatever is now under it. A file row's hover actions cover the end of its path with a solid fade, so they paint the row's light under that fade (positioned from the shared right edge with `--pointer-x-end`), and the light runs straight across instead of stopping at the actions.
+
+**Keys glow around their edge** (`--glow`): bordered buttons, the branch pill, the quick switcher's keys, and the Fetch/Pull/Push and commit groups. The glow is a hairline ring and a short halo set 1px low, like light bouncing off the bench under the key, in the accent (red for a destructive action). In light mode the accent is lifted (`--glow-lift`) so the halo reads as light, not ink. In dark mode its chroma is pulled back (`--glow-chroma`) so high-chroma themes stay calm. It fades with the key's own 120ms shadow transition.
+
+- Filled buttons and the filled commit group are already the loudest thing on screen, so their glow is 80% strength.
+- A held key's halo goes out and only a faint contact ring stays. A latched toggle stays seated and unlit.
+- A focused key does not glow, so the focus ring keeps the space around it.
+- A split group glows as one key, and its halves do not glow.
+- Borderless ghost buttons, window controls, menu items, and the per-line diff buttons do not glow. Their hover fill carries the hover.
+
+The window close button turns solid red on hover. In dark mode the red darkens slightly to keep its white glyph above 3:1.
 
 ### Named Rules
-**The One Light Rule.** The light comes from above, everywhere. Highlights sit on top edges, shade sits below, and wells shade from the top inward. Never light a control from the side or from below, and never tint a shadow.
+**The One Light Rule.** The light comes from above, everywhere. Highlights sit on top edges, shade sits below, and wells shade from the top inward. Never light a control from the side or from below, and never tint a shadow. The hover glow is the one exception to the tint: it is light, not shadow, and it sits 1px low because it is bounce from the bench.
 
 **The Off-Stays-Flat Rule.** Visual effects Off must render exactly as the flat interface does. Every shaded rule sits inside the "Light and shading" layer. A layout must not depend on a shadow to separate two surfaces.
 
-**The Highlight-Costs-Nothing Rule.** The pointer highlight may not lower the contrast of the text under it. It changes chroma, not lightness, on neutral fills, and it only brightens a filled button by an amount the hover shift has already paid for.
+**The Highlight-Costs-Nothing Rule.** The hover light may not lower the contrast of the text under it. A pool may only move a fill away from its text colour: brighter under dark text, never brighter under light text unless the fill has room above the AA floor. The glint and the key glow sit on edges and outside the key, never behind text.
 
 **The Overlay-Is-For-Floating Rule.** `--shadow-overlay` belongs to floating layers only. Resting surfaces use the key, well, and panel tokens.
 
@@ -337,7 +355,7 @@ The repository switcher shows a 22px inverted tile (foreground fill, background 
 - **Do** build depth from the shading tokens (`--shadow-key`, `--shadow-well`, `--shadow-panel`), keep it inside the "Light and shading" layer, and check the result with Visual effects Off.
 
 ### Don't:
-- **Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look). Shading is neutral, and the pointer highlight is a change of chroma, not a glow.
+- **Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look). Shading is neutral. The one glow is the short, quiet hover glow on keys: keep it tight (a 10px halo with no spread), never on resting surfaces, and never on borderless controls.
 - **Don't** add big rounded marketing cards, illustrations, or decorative colour (the playful SaaS look).
 - **Don't** add toolbars packed with unlabeled tiny icons or expose every Git command at once (the enterprise IDE look).
 - **Don't** use status hues for anything except repository status.

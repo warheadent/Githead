@@ -594,7 +594,7 @@
       },
       {
         "name": "The One Light Rule",
-        "body": "The light comes from above, everywhere. Highlights sit on top edges, shade sits below, and wells shade from the top inward. Never light a control from the side or from below, and never tint a shadow.",
+        "body": "The light comes from above, everywhere. Highlights sit on top edges, shade sits below, and wells shade from the top inward. Never light a control from the side or from below, and never tint a shadow. The hover glow is the one exception to the tint: it is light, not shadow, and it sits 1px low because it is bounce from the bench.",
         "section": "elevation"
       },
       {
@@ -604,7 +604,7 @@
       },
       {
         "name": "The Highlight-Costs-Nothing Rule",
-        "body": "The pointer highlight may not lower the contrast of the text under it. It changes chroma, not lightness, on neutral fills, and it only brightens a filled button by an amount the hover shift has already paid for.",
+        "body": "The hover light may not lower the contrast of the text under it. A pool may only move a fill away from its text colour: brighter under dark text, never brighter under light text unless the fill has room above the AA floor. The glint and the key glow sit on edges and outside the key, never behind text.",
         "section": "elevation"
       },
       {
@@ -624,7 +624,7 @@
       "**Do** build depth from the shading tokens (`--shadow-key`, `--shadow-well`, `--shadow-panel`), keep it inside the \"Light and shading\" layer, and check the result with Visual effects Off."
     ],
     "donts": [
-      "**Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look). Shading is neutral, and the pointer highlight is a change of chroma, not a glow.",
+      "**Don't** add glowing gradients, neon accents, or a dark-only treatment (the neon dev-tool look). Shading is neutral. The one glow is the short, quiet hover glow on keys: keep it tight (a 10px halo with no spread), never on resting surfaces, and never on borderless controls.",
       "**Don't** add big rounded marketing cards, illustrations, or decorative colour (the playful SaaS look).",
       "**Don't** add toolbars packed with unlabeled tiny icons or expose every Git command at once (the enterprise IDE look).",
       "**Don't** use status hues for anything except repository status.",
