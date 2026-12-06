@@ -7,6 +7,7 @@ import {
   buildReleaseSummaryPayload,
   buildRepairPayload,
   createFallbackReleaseNotes,
+  normalizeRepositoryUrl,
   parseAndValidateReleaseNotes,
   renderReleaseNotes
 } from "./releaseNotes.mjs";
@@ -37,6 +38,7 @@ if (currentTagIndex === -1) {
 
 const previousTag = tags[currentTagIndex + 1] ?? null;
 const rangeLabel = previousTag ? `${previousTag}..${currentTag}` : `repository start..${currentTag}`;
+const repositoryUrl = resolveRepositoryUrl();
 const evidence = collectReleaseEvidence({ currentTag, previousTag, runGit });
 const evidenceStats = getEvidenceStats(evidence);
 const payload = buildReleaseSummaryPayload({
@@ -53,6 +55,7 @@ if (dryRun) {
         currentTag,
         previousTag,
         rangeLabel,
+        repositoryUrl,
         model: payload.model,
         promptChars: payload.messages.reduce((total, message) => total + message.content.length, 0),
         ...evidenceStats,
@@ -104,9 +107,9 @@ try {
   if (result.errors.length > 0) {
     console.log(`::warning::The repaired release-note response failed content validation: ${result.errors.join(" ")}`);
     console.log("::warning::Using the conventional-commit fallback for release notes.");
-    body = createFallbackReleaseNotes(evidence);
+    body = createFallbackReleaseNotes(evidence, { repositoryUrl });
   } else {
-    body = renderReleaseNotes(result.document) || createFallbackReleaseNotes(evidence);
+    body = renderReleaseNotes(result.document, { evidence, repositoryUrl }) || createFallbackReleaseNotes(evidence, { repositoryUrl });
   }
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
@@ -114,6 +117,16 @@ try {
 
 writeGithubOutput("body", body);
 console.log(`Generated release summary for ${rangeLabel} with ${payload.model} on ${summary.serviceTier ?? "an unreported"} service tier.`);
+
+function resolveRepositoryUrl() {
+  if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY) {
+    return normalizeRepositoryUrl(
+      `${process.env.GITHUB_SERVER_URL.replace(/\/+$/, "")}/${process.env.GITHUB_REPOSITORY.replace(/^\/+/, "")}`
+    );
+  }
+
+  return normalizeRepositoryUrl(runGit(["remote", "get-url", "origin"], { allowFailure: true }));
+}
 
 function getExactHeadTag() {
   return runGit(["describe", "--tags", "--exact-match", "HEAD"], { allowFailure: true }).trim();
