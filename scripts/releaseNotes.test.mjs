@@ -42,6 +42,8 @@ describe("release-note generation contract", () => {
     expect(payload.model).toBe("anthropic/claude-haiku-5.5");
     expect(payload).not.toHaveProperty("temperature");
     expect(payload.provider.require_parameters).toBe(true);
+    expect(payload.reasoning.max_tokens).toBeLessThan(payload.max_tokens);
+    expect(payload.max_tokens - payload.reasoning.max_tokens).toBeGreaterThanOrEqual(2_000);
     expect(payload.response_format.type).toBe("json_schema");
     expect(systemPrompt).toContain("Write for Git users");
     expect(systemPrompt).toContain("Represent the complete release range");

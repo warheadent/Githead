@@ -52,7 +52,12 @@ export const RELEASE_NOTES_RESPONSE_FORMAT = {
 export function buildReleaseSummaryPayload({ model, currentTag, previousTag, evidence }) {
   return {
     model,
-    max_tokens: 1_600,
+    // Haiku reasons before answering; without a separate budget the reasoning
+    // consumed the whole output cap and the JSON came back empty.
+    max_tokens: 4_000,
+    reasoning: {
+      max_tokens: 1_024
+    },
     provider: {
       require_parameters: true
     },
