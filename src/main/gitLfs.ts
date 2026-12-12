@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { openVideoFile, type VideoFile } from "./videoPreview";
 import { IMAGE_PREVIEW_LIMIT, imageVersionFromBytes, type ImageReadResult } from "./imageDiff";
 
 const POINTER_VERSION = "version https://git-lfs.github.com/spec/v1";
@@ -52,9 +53,40 @@ export function parseLocalMediaDir(text: string): string | null {
   return line?.slice("LocalMediaDir=".length).trim() || null;
 }
 
+export function localLfsObjectPath(mediaDir: string, oid: string): string {
+  return path.join(mediaDir, oid.slice(0, 2), oid.slice(2, 4), oid);
+}
+
+export class MissingLfsVideo extends Error {
+  constructor(readonly pointer: GitLfsPointer) {
+    super("The Git LFS video is missing from local storage.");
+  }
+}
+
+export function formatGitLfsPointer(pointer: GitLfsPointer): string {
+  return `${POINTER_VERSION}\noid sha256:${pointer.oid}\nsize ${pointer.size}\n`;
+}
+
+export async function openLocalLfsVideo(mediaDir: string, pointer: GitLfsPointer, signal?: AbortSignal): Promise<VideoFile> {
+  const video = await openVideoFile(localLfsObjectPath(mediaDir, pointer.oid)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissingLfsVideo(pointer);
+    throw new Error("The local Git LFS video cannot be read. Check your LFS storage.");
+  });
+  try {
+    if (video.size !== pointer.size) throw new Error("The local Git LFS video is corrupt.");
+    const hash = createHash("sha256");
+    for await (const chunk of video.file.createReadStream({ autoClose: false, signal })) hash.update(chunk);
+    if (hash.digest("hex") !== pointer.oid) throw new Error("The local Git LFS video is corrupt.");
+    return video;
+  } catch (error) {
+    await video.close();
+    throw error;
+  }
+}
+
 export async function resolveLocalLfsImage(mediaDir: string, pointer: GitLfsPointer, filePath: string, fetchable: boolean): Promise<ImageReadResult> {
   if (pointer.size > IMAGE_PREVIEW_LIMIT) return { kind: "oversized" };
-  const objectPath = path.join(mediaDir, pointer.oid.slice(0, 2), pointer.oid.slice(2, 4), pointer.oid);
+  const objectPath = localLfsObjectPath(mediaDir, pointer.oid);
   try {
     const stat = await fs.stat(objectPath);
     if (!stat.isFile()) return { kind: "lfs-error", message: "The Git LFS object path is not a file. Check the LFS storage directory, then refresh the preview." };

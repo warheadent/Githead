@@ -66,6 +66,7 @@ import type {
   GitFilePreviewRequest,
   GitHunkRequest,
   GitLfsImageFetchRequest,
+  GitLfsVideoFetchRequest,
   GitHubWorkflowRunRequest,
   GitHubWorkflowRunsRequest,
   GitHubPullRequestsRequest,
@@ -261,6 +262,10 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.getFilePreview, request) as ReturnType<GitheadApi["getFilePreview"]>,
   getFilePreviewImage: (request: GitFilePreviewRequest) =>
     ipcRenderer.invoke(IPC_CHANNELS.getFilePreviewImage, request) as ReturnType<GitheadApi["getFilePreviewImage"]>,
+  getFilePreviewVideo: (request: GitFilePreviewRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getFilePreviewVideo, request) as ReturnType<GitheadApi["getFilePreviewVideo"]>,
+  fetchLfsVideo: (request: CoordinatedRequest<GitLfsVideoFetchRequest>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.fetchLfsVideo, request) as ReturnType<GitheadApi["fetchLfsVideo"]>,
   fetchLfsImageVersions: (request: CoordinatedRequest<GitLfsImageFetchRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.fetchLfsImageVersions, request) as ReturnType<GitheadApi["fetchLfsImageVersions"]>,
   resetFilesToCommit: (request: CoordinatedRequest<GitCommitFileResetRequest>) =>

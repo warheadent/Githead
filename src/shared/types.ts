@@ -2480,6 +2480,15 @@ export interface GitFilePreviewRequest extends RepositoryReadRequest {
   source: GitFilePreviewSource;
 }
 
+export interface GitLfsVideoFetchRequest {
+  repoPath: string;
+  downloadId: string;
+}
+
+export type GitVideoPreview =
+  | { status: "available"; url: string }
+  | { status: "lfs-missing"; downloadId: string; byteLength: number };
+
 export interface GitFilePreview {
   path: string;
   text: string;
@@ -2856,6 +2865,9 @@ export interface GitheadApi {
   getStashFileDiff(request: GitStashFileDiffRequest): Promise<GitFileDiff>;
   getFilePreview(request: GitFilePreviewRequest): Promise<GitFilePreview>;
   getFilePreviewImage(request: GitFilePreviewRequest): Promise<GitImageVersion>;
+  /** The URL expires on cancellation. A cancelled open returns null. */
+  getFilePreviewVideo(request: GitFilePreviewRequest): Promise<GitVideoPreview | null>;
+  fetchLfsVideo(request: CoordinatedRequest<GitLfsVideoFetchRequest>): Promise<GitOperationResult>;
   fetchLfsImageVersions(request: CoordinatedRequest<GitLfsImageFetchRequest>): Promise<GitOperationResult>;
   resetFilesToCommit(request: CoordinatedRequest<GitCommitFileResetRequest>): Promise<GitOperationResult>;
   openCommitFileVersion(request: CoordinatedRequest<GitCommitFileVersionRequest>): Promise<GitOperationResult>;

@@ -85,6 +85,8 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button, TooltipButton } from "@/components/ui/button";
 import { EmptyState } from "./EmptyState";
+import { LfsPreviewNotice } from "./LfsPreviewNotice";
+import { VideoPreview, type DownloadVideo } from "./VideoPreview";
 import { LoadingState } from "./LoadingState";
 import {
   createOperationButtonFeedbackEvent,
@@ -239,7 +241,7 @@ import type {
   StatusFileViewMode
 } from "../shared/types";
 import { AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
-import { isMarkdownPath, isSvgPath } from "../shared/filePreview";
+import { hasFilePreview, isMarkdownPath, isMp4Path, isSvgPath } from "../shared/filePreview";
 import { parseCommitSubject, parseMergeSubject, splitPullRequestSuffix, type ParsedCommitSubject } from "../shared/commitSubject";
 import { parseGitHubReferences } from "../shared/githubReference";
 import { ActivityLogPanel } from "./ActivityLogPanel";
@@ -4358,6 +4360,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [ensureTrustedRepo, isInvocationCurrent, refreshActiveRepositoryGroup, runRepoOperation, updateState]);
 
+  const downloadLfsVideo = useCallback<DownloadVideo>((request) =>
+    runRepoOperation("Downloading LFS video preview", undefined, (operationId) =>
+      window.githead.fetchLfsVideo({ ...request, operationId }), { refreshAfter: false }), [runRepoOperation]);
+
   const downloadStatusLfsPreview = useCallback(async (): Promise<void> => {
     const snapshot = stateRef.current.selection;
     if (!snapshot) return;
@@ -8320,6 +8326,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   onRefreshDiff={() => {
                     void loadSelectedDiff();
                   }}
+                  onDownloadVideo={downloadLfsVideo}
                   onDownloadImage={() => { void downloadStatusLfsPreview(); }}
                   onApplyHunk={applySelectedHunk}
                   onContextAction={runStatusFileContextAction}
@@ -8561,6 +8568,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   currentHeadHash={getCurrentHistoryHeadSha(state.history, state.historyScope, state.summary?.branch ?? null)}
                   amendDisabledReason={getAmendDisabledReason(state)}
                   onCommitFileContextAction={runCommitFileContextAction}
+                  onDownloadVideo={downloadLfsVideo}
                   onDownloadImage={() => { void downloadCommitLfsPreview(); }}
                   onWrapLinesChange={setWrapDiffLines}
                 />}
@@ -10269,6 +10277,7 @@ function StatusView({
   onUnstageFiles,
   onRefreshDiff,
   onDownloadImage,
+  onDownloadVideo,
   onApplyHunk,
   onContextAction,
   onUpdateSubmodules,
@@ -10303,6 +10312,7 @@ function StatusView({
   onUnstageFiles: (paths: string[], selection?: FileSelection) => void;
   onRefreshDiff: () => void;
   onDownloadImage: () => void;
+  onDownloadVideo: DownloadVideo;
   onApplyHunk: (patch: string, discard?: boolean) => void;
   onContextAction: (file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, paths?: string[], expectedSnapshot?: string) => void;
   onUpdateSubmodules: (path?: string) => void;
@@ -10633,9 +10643,10 @@ function StatusView({
               loading={diffLoading}
               emptyMessage={selection ? "Refresh the diff to view this file." : clean ? "No changes to show" : "Select a file to view the diff"}
               onDownloadImage={onDownloadImage}
-              imageDownloadLoading={disabled}
+              onDownloadVideo={onDownloadVideo}
+              previewDownloadLoading={disabled}
               repoPath={repoPath}
-              previewSource={selection && selectedFile && !selectedFile.submodule && (isMarkdownPath(selection.path) || isSvgPath(selection.path)) && !isDeletedOnSide(selectedFile, selection.side)
+              previewSource={selection && selectedFile && !selectedFile.submodule && hasFilePreview(selection.path) && !isDeletedOnSide(selectedFile, selection.side)
                 ? { kind: selection.side === "staged" ? "staged" : "working" }
                 : undefined}
               hunkAction={hunkAction}
@@ -11243,7 +11254,8 @@ function DiffPanel({
   refreshDisabled = false,
   changed = false,
   onDownloadImage,
-  imageDownloadLoading = false,
+  onDownloadVideo,
+  previewDownloadLoading = false,
   wrapLines,
   onWrapLinesChange,
   variant = "default",
@@ -11263,7 +11275,8 @@ function DiffPanel({
   refreshDisabled?: boolean;
   changed?: boolean;
   onDownloadImage?: () => void;
-  imageDownloadLoading?: boolean;
+  onDownloadVideo?: DownloadVideo;
+  previewDownloadLoading?: boolean;
   wrapLines: boolean;
   onWrapLinesChange: (wrap: boolean) => void;
   /**
@@ -11288,7 +11301,7 @@ function DiffPanel({
   const previewVisible = showPreview && selectedPreviewKey === previewKey;
   const svgFile = isSvgPath(filePath);
   const previewRequest = previewSource ? { repoPath, path: filePath, source: previewSource } : null;
-  const preview = useMarkdownFilePreview(!svgFile ? previewRequest : null, diff, previewVisible && !svgFile);
+  const preview = useMarkdownFilePreview(isMarkdownPath(filePath) ? previewRequest : null, diff, previewVisible);
   const imagePreview = useImageFilePreview(svgFile ? previewRequest : null, diff, previewVisible && svgFile);
   const togglePreview = (): void => {
     setSelectedPreviewKey(previewKey);
@@ -11298,7 +11311,10 @@ function DiffPanel({
   let content: ReactNode = <EmptyState title={emptyMessage} />;
   let outputClass = "diff-output";
 
-  if (previewVisible && previewSource && svgFile) {
+  if (previewVisible && previewRequest && isMp4Path(filePath) && onDownloadVideo) {
+    outputClass = "diff-output video";
+    content = <VideoPreview key={previewKey} request={previewRequest} version={diff} onDownload={onDownloadVideo} downloading={previewDownloadLoading} />;
+  } else if (previewVisible && previewSource && svgFile) {
     outputClass = "diff-output image";
     content = imagePreview.loading && !imagePreview.image
       ? <LoadingState label="Loading SVG preview" className="h-full" />
@@ -11331,7 +11347,7 @@ function DiffPanel({
     content = diff.kind === "text"
       ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} />
       : diff.kind === "image"
-        ? <ImageDiffView filePath={filePath} before={diff.before} after={diff.after} {...(onDownloadImage ? { onDownload: onDownloadImage } : {})} downloading={imageDownloadLoading} />
+        ? <ImageDiffView filePath={filePath} before={diff.before} after={diff.after} {...(onDownloadImage ? { onDownload: onDownloadImage } : {})} downloading={previewDownloadLoading} />
         : diff.text;
   }
 
@@ -11505,6 +11521,7 @@ function HistoryView({
   onCopyCommit,
   onCommitFileContextAction,
   onDownloadImage,
+  onDownloadVideo,
   onWrapLinesChange
 }: {
   summary: RepoSummary | null;
@@ -11541,6 +11558,7 @@ function HistoryView({
   onCommitContextAction: (commit: GitCommitGraphRow, action: CommitContextActionKind) => void;
   onCommitFileContextAction: (file: GitCommitChangedFile, action: CommitFileContextActionKind) => void;
   onDownloadImage: () => void;
+  onDownloadVideo: DownloadVideo;
   onWrapLinesChange: (wrap: boolean) => void;
 }): ReactNode {
   const graphDefaultBranch = getRemoteDefaultBranch(summary);
@@ -11723,9 +11741,10 @@ function HistoryView({
               loading={commitFileDiffLoading}
               emptyMessage={commitFileDiffError || "Select a file to view the diff"}
               onDownloadImage={onDownloadImage}
-              imageDownloadLoading={disabled}
+              onDownloadVideo={onDownloadVideo}
+              previewDownloadLoading={disabled}
               repoPath={summary?.repoPath ?? ""}
-              previewSource={selectedCommitHash && selectedCommitFile && selectedCommitFile.status !== "D" && (isMarkdownPath(selectedCommitFile.path) || isSvgPath(selectedCommitFile.path))
+              previewSource={selectedCommitHash && selectedCommitFile && selectedCommitFile.status !== "D" && hasFilePreview(selectedCommitFile.path)
                 ? { kind: "commit", hash: selectedCommitHash }
                 : undefined}
               wrapLines={wrapLines}
@@ -14310,16 +14329,7 @@ function ImageDiffView({ filePath, before, after, onDownload, downloading }: { f
   return (
     <div className="image-diff-wrap" aria-label={`${isAdded ? "Image preview" : "Image comparison"} for ${filePath}`}>
       {canDownload && onDownload ? (
-        <div className="dialog-notice image-diff-notice" data-tone="warning">
-          <TriangleAlert aria-hidden="true" />
-          <div className="image-diff-notice-body">
-            <span>{needsRepair ? "The Git LFS copy of this image on this device is damaged." : "This Git LFS image has not been downloaded to this device."}</span>
-            <Button type="button" variant="outline" size="xs" aria-label={needsRepair ? "Retry corrupt Git LFS image preview" : "Download missing Git LFS image preview"} disabled={downloading} onClick={onDownload}>
-              {downloading ? <Loader2 className="animate-spin" /> : <Download />}
-              {downloading ? "Downloading..." : needsRepair ? "Retry preview" : "Download preview"}
-            </Button>
-          </div>
-        </div>
+        <LfsPreviewNotice kind="image" needsRepair={needsRepair} downloading={downloading} onDownload={onDownload} />
       ) : null}
       <div className={`image-diff${isAdded ? " is-single" : ""}`}>
         {!isAdded && <ImageDiffPane side="Before" filePath={filePath} imageSide={before} missingMessage="Image did not exist." />}
