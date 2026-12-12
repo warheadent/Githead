@@ -136,7 +136,8 @@ import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } f
 import { mapRepoSyncStatuses } from "./repoSyncStatus";
 import { completeStatusRecords, GIT_STATUS_MAX_OUTPUT_BYTES, GIT_STATUS_OUTPUT_OPTIONS } from "./gitStatusOutput";
 import { IMAGE_PREVIEW_LIMIT, imageFallbackText, imageVersionFromBytes, isPreviewableImagePath, isPreviewableRasterImagePath, type ImageReadResult } from "./imageDiff";
-import { escapeLfsIncludePath, isGitLfsPointerDiff, parseGitLfsPointer, parseLocalMediaDir, resolveLocalLfsImage, type GitLfsPointer } from "./gitLfs";
+import { escapeLfsIncludePath, openLocalLfsVideo, isGitLfsPointerDiff, parseGitLfsPointer, parseLocalMediaDir, resolveLocalLfsImage, type GitLfsPointer } from "./gitLfs";
+import { exportVideoFile, openVideoFile, validateVideoPath, type VideoFile } from "./videoPreview";
 import { resolvePreviewFile, validatePreviewPath, readMarkdownPreviewFile, validateMarkdownPreviewPath, validateMarkdownPreviewText } from "./filePreview";
 import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitizeSingleRepoPath } from "./gitReadValidation";
 import { readGitFileHistory } from "./gitFileHistory";
@@ -809,6 +810,28 @@ export class GitService {
       if (untrackedParent.exitCode === 0) result = await this.runGitDiff(request.repoPath, diffArgs(`${stashRef}^3`));
     }
     return normalizeDiffResult({ repoPath: request.repoPath, path: pathResult.path, side: "staged" }, result);
+  }
+
+  async getFilePreviewVideo(request: GitFilePreviewRequest, signal?: AbortSignal): Promise<VideoFile> {
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) throw new Error(context.error);
+    const filePath = validateVideoPath(request.path);
+    const open = (file: string) => openVideoFile(file, async (bytes) => {
+      const pointer = parseGitLfsPointer(bytes);
+      if (!pointer) return null;
+      const mediaDir = await this.getLfsMediaDir(request.repoPath);
+      if (typeof mediaDir !== "string") throw new Error(mediaDir.error);
+      return openLocalLfsVideo(mediaDir, pointer, signal);
+    });
+    if (request.source.kind === "working") {
+      const root = await this.runGit(request.repoPath, ["rev-parse", "--show-toplevel"]);
+      if (root.exitCode !== 0) throw new Error("Unable to locate the repository root.");
+      return open(await resolvePreviewFile(root.stdout.trim(), filePath));
+    }
+    const revision = request.source.kind === "commit" ? sanitizeCommitHash(request.source.hash) : { hash: "" };
+    if ("error" in revision) throw new Error(revision.error);
+    // An empty revision gives cat-file the index specifier :path.
+    return exportVideoFile((output) => this.writeCommitFileVersionToPath(request.repoPath, revision.hash, filePath, output), open);
   }
 
   async getFilePreviewImage(request: GitFilePreviewRequest): Promise<GitImageVersion> {

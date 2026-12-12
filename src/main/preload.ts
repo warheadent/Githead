@@ -261,6 +261,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.getFilePreview, request) as ReturnType<GitheadApi["getFilePreview"]>,
   getFilePreviewImage: (request: GitFilePreviewRequest) =>
     ipcRenderer.invoke(IPC_CHANNELS.getFilePreviewImage, request) as ReturnType<GitheadApi["getFilePreviewImage"]>,
+  getFilePreviewVideo: (request: GitFilePreviewRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getFilePreviewVideo, request) as ReturnType<GitheadApi["getFilePreviewVideo"]>,
   fetchLfsImageVersions: (request: CoordinatedRequest<GitLfsImageFetchRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.fetchLfsImageVersions, request) as ReturnType<GitheadApi["fetchLfsImageVersions"]>,
   resetFilesToCommit: (request: CoordinatedRequest<GitCommitFileResetRequest>) =>

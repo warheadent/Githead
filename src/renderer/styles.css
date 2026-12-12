@@ -5522,6 +5522,21 @@ textarea,
   color: var(--destructive);
 }
 
+.diff-output.video {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: 0;
+  background: var(--card);
+  white-space: normal;
+}
+
+.diff-output.video video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: black;
+}
+
 .diff-output.image { padding: 0; background: var(--card); white-space: normal; }
 
 .diff-rows {

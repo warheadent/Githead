@@ -11,7 +11,7 @@ Githead is in early development. Use standard backups and repository safeguards 
 - **Repository workspace:** Open a local repository or clone one from a remote source. Switch between recent repositories from the sidebar.
 - **Sync commands:** Run fetch, pull, and push operations. View live command output in the activity log.
 - **Status and staging:** View staged, unstaged, and conflicted files. Stage complete files or individual diff hunks.
-- **Diffs and previews:** View text and image diffs. Preview GitHub-flavored Markdown, tables, and Mermaid diagrams.
+- **Diffs and previews:** View text and image diffs. Preview GitHub-flavored Markdown, tables, and Mermaid diagrams. Play MP4 videos in Changes and History.
 - **Commits:** Create commits, revert commits, reset branches, and manage tags.
 - **History:** View the commit graph and commit details. Follow file history through renames and view line attribution.
 - **Branches:** Create, switch, rename, publish, and remove local Git branches. Push a branch to a selected remote branch.

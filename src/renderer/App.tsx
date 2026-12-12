@@ -85,6 +85,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button, TooltipButton } from "@/components/ui/button";
 import { EmptyState } from "./EmptyState";
+import { VideoPreview } from "./VideoPreview";
 import { LoadingState } from "./LoadingState";
 import {
   createOperationButtonFeedbackEvent,
@@ -239,7 +240,7 @@ import type {
   StatusFileViewMode
 } from "../shared/types";
 import { AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
-import { isMarkdownPath, isSvgPath } from "../shared/filePreview";
+import { hasFilePreview, isMarkdownPath, isMp4Path, isSvgPath } from "../shared/filePreview";
 import { parseCommitSubject, parseMergeSubject, splitPullRequestSuffix, type ParsedCommitSubject } from "../shared/commitSubject";
 import { parseGitHubReferences } from "../shared/githubReference";
 import { ActivityLogPanel } from "./ActivityLogPanel";
@@ -10635,7 +10636,7 @@ function StatusView({
               onDownloadImage={onDownloadImage}
               imageDownloadLoading={disabled}
               repoPath={repoPath}
-              previewSource={selection && selectedFile && !selectedFile.submodule && (isMarkdownPath(selection.path) || isSvgPath(selection.path)) && !isDeletedOnSide(selectedFile, selection.side)
+              previewSource={selection && selectedFile && !selectedFile.submodule && hasFilePreview(selection.path) && !isDeletedOnSide(selectedFile, selection.side)
                 ? { kind: selection.side === "staged" ? "staged" : "working" }
                 : undefined}
               hunkAction={hunkAction}
@@ -11288,7 +11289,7 @@ function DiffPanel({
   const previewVisible = showPreview && selectedPreviewKey === previewKey;
   const svgFile = isSvgPath(filePath);
   const previewRequest = previewSource ? { repoPath, path: filePath, source: previewSource } : null;
-  const preview = useMarkdownFilePreview(!svgFile ? previewRequest : null, diff, previewVisible && !svgFile);
+  const preview = useMarkdownFilePreview(isMarkdownPath(filePath) ? previewRequest : null, diff, previewVisible);
   const imagePreview = useImageFilePreview(svgFile ? previewRequest : null, diff, previewVisible && svgFile);
   const togglePreview = (): void => {
     setSelectedPreviewKey(previewKey);
@@ -11298,7 +11299,10 @@ function DiffPanel({
   let content: ReactNode = <EmptyState title={emptyMessage} />;
   let outputClass = "diff-output";
 
-  if (previewVisible && previewSource && svgFile) {
+  if (previewVisible && previewRequest && isMp4Path(filePath)) {
+    outputClass = "diff-output video";
+    content = <VideoPreview request={previewRequest} version={diff} />;
+  } else if (previewVisible && previewSource && svgFile) {
     outputClass = "diff-output image";
     content = imagePreview.loading && !imagePreview.image
       ? <LoadingState label="Loading SVG preview" className="h-full" />
@@ -11725,7 +11729,7 @@ function HistoryView({
               onDownloadImage={onDownloadImage}
               imageDownloadLoading={disabled}
               repoPath={summary?.repoPath ?? ""}
-              previewSource={selectedCommitHash && selectedCommitFile && selectedCommitFile.status !== "D" && (isMarkdownPath(selectedCommitFile.path) || isSvgPath(selectedCommitFile.path))
+              previewSource={selectedCommitHash && selectedCommitFile && selectedCommitFile.status !== "D" && hasFilePreview(selectedCommitFile.path)
                 ? { kind: "commit", hash: selectedCommitHash }
                 : undefined}
               wrapLines={wrapLines}

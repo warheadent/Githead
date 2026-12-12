@@ -178,6 +178,32 @@ hello.txt
 `;
 
 describe("LoreService", () => {
+  it("opens working and staged videos from disk and exports the selected Lore revision", async () => {
+    await withLoreRepo(async (dir) => {
+      const header = Buffer.from("000000146674797069736f6d", "hex");
+      await fs.writeFile(path.join(dir, "clip.mp4"), Buffer.concat([header, Buffer.from("working")]));
+      const hash = "a".repeat(64);
+      const runner = new FakeRunner([ok("On branch main"), ok("On branch main"), ok("On branch main"), ok("written")]);
+      const run = runner.run.bind(runner);
+      vi.spyOn(runner, "run").mockImplementation(async (command, args, options) => {
+        const result = await run(command, args, options);
+        const output = args.indexOf("--output");
+        if (output >= 0) await fs.writeFile(args[output + 1]!, Buffer.concat([header, Buffer.from("historical")]));
+        return result;
+      });
+      const service = new LoreService(runner);
+      for (const source of [{ kind: "working" }, { kind: "staged" }, { kind: "commit", hash }] as const) {
+        const video = await service.getFilePreviewVideo({ repoPath: dir, path: "clip.mp4", source });
+        try {
+          expect((await video.file.readFile()).subarray(header.length).toString()).toBe(source.kind === "commit" ? "historical" : "working");
+        } finally {
+          await video.close();
+        }
+      }
+      expect(runner.calls.at(-1)?.args).toContain(hash);
+    });
+  });
+
   it("reads SVG previews from working and historical versions without replacing source diffs", async () => {
     await withLoreRepo(async (dir) => {
       const svg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>`;

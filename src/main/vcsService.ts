@@ -36,6 +36,7 @@ export type VcsService = Pick<
   | "getStashDiff"
   | "getFilePreview"
   | "getFilePreviewImage"
+  | "getFilePreviewVideo"
   | "fetchLfsImageVersions"
   | "getStagedDiff"
   | "getCommitHistory"

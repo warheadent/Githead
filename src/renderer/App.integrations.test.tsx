@@ -1170,6 +1170,35 @@ describe("App", { timeout: 10_000 }, () => {
     expect(githead.getFilePreview).toHaveBeenCalledTimes(1);
   });
 
+  it("opens an MP4 on demand, reports playback errors, and releases the video on return to the diff", async () => {
+    const user = userEvent.setup();
+    const file = createStatusFile("assets/clip.MP4", { isUnstaged: true, worktreeStatus: "M" });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
+    vi.mocked(githead.getFileDiff).mockResolvedValue({ path: file.path, side: "unstaged", kind: "binary", text: "Binary diff" });
+    vi.mocked(githead.getFilePreviewVideo).mockResolvedValueOnce("githead-video://preview/first.mp4")
+      .mockResolvedValueOnce("githead-video://preview/second.mp4");
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /clip\.MP4/ }));
+    expect(await screen.findByText("Binary diff")).toBeTruthy();
+    expect(githead.getFilePreviewVideo).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    const video = await screen.findByLabelText("Video preview for assets/clip.MP4") as HTMLVideoElement;
+    expect(video.controls).toBe(true);
+    expect(video.autoplay).toBe(false);
+    expect(video.src).toBe("githead-video://preview/first.mp4");
+    const request = vi.mocked(githead.getFilePreviewVideo).mock.calls[0]![0];
+    expect(request).toMatchObject({ repoPath, path: file.path, source: { kind: "working" } });
+    expect(githead.getFilePreview).not.toHaveBeenCalled();
+    expect(githead.getFilePreviewImage).not.toHaveBeenCalled();
+    fireEvent.error(video);
+    expect(await screen.findByText(/Unable to play this MP4/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(screen.getByText("Binary diff")).toBeTruthy();
+    expect(githead.cancelRepositoryRead).toHaveBeenCalledWith({ requestId: request.requestId });
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    expect((await screen.findByLabelText("Video preview for assets/clip.MP4")).getAttribute("src")).toBe("githead-video://preview/second.mp4");
+  });
+
   it("opens an SVG image on demand and returns to its text diff", async () => {
     const user = userEvent.setup();
     const file = createStatusFile("assets/mark.svg", { isUnstaged: true, worktreeStatus: "M" });

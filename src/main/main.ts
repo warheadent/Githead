@@ -3,7 +3,7 @@ import { GitConfigService } from "./gitConfigService";
 import { GitIndexLockService } from "./gitIndexLockService";
 import { getAppIconPath } from "./appIcon";
 import type { GitTagListRequest, GitTagCheckoutRequest } from "../shared/types";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, safeStorage, screen, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, protocol, safeStorage, screen, shell } from "electron";
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -163,6 +163,7 @@ import { GitHubAuthService } from "./githubAuthService";
 import { GitHubService } from "./githubService";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { RequestRegistry } from "./requestRegistry";
+import { VIDEO_SCHEME, videoResponse, type VideoFile } from "./videoPreview";
 import { LoreService } from "./loreService";
 import { InstrumentedProcessRunner } from "./instrumentedProcessRunner";
 import { LaneProcessRunner } from "./laneProcessRunner";
@@ -247,6 +248,9 @@ let githubService: GitHubService | null = null;
 let githubClient: GitHubClient | null = null;
 let githubAuthService: GitHubAuthService | null = null;
 const readRequests = new RequestRegistry<number>();
+const videos = new Map<string, VideoFile>();
+const closingVideos = new Set<Promise<void>>();
+protocol.registerSchemesAsPrivileged([{ scheme: VIDEO_SCHEME, privileges: { standard: true, secure: true, stream: true } }]);
 const readRequestOwners = new Set<number>();
 const repositoryOperationOwnerSessions = new WeakMap<Electron.WebContents, Set<string>>();
 let repoRecentsService: RepoRecentsService | null = null;
@@ -343,6 +347,7 @@ function watchRepositoryOperationOwner(webContents: Electron.WebContents): Set<s
   const ownerSessions = new Set<string>();
   repositoryOperationOwnerSessions.set(webContents, ownerSessions);
   const cancelOwnedOperations = () => {
+    readRequests.cancelAll(webContents.id);
     gitOutputBatcher.flushTarget(webContents);
     performanceDiagnosticsSessions.stop(webContents);
     for (const ownerId of ownerSessions) {
@@ -390,6 +395,10 @@ function getDisplayWorkAreas(): Electron.Rectangle[] {
 }
 
 app.whenReady().then(async () => {
+  protocol.handle(VIDEO_SCHEME, (request) => {
+    const video = videos.get(request.url);
+    return video ? videoResponse(request, video) : new Response(null, { status: 404 });
+  });
   app.setAppUserModelId("com.githead.gui");
   hostedProcessRunner.start();
   backgroundHostedProcessRunner.start();
@@ -413,6 +422,14 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     app.quit();
   }
+});
+
+// Window destruction cancels the reads. Let pending exports close and remove
+// their temporary files before Electron stops servicing filesystem callbacks.
+app.on("will-quit", (event) => {
+  if (!closingVideos.size) return;
+  event.preventDefault();
+  void Promise.allSettled(closingVideos).then(() => app.quit());
 });
 
 app.on("before-quit", () => {
@@ -845,6 +862,33 @@ ipcMain.handle(IPC_CHANNELS.getFilePreviewImage, (event, request: GitFilePreview
   handleRead(event, request, async (signal) =>
     processRunner.runWithSignal(signal, async () =>
       (await vcsRouter.serviceForRepo(request.repoPath)).getFilePreviewImage(request))));
+
+// The read stays registered for the lifetime of the player, including seeks.
+ipcMain.handle(IPC_CHANNELS.getFilePreviewVideo, async (event, request: GitFilePreviewRequest) => {
+  if (!request.requestId) throw new Error("A video preview requires a request ID.");
+  const { signal, complete } = readRequests.register(event.sender.id, request.requestId);
+  const url = `${VIDEO_SCHEME}://preview/${randomUUID()}.mp4`;
+  const opening = processRunner.runWithSignal(signal, async () =>
+    (await vcsRouter.serviceForRepo(request.repoPath)).getFilePreviewVideo(request, signal));
+  signal.addEventListener("abort", () => {
+    videos.delete(url);
+    const closing = opening.then((video) => video.close()).catch(() => undefined).finally(() => {
+      closingVideos.delete(closing);
+      complete();
+    });
+    closingVideos.add(closing);
+  }, { once: true });
+  try {
+    const video = await opening;
+    if (signal.aborted) return null;
+    videos.set(url, video);
+    return url;
+  } catch (error) {
+    complete();
+    if (signal.aborted) return null;
+    throw error;
+  }
+});
 
 ipcMain.handle(IPC_CHANNELS.fetchLfsImageVersions, async (event, request: CoordinatedRequest<GitLfsImageFetchRequest>) => {
   return runTrustedExclusiveGitOperation(

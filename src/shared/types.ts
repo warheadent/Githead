@@ -2856,6 +2856,8 @@ export interface GitheadApi {
   getStashFileDiff(request: GitStashFileDiffRequest): Promise<GitFileDiff>;
   getFilePreview(request: GitFilePreviewRequest): Promise<GitFilePreview>;
   getFilePreviewImage(request: GitFilePreviewRequest): Promise<GitImageVersion>;
+  /** The URL expires on cancellation. A cancelled open returns null. */
+  getFilePreviewVideo(request: GitFilePreviewRequest): Promise<string | null>;
   fetchLfsImageVersions(request: CoordinatedRequest<GitLfsImageFetchRequest>): Promise<GitOperationResult>;
   resetFilesToCommit(request: CoordinatedRequest<GitCommitFileResetRequest>): Promise<GitOperationResult>;
   openCommitFileVersion(request: CoordinatedRequest<GitCommitFileVersionRequest>): Promise<GitOperationResult>;

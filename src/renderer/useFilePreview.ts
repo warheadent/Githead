@@ -5,10 +5,11 @@ interface PreviewState<T> { revision: number; key: string; value: T | null; load
 
 const readMarkdown = async (request: GitFilePreviewRequest): Promise<string> => (await window.githead.getFilePreview(request)).text;
 const readImage = (request: GitFilePreviewRequest): Promise<GitImageVersion> => window.githead.getFilePreviewImage(request);
+const readVideo = (request: GitFilePreviewRequest): Promise<string | null> => window.githead.getFilePreviewVideo(request);
 
 /** Keep the last readable document while refreshing, and cancel superseded reads. */
 function useFilePreview<T>(request: GitFilePreviewRequest | null, version: unknown, enabled: boolean,
-  read: (request: GitFilePreviewRequest) => Promise<T>, fallbackError: string): PreviewState<T> {
+  read: (request: GitFilePreviewRequest) => Promise<T>, fallbackError: string, cacheResult = true): PreviewState<T> {
   const instance = useId();
   const generation = useRef(0);
   const cache = useRef<{ key: string; version: unknown; revision: number; value: T } | null>(null);
@@ -30,7 +31,7 @@ function useFilePreview<T>(request: GitFilePreviewRequest | null, version: unkno
     setState({ revision: cached?.revision ?? 0, key, value: cached?.key === key ? cached.value : null, loading: true, error: "" });
     void read({ ...current, requestId }).then((value) => {
       if (!active) return;
-      cache.current = { key, version, revision: generation.current, value };
+      if (cacheResult) cache.current = { key, version, revision: generation.current, value };
       setState({ revision: generation.current, key, value, loading: false, error: "" });
     }).catch((error: unknown) => {
       if (active) setState({ revision: cached?.revision ?? 0, key, value: cached?.key === key ? cached.value : null, loading: false,
@@ -40,7 +41,7 @@ function useFilePreview<T>(request: GitFilePreviewRequest | null, version: unkno
       active = false;
       void window.githead.cancelRepositoryRead({ requestId }).catch(() => undefined);
     };
-  }, [key, version, enabled, instance, read, fallbackError]);
+  }, [key, version, enabled, instance, read, fallbackError, cacheResult]);
   return state.key === key ? state : { revision: 0, key, value: null, loading: enabled, error: "" };
 }
 
@@ -52,4 +53,9 @@ export function useMarkdownFilePreview(request: GitFilePreviewRequest | null, ve
 export function useImageFilePreview(request: GitFilePreviewRequest | null, version: unknown, enabled: boolean) {
   const state = useFilePreview(request, version, enabled, readImage, "Unable to load image preview.");
   return { ...state, image: state.value };
+}
+
+export function useVideoFilePreview(request: GitFilePreviewRequest, version: unknown) {
+  // Cancelling the read also revokes its URL.
+  return useFilePreview(request, version, true, readVideo, "Unable to load video preview.", false);
 }

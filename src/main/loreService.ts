@@ -100,6 +100,7 @@ import { mapRepoSyncStatuses } from "./repoSyncStatus";
 import { imageFallbackText, isPreviewableImagePath, isPreviewableRasterImagePath, readImageFile, type ImageReadResult } from "./imageDiff";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
 import { runProcessEffect } from "./processEffect";
+import { exportVideoFile, openVideoFile, validateVideoPath, type VideoFile } from "./videoPreview";
 import { resolvePreviewFile, validatePreviewPath, readMarkdownPreviewFile, validateMarkdownPreviewPath } from "./filePreview";
 import type { VcsService } from "./vcsService";
 import {
@@ -514,6 +515,17 @@ export class LoreService implements VcsService {
 
   async getFileBlame(request: GitFileBlameRequest): Promise<GitFileBlameResult> {
     throw new Error(`Blame is not supported for Lore repositories: ${request.repoPath}`);
+  }
+
+  async getFilePreviewVideo(request: GitFilePreviewRequest): Promise<VideoFile> {
+    const filePath = validateVideoPath(request.path);
+    const { source, repoPath } = request;
+    if (source.kind === "commit") {
+      return exportVideoFile((output) => this.writeCommitFileVersionToPath(repoPath, source.hash, filePath, output));
+    }
+    const validation = await this.validateRepo(repoPath);
+    if (!validation.isValid) throw new Error(validation.error);
+    return openVideoFile(await resolvePreviewFile(validation.rootPath, filePath));
   }
 
   async getFilePreviewImage(request: GitFilePreviewRequest): Promise<GitImageVersion> {
