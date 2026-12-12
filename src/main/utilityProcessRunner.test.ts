@@ -220,7 +220,7 @@ describe("UtilityProcessRunner", () => {
     const passedEnv = vi.mocked(hostRunner.run).mock.calls[0]?.[2]?.env;
     expect(passedEnv).toBeDefined();
     expect(passedEnv).not.toBe(process.env);
-    expect(passedEnv?.PATH).toBe(process.env.PATH);
+    expect(Object.keys(passedEnv ?? {}).sort()).toEqual(Object.keys(process.env).sort());
   });
 
   it("resolves repository AI settings through the process host without stalling or overwriting saved data", async () => {

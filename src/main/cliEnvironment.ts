@@ -2,7 +2,7 @@ import path from "node:path";
 
 export function createCliProcessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   if (process.platform !== "win32") {
-    return { ...baseEnv };
+    return baseEnv;
   }
 
   const pathKey = getPathKey(baseEnv);

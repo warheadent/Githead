@@ -90,6 +90,7 @@ export class UtilityProcessRunner implements ProcessRunner {
     if (this.exitedHosts.has(host)) return hostExitedResult(maxBytes !== undefined);
 
     const { signal, onOutput, onInputReady, ...rest } = options;
+    // Electron cannot clone the process.env host object, even when a caller passes it explicitly.
     const serialized: SerializedRunOptions = { ...rest, env: { ...(rest.env ?? process.env) } };
     const id = ++this.nextId;
     return new Promise((resolve) => {
@@ -105,26 +106,17 @@ export class UtilityProcessRunner implements ProcessRunner {
         }
       });
       if (signal && !signal.aborted) signal.addEventListener("abort", onAbort, { once: true });
-      try {
-        host.postMessage({
-          type: "run",
-          id,
-          command,
-          args,
-          options: serialized,
-          ...(maxBytes !== undefined ? { maxBytes } : {}),
-          wantsOutput: Boolean(onOutput),
-          wantsInput: Boolean(onInputReady),
-          ...(signal?.aborted ? { abortReason: serializeAbortReason(signal.reason) } : {})
-        });
-      } catch (error) {
-        const pending = this.pending.get(id);
-        if (!pending) return;
-        this.pending.delete(id);
-        pending.settle(this.exitedHosts.has(host)
-          ? hostExitedResult(pending.binary)
-          : hostPostFailedResult(pending.binary, error));
-      }
+      this.post(host, {
+        type: "run",
+        id,
+        command,
+        args,
+        options: serialized,
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+        wantsOutput: Boolean(onOutput),
+        wantsInput: Boolean(onInputReady),
+        ...(signal?.aborted ? { abortReason: serializeAbortReason(signal.reason) } : {})
+      });
     });
   }
 
@@ -132,8 +124,15 @@ export class UtilityProcessRunner implements ProcessRunner {
     try {
       host.postMessage(message);
       return true;
-    } catch {
-      // The host is exiting; its exit handler fails the pending command.
+    } catch (error) {
+      // A rejected run never reaches the host, so its timeout cannot settle the caller.
+      if (message.type === "run") {
+        const run = this.pending.get(message.id);
+        if (run) {
+          this.pending.delete(message.id);
+          run.settle(hostPostFailedResult(run.binary, error));
+        }
+      }
       return false;
     }
   }
