@@ -90,7 +90,8 @@ export class UtilityProcessRunner implements ProcessRunner {
     if (this.exitedHosts.has(host)) return hostExitedResult(maxBytes !== undefined);
 
     const { signal, onOutput, onInputReady, ...rest } = options;
-    const serialized: SerializedRunOptions = { ...rest, env: rest.env ?? { ...process.env } };
+    // Electron cannot clone the process.env host object, even when a caller passes it explicitly.
+    const serialized: SerializedRunOptions = { ...rest, env: { ...(rest.env ?? process.env) } };
     const id = ++this.nextId;
     return new Promise((resolve) => {
       const onAbort = () => this.post(host, { type: "abort", id, reason: serializeAbortReason(signal?.reason) });
@@ -119,11 +120,20 @@ export class UtilityProcessRunner implements ProcessRunner {
     });
   }
 
-  private post(host: ProcessHostConnection, message: ProcessHostRequest): void {
+  private post(host: ProcessHostConnection, message: ProcessHostRequest): boolean {
     try {
       host.postMessage(message);
-    } catch {
-      // The host is exiting; its exit handler fails the pending command.
+      return true;
+    } catch (error) {
+      // A rejected run never reaches the host, so its timeout cannot settle the caller.
+      if (message.type === "run") {
+        const run = this.pending.get(message.id);
+        if (run) {
+          this.pending.delete(message.id);
+          run.settle(hostPostFailedResult(run.binary, error));
+        }
+      }
+      return false;
     }
   }
 
@@ -137,10 +147,7 @@ export class UtilityProcessRunner implements ProcessRunner {
     if (message.type === "inputReady") {
       const { id } = message;
       run.onInputReady?.({
-        write: (data) => {
-          this.post(run.host, { type: "input", id, data, end: false });
-          return true;
-        },
+        write: (data) => this.post(run.host, { type: "input", id, data, end: false }),
         end: (data) => this.post(run.host, { type: "input", id, ...(data !== undefined ? { data } : {}), end: true })
       });
       return;
@@ -172,6 +179,18 @@ function hostExitedResult(binary: boolean): ProcessResult | BinaryProcessResult 
     stderr: "",
     error: HOST_EXITED_ERROR,
     terminationReason: "exited"
+  } as ProcessResult | BinaryProcessResult;
+}
+
+function hostPostFailedResult(binary: boolean, error: unknown): ProcessResult | BinaryProcessResult {
+  return {
+    exitCode: -1,
+    stdout: binary ? new Uint8Array() : "",
+    stderr: "",
+    error: error instanceof Error && error.message
+      ? error.message
+      : "Unable to send the command to Githead's process host.",
+    terminationReason: "spawnFailed"
   } as ProcessResult | BinaryProcessResult;
 }
 
