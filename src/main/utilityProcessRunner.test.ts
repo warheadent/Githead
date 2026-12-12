@@ -1,8 +1,22 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import v8 from "node:v8";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { AiCliStatusService } from "./aiCliStatusService";
+import { AiSettingsService } from "./aiSettingsService";
 import { serveProcessRunner, type ProcessHostRequest, type ProcessHostResponse } from "./processHostProtocol";
 import type { ProcessInput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { LaneProcessRunner } from "./laneProcessRunner";
 import { UtilityProcessRunner, type ProcessHostConnection } from "./utilityProcessRunner";
+
+function cloneHostMessage<T>(message: T): T {
+  // Electron's utilityProcess.postMessage rejects V8 host objects such as
+  // process.env, while Node's structuredClone accepts them. Run v8.serialize
+  // first so tests enforce the same constraint as Electron.
+  v8.serialize(message);
+  return structuredClone(message);
+}
 
 interface FakeHost {
   connection: ProcessHostConnection;
@@ -17,7 +31,7 @@ function createFakeHost(runner: ProcessRunner): FakeHost {
   let exited = false;
   serveProcessRunner({
     postMessage: (message) => {
-      const copy = structuredClone(message);
+      const copy = cloneHostMessage(message);
       queueMicrotask(() => { if (!exited) toMain.forEach((listener) => listener(copy)); });
     },
     onMessage: (listener) => { toHost.push(listener); }
@@ -26,7 +40,7 @@ function createFakeHost(runner: ProcessRunner): FakeHost {
     connection: {
       postMessage: (message) => {
         if (exited) throw new Error("Host exited.");
-        const copy = structuredClone(message);
+        const copy = cloneHostMessage(message);
         queueMicrotask(() => toHost.forEach((listener) => listener(copy)));
       },
       onMessage: (listener) => { toMain.push(listener); },
@@ -192,6 +206,110 @@ describe("UtilityProcessRunner", () => {
     expect(fallback.runBinary).toHaveBeenCalledWith("git", ["show"], { maxBytes: 4 });
     // A failed start is retried by the next command rather than cached.
     expect(createHost).toHaveBeenCalledTimes(2);
+  });
+
+  it("clones process.env when callers pass it explicitly in run options", async () => {
+    const hostRunner: ProcessRunner = {
+      run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "ok", stderr: "", terminationReason: "exited" as const })
+    };
+    const runner = new UtilityProcessRunner(async () => createFakeHost(hostRunner).connection, unusedFallback());
+
+    const result = await runner.run("codex", ["--version"], { env: process.env, timeoutMs: 2_000 });
+
+    expect(result).toEqual({ exitCode: 0, stdout: "ok", stderr: "", terminationReason: "exited" });
+    const passedEnv = vi.mocked(hostRunner.run).mock.calls[0]?.[2]?.env;
+    expect(passedEnv).toBeDefined();
+    expect(passedEnv).not.toBe(process.env);
+    expect(passedEnv?.PATH).toBe(process.env.PATH);
+  });
+
+  it("resolves repository AI settings through the process host without stalling or overwriting saved data", async () => {
+    const hostRunner: ProcessRunner = {
+      run: vi.fn().mockResolvedValue({
+        exitCode: -1,
+        stdout: "",
+        stderr: "",
+        error: "spawn codex ENOENT",
+        terminationReason: "spawnFailed" as const,
+        spawnErrorCode: "ENOENT"
+      })
+    };
+    const runner = new UtilityProcessRunner(async () => createFakeHost(hostRunner).connection, unusedFallback());
+    const cliStatusService = new AiCliStatusService(runner);
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-repo-ai-settings-host-"));
+    try {
+      const userDataDir = path.join(rootDir, "user-data");
+      const repoDir = path.join(rootDir, "repo");
+      await fs.mkdir(path.join(repoDir, ".githead"), { recursive: true });
+      const savedRepoSettings = {
+        version: 1,
+        selectedProvider: "openrouter",
+        providerModels: { openrouter: "anthropic/claude-sonnet-4" },
+        commitMessagePrompt: "Keep saved repository prompt."
+      };
+      const repoSettingsPath = path.join(repoDir, ".githead", "ai-settings.json");
+      const originalContents = `${JSON.stringify(savedRepoSettings, null, 2)}\n`;
+      await fs.writeFile(repoSettingsPath, originalContents, "utf8");
+
+      const settingsService = new AiSettingsService(
+        userDataDir,
+        {
+          isEncryptionAvailable: () => false,
+          encryptString: (value) => Buffer.from(value, "utf8"),
+          decryptString: (value) => value.toString("utf8")
+        },
+        () => cliStatusService.getStatus()
+      );
+
+      const loaded = await settingsService.getRepositorySettings(repoDir);
+
+      expect(loaded.enabled).toBe(true);
+      expect(loaded.settings.providers.openrouter.model).toBe("anthropic/claude-sonnet-4");
+      expect(loaded.settings.commitMessagePrompt).toBe("Keep saved repository prompt.");
+      expect(loaded.settings.cliStatus["codex-cli"].detected).toBe(false);
+      expect(loaded.settings.cliStatus["claude-code"].detected).toBe(false);
+      await expect(fs.readFile(repoSettingsPath, "utf8")).resolves.toBe(originalContents);
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("settles immediately instead of hanging when host.postMessage throws on a live host", async () => {
+    const hostRunner: ProcessRunner = {
+      run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "recovered", stderr: "", terminationReason: "exited" as const })
+    };
+    const fakeHost = createFakeHost(hostRunner);
+    let failNextRun = true;
+    const flakyConnection: ProcessHostConnection = {
+      ...fakeHost.connection,
+      postMessage: (message) => {
+        if (message.type === "run" && failNextRun) {
+          failNextRun = false;
+          throw new Error("An object could not be cloned.");
+        }
+        fakeHost.connection.postMessage(message);
+      }
+    };
+    const runner = new UtilityProcessRunner(async () => flakyConnection, unusedFallback());
+    const controller = new AbortController();
+    const removeListenerSpy = vi.spyOn(controller.signal, "removeEventListener");
+
+    const failed = await runner.run("codex", ["--version"], { signal: controller.signal });
+
+    expect(failed).toEqual({
+      exitCode: -1,
+      stdout: "",
+      stderr: "",
+      error: "An object could not be cloned.",
+      terminationReason: "spawnFailed"
+    });
+    expect(removeListenerSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    await expect(runner.run("git", ["status"])).resolves.toEqual({
+      exitCode: 0,
+      stdout: "recovered",
+      stderr: "",
+      terminationReason: "exited"
+    });
   });
 });
 

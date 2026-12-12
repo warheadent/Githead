@@ -90,7 +90,7 @@ export class UtilityProcessRunner implements ProcessRunner {
     if (this.exitedHosts.has(host)) return hostExitedResult(maxBytes !== undefined);
 
     const { signal, onOutput, onInputReady, ...rest } = options;
-    const serialized: SerializedRunOptions = { ...rest, env: rest.env ?? { ...process.env } };
+    const serialized: SerializedRunOptions = { ...rest, env: { ...(rest.env ?? process.env) } };
     const id = ++this.nextId;
     return new Promise((resolve) => {
       const onAbort = () => this.post(host, { type: "abort", id, reason: serializeAbortReason(signal?.reason) });
@@ -105,25 +105,36 @@ export class UtilityProcessRunner implements ProcessRunner {
         }
       });
       if (signal && !signal.aborted) signal.addEventListener("abort", onAbort, { once: true });
-      this.post(host, {
-        type: "run",
-        id,
-        command,
-        args,
-        options: serialized,
-        ...(maxBytes !== undefined ? { maxBytes } : {}),
-        wantsOutput: Boolean(onOutput),
-        wantsInput: Boolean(onInputReady),
-        ...(signal?.aborted ? { abortReason: serializeAbortReason(signal.reason) } : {})
-      });
+      try {
+        host.postMessage({
+          type: "run",
+          id,
+          command,
+          args,
+          options: serialized,
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          wantsOutput: Boolean(onOutput),
+          wantsInput: Boolean(onInputReady),
+          ...(signal?.aborted ? { abortReason: serializeAbortReason(signal.reason) } : {})
+        });
+      } catch (error) {
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        this.pending.delete(id);
+        pending.settle(this.exitedHosts.has(host)
+          ? hostExitedResult(pending.binary)
+          : hostPostFailedResult(pending.binary, error));
+      }
     });
   }
 
-  private post(host: ProcessHostConnection, message: ProcessHostRequest): void {
+  private post(host: ProcessHostConnection, message: ProcessHostRequest): boolean {
     try {
       host.postMessage(message);
+      return true;
     } catch {
       // The host is exiting; its exit handler fails the pending command.
+      return false;
     }
   }
 
@@ -137,10 +148,7 @@ export class UtilityProcessRunner implements ProcessRunner {
     if (message.type === "inputReady") {
       const { id } = message;
       run.onInputReady?.({
-        write: (data) => {
-          this.post(run.host, { type: "input", id, data, end: false });
-          return true;
-        },
+        write: (data) => this.post(run.host, { type: "input", id, data, end: false }),
         end: (data) => this.post(run.host, { type: "input", id, ...(data !== undefined ? { data } : {}), end: true })
       });
       return;
@@ -172,6 +180,18 @@ function hostExitedResult(binary: boolean): ProcessResult | BinaryProcessResult 
     stderr: "",
     error: HOST_EXITED_ERROR,
     terminationReason: "exited"
+  } as ProcessResult | BinaryProcessResult;
+}
+
+function hostPostFailedResult(binary: boolean, error: unknown): ProcessResult | BinaryProcessResult {
+  return {
+    exitCode: -1,
+    stdout: binary ? new Uint8Array() : "",
+    stderr: "",
+    error: error instanceof Error && error.message
+      ? error.message
+      : "Unable to send the command to Githead's process host.",
+    terminationReason: "spawnFailed"
   } as ProcessResult | BinaryProcessResult;
 }
 
