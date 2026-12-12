@@ -76,6 +76,7 @@ export const IPC_CHANNELS = {
   getFilePreview: "git:file-preview",
   getFilePreviewImage: "git:file-preview-image",
   getFilePreviewVideo: "git:file-preview-video",
+  fetchLfsVideo: "git:lfs-video-fetch",
   fetchLfsImageVersions: "git:lfs-image-fetch",
   resetFilesToCommit: "git:commit-files-reset",
   openCommitFileVersion: "git:commit-file-version-open",

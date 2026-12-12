@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
-import { openLocalLfsVideo } from "./gitLfs";
+import { formatGitLfsPointer, localLfsObjectPath, MissingLfsVideo, openLocalLfsVideo } from "./gitLfs";
 import { GitService } from "./gitService";
 import { NodeProcessRunner } from "./processRunner";
 import { exportVideoFile, openVideoFile, videoResponse, type VideoFile } from "./videoPreview";
@@ -18,6 +18,12 @@ function range(video: VideoFile, value: string): Response {
 describe("MP4 preview", () => {
   let dir: string;
   let file: string;
+  const runner = new NodeProcessRunner();
+  const git = async (...args: string[]) => {
+    const result = await runner.run("git", ["-C", dir, ...args]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
   beforeEach(async () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-mp4-"));
     file = path.join(dir, "clip.MP4");
@@ -27,12 +33,6 @@ describe("MP4 preview", () => {
   });
 
   it("plays the selected Git version and rejects invalid paths and revisions", async () => {
-    const runner = new NodeProcessRunner();
-    const git = async (...args: string[]) => {
-      const result = await runner.run("git", ["-C", dir, ...args]);
-      expect(result.exitCode, result.stderr).toBe(0);
-      return result.stdout.trim();
-    };
     await git("init");
     await fs.writeFile(file, clip("committed"));
     await git("add", ".");
@@ -61,6 +61,45 @@ describe("MP4 preview", () => {
     await expect(service.getFilePreviewVideo({ ...request, source: { kind: "commit", hash: "HEAD~1" } })).rejects.toThrow("Commit hash");
     expect(await fs.readFile(file)).toEqual(clip("working"));
   });
+
+  it("downloads only the selected LFS video and leaves the working file and index intact", async (context) => {
+    if ((await runner.run("git", ["lfs", "version"])).exitCode !== 0) context.skip("Requires Git LFS.");
+    const remote = path.join(dir, "remote.git");
+    const store = path.join(dir, "cache");
+    await git("init");
+    await git("init", "--bare", remote);
+    await git("remote", "add", "origin", remote);
+    await git("config", "lfs.storage", store);
+    await git("config", "lfs.fetchexclude", "*.MP4");
+    const putVideo = async (version: string) => {
+      const bytes = clip(version);
+      const oid = createHash("sha256").update(bytes).digest("hex");
+      const object = localLfsObjectPath(path.join(remote, "lfs", "objects"), oid);
+      await fs.mkdir(path.dirname(object), { recursive: true });
+      await fs.writeFile(object, bytes);
+      return { oid, size: bytes.length };
+    };
+    const staged = await putVideo("staged");
+    const working = await putVideo("working");
+    await fs.writeFile(file, formatGitLfsPointer(staged));
+    await git("add", "clip.MP4");
+    const index = await git("ls-files", "--stage");
+    await fs.writeFile(file, formatGitLfsPointer(working));
+    const service = new GitService(runner);
+    const request = { repoPath: dir, path: "clip.MP4", source: { kind: "staged" } } as const;
+    await expect(service.getFilePreviewVideo(request)).rejects.toMatchObject({ pointer: staged });
+    const result = await service.fetchLfsVideo(dir, request.path, staged);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const video = await service.getFilePreviewVideo(request);
+    try {
+      expect(await range(video, "bytes=12-").text()).toBe("staged");
+    } finally {
+      await video.close();
+    }
+    expect(await fs.readFile(file, "utf8")).toBe(formatGitLfsPointer(working));
+    expect(await git("ls-files", "--stage")).toBe(index);
+    await expect(service.getFilePreviewVideo({ ...request, source: { kind: "working" } })).rejects.toBeInstanceOf(MissingLfsVideo);
+  }, 30_000);
 
   it("supports full reads, concurrent seeks, and invalid ranges", async () => {
     const bytes = clip("0123456789");
@@ -106,7 +145,7 @@ describe("MP4 preview", () => {
     const bytes = clip("original");
     const oid = createHash("sha256").update(bytes).digest("hex");
     const pointer = { oid, size: bytes.length };
-    const object = path.join(dir, oid.slice(0, 2), oid.slice(2, 4), oid);
+    const object = localLfsObjectPath(dir, oid);
     await fs.mkdir(path.dirname(object), { recursive: true });
     await fs.writeFile(object, bytes);
     const video = await openLocalLfsVideo(dir, pointer);

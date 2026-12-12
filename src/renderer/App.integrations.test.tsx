@@ -1175,8 +1175,8 @@ describe("App", { timeout: 10_000 }, () => {
     const file = createStatusFile("assets/clip.MP4", { isUnstaged: true, worktreeStatus: "M" });
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
     vi.mocked(githead.getFileDiff).mockResolvedValue({ path: file.path, side: "unstaged", kind: "binary", text: "Binary diff" });
-    vi.mocked(githead.getFilePreviewVideo).mockResolvedValueOnce("githead-video://preview/first.mp4")
-      .mockResolvedValueOnce("githead-video://preview/second.mp4");
+    vi.mocked(githead.getFilePreviewVideo).mockResolvedValueOnce({ status: "available", url: "githead-video://preview/first.mp4" })
+      .mockResolvedValueOnce({ status: "available", url: "githead-video://preview/second.mp4" });
     render(<App />);
     await user.click(await screen.findByRole("option", { name: /clip\.MP4/ }));
     expect(await screen.findByText("Binary diff")).toBeTruthy();

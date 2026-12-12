@@ -393,6 +393,7 @@ export function createGitheadMock(): GitheadApi {
     getFilePreview: vi.fn(),
     getFilePreviewImage: vi.fn(),
     getFilePreviewVideo: vi.fn(),
+    fetchLfsVideo: vi.fn(),
     fetchLfsImageVersions: vi.fn(),
     resetFilesToCommit: vi.fn().mockResolvedValue(okOperation),
     openCommitFileVersion: vi.fn().mockResolvedValue(okOperation),

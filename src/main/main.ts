@@ -86,6 +86,7 @@ import type {
   GitFilePreviewRequest,
   GitHunkRequest,
   GitLfsImageFetchRequest,
+  GitLfsVideoFetchRequest,
   GitHubWorkflowRunRequest,
   GitHubWorkflowRunsRequest,
   GitHubFailure,
@@ -163,6 +164,7 @@ import { GitHubAuthService } from "./githubAuthService";
 import { GitHubService } from "./githubService";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { RequestRegistry } from "./requestRegistry";
+import { MissingLfsVideo, type GitLfsPointer } from "./gitLfs";
 import { VIDEO_SCHEME, videoResponse, type VideoFile } from "./videoPreview";
 import { LoreService } from "./loreService";
 import { InstrumentedProcessRunner } from "./instrumentedProcessRunner";
@@ -249,6 +251,7 @@ let githubClient: GitHubClient | null = null;
 let githubAuthService: GitHubAuthService | null = null;
 const readRequests = new RequestRegistry<number>();
 const videos = new Map<string, VideoFile>();
+const missingVideos = new Map<string, { owner: number; repoPath: string; path: string; pointer: GitLfsPointer }>();
 const closingVideos = new Set<Promise<void>>();
 protocol.registerSchemesAsPrivileged([{ scheme: VIDEO_SCHEME, privileges: { standard: true, secure: true, stream: true } }]);
 const readRequestOwners = new Set<number>();
@@ -867,11 +870,13 @@ ipcMain.handle(IPC_CHANNELS.getFilePreviewImage, (event, request: GitFilePreview
 ipcMain.handle(IPC_CHANNELS.getFilePreviewVideo, async (event, request: GitFilePreviewRequest) => {
   if (!request.requestId) throw new Error("A video preview requires a request ID.");
   const { signal, complete } = readRequests.register(event.sender.id, request.requestId);
-  const url = `${VIDEO_SCHEME}://preview/${randomUUID()}.mp4`;
+  const id = randomUUID();
+  const url = `${VIDEO_SCHEME}://preview/${id}.mp4`;
   const opening = processRunner.runWithSignal(signal, async () =>
     (await vcsRouter.serviceForRepo(request.repoPath)).getFilePreviewVideo(request, signal));
   signal.addEventListener("abort", () => {
     videos.delete(url);
+    missingVideos.delete(id);
     const closing = opening.then((video) => video.close()).catch(() => undefined).finally(() => {
       closingVideos.delete(closing);
       complete();
@@ -882,13 +887,27 @@ ipcMain.handle(IPC_CHANNELS.getFilePreviewVideo, async (event, request: GitFileP
     const video = await opening;
     if (signal.aborted) return null;
     videos.set(url, video);
-    return url;
+    return { status: "available", url };
   } catch (error) {
-    complete();
     if (signal.aborted) return null;
+    if (error instanceof MissingLfsVideo) {
+      // Only the owner of this active preview can request its validated pointer.
+      missingVideos.set(id, { owner: event.sender.id, repoPath: request.repoPath, path: request.path, pointer: error.pointer });
+      return { status: "lfs-missing", downloadId: id, byteLength: error.pointer.size };
+    }
+    complete();
     throw error;
   }
 });
+
+ipcMain.handle(IPC_CHANNELS.fetchLfsVideo, (event, request: CoordinatedRequest<GitLfsVideoFetchRequest>) =>
+  runTrustedExclusiveGitOperation(async () => {
+    const preview = missingVideos.get(request.downloadId);
+    if (!preview || preview.owner !== event.sender.id || preview.repoPath !== request.repoPath) {
+      return createOperationFailure(request.repoPath, "This video preview has expired. Open it again to download the video.");
+    }
+    return gitService.fetchLfsVideo(preview.repoPath, preview.path, preview.pointer);
+  }, repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS)));
 
 ipcMain.handle(IPC_CHANNELS.fetchLfsImageVersions, async (event, request: CoordinatedRequest<GitLfsImageFetchRequest>) => {
   return runTrustedExclusiveGitOperation(

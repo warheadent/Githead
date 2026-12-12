@@ -53,13 +53,24 @@ export function parseLocalMediaDir(text: string): string | null {
   return line?.slice("LocalMediaDir=".length).trim() || null;
 }
 
-function localLfsObjectPath(mediaDir: string, oid: string): string {
+export function localLfsObjectPath(mediaDir: string, oid: string): string {
   return path.join(mediaDir, oid.slice(0, 2), oid.slice(2, 4), oid);
 }
 
+export class MissingLfsVideo extends Error {
+  constructor(readonly pointer: GitLfsPointer) {
+    super("The Git LFS video is missing from local storage.");
+  }
+}
+
+export function formatGitLfsPointer(pointer: GitLfsPointer): string {
+  return `${POINTER_VERSION}\noid sha256:${pointer.oid}\nsize ${pointer.size}\n`;
+}
+
 export async function openLocalLfsVideo(mediaDir: string, pointer: GitLfsPointer, signal?: AbortSignal): Promise<VideoFile> {
-  const video = await openVideoFile(localLfsObjectPath(mediaDir, pointer.oid)).catch(() => {
-    throw new Error("The Git LFS video is missing or invalid. Check your local LFS storage.");
+  const video = await openVideoFile(localLfsObjectPath(mediaDir, pointer.oid)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new MissingLfsVideo(pointer);
+    throw new Error("The local Git LFS video cannot be read. Check your LFS storage.");
   });
   try {
     if (video.size !== pointer.size) throw new Error("The local Git LFS video is corrupt.");

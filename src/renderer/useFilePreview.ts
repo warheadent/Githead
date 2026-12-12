@@ -5,7 +5,7 @@ interface PreviewState<T> { revision: number; key: string; value: T | null; load
 
 const readMarkdown = async (request: GitFilePreviewRequest): Promise<string> => (await window.githead.getFilePreview(request)).text;
 const readImage = (request: GitFilePreviewRequest): Promise<GitImageVersion> => window.githead.getFilePreviewImage(request);
-const readVideo = (request: GitFilePreviewRequest): Promise<string | null> => window.githead.getFilePreviewVideo(request);
+const readVideo = (request: GitFilePreviewRequest) => window.githead.getFilePreviewVideo(request);
 
 /** Keep the last readable document while refreshing, and cancel superseded reads. */
 function useFilePreview<T>(request: GitFilePreviewRequest | null, version: unknown, enabled: boolean,

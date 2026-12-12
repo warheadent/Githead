@@ -2,6 +2,7 @@ import { gitSyncArgs } from "./gitSyncConfig";
 import type { GitTagListRequest, GitTagCheckoutRequest, GitCheckoutTag } from "../shared/types";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
 import { CONFIGURED_ACTION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
@@ -136,7 +137,7 @@ import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } f
 import { mapRepoSyncStatuses } from "./repoSyncStatus";
 import { completeStatusRecords, GIT_STATUS_MAX_OUTPUT_BYTES, GIT_STATUS_OUTPUT_OPTIONS } from "./gitStatusOutput";
 import { IMAGE_PREVIEW_LIMIT, imageFallbackText, imageVersionFromBytes, isPreviewableImagePath, isPreviewableRasterImagePath, type ImageReadResult } from "./imageDiff";
-import { escapeLfsIncludePath, openLocalLfsVideo, isGitLfsPointerDiff, parseGitLfsPointer, parseLocalMediaDir, resolveLocalLfsImage, type GitLfsPointer } from "./gitLfs";
+import { escapeLfsIncludePath, formatGitLfsPointer, localLfsObjectPath, openLocalLfsVideo, isGitLfsPointerDiff, parseGitLfsPointer, parseLocalMediaDir, resolveLocalLfsImage, type GitLfsPointer } from "./gitLfs";
 import { exportVideoFile, openVideoFile, validateVideoPath, type VideoFile } from "./videoPreview";
 import { resolvePreviewFile, validatePreviewPath, readMarkdownPreviewFile, validateMarkdownPreviewPath, validateMarkdownPreviewText } from "./filePreview";
 import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitizeSingleRepoPath } from "./gitReadValidation";
@@ -2627,6 +2628,36 @@ export class GitService {
     if (missing.length) return this.createOperationFailure(request.repoPath, missing.length === 1 ? `Branch ${missing[0]} does not exist.` : `Branches do not exist: ${missing.join(", ")}.`);
     // git branch deletes each ref independently and reports every refusal, so one call covers the whole selection.
     return this.runGitOperation(request.repoPath, ["branch", request.force ? "-D" : "-d", ...branchNames]);
+  }
+
+  async fetchLfsVideo(repoPath: string, filePath: string, pointer: GitLfsPointer): Promise<GitOperationResult> {
+    const remote = await this.resolveLfsRemote(repoPath);
+    if (!remote) return this.createOperationFailure(repoPath, "No remote is available for this LFS preview. Configure the current branch remote or remote.lfsdefault, then retry.");
+    if (!this.runner.runBinary) return this.createOperationFailure(repoPath, "Binary process output is unavailable.");
+
+    // A staged or working pointer may not exist at HEAD. Smudge downloads
+    // exactly that object into LFS storage. Discard its working-copy output.
+    const result = await this.runner.runBinary("git", [
+      "-C", repoPath, "-c", `remote.lfsdefault=${remote}`, "-c", "lfs.fetchinclude=", "-c", "lfs.fetchexclude=",
+      "-c", "lfs.skipdownloaderrors=false", "lfs", "smudge", "--", filePath
+    ], {
+      stdin: formatGitLfsPointer(pointer),
+      stdoutFilePath: devNull,
+      maxBytes: Math.max(pointer.size, 1024),
+      env: { ...process.env, GIT_LFS_SKIP_SMUDGE: "0", GIT_LFS_SKIP_DOWNLOAD_ERRORS: "0" },
+      timeoutMs: NETWORK_OPERATION_TIMEOUT_MS
+    });
+    if (result.exitCode !== 0 || result.error || result.exceededLimit) {
+      return this.createOperationFailure(repoPath, result.error || result.stderr.trim() || "Unable to download the Git LFS video.");
+    }
+    const mediaDir = await this.getLfsMediaDir(repoPath);
+    if (typeof mediaDir !== "string") return this.createOperationFailure(repoPath, mediaDir.error);
+    const stat = await fs.stat(localLfsObjectPath(mediaDir, pointer.oid)).catch(() => null);
+    if (!stat?.isFile() || stat.size !== pointer.size) {
+      return this.createOperationFailure(repoPath, "The Git LFS video is still missing after the download. Check the remote and LFS storage settings, then retry.");
+    }
+    // Opening the preview checks the SHA-256 digest before playback.
+    return { repoPath, exitCode: 0, stdout: "Downloaded LFS video preview.", stderr: "" };
   }
 
   async fetchLfsImageVersions(request: GitLfsImageFetchRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
