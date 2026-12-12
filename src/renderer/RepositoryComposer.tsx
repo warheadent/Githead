@@ -105,7 +105,7 @@ export function RepositoryComposer(props: Props) {
     <div className="repo-composer-body">
       <div className="repo-composer-identity">
         <span className={`repo-omnibox-avatar${lore ? " is-lore" : ""}`} aria-hidden="true">{lore ? <Layers /> : selection.source.github ? selection.source.github.owner.slice(0, 2).toUpperCase() : <GitFork />}</span>
-        <div><h3>{selection.source.name}</h3>
+        <div className="min-w-0 flex-1"><h3>{selection.source.name}</h3>
           <p>{repository?.description || (lore ? `Lore repository · ${new URL(source).host}` : source)}</p>
           {repository ? <span className="repo-omnibox-meta">{[repository.private ? "Private" : "Public", repositoryMeta(repository)].filter(Boolean).join(" · ")}</span> : null}
         </div>
@@ -116,13 +116,17 @@ export function RepositoryComposer(props: Props) {
             <FolderOpen /><span>{displayPath}</span><ChevronDown />
           </Button></PopoverTrigger>
           <PopoverContent className="repo-composer-destination-editor" align="start">
-            <Label htmlFor={`${id}-parent`}>Destination folder</Label>
-            <div className="setup-clone-input-row"><Input id={`${id}-parent`} value={draft.parentPath} placeholder="Choose a parent folder" disabled={cloneRunning}
-              onChange={(event) => onCloneDraftChange({ ...draft, parentPath: event.target.value })} />
-              <Button type="button" variant="secondary" disabled={cloneRunning} onClick={props.onChooseCloneParent}><FolderOpen />Browse</Button></div>
-            <Label htmlFor={`${id}-name`}>Folder name</Label>
-            <Input id={`${id}-name`} value={draft.directoryName} disabled={cloneRunning}
-              onChange={(event) => onCloneDraftChange({ ...draft, directoryName: event.target.value })} />
+            <div className="grid min-w-0 gap-2">
+              <Label htmlFor={`${id}-parent`}>Destination folder</Label>
+              <div className="setup-clone-input-row"><Input id={`${id}-parent`} value={draft.parentPath} placeholder="Choose a parent folder" disabled={cloneRunning}
+                onChange={(event) => onCloneDraftChange({ ...draft, parentPath: event.target.value })} />
+                <Button type="button" variant="secondary" disabled={cloneRunning} onClick={props.onChooseCloneParent}><FolderOpen aria-hidden="true" />Browse</Button></div>
+            </div>
+            <div className="grid min-w-0 gap-2">
+              <Label htmlFor={`${id}-name`}>Folder name</Label>
+              <Input id={`${id}-name`} value={draft.directoryName} disabled={cloneRunning}
+                onChange={(event) => onCloneDraftChange({ ...draft, directoryName: event.target.value })} />
+            </div>
           </PopoverContent>
         </Popover>
         <ReferencePicker value={draft.branchName} displayValue={draft.branchName || "Default branch"} ariaLabel="Choose branch"
@@ -135,11 +139,11 @@ export function RepositoryComposer(props: Props) {
       {folderError ? <p className="setup-error" role="alert">{folderError}</p> : null}
       {lore ? <p className="repo-omnibox-notice"><Info />Lore clones the working tree. Remote branch listing is unavailable; choose Default branch or enter a branch name.</p> : <div className="repo-composer-options">
         <button type="button" className="repo-composer-options-summary" aria-expanded={optionsOpen} aria-controls={`${id}-options`} onClick={() => setOptionsOpen((open) => !open)}>
-          {optionsOpen ? <ChevronDown /> : <ChevronRight />}<span>Clone options</span><span className="repo-omnibox-meta">{cloneOptionsSummary(draft)}</span>
+          {optionsOpen ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}<span className="shrink-0">Clone options</span><span className="repo-omnibox-meta min-w-0 truncate">{cloneOptionsSummary(draft)}</span>
         </button>
         {optionsOpen ? <div id={`${id}-options`}><CloneOptions draft={draft} disabled={cloneRunning} idPrefix={id} onChange={onCloneDraftChange} /></div> : null}
       </div>}
-      {cloneCheckRunning ? <p className="repo-omnibox-notice" role="status"><Loader2 className="animate-spin" />Checking repository access and loading branches…</p> : props.cloneCheckStatus === "error" ? <div className="repo-omnibox-notice is-error" role="alert"><span>{props.cloneCheckMessage}</span><Button type="button" variant="secondary" size="sm" onClick={onCheckRepositoryAccess}>Retry</Button></div> : null}
+      {cloneCheckRunning ? <p className="repo-omnibox-notice" role="status"><Loader2 className="animate-spin" aria-hidden="true" />Checking repository access and loading branches…</p> : props.cloneCheckStatus === "error" ? <div className="repo-omnibox-notice is-error" role="alert"><span className="min-w-0 flex-1">{props.cloneCheckMessage}</span><Button type="button" variant="secondary" size="sm" onClick={onCheckRepositoryAccess}>Retry</Button></div> : null}
       {props.cloneError ? <p className="setup-error selectable-text" role="alert">{props.cloneError}</p> : null}
       {metadataError ? <p className="repo-omnibox-notice" role="status">{metadataError} You can still clone using Git.</p> : null}
       {props.cancelError ? <p className="setup-error" role="alert">{props.cancelError}</p> : null}

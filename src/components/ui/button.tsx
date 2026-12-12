@@ -18,7 +18,7 @@ const buttonVariants = cva(
         secondary:
           "border border-input bg-surface text-foreground hover:bg-hover aria-pressed:bg-selected",
         ghost:
-          "text-muted-foreground hover:bg-hover hover:text-foreground [&[aria-haspopup][aria-expanded=true]]:bg-hover [&[aria-haspopup][aria-expanded=true]]:text-foreground",
+          "text-muted-foreground hover:bg-hover hover:text-foreground aria-pressed:bg-selected aria-pressed:text-foreground [&[aria-haspopup][aria-expanded=true]]:bg-hover [&[aria-haspopup][aria-expanded=true]]:text-foreground",
         link: "text-primary underline-offset-4 hover:underline",
       },
       size: {
