@@ -7,8 +7,6 @@ import {
   type OperationButtonFeedbackEvent
 } from "./OperationButtonFeedback";
 
-import { VisualEffectsProvider } from "./VisualEffects";
-
 function createFeedbackEvent(overrides: Partial<OperationButtonFeedbackEvent> = {}): OperationButtonFeedbackEvent {
   return {
     action: "fetch",
@@ -86,18 +84,19 @@ describe("OperationButtonFeedback", () => {
     expect(view.container.querySelector(".operation-button-feedback")?.getAttribute("data-feedback")).toBe("error");
     expect(view.getByRole("status").textContent).toBe("Failed.");
   });
-});
 
+  it.each([
+    ["push", "action-bar", "Pushed"],
+    ["commit", "commit-panel", "Committed"]
+  ] as const)("confirms %s with a checkmark and a status message", (action, surface, label) => {
+    const event = createFeedbackEvent({ action, surface });
+    const view = render(
+      <OperationButtonFeedback action={action} event={event} successLabel={label} surface={surface}>
+        Run
+      </OperationButtonFeedback>
+    );
 
-it("only adds a completion glow to successful pushes and commits, and removes it when effects are off", () => {
-  for (const action of ["fetch", "push", "commit"] as const) {
-    const event = createFeedbackEvent({ action });
-    const feedback = <OperationButtonFeedback action={action} event={event} successLabel="Done" surface="action-bar">Run</OperationButtonFeedback>;
-    const view = render(<VisualEffectsProvider effects="standard" motionPreference="system">{feedback}</VisualEffectsProvider>);
-    expect(Boolean(view.container.querySelector(".operation-completion-glow"))).toBe(action !== "fetch");
-    view.rerender(<VisualEffectsProvider effects="off" motionPreference="system">{feedback}</VisualEffectsProvider>);
-    expect(view.container.querySelector(".operation-completion-glow")).toBeNull();
-    expect(view.getByRole("status").textContent).toBe("Done.");
-    view.unmount();
-  }
+    expect(view.container.querySelector('[data-feedback="success"] .operation-button-feedback-success svg')).toBeTruthy();
+    expect(view.getByRole("status").textContent).toBe(`${label}.`);
+  });
 });
