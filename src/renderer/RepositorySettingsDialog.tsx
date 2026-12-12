@@ -197,10 +197,10 @@ export function RepositorySettingsDialog({
   const automaticFetchEnabled = Number(draft.autoFetchIntervalMinutes) > 0;
   const footerStatus: SettingsDialogStatus = error ? {
     key: "error",
-    content: <p className="flex items-center gap-2 text-destructive" role="alert"><CircleAlert className="size-4 shrink-0" aria-hidden="true" /><span>{error}</span></p>
+    content: <p className="flex items-start gap-2 text-destructive" role="alert"><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" /><span>{error}</span></p>
   } : dirty ? {
     key: "dirty",
-    content: <p className="text-muted-foreground">You have unsaved changes.</p>
+    content: <p className="text-muted-foreground" role="status">You have unsaved changes.</p>
   } : {
     key: "saved",
     content: <p className="text-muted-foreground">All changes are saved.</p>
@@ -214,7 +214,7 @@ export function RepositorySettingsDialog({
       title="Repository settings"
       description={<>
         <span>Override Githead's global settings for this repository.</span>
-        <span className="truncate text-xs" title={repoPath}>{repoPath}</span>
+        <span className="selectable-text min-w-0 truncate font-mono text-caption" title={repoPath}>{repoPath}</span>
       </>}
       status={footerStatus}
       saving={saving}
@@ -272,11 +272,10 @@ export function RepositorySettingsDialog({
                   onChange={(syncEnabled) => setDraft({ ...draft, syncEnabled })}
                 />
                 <SettingsCard title="Automatic fetch" description="Fetch remote updates in the background while Githead is open.">
-                  <fieldset className="grid max-w-xl gap-4" disabled={disabled || !draft.syncEnabled}>
-                    <Label className="settings-toggle cursor-pointer">
+                  <fieldset className="grid min-w-0 max-w-xl gap-4" disabled={disabled || !draft.syncEnabled}>
+                    <label className="settings-toggle cursor-pointer">
                       <input
                         type="checkbox"
-                        className="size-4"
                         checked={automaticFetchEnabled}
                         onChange={(event) => setDraft({
                           ...draft,
@@ -285,8 +284,8 @@ export function RepositorySettingsDialog({
                             : "0"
                         })}
                       />
-                      <span>Automatically fetch changes</span>
-                    </Label>
+                      <span className="text-sm font-medium text-foreground">Automatically fetch changes</span>
+                    </label>
                     <div className="settings-field grid gap-2">
                       <Label htmlFor="repository-auto-fetch-interval">Auto-fetch interval</Label>
                       <Input
@@ -314,7 +313,7 @@ export function RepositorySettingsDialog({
                   description="When off, this repository uses the global AI settings."
                   onChange={(aiEnabled) => setDraft({ ...draft, aiEnabled })}
                 />
-                <fieldset className="grid max-w-2xl gap-4" disabled={disabled || !draft.aiEnabled}>
+                <fieldset className="grid min-w-0 gap-6" disabled={disabled || !draft.aiEnabled}>
                   <SettingsCard title="Provider" description="Choose the provider and model settings for this repository.">
                     <div className="settings-field grid gap-2">
                       <Label htmlFor="repository-ai-provider">Provider</Label>
@@ -362,8 +361,8 @@ function OverrideToggle({
   onChange: (checked: boolean) => void;
 }): ReactNode {
   return <label className="settings-toggle settings-override">
-    <input className="mt-1 size-4 shrink-0" type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
-    <span><span className="block text-sm font-semibold">{title}</span><span className="block text-sm text-muted-foreground">{description}</span></span>
+    <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+    <span><span className="block text-sm font-medium text-foreground">{title}</span><span className="mt-1 block text-sm font-normal text-muted-foreground">{description}</span></span>
   </label>;
 }
 

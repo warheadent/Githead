@@ -28,7 +28,7 @@ export function GitConfigSettingsFields({ editor, disabled }: { editor: GitConfi
   const source = (key: GitConfigKey, fallback: string): ReactNode => {
     const entry = settings.effective[key];
     const inherited = settings.inherited[key];
-    return <details className="text-xs text-muted-foreground">
+    return <details className="wrap-anywhere text-caption text-muted-foreground">
       <summary className="cursor-pointer">Current: {displayValue(entry?.value ?? fallback)}</summary>
       <div className="mt-1 grid gap-1 break-words [overflow-wrap:anywhere]">
         <span>{key}</span>
@@ -77,7 +77,7 @@ export function GitConfigSettingsFields({ editor, disabled }: { editor: GitConfi
     } finally { setTesting(false); }
   };
 
-  return <div className="grid min-w-0 gap-6">
+  return <div className="git-config-fields grid min-w-0 gap-6">
     <p className="text-sm text-muted-foreground">{settings.scope === "global"
       ? "These changes apply to your global Git configuration and also affect other Git clients."
       : "These changes apply to this Git repository and its worktrees. Other Git clients also use them."} Choose Inherit to remove a value from this configuration file.</p>

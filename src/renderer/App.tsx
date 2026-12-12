@@ -11363,7 +11363,6 @@ function DiffPanel({
                 type="button"
                 variant="ghost"
                 size="icon-xs"
-                className="aria-pressed:bg-selected aria-pressed:text-foreground"
                 aria-label="Wrap diff lines"
                 aria-pressed={wrapLines}
                 tooltip={wrapLines ? "Use horizontal scrolling" : "Wrap long diff lines"}
@@ -13511,7 +13510,7 @@ function CommitPanel({
           </div>
         ) : null}
         <div className="commit-compose-actions">
-          <div className="flex items-stretch">
+          <div className="commit-generate-group">
             <TooltipButton
               type="button"
               variant="ghost"
@@ -13523,7 +13522,7 @@ function CommitPanel({
               className="commit-generate-button rounded-r-none"
             >
               {generating ? <Loader2 className="animate-spin" /> : <Sparkles />}
-              {generating ? "Generating…" : "Generate"}
+              <span className="commit-generate-label">{generating ? "Generating…" : "Generate"}</span>
             </TooltipButton>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>

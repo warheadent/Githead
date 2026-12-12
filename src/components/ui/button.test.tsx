@@ -84,6 +84,16 @@ describe("Button", () => {
     expect(activeAttributeUtilities(button)).not.toContain("text-foreground")
   })
 
+  it("shows a latched ghost toggle with the selected fill", () => {
+    const { rerender } = render(<Button variant="ghost" aria-pressed={false}>Document outline</Button>)
+    const button = screen.getByRole("button", { name: "Document outline" })
+    expect(activeAttributeUtilities(button)).not.toContain("bg-selected")
+
+    rerender(<Button variant="ghost" aria-pressed>Document outline</Button>)
+
+    expect(activeAttributeUtilities(button)).toEqual(expect.arrayContaining(["bg-selected", "text-foreground"]))
+  })
+
   it("fills a ghost menu trigger only while its menu is open", async () => {
     render(
       <TooltipProvider>
