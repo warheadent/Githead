@@ -2,7 +2,7 @@ import { gitSyncArgs } from "./gitSyncConfig";
 import type { GitTagListRequest, GitTagCheckoutRequest, GitCheckoutTag } from "../shared/types";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import { devNull } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
 import { CONFIGURED_ACTION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
@@ -214,6 +214,7 @@ export interface GitBranchRangeContext {
 }
 
 export interface GitCommitPlanDiffRequest {
+  side?: GitDiffSide;
   repoPath: string;
   paths: string[];
   signal?: AbortSignal;
@@ -701,16 +702,17 @@ export class GitService {
   }
 
   /**
-   * Reads the working-tree diffs used to build a commit plan without repeating
+   * Reads selected diffs for commit plans and Quick Commit without repeating
    * repository validation, File Status, or image preview work for every path.
    */
   async getCommitPlanDiffs(request: GitCommitPlanDiffRequest): Promise<GitFileDiff[]> {
+    const side = request.side ?? "unstaged";
     request.signal?.throwIfAborted();
     const pathsResult = sanitizeRepoPaths(request.paths);
     if ("error" in pathsResult) {
       return sanitizePaths(request.paths).map((filePath) => ({
         path: filePath,
-        side: "unstaged" as const,
+        side,
         kind: "error" as const,
         text: pathsResult.error
       }));
@@ -722,28 +724,28 @@ export class GitService {
       const text = validation.validationErrors.join(" ");
       return pathsResult.paths.map((filePath) => ({
         path: filePath,
-        side: "unstaged" as const,
+        side,
         kind: "error" as const,
         text
       }));
     }
 
-    const statuses = await this.getStatusFiles(request.repoPath, pathsResult.paths, request.signal);
+    const statuses = side === "staged" ? [] : await this.getStatusFiles(request.repoPath, pathsResult.paths, request.signal);
     request.signal?.throwIfAborted();
     return mapWithConcurrency(pathsResult.paths, 4, async (filePath, index) => {
       request.signal?.throwIfAborted();
       const status = statuses[index];
-      const result = await this.getCommitPlanDiffResult(request.repoPath, filePath, status, request.signal);
+      const result = await this.getCommitPlanDiffResult(request.repoPath, filePath, status, side, request.signal);
       request.signal?.throwIfAborted();
       const normalized = normalizeDiffResult({
         repoPath: request.repoPath,
         path: filePath,
-        side: "unstaged"
+        side
       }, result, Number.MAX_SAFE_INTEGER);
       if (normalized.kind === "empty" && status?.submodule && (status.submodule.trackedChanges || status.submodule.untrackedChanges)) {
         return {
           path: filePath,
-          side: "unstaged" as const,
+          side,
           kind: "text" as const,
           text: "This submodule contains internal working-tree changes. Open the submodule repository to inspect, stage, or commit them."
         };
@@ -1265,6 +1267,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "Internal submodule changes must be staged from the submodule repository.");
     }
     return this.runGitOperation(request.repoPath, [
+      "--literal-pathspecs",
       "add",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
@@ -1302,7 +1305,7 @@ export class GitService {
         "--pathspec-file-nul"
       ];
 
-    return this.runGitOperation(request.repoPath, args, paths);
+    return this.runGitOperation(request.repoPath, ["--literal-pathspecs", ...args], paths);
   }
 
   async stageHunk(request: GitHunkRequest): Promise<GitOperationResult> {
@@ -1361,10 +1364,14 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "Enter a commit message.");
     }
 
+    return this.commitIndex(request);
+  }
+
+  private async commitIndex(request: GitCommitRequest, env?: NodeJS.ProcessEnv): Promise<GitOperationResult> {
     const result = await this.runGitOperation(request.repoPath, [
       "commit",
       "--file=-"
-    ], undefined, `${request.message.trimEnd()}\n`);
+    ], undefined, `${request.message.trimEnd()}\n`, env ? { env } : undefined);
 
     if (isMissingAuthorIdentityError(result)) {
       return {
@@ -1788,7 +1795,8 @@ export class GitService {
   async quickCommitFiles(
     request: GitQuickCommitRequest,
     onOutput?: GitOutputHandler,
-    remoteCheckLeaseDurationMs?: number
+    remoteCheckLeaseDurationMs?: number,
+    index?: { side: GitDiffSide; tree: string | undefined }
   ): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) {
@@ -1807,7 +1815,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "Enter a commit message.");
     }
 
-    const initialIndexFailure = await this.checkQuickCommitIndex(request.repoPath);
+    const initialIndexFailure = await this.checkQuickCommitIndex(request.repoPath, index?.tree);
     if (initialIndexFailure) return initialIndexFailure;
 
     let preflightStdout = "";
@@ -1828,15 +1836,20 @@ export class GitService {
       }
       preflightStdout = preflight.stdout;
 
-      const currentIndexFailure = await this.checkQuickCommitIndex(request.repoPath);
+      const currentIndexFailure = await this.checkQuickCommitIndex(request.repoPath, index?.tree);
       if (currentIndexFailure) return currentIndexFailure;
     }
 
     const selection = requestedChanges.length > 0
-      ? await this.resolveQuickCommitChanges(request.repoPath, requestedChanges)
+      ? await this.resolveQuickCommitChanges(request.repoPath, requestedChanges, index?.side)
       : { filePaths: legacyPaths, hunkPatch: "" };
     if ("error" in selection) {
       return this.createOperationFailure(request.repoPath, selection.error);
+    }
+
+    if (index?.side === "staged") {
+      const result = await this.commitSelectedIndex(request, selection.filePaths, index.tree);
+      return { ...result, stdout: preflightStdout + result.stdout };
     }
 
     if (selection.hunkPatch) {
@@ -1883,9 +1896,11 @@ export class GitService {
       }
     }
 
-    const commitResult = await this.commitChanges({ repoPath: request.repoPath, message: request.message });
+    const commitResult = index?.tree
+      ? await this.commitSelectedIndex(request, selection.filePaths)
+      : await this.commitChanges(request);
     const combinedCommitResult = { ...commitResult, stdout: `${preflightStdout}${commitResult.stdout}` };
-    if (commitResult.exitCode === 0 || commitResult.errorKind === "missing-author-identity") {
+    if (commitResult.exitCode === 0 || (!index && commitResult.errorKind === "missing-author-identity")) {
       return combinedCommitResult;
     }
 
@@ -1917,7 +1932,8 @@ export class GitService {
 
   private async resolveQuickCommitChanges(
     repoPath: string,
-    requestedChanges: GitQuickCommitChange[]
+    requestedChanges: GitQuickCommitChange[],
+    side: GitDiffSide = "unstaged"
   ): Promise<{ filePaths: string[]; hunkPatch: string } | { error: string }> {
     const changes = dedupeQuickCommitChanges(requestedChanges);
     if (changes.length === 0 || changes.length !== requestedChanges.length) {
@@ -1930,7 +1946,7 @@ export class GitService {
       if ("error" in pathResult) return pathResult;
     }
 
-    const diffs = await this.getCommitPlanDiffs({ repoPath, paths });
+    const diffs = await this.getCommitPlanDiffs({ repoPath, paths, side });
     const diffByPath = new Map(diffs.map((diff) => [diff.path, diff]));
     const preparedByPath = new Map<string, Map<string, PreparedCommitPlanChange>>();
     const resolvedHunks: PreparedCommitPlanChange[] = [];
@@ -1961,7 +1977,72 @@ export class GitService {
     };
   }
 
-  private async checkQuickCommitIndex(repoPath: string): Promise<GitOperationResult | null> {
+  async getIndexTree(repoPath: string): Promise<string> {
+    const result = await this.runGit(repoPath, ["write-tree"]);
+    if (result.exitCode !== 0) throw new Error(result.stderr || "Unable to read the staged files.");
+    return result.stdout.trim();
+  }
+
+  // Build the commit from HEAD and only the selected index entries. The real
+  // index stays intact, including other staged files and partially staged edits.
+  private async commitSelectedIndex(request: GitCommitRequest, paths: string[], tree?: string): Promise<GitOperationResult> {
+    const { repoPath } = request;
+    let directory: string | undefined;
+    try {
+      const source = tree ?? await this.getIndexTree(repoPath);
+      const head = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+      if (head.exitCode !== 0 && head.exitCode !== 1) return this.createOperationFailure(repoPath, head.stderr || "Unable to read HEAD.");
+      directory = await fs.mkdtemp(path.join(tmpdir(), "githead-quick-commit-"));
+      const env = { ...process.env, GIT_INDEX_FILE: path.join(directory, "index") };
+      const base = await this.runGitOperation(repoPath, ["read-tree", head.exitCode === 0 ? head.stdout.trim() : "--empty"], undefined, undefined, { env });
+      if (base.exitCode !== 0) return base;
+      const restore = await this.runGitOperation(repoPath, [
+        "--literal-pathspecs", "restore", "--staged", `--source=${source}`, "--pathspec-from-file=-", "--pathspec-file-nul"
+      ], paths, undefined, { env });
+      if (restore.exitCode !== 0) return restore;
+      const result = await this.commitIndex(request, env);
+      if (result.exitCode !== 0) return result;
+      // A hook can re-stage formatted files in the temporary index. Once Git
+      // commits, a sync failure must never trigger rollback or a second commit.
+      try {
+        await this.reconcileCommittedFiles(repoPath, paths, source);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "";
+        return { ...result, stderr: [result.stderr, "Commit created. Review the staging area before committing again.", detail].filter(Boolean).join("\n") };
+      }
+      return result;
+    } catch (error) {
+      return this.createOperationFailure(repoPath, error instanceof Error ? error.message : "Unable to prepare the selected files.");
+    } finally {
+      if (directory) await fs.rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+
+  private async reconcileCommittedFiles(repoPath: string, paths: string[], source: string): Promise<void> {
+    const changed: string[] = [];
+    for (const batch of chunkGitStatusPaths(paths)) {
+      const diff = ["--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff"];
+      const committed = await this.runGit(repoPath, [...diff, "HEAD", "--", ...batch]);
+      if (committed.exitCode === 0) continue;
+      if (committed.exitCode !== 1) throw new Error(committed.stderr);
+      // Do not replace edits independently staged while hooks were running.
+      const original = await this.runGit(repoPath, [...diff, source, "--", ...batch]);
+      if (original.exitCode !== 0) throw new Error(original.stderr || "The staging area changed during the commit.");
+      changed.push(...batch);
+    }
+    if (changed.length === 0) return;
+    const reset = await this.runGitOperation(repoPath, [
+      "--literal-pathspecs", "reset", "--quiet", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"
+    ], changed);
+    if (reset.exitCode !== 0) throw new Error(reset.stderr);
+  }
+
+  private async checkQuickCommitIndex(repoPath: string, expectedTree?: string): Promise<GitOperationResult | null> {
+    if (expectedTree !== undefined) {
+      return await this.getIndexTree(repoPath) === expectedTree
+        ? null
+        : this.createOperationFailure(repoPath, "The staging area changed. Review the selection and try again.");
+    }
     const indexCheck = await this.runGit(repoPath, [
       "diff",
       "--cached",
@@ -4210,6 +4291,7 @@ export class GitService {
     repoPath: string,
     filePath: string,
     status: GitStatusFile | undefined,
+    side: GitDiffSide,
     signal?: AbortSignal
   ): Promise<ProcessResult> {
     const options: ProcessRunOptions = {
@@ -4236,7 +4318,9 @@ export class GitService {
     return this.runner.run("git", [
       "-C",
       repoPath,
+      "--literal-pathspecs",
       "diff",
+      ...(side === "staged" ? ["--cached"] : []),
       "--submodule=short",
       "--no-color",
       "--full-index",
@@ -4759,13 +4843,13 @@ export class GitService {
     args: string[],
     paths?: string[],
     stdin?: string,
-    options?: { timeoutMs?: number; onOutput?: GitOutputHandler | undefined; maxOutputBytes?: number }
+    options?: { timeoutMs?: number; onOutput?: GitOutputHandler | undefined; maxOutputBytes?: number; env?: NodeJS.ProcessEnv }
   ): Promise<GitOperationResult> {
     const input = paths ? createPathspecInput(paths) : stdin;
     const runId = randomUUID();
     const result = await this.runGit(repoPath, args, options?.onOutput
       ? (output) => options.onOutput?.(this.createOutputEvent(runId, args.slice(0, 2).join("-"), output.stream, output.text))
-      : undefined, input, undefined, options?.timeoutMs, options?.maxOutputBytes);
+      : undefined, input, options?.env, options?.timeoutMs, options?.maxOutputBytes);
     const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
     const errorKind = result.exitCode === 0 ? null : classifyGitOperationError(stderr);
 

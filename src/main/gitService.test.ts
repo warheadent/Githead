@@ -3182,6 +3182,7 @@ describe("GitService", () => {
       args: [
         "-C",
         "D:\\Repo",
+        "--literal-pathspecs",
         "add",
         "--pathspec-from-file=-",
         "--pathspec-file-nul"
@@ -3217,6 +3218,7 @@ describe("GitService", () => {
     expect(runner.calls[2]?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "add",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
@@ -3262,6 +3264,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "restore",
       "--staged",
       "--pathspec-from-file=-",
@@ -3288,6 +3291,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "rm",
       "--cached",
       "-r",
@@ -3792,7 +3796,7 @@ describe("GitService", () => {
 
     expect(result.exitCode).toBe(1);
     expect(runner.calls.at(-1)?.args).toEqual([
-      "-C", "D:\\Repo", "restore", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"
+      "-C", "D:\\Repo", "--literal-pathspecs", "restore", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"
     ]);
   });
 
@@ -4406,6 +4410,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "rm",
       "--cached",
       "-r",
@@ -4437,6 +4442,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "restore",
       "--staged",
       "--pathspec-from-file=-",
