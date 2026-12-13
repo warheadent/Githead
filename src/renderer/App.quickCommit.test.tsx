@@ -73,6 +73,21 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, side, paths: ["selected.ts"], operationId: expect.any(String) }));
   });
 
+  it("allows a staged deletion even if the same path is untracked", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
+      createStatusFile("selected.ts", { isStaged: true, indexStatus: "D" }),
+      createStatusFile("selected.ts", { isUnstaged: true, indexStatus: "?", worktreeStatus: "?" })
+    ] }));
+    await useQuickDefault();
+    const user = userEvent.setup();
+    render(<App />);
+    const staged = await screen.findByRole("listbox", { name: "Staged files" });
+    await user.click(within(staged).getByRole("option", { name: /selected.ts/ }));
+    expect(screen.getByRole("button", { name: "Quick Commit" })).toHaveProperty("disabled", false);
+    await user.click(screen.getByRole("button", { name: "Quick Commit" }));
+    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, side: "staged", paths: ["selected.ts"], operationId: expect.any(String) }));
+  });
+
   it("saves a missing identity without retrying the whole index after a staged Quick Commit", async () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
       createStatusFile("selected.ts", { isStaged: true, indexStatus: "M" }),

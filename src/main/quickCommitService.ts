@@ -1,5 +1,5 @@
 import type { GenerateAndCommitRequest, GenerateAndCommitResult } from "../shared/types";
-import { canQuickCommitFile } from "../shared/statusFiles";
+import { resolveQuickCommitFiles } from "../shared/statusFiles";
 import { createCommitPlanChanges } from "./commitPlanChanges";
 import type { CommitMessageService } from "./commitMessageService";
 import type { GitService, GitOutputHandler } from "./gitService";
@@ -28,15 +28,14 @@ export class QuickCommitService {
     const status = await this.git.getRepoStatus({ repoPath: request.repoPath, generation: 0 });
     signal.throwIfAborted();
     if (status.operationState) return failure("Finish the current repository operation before using Quick Commit.");
-    const eligible = new Map(status.files.filter((file) => canQuickCommitFile(file, request.side)).map((file) => [file.path, file]));
-    if (paths.some((filePath) => !eligible.has(filePath))) return failure("The selected files changed. Review the selection and try Quick Commit again.");
+    const selection = resolveQuickCommitFiles(status.files, request.side, paths);
+    if ("error" in selection) return failure(selection.error);
 
     // Git reports a rename as one row. Both the deletion and addition belong to it.
     const selectedPaths = new Set(paths);
     if (request.side === "staged") {
-      for (const filePath of paths) {
-        const file = eligible.get(filePath);
-        if (file?.indexStatus === "R" && file.originalPath) selectedPaths.add(file.originalPath);
+      for (const file of selection.files) {
+        if (file.indexStatus === "R" && file.originalPath) selectedPaths.add(file.originalPath);
       }
     }
     const tree = status.files.some((file) => file.isStaged) ? await this.git.getIndexTree(request.repoPath) : undefined;

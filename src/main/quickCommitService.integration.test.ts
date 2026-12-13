@@ -77,6 +77,68 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
   });
 
+  it("keeps hook edits in the index and leaves later working changes unstaged", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["add", "."]);
+    await fs.writeFile(path.join(f.repoPath, ".git", "hooks", "pre-commit"), [
+      "#!/bin/sh",
+      "echo formatted > selected.txt",
+      "git add selected.txt",
+      "echo later > selected.txt"
+    ].join("\n"), { mode: 0o755 });
+    const result = await f.service.generateAndCommit({ ...f.request, side: "staged" }, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(await git(f.repoPath, ["show", "HEAD:selected.txt"])).toBe("formatted");
+    expect(await git(f.repoPath, ["show", ":selected.txt"])).toBe("formatted");
+    expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
+    expect(await fs.readFile(path.join(f.repoPath, "selected.txt"), "utf8")).toContain("later");
+  });
+
+  it("does not overwrite an independent staging change after a hook runs", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["add", "."]);
+    await fs.writeFile(path.join(f.repoPath, ".git", "hooks", "pre-commit"), [
+      "#!/bin/sh",
+      "echo separate > selected.txt",
+      "unset GIT_INDEX_FILE",
+      "git add selected.txt"
+    ].join("\n"), { mode: 0o755 });
+    const result = await f.service.generateAndCommit({ ...f.request, side: "staged" }, f.controller.signal);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain("Commit created. Review the staging area");
+    expect(await git(f.repoPath, ["show", "HEAD:selected.txt"])).toBe("selected change");
+    expect(await git(f.repoPath, ["show", ":selected.txt"])).toBe("separate");
+  });
+
+  it.each([false, true])("treats paths literally when staging and rolling back (hook rejects: %s)", async (reject) => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.repoPath, "[ab].txt"), "original\n");
+    await git(f.repoPath, ["--literal-pathspecs", "add", "[ab].txt"]);
+    await git(f.repoPath, ["commit", "-m", "Track bracketed path"]);
+    await fs.writeFile(path.join(f.repoPath, "[ab].txt"), "selected\n");
+    await fs.writeFile(path.join(f.repoPath, "a.txt"), "staged\n");
+    await git(f.repoPath, ["add", "a.txt"]);
+    await fs.writeFile(path.join(f.repoPath, "a.txt"), "later\n");
+    if (reject) await fs.writeFile(path.join(f.repoPath, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const result = await f.service.generateAndCommit({ ...f.request, paths: ["[ab].txt"] }, f.controller.signal);
+    expect(result.exitCode === 0).toBe(!reject);
+    expect(f.generate.mock.calls[0]![1]).not.toContain("a/a.txt");
+    expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("a.txt");
+    expect(await git(f.repoPath, ["show", ":a.txt"])).toBe("staged");
+    if (!reject) expect(await git(f.repoPath, ["show", "HEAD:[ab].txt"])).toBe("selected");
+  });
+
+  it("commits a staged deletion while keeping a recreated file untracked", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["rm", "--cached", "selected.txt"]);
+    const unstaged = await f.service.generateAndCommit(f.request, f.controller.signal);
+    expect(unstaged.exitCode).not.toBe(0);
+    expect(f.generate).not.toHaveBeenCalled();
+    const result = await f.service.generateAndCommit({ ...f.request, side: "staged" }, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(await git(f.repoPath, ["status", "--porcelain", "--", "selected.txt"])).toBe("?? selected.txt");
+  });
+
   it("never substitutes a different staged file when a path is normalized", async () => {
     const f = await fixture();
     await fs.writeFile(path.join(f.repoPath, " selected.txt"), "different file\n");

@@ -248,7 +248,7 @@ import { ActivityLogPanel } from "./ActivityLogPanel";
 import { CommitPlanView } from "./CommitPlanView";
 import { ListDetailLayout } from "./ListDetailLayout";
 import { SectionResizeHandle, usePersistentSectionHeight } from "./SectionResizeHandle";
-import { canQuickCommitFile, canStageStatusFile } from "../shared/statusFiles";
+import { canStageStatusFile, resolveQuickCommitFiles } from "../shared/statusFiles";
 import { BranchManagementDialog } from "./BranchManagementDialog";
 import { GitIntegrationDialog } from "./GitIntegrationDialog";
 import { AmendDialog } from "./AmendDialog";
@@ -15153,12 +15153,8 @@ function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiff
   if (!summary?.isValid || summary.kind !== "git") return "Quick Commit is available for Git repositories.";
   if (summary.operationState) return "Finish the current repository operation before using Quick Commit.";
   if (!side || paths.length === 0) return "Select files to Quick Commit.";
-  const selected = new Set(paths);
-  for (const file of summary.files) {
-    if (!selected.has(file.path) || canQuickCommitFile(file, side)) continue;
-    if (side === "unstaged" && file.isStaged && !file.isConflicted) return "Commit or unstage the staged edits in this file first.";
-    return "Select files that can be committed without resolving conflicts.";
-  }
+  const selection = resolveQuickCommitFiles(summary.files, side, paths);
+  if ("error" in selection) return selection.error;
   if (!aiReady) return "Configure an AI provider in Settings to use Quick Commit.";
   return null;
 }

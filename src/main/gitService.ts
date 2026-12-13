@@ -1267,6 +1267,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "Internal submodule changes must be staged from the submodule repository.");
     }
     return this.runGitOperation(request.repoPath, [
+      "--literal-pathspecs",
       "add",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
@@ -1304,7 +1305,7 @@ export class GitService {
         "--pathspec-file-nul"
       ];
 
-    return this.runGitOperation(request.repoPath, args, paths);
+    return this.runGitOperation(request.repoPath, ["--literal-pathspecs", ...args], paths);
   }
 
   async stageHunk(request: GitHunkRequest): Promise<GitOperationResult> {
@@ -1999,12 +2000,41 @@ export class GitService {
         "--literal-pathspecs", "restore", "--staged", `--source=${source}`, "--pathspec-from-file=-", "--pathspec-file-nul"
       ], paths, undefined, { env });
       if (restore.exitCode !== 0) return restore;
-      return await this.commitIndex(request, env);
+      const result = await this.commitIndex(request, env);
+      if (result.exitCode !== 0) return result;
+      // A hook can re-stage formatted files in the temporary index. Once Git
+      // commits, a sync failure must never trigger rollback or a second commit.
+      try {
+        await this.reconcileCommittedFiles(repoPath, paths, source);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "";
+        return { ...result, stderr: [result.stderr, "Commit created. Review the staging area before committing again.", detail].filter(Boolean).join("\n") };
+      }
+      return result;
     } catch (error) {
       return this.createOperationFailure(repoPath, error instanceof Error ? error.message : "Unable to prepare the selected files.");
     } finally {
       if (directory) await fs.rm(directory, { recursive: true, force: true, maxRetries: 3 });
     }
+  }
+
+  private async reconcileCommittedFiles(repoPath: string, paths: string[], source: string): Promise<void> {
+    const changed: string[] = [];
+    for (const batch of chunkGitStatusPaths(paths)) {
+      const diff = ["--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff"];
+      const committed = await this.runGit(repoPath, [...diff, "HEAD", "--", ...batch]);
+      if (committed.exitCode === 0) continue;
+      if (committed.exitCode !== 1) throw new Error(committed.stderr);
+      // Do not replace edits independently staged while hooks were running.
+      const original = await this.runGit(repoPath, [...diff, source, "--", ...batch]);
+      if (original.exitCode !== 0) throw new Error(original.stderr || "The staging area changed during the commit.");
+      changed.push(...batch);
+    }
+    if (changed.length === 0) return;
+    const reset = await this.runGitOperation(repoPath, [
+      "--literal-pathspecs", "reset", "--quiet", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"
+    ], changed);
+    if (reset.exitCode !== 0) throw new Error(reset.stderr);
   }
 
   private async checkQuickCommitIndex(repoPath: string, expectedTree?: string): Promise<GitOperationResult | null> {
@@ -4288,7 +4318,9 @@ export class GitService {
     return this.runner.run("git", [
       "-C",
       repoPath,
-      ...(side === "staged" ? ["--literal-pathspecs", "diff", "--cached"] : ["diff"]),
+      "--literal-pathspecs",
+      "diff",
+      ...(side === "staged" ? ["--cached"] : []),
       "--submodule=short",
       "--no-color",
       "--full-index",
