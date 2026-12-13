@@ -33,7 +33,7 @@ async function fixture() {
   const generate = vi.fn(async (_request: { repoPath: string }, _diff: string) => ({ repoPath, exitCode: 0, stdout: "Update selected file", stderr: "" }));
   const service = new QuickCommitService(new GitService(runner), { generateCommitMessageFromDiff: generate });
   const controller = new AbortController();
-  return { repoPath, generate, service, controller, request: { repoPath, paths: ["selected.txt"] } };
+  return { repoPath, generate, service, controller, request: { repoPath, side: "unstaged" as const, paths: ["selected.txt"] } };
 }
 
 describe("generated Quick Commit", { timeout: 30_000 }, () => {
@@ -53,13 +53,86 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["status", "--porcelain"])).toBe("?? other.txt");
   });
 
-  it("rejects existing staged changes before calling AI", async () => {
+  it("commits only the selected index version and keeps later edits and other staged files", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["add", "."]);
+    await fs.writeFile(path.join(f.repoPath, "selected.txt"), "later edit\n");
+    const result = await f.service.generateAndCommit({ ...f.request, side: "staged" }, f.controller.signal, undefined, 0);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const prompt = f.generate.mock.calls[0]![1];
+    expect(prompt).toContain("selected change");
+    expect(prompt).not.toContain("later edit");
+    expect(prompt).not.toContain("unselected change");
+    expect(await git(f.repoPath, ["show", "HEAD:selected.txt"])).toBe("selected change");
+    expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
+    expect(await git(f.repoPath, ["diff", "--name-only"])).toBe("selected.txt");
+  });
+
+  it("commits unstaged files without including unrelated staged files", async () => {
     const f = await fixture();
     await git(f.repoPath, ["add", "other.txt"]);
     const result = await f.service.generateAndCommit(f.request, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(await git(f.repoPath, ["show", "--format=", "--name-only", "HEAD"])).toBe("selected.txt");
+    expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
+  });
+
+  it("never substitutes a different staged file when a path is normalized", async () => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.repoPath, " selected.txt"), "different file\n");
+    await git(f.repoPath, ["add", "."]);
+    const result = await f.service.generateAndCommit({ repoPath: f.repoPath, side: "staged", paths: [" selected.txt"] }, f.controller.signal);
     expect(result.exitCode).not.toBe(0);
     expect(f.generate).not.toHaveBeenCalled();
+    expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
+  });
+
+  it("includes both paths of a selected staged rename", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["mv", "selected.txt", "renamed.txt"]);
+    await git(f.repoPath, ["add", "other.txt"]);
+    const result = await f.service.generateAndCommit({ repoPath: f.repoPath, side: "staged", paths: ["renamed.txt"] }, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(await git(f.repoPath, ["ls-tree", "--name-only", "HEAD"])).toBe("renamed.txt");
+    expect(await git(f.repoPath, ["show", "HEAD:renamed.txt"])).toBe("original");
     expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
+  });
+
+  it.each(["staged", "unstaged"] as const)("keeps the original index when a hook rejects a %s selection", async (side) => {
+    const f = await fixture();
+    await git(f.repoPath, ["add", side === "staged" ? "." : "other.txt"]);
+    const before = await git(f.repoPath, ["write-tree"]);
+    await fs.writeFile(path.join(f.repoPath, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const result = await f.service.generateAndCommit({ ...f.request, side }, f.controller.signal);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.generatedMessage).toBe("Update selected file");
+    expect(await git(f.repoPath, ["write-tree"])).toBe(before);
+    expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
+  });
+
+  it("does not stage over a partial selection from the unstaged list", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["add", "selected.txt"]);
+    await fs.writeFile(path.join(f.repoPath, "selected.txt"), "later edit\n");
+    const result = await f.service.generateAndCommit(f.request, f.controller.signal);
+    expect(result.exitCode).not.toBe(0);
+    expect(f.generate).not.toHaveBeenCalled();
+    expect(await git(f.repoPath, ["show", ":selected.txt"])).toBe("selected change");
+  });
+
+  it("stops if the staged version changes during generation", async () => {
+    const f = await fixture();
+    await git(f.repoPath, ["add", "selected.txt"]);
+    f.generate.mockImplementation(async () => {
+      await fs.writeFile(path.join(f.repoPath, "selected.txt"), "replacement\n");
+      await git(f.repoPath, ["add", "selected.txt"]);
+      return { repoPath: f.repoPath, exitCode: 0, stdout: "First version", stderr: "" };
+    });
+    const result = await f.service.generateAndCommit({ ...f.request, side: "staged" }, f.controller.signal);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.generatedMessage).toBe("First version");
+    expect(await git(f.repoPath, ["show", ":selected.txt"])).toBe("replacement");
+    expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
   });
 
   it("leaves the index untouched when generation fails", async () => {

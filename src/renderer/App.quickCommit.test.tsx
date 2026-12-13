@@ -30,7 +30,7 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     expect(screen.getByRole("button", { name: "Commit" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "More commit actions" }));
     await user.click(await screen.findByRole("menuitem", { name: "Quick Commit" }));
-    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, paths: ["src/selected.ts"], operationId: expect.any(String) }));
+    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, side: "unstaged", paths: ["src/selected.ts"], operationId: expect.any(String) }));
     expect(screen.getByRole("button", { name: "Generating…" }).hasAttribute("disabled")).toBe(true);
     const request = vi.mocked(githead.generateAndCommit).mock.calls[0]![0];
     act(() => gitOutputCallback?.({ repoPath, runId: request.operationId, action: "quick-commit-committing", stream: "system", text: "Committing selected files", timestamp: new Date().toISOString() }));
@@ -58,7 +58,44 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledTimes(1));
   });
 
-  it("keeps normal Commit usable in the menu when staged files block Quick Commit", async () => {
+  it.each(["staged", "unstaged"] as const)("quick commits a %s selection with other files staged", async (side) => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
+      createStatusFile("other.ts", { isStaged: true, indexStatus: "A" }),
+      createStatusFile("selected.ts", side === "staged" ? { isStaged: true, indexStatus: "M" } : { isUnstaged: true, worktreeStatus: "M" })
+    ] }));
+    await useQuickDefault();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /selected.ts/ }));
+    const button = screen.getByRole("button", { name: "Quick Commit" });
+    expect(button).toHaveProperty("disabled", false);
+    await user.click(button);
+    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, side, paths: ["selected.ts"], operationId: expect.any(String) }));
+  });
+
+  it("saves a missing identity without retrying the whole index after a staged Quick Commit", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
+      createStatusFile("selected.ts", { isStaged: true, indexStatus: "M" }),
+      createStatusFile("other.ts", { isStaged: true, indexStatus: "A" })
+    ] }));
+    vi.mocked(githead.generateAndCommit).mockResolvedValue({
+      repoPath, exitCode: 1, stdout: "", stderr: "Author identity unknown", errorKind: "missing-author-identity", generatedMessage: "Update selected"
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /selected.ts/ }));
+    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Quick Commit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Set Git author identity" });
+    await user.type(within(dialog).getByLabelText("Name"), "Taylor");
+    await user.type(within(dialog).getByLabelText("Email"), "taylor@example.test");
+    await user.click(within(dialog).getByRole("button", { name: "Save identity" }));
+    await waitFor(() => expect(githead.saveGitIdentity).toHaveBeenCalledTimes(1));
+    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.generateAndCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps normal Commit usable in the menu without a file selection", async () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" })] }));
     await useQuickDefault();
     const user = userEvent.setup();
@@ -82,7 +119,7 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     fireEvent.keyDown(file, { key: "a", ctrlKey: true });
     fireEvent.change(screen.getByRole("textbox", { name: "Search changed files" }), { target: { value: "src/" } });
     await user.click(screen.getByRole("button", { name: "Quick Commit" }));
-    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, paths: ["src/selected.ts"], operationId: expect.any(String) }));
+    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, side: "unstaged", paths: ["src/selected.ts"], operationId: expect.any(String) }));
   });
 
   it("retains the generated message separately when committing fails", async () => {

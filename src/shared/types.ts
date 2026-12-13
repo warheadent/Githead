@@ -1372,6 +1372,7 @@ export interface GenerateAndCommitResult extends GitOperationResult {
 }
 
 export interface GenerateAndCommitRequest {
+  side: GitDiffSide;
   repoPath: string;
   paths: string[];
 }

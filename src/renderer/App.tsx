@@ -248,7 +248,7 @@ import { ActivityLogPanel } from "./ActivityLogPanel";
 import { CommitPlanView } from "./CommitPlanView";
 import { ListDetailLayout } from "./ListDetailLayout";
 import { SectionResizeHandle, usePersistentSectionHeight } from "./SectionResizeHandle";
-import { canStageStatusFile } from "../shared/statusFiles";
+import { canQuickCommitFile, canStageStatusFile } from "../shared/statusFiles";
 import { BranchManagementDialog } from "./BranchManagementDialog";
 import { GitIntegrationDialog } from "./GitIntegrationDialog";
 import { AmendDialog } from "./AmendDialog";
@@ -408,7 +408,7 @@ interface GitIdentityPromptState {
   email: string;
   scope: GitIdentityScope;
   error: string;
-  retryMessage: string;
+  retryMessage: string | null;
 }
 
 interface RepositoryActionManagerState {
@@ -802,7 +802,7 @@ const emptyGitIdentityPrompt: GitIdentityPromptState = {
   email: "",
   scope: "repository",
   error: "",
-  retryMessage: ""
+  retryMessage: null
 };
 
 const emptyActionManager: RepositoryActionManagerState = {
@@ -5600,7 +5600,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [loadSelectedDiff, refreshRepo, runRepoOperation, updateState]);
 
-  const openGitIdentityPrompt = useCallback(async (repoPath: string, retryMessage: string): Promise<void> => {
+  const openGitIdentityPrompt = useCallback(async (repoPath: string, retryMessage: string | null): Promise<void> => {
     const current = stateRef.current;
     if (!isSameRepoPath(repoPath, current.repoPath) || !current.summary?.isValid) {
       return;
@@ -5858,9 +5858,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     return result;
   }, [ensureTrustedRepo, openGitIdentityPrompt, runRepoOperation]);
 
-  const quickCommitSelectedFiles = useCallback(async (paths: string[]): Promise<void> => {
+  const quickCommitSelectedFiles = useCallback(async (side: GitDiffSide, paths: string[]): Promise<void> => {
     const current = stateRef.current;
-    if (isOperationRunning(current) || getQuickCommitDisabledReason(current.summary, paths, canUseSelectedAiProvider(current.aiSettings))) return;
+    if (isOperationRunning(current) || getQuickCommitDisabledReason(current.summary, side, paths, canUseSelectedAiProvider(current.aiSettings))) return;
     const repoPath = current.repoPath;
     if (!(await ensureTrustedRepo(repoPath)) || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     const latest = stateRef.current;
@@ -5870,15 +5870,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       workspacePanelStateStore.read(namespace, "status-file-query", ""),
       workspacePanelStateStore.read<StatusFileFilter>(namespace, "status-file-filter", "all")
     );
-    if (!areStringArraysEqual(paths, currentPaths) || getQuickCommitDisabledReason(latest.summary, paths, canUseSelectedAiProvider(latest.aiSettings))) return;
+    if (latest.selection?.side !== side || !areStringArraysEqual(paths, currentPaths) || getQuickCommitDisabledReason(latest.summary, side, paths, canUseSelectedAiProvider(latest.aiSettings))) return;
     const result = await runRepoOperation("Generating quick commit message", null,
-      (operationId) => window.githead.generateAndCommit({ repoPath, paths, operationId }),
+      (operationId) => window.githead.generateAndCommit({ repoPath, side, paths, operationId }),
       { successFeedback: { action: "commit", surface: "commit-panel" } }
     );
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result.exitCode !== 0 && "generatedMessage" in result && typeof result.generatedMessage === "string") {
       updateState({ commitMessageSuggestion: { message: result.generatedMessage, reason: "quick-commit-failed" } });
-      if (result.errorKind === "missing-author-identity") await openGitIdentityPrompt(repoPath, result.generatedMessage);
+      // A normal identity retry commits the entire index, which may include unselected files.
+      if (result.errorKind === "missing-author-identity") await openGitIdentityPrompt(repoPath, null);
     }
   }, [ensureTrustedRepo, openGitIdentityPrompt, runRepoOperation, updateState, workspacePanelStateStore]);
 
@@ -6415,7 +6416,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         gitIdentityPrompt: emptyGitIdentityPrompt
       }));
 
-      if (!isInvocationCurrent(repoPath)) {
+      if (retryMessage === null || !isInvocationCurrent(repoPath)) {
         return;
       }
 
@@ -8369,7 +8370,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       selection={state.selection}
                       quickCommitAiReady={canUseSelectedAiProvider(state.aiSettings)}
                       quickCommitPhase={state.activeOperation?.label === "Generating quick commit message" ? state.runningOperation === "Committing selected files" ? "committing" : "generating" : null}
-                      onQuickCommit={(paths) => { void quickCommitSelectedFiles(paths); }}
+                      onQuickCommit={quickCommitSelectedFiles}
                       onManualCommit={() => { void commitChanges(); }}
                       pushableCommitCount={getPushableCommitCount(state.summary)}
                       feedbackEvent={state.operationButtonFeedback?.repoPath === state.repoPath ? state.operationButtonFeedback : null}
@@ -13422,7 +13423,7 @@ function CommitPanel({
   selection: FileSelection | null;
   quickCommitAiReady: boolean;
   quickCommitPhase: "generating" | "committing" | null;
-  onQuickCommit: (paths: string[]) => void;
+  onQuickCommit: (side: GitDiffSide, paths: string[]) => void;
   onManualCommit: () => void;
   pushableCommitCount: number;
   feedbackEvent: OperationButtonFeedbackEvent | null;
@@ -13446,8 +13447,11 @@ function CommitPanel({
   const [query] = usePersistentWorkspacePanelState("status-file-query", "");
   const [statusFilter] = usePersistentWorkspacePanelState<StatusFileFilter>("status-file-filter", "all");
   const quickCommitPaths = useMemo(() => getQuickCommitSelectionPaths(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);
-  const quickCommitDisabledReason = useMemo(() => getQuickCommitDisabledReason(summary, quickCommitPaths, quickCommitAiReady), [summary, quickCommitPaths, quickCommitAiReady]);
+  const quickCommitDisabledReason = useMemo(() => getQuickCommitDisabledReason(summary, selection?.side, quickCommitPaths, quickCommitAiReady), [summary, selection?.side, quickCommitPaths, quickCommitAiReady]);
   const quickCommitDisabled = disabled || quickCommitDisabledReason !== null;
+  const quickCommit = () => {
+    if (selection) onQuickCommit(selection.side, quickCommitPaths);
+  };
   const commitDisabled = disabled
     || primaryCommitAction === null
     || (primaryCommitAction === "quick-commit" && quickCommitDisabled)
@@ -13570,7 +13574,7 @@ function CommitPanel({
               type="button"
               variant="ghost"
               disabled={commitDisabled}
-              onClick={() => primaryCommitAction === "quick-commit" ? onQuickCommit(quickCommitPaths) : onCommit()}
+              onClick={primaryCommitAction === "quick-commit" ? quickCommit : onCommit}
               aria-label={primaryActionAriaLabel}
               tooltip={primaryCommitAction === "push" ? "Push commits" : quickCommitByDefault ? "Generate a message and immediately commit selected files" : "Commit staged changes using your message"}
               disabledTooltip={quickCommitByDefault && primaryCommitAction !== "push" ? quickCommitDisabledReason : undefined}
@@ -13611,7 +13615,7 @@ function CommitPanel({
                       <DropdownMenuItem
                         disabled={disabled || (quickCommitByDefault ? !commitAllowed : quickCommitDisabled)}
                         className="data-[disabled]:pointer-events-auto"
-                        onSelect={() => quickCommitByDefault ? onManualCommit() : onQuickCommit(quickCommitPaths)}
+                        onSelect={quickCommitByDefault ? onManualCommit : quickCommit}
                       >
                         {quickCommitByDefault ? <CheckCircle2 /> : <Sparkles />}
                         {quickCommitByDefault ? "Commit" : "Quick Commit"}
@@ -14313,7 +14317,7 @@ function GitIdentityDialog({
             </Button>
             <Button type="submit" disabled={saving}>
               {saving ? <Loader2 className="animate-spin" /> : <Save />}
-              {saving ? "Saving" : "Save and retry commit"}
+              {saving ? "Saving" : state.retryMessage === null ? "Save identity" : "Save and retry commit"}
             </Button>
           </DialogFooter>
         </form>
@@ -15140,18 +15144,21 @@ function hasGitIdentityChanges(draft: SettingsDraft, settings: GitIdentitySettin
 }
 
 function getQuickCommitSelectionPaths(summary: RepoSummary | null, selection: FileSelection | null, query: string, statusFilter: StatusFileFilter): string[] {
-  if (!summary || selection?.side !== "unstaged") return [];
-  const visiblePaths = new Set(filterStatusFiles(getUnstagedFiles(summary), "unstaged", query, statusFilter).map((file) => file.path));
+  if (!summary || !selection) return [];
+  const visiblePaths = new Set(filterStatusFiles(getFilesForSide(summary, selection.side), selection.side, query, statusFilter).map((file) => file.path));
   return getSelectionPaths(selection).filter((path) => visiblePaths.has(path));
 }
 
-function getQuickCommitDisabledReason(summary: RepoSummary | null, paths: string[], aiReady: boolean): string | null {
+function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiffSide | undefined, paths: string[], aiReady: boolean): string | null {
   if (!summary?.isValid || summary.kind !== "git") return "Quick Commit is available for Git repositories.";
   if (summary.operationState) return "Finish the current repository operation before using Quick Commit.";
-  if (hasStagedChanges(summary)) return "Commit or unstage existing changes before using Quick Commit.";
-  if (paths.length === 0) return "Select unstaged files to Quick Commit.";
-  const eligible = new Set(summary.files.filter((file) => file.isUnstaged && !file.isConflicted && canStageStatusFile(file)).map((file) => file.path));
-  if (paths.some((path) => !eligible.has(path))) return "Select files that can be staged without resolving conflicts.";
+  if (!side || paths.length === 0) return "Select files to Quick Commit.";
+  const selected = new Set(paths);
+  for (const file of summary.files) {
+    if (!selected.has(file.path) || canQuickCommitFile(file, side)) continue;
+    if (side === "unstaged" && file.isStaged && !file.isConflicted) return "Commit or unstage the staged edits in this file first.";
+    return "Select files that can be committed without resolving conflicts.";
+  }
   if (!aiReady) return "Configure an AI provider in Settings to use Quick Commit.";
   return null;
 }

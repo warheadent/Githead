@@ -303,7 +303,7 @@ export function SettingsDialog({
                       <label htmlFor="quick-commit-by-default">
                         <span id="quick-commit-by-default-label" className="text-sm font-medium">Use Quick Commit by default</span>
                         <span id="quick-commit-by-default-description" className="mt-1 block text-sm font-normal normal-case text-muted-foreground">
-                          Make Quick Commit the main compose button and move Commit into its menu. Quick Commit generates a message and immediately commits selected unstaged files. Requires AI setup and no staged changes.
+                          Make Quick Commit the main compose button and move Commit into its menu. Quick Commit uses AI to generate a message and immediately commit the selected staged or unstaged files.
                         </span>
                       </label>
                     </div>
