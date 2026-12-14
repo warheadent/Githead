@@ -948,10 +948,11 @@ export class GitService {
    * first page saw, so appended pages always continue that exact listing.
    */
   async getCommitHistoryPage(request: GitCommitHistoryPageRequest): Promise<GitCommitHistoryPage> {
-    const context = await this.resolveReadContext(request.repoPath);
-    if ("error" in context) {
-      throw new Error(context.error);
+    let contextResult = await this.resolveReadContext(request.repoPath);
+    if ("error" in contextResult) {
+      throw new Error(contextResult.error);
     }
+    let context = contextResult;
 
     const scope = request.scope === "all" ? "all" : "current";
     const noLazyFetchEnv = scope === "all" ? { ...process.env, GIT_NO_LAZY_FETCH: "1" } : undefined;
@@ -968,16 +969,37 @@ export class GitService {
     }
     const hasRows = (tips: Pick<HistoryTips, "hasHead" | "hasHistoryRefs">) => tips.hasHead || (scope === "all" && tips.hasHistoryRefs);
 
-    const fingerprintUnsupported = this.historyPages.isFingerprintUnsupported(context.repoKey);
-    const cachedTips = context.paths && !fingerprintUnsupported ? this.historyPages.getTips(context.repoKey) : undefined;
-    const shallowPathHint = cachedTips?.shallowPath
-      ?? (context.paths ? path.join(context.paths.commonDir, "shallow") : undefined);
-    const [fpBeforeResult, repoFingerprint] = await Promise.all([
+    let fingerprintUnsupported = this.historyPages.isFingerprintUnsupported(context.repoKey);
+    let cachedTips = context.paths && !fingerprintUnsupported ? this.historyPages.getTips(context.repoKey) : undefined;
+    let shallowPathHint = cachedTips?.shallowPath
+      ?? (context.paths ? path.resolve(context.paths.commonDir, "shallow") : undefined);
+    let [fpBeforeResult, repoFingerprint] = await Promise.all([
       context.paths && !fingerprintUnsupported
         ? readHistoryRefStoreFingerprintResult(request.repoPath, context.paths, shallowPathHint)
         : Promise.resolve({ kind: "transient" as const }),
       skip.skip === 0 ? this.readFingerprint(context) : Promise.resolve(null)
     ]);
+    if (fpBeforeResult.kind === "repoChanged") {
+      // The requested path disappeared or a symlink was retargeted to a different checkout:
+      // drop cached context and history entries for this key and revalidate freshly.
+      this.readContexts.delete(context.repoKey);
+      this.historyPages.invalidateRepo(context.repoKey);
+      this.immutableReads.clearRepo(context.repoKey);
+      contextResult = await this.resolveReadContext(request.repoPath);
+      if ("error" in contextResult) {
+        throw new Error(contextResult.error);
+      }
+      context = contextResult;
+      fingerprintUnsupported = this.historyPages.isFingerprintUnsupported(context.repoKey);
+      cachedTips = undefined;
+      shallowPathHint = context.paths ? path.resolve(context.paths.commonDir, "shallow") : undefined;
+      [fpBeforeResult, repoFingerprint] = await Promise.all([
+        context.paths && !fingerprintUnsupported
+          ? readHistoryRefStoreFingerprintResult(request.repoPath, context.paths, shallowPathHint)
+          : Promise.resolve({ kind: "transient" as const }),
+        skip.skip === 0 ? this.readFingerprint(context) : Promise.resolve(null)
+      ]);
+    }
     if (fpBeforeResult.kind === "unsupported") {
       this.historyPages.markFingerprintUnsupported(context.repoKey);
     }
@@ -1055,8 +1077,7 @@ export class GitService {
     const canCompareFingerprint = context.paths !== null
       && fpBefore !== null
       && before.token !== null
-      && beforeShallowPath !== null
-      && beforeShallowPath === shallowPathHint;
+      && sameCanonicalPath(beforeShallowPath, shallowPathHint);
     const fpAfterResult = canCompareFingerprint
       ? await readHistoryRefStoreFingerprintResult(request.repoPath, context.paths!, beforeShallowPath!)
       : { kind: "transient" as const };
@@ -1125,7 +1146,7 @@ export class GitService {
     shallowPathHint: string | undefined,
     fpBefore: string | null
   ): Promise<void> {
-    if (!context.paths || tips.token === null || shallowPath === null || fpBefore === null || shallowPath !== shallowPathHint) {
+    if (!context.paths || tips.token === null || shallowPath === null || fpBefore === null || !sameCanonicalPath(shallowPath, shallowPathHint)) {
       return;
     }
     const fpAfterResult = await readHistoryRefStoreFingerprintResult(repoPath, context.paths, shallowPath);
@@ -1200,7 +1221,7 @@ export class GitService {
       hasHistoryRefs = lines.some(isHistoryTipRefLine);
     };
     const [headResult, refsResult] = await runEffect(Effect.all([
-      this.runGitEffect(repoPath, ["rev-parse", "--git-path", "shallow", "--verify", "-q", "HEAD"], undefined, undefined, env),
+      this.runGitEffect(repoPath, ["rev-parse", "--path-format=absolute", "--git-path", "shallow", "--verify", "-q", "HEAD"], undefined, undefined, env),
       // Ref names cannot contain spaces. Stream the listing so repositories
       // with very many refs cannot hit the captured-output limit.
       runProcessEffect(this.runner, "git", [
@@ -6314,4 +6335,8 @@ function parseRemotes(text: string): GitRemote[] {
       }
     ];
   });
+}
+
+function sameCanonicalPath(left: string | null | undefined, right: string | null | undefined): boolean {
+  return Boolean(left && right && getRepoPathKey(path.resolve(left)) === getRepoPathKey(path.resolve(right)));
 }

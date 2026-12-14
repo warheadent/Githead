@@ -309,6 +309,54 @@ describe("commit history pages with real Git", () => {
     }
   }, 30_000);
 
+  it("revalidates and invalidates cached history when a symlinked repo path is retargeted", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-symlink-"));
+    const repoA = path.join(root, "repo-a");
+    const repoB = path.join(root, "repo-b");
+    const linkPath = path.join(root, "current-link");
+    try {
+      for (const [dir, label] of [[repoA, "repo-a"], [repoB, "repo-b"]] as const) {
+        await fs.mkdir(dir);
+        const run = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: gitEnv });
+        run("init", "-q", "-b", "main");
+        run("config", "user.name", "Githead Test");
+        run("config", "user.email", "githead@example.test");
+        for (let i = 0; i < 4; i += 1) {
+          run("commit", "-q", "--allow-empty", "-m", `${label}-commit-${i}`);
+        }
+      }
+      try {
+        await fs.symlink(repoA, linkPath, process.platform === "win32" ? "junction" : "dir");
+      } catch {
+        return;
+      }
+
+      const symlinkService = new GitService(new NodeProcessRunner());
+      const firstA = await symlinkService.getCommitHistoryPage({ repoPath: linkPath, scope: "current", limit: 2 });
+      expect(firstA.rows.map((row) => row.subject)).toEqual(["repo-a-commit-3", "repo-a-commit-2"]);
+
+      // Retarget the symlink from repo-a to repo-b.
+      await fs.rm(linkPath, { recursive: true, force: true });
+      await fs.symlink(repoB, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+      // Appending with repo-a's token must detect the changed repository instead of mixing repo-b rows.
+      const appendAfterRetarget = await symlinkService.getCommitHistoryPage({
+        repoPath: linkPath,
+        scope: "current",
+        limit: 2,
+        skip: 2,
+        tipsToken: firstA.tipsToken!
+      });
+      expect(appendAfterRetarget.tipsChanged).toBe(true);
+
+      // Refreshing must return repo-b's commits, never repo-a's cached first page.
+      const freshB = await symlinkService.getCommitHistoryPage({ repoPath: linkPath, scope: "current", limit: 2 });
+      expect(freshB.rows.map((row) => row.subject)).toEqual(["repo-b-commit-3", "repo-b-commit-2"]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
+  }, 30_000);
+
   it("supports reftable repositories and detects reftable updates", async () => {
     const reftableDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-reftable-"));
     try {

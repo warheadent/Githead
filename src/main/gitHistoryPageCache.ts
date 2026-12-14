@@ -5,6 +5,7 @@ import path from "node:path";
 import type { CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
 import { mapWithConcurrency } from "./asyncMap";
 import { estimateRetainedBytes, type RepoReadPaths } from "./immutableReadCache";
+import { getRepoPathKey } from "./repoPath";
 
 /**
  * Total retained heap budget for cached first-page commit history snapshots
@@ -41,6 +42,7 @@ export interface CachedHistoryTips {
 
 export type HistoryRefStoreFingerprintResult =
   | { kind: "ok"; fingerprint: string }
+  | { kind: "repoChanged" }
   | { kind: "transient" }
   | { kind: "unsupported" };
 
@@ -306,7 +308,7 @@ export async function readHistoryRefStoreFingerprintResult(
   ];
 
   const [
-    repoExists,
+    repoIdentityMatches,
     headBytes,
     shallowIdentity,
     packedRefsIdentity,
@@ -316,7 +318,7 @@ export async function readHistoryRefStoreFingerprintResult(
     commonLooseResult,
     worktreeLooseResult
   ] = await Promise.all([
-    pathExists(repoPath),
+    repoMatchesCachedTopLevel(repoPath, paths.topLevel),
     readRequiredSmallFile(headPath, 64 * 1024),
     readOptionalFileIdentity(shallowPath, HISTORY_REF_FINGERPRINT_CONTENT_LIMIT_BYTES, true),
     readOptionalFileIdentity(packedRefsPath, HISTORY_REF_FINGERPRINT_CONTENT_LIMIT_BYTES, false),
@@ -331,13 +333,16 @@ export async function readHistoryRefStoreFingerprintResult(
       : Promise.resolve({ kind: "ok" as const, digest: "same" })
   ]);
 
+  if (!repoIdentityMatches) {
+    return { kind: "repoChanged" };
+  }
+
   if (commonLooseResult.kind === "unsupported" || worktreeLooseResult.kind === "unsupported") {
     return { kind: "unsupported" };
   }
 
   if (
-    !repoExists
-    || headBytes === null
+    headBytes === null
     || shallowIdentity === null
     || packedRefsIdentity === null
     || commonReftableIdentity === null
@@ -386,10 +391,14 @@ async function readSymbolicHeadTargetIdentity(headBytes: Buffer, paths: RepoRead
   return readOptionalFileIdentity(resolved, 4 * 1024, true);
 }
 
-async function pathExists(filePath: string): Promise<boolean> {
+async function repoMatchesCachedTopLevel(repoPath: string, topLevel: string): Promise<boolean> {
   try {
-    await fs.lstat(filePath);
-    return true;
+    const [realRepo, realTop] = await Promise.all([
+      fs.realpath(repoPath),
+      fs.realpath(topLevel)
+    ]);
+    const rel = path.relative(getRepoPathKey(realTop), getRepoPathKey(realRepo));
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   } catch {
     return false;
   }
