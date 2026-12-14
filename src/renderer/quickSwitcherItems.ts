@@ -36,6 +36,7 @@ import {
   repositoryPreference,
   type RepositoryOrganization
 } from "./repositoryOrganization";
+import { scoreReferenceMatch } from "./referenceMatch";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 import { formatRepoSyncStatusDescription } from "./SyncCountChip";
 import type { WorkspaceView } from "./useWorkspaceNavigation";
@@ -952,8 +953,10 @@ function capItems(
 
 /**
  * Keeps the items whose label, title or keywords contain every whitespace-separated query token, ignoring case.
- * Section order and item order are kept and empty sections are dropped. Large branch sections are capped and
- * report how many items they left out.
+ * Section order is kept and empty sections are dropped. Item order is kept, except that matching branches are ranked
+ * by match quality (ties keep their order) and then capped, so the exact and best matches stay visible while the
+ * palette renders a bounded list. Capped sections report how many items they left out. While the query is empty, only
+ * remote branch rows are capped.
  */
 export function filterQuickSwitcherItems(
   sections: readonly QuickSwitcherSection[],
@@ -974,6 +977,18 @@ export function filterQuickSwitcherItems(
       } else if (section.items.length) {
         result.push(section);
       }
+      continue;
+    }
+
+    if (section.id === "branches-local" || section.id === "branches-remote") {
+      const ranked = rankBranchMatches(section.items, tokens);
+      if (!ranked.length) continue;
+      const capped = capItems(ranked, remoteBranchLimit, false);
+      result.push({
+        ...section,
+        items: capped.items,
+        ...(capped.omittedCount ? { omittedCount: capped.omittedCount } : {})
+      });
       continue;
     }
 
@@ -1227,7 +1242,18 @@ function filterAndRankBranchItems(
   mruRank: ReadonlyMap<string, number>
 ): QuickSwitcherItem[] {
   if (!tokens.length) return sortBranchItems(items, sort, mruRank);
+  return rankBranchMatches(items, tokens, (left, right) => compareBranchItems(left, right, sort, mruRank));
+}
 
+/**
+ * Keeps the branch items that match every token and orders them by match quality. Ties use `tieBreak`, or keep their
+ * input order when it is absent.
+ */
+function rankBranchMatches(
+  items: readonly QuickSwitcherItem[],
+  tokens: readonly string[],
+  tieBreak?: (left: QuickSwitcherItem, right: QuickSwitcherItem) => number
+): QuickSwitcherItem[] {
   // Filter before sorting and precompute each match score once (Schwartzian transform) so
   // sorting only touches matched items and never recomputes scores inside the comparator.
   const fullQuery = tokens.join(" ");
@@ -1235,13 +1261,12 @@ function filterAndRankBranchItems(
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]!;
     if (!matchesTokens(item, tokens)) continue;
-    scored.push({ item, score: scoreBranchMatch(item, tokens, fullQuery) });
+    scored.push({ item, score: scoreReferenceMatch(item.title, tokens, fullQuery) });
   }
   if (scored.length <= 1) return scored.map((entry) => entry.item);
 
-  scored.sort((left, right) => (
-    right.score - left.score || compareBranchItems(left.item, right.item, sort, mruRank)
-  ));
+  // Array.prototype.sort is stable, so equal scores keep their input order without a tie-break.
+  scored.sort((left, right) => right.score - left.score || (tieBreak ? tieBreak(left.item, right.item) : 0));
   return scored.map((entry) => entry.item);
 }
 
@@ -1258,21 +1283,6 @@ function splitRecentLocalBranches(
   return { recent, remaining };
 }
 
-function scoreBranchMatch(item: QuickSwitcherItem, tokens: readonly string[], fullQuery: string): number {
-  const title = item.title.toLocaleLowerCase();
-  const slashIndex = title.lastIndexOf("/");
-  const leaf = slashIndex >= 0 ? title.slice(slashIndex + 1) : title;
-  let score = 0;
-  if (title === fullQuery || leaf === fullQuery) score += 100;
-  else if (leaf.startsWith(fullQuery)) score += 60;
-  else if (title.startsWith(fullQuery)) score += 45;
-  for (const token of tokens) {
-    if (leaf.startsWith(token)) score += 20;
-    else if (leaf.includes(token)) score += 10;
-    else if (title.includes(token)) score += 5;
-  }
-  return score;
-}
 
 function getSearchText(item: QuickSwitcherItem): string {
   let text = searchTextCache.get(item);

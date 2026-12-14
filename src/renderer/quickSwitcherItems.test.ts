@@ -947,10 +947,11 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
       summary: createSummary({ remoteBranches })
     }));
 
-    // Command-palette search stays uncapped so exact matches past REMOTE_BRANCH_ROW_LIMIT remain reachable.
+    // Command-palette search ranks before capping, so the exact match past REMOTE_BRANCH_ROW_LIMIT leads the list.
     const allMatches = filterQuickSwitcherItems(raw, "f").find((section) => section.id === "branches-remote");
-    expect(allMatches?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 36);
-    expect(allMatches?.items.some((item) => item.title === "feat/f")).toBe(true);
+    expect(allMatches?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
+    expect(allMatches?.omittedCount).toBe(36);
+    expect(allMatches?.items[0]?.title).toBe("feat/f");
 
     const cappedBranch = filterBranchSwitcherSections(raw, "f", { scope: "remote" });
     expect(cappedBranch[0]?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
@@ -964,5 +965,26 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
 
     expect(hasAnyBranchSwitcherMatch(raw, "item-120")).toBe(true);
     expect(hasAnyBranchSwitcherMatch(raw, "nonexistent-branch-xyz")).toBe(false);
+  });
+
+  it("ranks and caps matching local branches in the command palette while keeping input order among ties", () => {
+    const branches = [
+      { name: "main", current: true, upstream: null },
+      ...Array.from({ length: REMOTE_BRANCH_ROW_LIMIT + 10 }, (_, index) => ({
+        name: `topic/fix-${String(index).padStart(3, "0")}`,
+        current: false,
+        upstream: null
+      })),
+      { name: "fix", current: false, upstream: null }
+    ];
+    const raw = buildQuickSwitcherSections("all", createInput({ summary: createSummary({ branches, remoteBranches: [] }) }));
+
+    const local = filterQuickSwitcherItems(raw, "fix").find((section) => section.id === "branches-local");
+    expect(local?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
+    expect(local?.omittedCount).toBe(REMOTE_BRANCH_ROW_LIMIT + 11 - REMOTE_BRANCH_ROW_LIMIT);
+    expect(local?.items.map((item) => item.title).slice(0, 3)).toEqual(["fix", "topic/fix-000", "topic/fix-001"]);
+
+    // Other sections are filtered but never ranked or capped.
+    expect(filterQuickSwitcherItems(raw, "fix").some((section) => section.id === "commands" && section.omittedCount)).toBe(false);
   });
 });

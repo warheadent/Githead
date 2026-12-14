@@ -437,4 +437,35 @@ describe("QuickSwitcher", () => {
     fireEvent.click(within(remoteGroup).getByRole("button", { name: "Show all" }));
     expect(within(remoteGroup).getAllByRole("option")).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 15);
   });
+
+  it("renders a bounded, ranked branch list in the command palette and keeps the exact match first", () => {
+    const remoteBranches = [
+      ...Array.from({ length: REMOTE_BRANCH_ROW_LIMIT + 40 }, (_, index) => ({
+        name: `origin/feat/topic-${index}`,
+        remote: "origin",
+        branch: `feat/topic-${index}`
+      })),
+      { name: "origin/feat", remote: "origin", branch: "feat" }
+    ];
+    const { onSelect } = renderSwitcher({ input: createInput({ summary: createSummary({ remoteBranches }) }) });
+
+    fireEvent.change(searchField(), { target: { value: "feat" } });
+    const remoteGroup = screen.getByRole("group", { name: "Remote branches" });
+    const rows = within(remoteGroup).getAllByRole("option");
+    expect(rows).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
+    expect(rows[0]?.getAttribute("aria-label")).toMatch(/^feat, /);
+    expect(within(remoteGroup).getByText("41 more matching remote branches. Refine your search.")).toBeTruthy();
+    // The palette has no Show all; refining the query is the way to reach omitted rows.
+    expect(within(remoteGroup).queryByRole("button", { name: "Show all" })).toBeNull();
+
+    // Keyboard navigation moves through the bounded list and wraps at its end.
+    const first = screen.getAllByRole("option")[0]!;
+    expect(searchField().getAttribute("aria-activedescendant")).toBe(first.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField().getAttribute("aria-activedescendant")).toBe(screen.getAllByRole("option").at(-1)?.id);
+
+    fireEvent.change(searchField(), { target: { value: "topic-139" } });
+    fireEvent.keyDown(searchField(), { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "branch", title: "feat/topic-139" }));
+  });
 });
