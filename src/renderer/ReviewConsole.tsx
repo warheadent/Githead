@@ -15,7 +15,9 @@ import {
 } from "lucide-react";
 import {
   lazy,
+  memo,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -35,7 +37,7 @@ import type {
   GitHubPullRequestDetail,
   GitHubUserSummary
 } from "../shared/types";
-import { parseUnifiedDiff } from "./diffParser";
+import { DiffRows } from "./DiffRows";
 import { useGitHubDetail, type GitHubDetailSelection } from "./useGitHubQueries";
 import {
   DetailCardHeader,
@@ -84,12 +86,17 @@ export function ReviewConsole({
   const itemSelection: GitHubDetailSelection = { itemType: selection.itemType, number: selection.item.number };
   const detail = useGitHubDetail<GitHubPullRequestDetail | GitHubIssueDetail>({ repoPath, githubFullName }, itemSelection, active);
   const [activeTab, setActiveTab] = useState("overview");
-  const [comment, setComment] = useState("");
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const [confirmMerge, setConfirmMerge] = useState(false);
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const commentFormId = useId();
   const mutationGeneration = useRef(0);
+  const mutationKindRef = useRef<MutationKind | null>(null);
+  mutationKindRef.current = mutation.kind;
+  const detailRefreshRef = useRef(detail.refresh);
+  detailRefreshRef.current = detail.refresh;
+  const onMergedRef = useRef(onMerged);
+  onMergedRef.current = onMerged;
   const itemKey = `${repoPath}\0${githubFullName}\0${selection.itemType}:${selection.item.number}`;
   const pullRequestDetail = selection.itemType === "pullRequest" && detail.data ? detail.data as GitHubPullRequestDetail : null;
   const issueDetail = selection.itemType === "issue" && detail.data ? detail.data as GitHubIssueDetail : null;
@@ -99,13 +106,16 @@ export function ReviewConsole({
   useEffect(() => {
     mutationGeneration.current += 1;
     setActiveTab("overview");
-    setComment("");
     setMutation(IDLE_MUTATION);
     setConfirmMerge(false);
     return () => { mutationGeneration.current += 1; };
   }, [itemKey]);
 
-  const runMutation = async (kind: MutationKind, operation: () => ReturnType<typeof window.githead.commentOnGitHubItem>): Promise<void> => {
+  const runMutation = useCallback(async (
+    kind: MutationKind,
+    operation: () => ReturnType<typeof window.githead.commentOnGitHubItem>,
+    onSuccess?: () => void
+  ): Promise<void> => {
     const generation = mutationGeneration.current + 1;
     mutationGeneration.current = generation;
     setMutation({ kind, message: mutationLabel(kind), error: "" });
@@ -117,26 +127,26 @@ export function ReviewConsole({
         return;
       }
       setMutation({ kind: null, message: result.data.message, error: "" });
-      if (kind === "comment") setComment("");
-      if (kind === "merge") onMerged();
-      await detail.refresh().catch(() => undefined);
+      onSuccess?.();
+      if (kind === "merge") onMergedRef.current();
+      await detailRefreshRef.current().catch(() => undefined);
     } catch (error) {
       if (generation !== mutationGeneration.current) return;
       setMutation({ kind: null, message: "", error: formatMutationError(error instanceof Error ? error.message : "The GitHub action failed.", true) });
     }
-  };
+  }, []);
 
-  const submitComment = (event: FormEvent): void => {
-    event.preventDefault();
-    if (!comment.trim() || mutation.kind) return;
+  const submitComment = useCallback((body: string, onSuccess: () => void): void => {
+    const trimmed = body.trim();
+    if (!trimmed || mutationKindRef.current) return;
     void runMutation("comment", () => window.githead.commentOnGitHubItem({
       repoPath,
       itemType: selection.itemType,
       number: selection.item.number,
-      body: comment.trim(),
+      body: trimmed,
       operationId: createOperationId("comment")
-    }));
-  };
+    }), onSuccess);
+  }, [repoPath, runMutation, selection.item.number, selection.itemType]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (event.key !== "Escape" || !event.currentTarget.contains(document.activeElement)) return;
@@ -205,7 +215,7 @@ export function ReviewConsole({
           {pullRequestDetail ? (
             <>
               <TabsContent value="overview" className="review-console-tab-content">
-                <PullRequestOverview detail={pullRequestDetail} comment={comment} commentRef={commentRef} mutation={mutation} onCommentChange={setComment} onSubmitComment={submitComment} />
+                <PullRequestOverview detail={pullRequestDetail} itemKey={itemKey} commentRef={commentRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
               </TabsContent>
               <TabsContent value="files" className="review-console-tab-content"><FilesTab detail={pullRequestDetail} /></TabsContent>
               <TabsContent value="checks" className="review-console-tab-content"><ChecksTab checks={pullRequestDetail.checks} onOpenExternalUrl={onOpenExternalUrl} /></TabsContent>
@@ -216,7 +226,7 @@ export function ReviewConsole({
       ) : (
         <div className="review-console-tabs">
           <GitHubDetailStatus detail={detail} />
-          {issueDetail ? <IssueOverview detail={issueDetail} comment={comment} commentRef={commentRef} commentFormId={commentFormId} mutation={mutation} onCommentChange={setComment} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
+          {issueDetail ? <IssueOverview detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
         </div>
       )}
 
@@ -255,7 +265,7 @@ export function ReviewConsole({
             <span className="github-detail-footer-spacer" />
             {/* Submits the issue composer; with an empty draft it moves focus to the composer instead. */}
             <Button type="submit" form={commentFormId} size="sm" disabled={Boolean(mutation.kind) || !issueDetail} onClick={(event) => {
-              if (comment.trim()) return;
+              if (commentRef.current?.value.trim()) return;
               event.preventDefault();
               commentRef.current?.focus();
             }}>{mutation.kind === "comment" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Comment</Button>
@@ -266,13 +276,12 @@ export function ReviewConsole({
   );
 }
 
-function PullRequestOverview({ detail, comment, commentRef, mutation, onCommentChange, onSubmitComment }: {
+const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey, commentRef, commentBusy, onSubmitComment }: {
   detail: GitHubPullRequestDetail;
-  comment: string;
+  itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
-  mutation: MutationState;
-  onCommentChange: (value: string) => void;
-  onSubmitComment: (event: FormEvent) => void;
+  commentBusy: boolean;
+  onSubmitComment: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
   const timeline = useMemo(() => [
     ...detail.comments.map((commentEntry) => ({ type: "comment" as const, at: commentEntry.createdAt, value: commentEntry })),
@@ -297,14 +306,14 @@ function PullRequestOverview({ detail, comment, commentRef, mutation, onCommentC
             <div><strong>{entry.value.author.login}</strong> {formatReviewState(entry.value.state)}<span>{formatDateTime(entry.value.submittedAt)}</span>{entry.value.body ? <Markdown text={entry.value.body} /> : null}</div>
           </article>
         ))}
-        <CommentComposer value={comment} inputRef={commentRef} busy={mutation.kind === "comment"} onChange={onCommentChange} onSubmit={onSubmitComment} />
+        <CommentComposer key={itemKey} inputRef={commentRef} busy={commentBusy} onSubmit={onSubmitComment} />
       </main>
       <MergeReadiness detail={detail} />
     </div>
   );
-}
+});
 
-function MergeReadiness({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
+const MergeReadiness = memo(function MergeReadiness({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
   const passed = detail.checks.filter(isPassedCheck).length;
   const active = detail.checks.filter(isActiveCheck).length;
   const failed = detail.checks.length - passed - active;
@@ -324,7 +333,7 @@ function MergeReadiness({ detail }: { detail: GitHubPullRequestDetail }): ReactN
       <FactRow label="Behind"><span>{detail.behindBy}</span></FactRow>
     </FactsSidebar>
   );
-}
+});
 
 function MergeStatus({ status }: { status: GitHubPullRequestDetail["mergeStatus"] }): ReactNode {
   const positive = status === "ready" || status === "merged";
@@ -332,7 +341,7 @@ function MergeStatus({ status }: { status: GitHubPullRequestDetail["mergeStatus"
   return <span className={`review-console-merge-status ${positive ? "is-good" : status === "checking" ? "" : "is-bad"}`}>{icon}{formatMergeStatus(status)}</span>;
 }
 
-function FilesTab({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
+const FilesTab = memo(function FilesTab({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
   const [selectedPath, setSelectedPath] = useState(detail.files[0]?.path ?? "");
   useEffect(() => {
     if (!detail.files.some((file) => file.path === selectedPath)) setSelectedPath(detail.files[0]?.path ?? "");
@@ -350,50 +359,41 @@ function FilesTab({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
         )) : <p className="review-console-empty">No changed files were returned.</p>}
       </div>
       <section className="review-console-file-diff" aria-label={selected ? `Diff for ${selected.path}` : "File diff"}>
-        {selected ? <><header><div><strong>{selected.path}</strong>{selected.previousPath ? <span>Previously {selected.previousPath}</span> : null}</div><span><span className="is-add">+{selected.additions}</span> <span className="is-delete">−{selected.deletions}</span></span></header><Patch patch={selected.patch} /></> : <p className="review-console-empty">Select a changed file.</p>}
+        {selected ? <><header><div><strong>{selected.path}</strong>{selected.previousPath ? <span>Previously {selected.previousPath}</span> : null}</div><span><span className="is-add">+{selected.additions}</span> <span className="is-delete">−{selected.deletions}</span></span></header><Patch filePath={selected.path} patch={selected.patch} /></> : <p className="review-console-empty">Select a changed file.</p>}
       </section>
     </div>
   );
-}
+});
 
-function Patch({ patch }: { patch: string }): ReactNode {
+const Patch = memo(function Patch({ filePath, patch }: { filePath: string; patch: string }): ReactNode {
   if (!patch) return <p className="review-console-empty">GitHub did not provide patch content for this file.</p>;
-  const rows = parseUnifiedDiff(patch);
   return (
     <div className="review-console-patch diff-output text">
-      {rows.map((row, index) => (
-        <div className={`diff-row ${row.kind}`} key={`${index}-${row.oldLine}-${row.newLine}`}>
-          <span className="diff-line-number">{row.oldLine ?? ""}</span>
-          <span className="diff-line-number">{row.newLine ?? ""}</span>
-          <span className="diff-marker">{row.marker}</span>
-          <code className="diff-code">{row.text}</code>
-        </div>
-      ))}
+      <DiffRows filePath={filePath} text={patch} truncated={false} />
     </div>
   );
-}
+});
 
-function ChecksTab({ checks, onOpenExternalUrl }: { checks: GitHubCheckDetail[]; onOpenExternalUrl: (url: string) => void }): ReactNode {
+const ChecksTab = memo(function ChecksTab({ checks, onOpenExternalUrl }: { checks: GitHubCheckDetail[]; onOpenExternalUrl: (url: string) => void }): ReactNode {
   const groups = [
     { label: "Failed", checks: checks.filter((check) => !isPassedCheck(check) && !isActiveCheck(check)) },
     { label: "Active", checks: checks.filter(isActiveCheck) },
     { label: "Passed", checks: checks.filter(isPassedCheck) }
   ].filter((group) => group.checks.length);
   return <div className="review-console-checks">{groups.length ? groups.map((group) => <section key={group.label}><h3>{group.label}<span>{group.checks.length}</span></h3>{group.checks.map((check) => <div className="review-console-check-row" key={check.id || check.name}>{isActiveCheck(check) ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : isPassedCheck(check) ? <CheckCircle2 className="is-good" /> : <XCircle className="is-bad" />}<div><strong>{check.name}</strong><span>{check.status} · {check.conclusion ?? "pending"}</span></div>{check.detailsUrl ? <Button type="button" variant="ghost" size="sm" onClick={() => onOpenExternalUrl(check.detailsUrl)}>Details <ExternalLink /></Button> : null}</div>)}</section>) : <p className="review-console-empty">No CI checks were returned.</p>}</div>;
-}
+});
 
-function CommitsTab({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
+const CommitsTab = memo(function CommitsTab({ detail }: { detail: GitHubPullRequestDetail }): ReactNode {
   return <div className="review-console-commits">{detail.commits.length ? detail.commits.map((commit) => <article key={commit.sha}><GitCommitHorizontal /><div><strong>{commit.message || "Untitled commit"}</strong><span>{commit.author} committed {formatDateTime(commit.authoredAt)}</span></div><code>{commit.shortSha}</code></article>) : <p className="review-console-empty">No commits were returned.</p>}</div>;
-}
+});
 
-function IssueOverview({ detail, comment, commentRef, commentFormId, mutation, onCommentChange, onSubmitComment, onOpenExternalUrl }: {
+const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
   detail: GitHubIssueDetail;
-  comment: string;
+  itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
   commentFormId: string;
-  mutation: MutationState;
-  onCommentChange: (value: string) => void;
-  onSubmitComment: (event: FormEvent) => void;
+  commentBusy: boolean;
+  onSubmitComment: (body: string, onSuccess: () => void) => void;
   onOpenExternalUrl: (url: string) => void;
 }): ReactNode {
   return (
@@ -406,7 +406,7 @@ function IssueOverview({ detail, comment, commentRef, commentFormId, mutation, o
           <span>{detail.comments.length} {detail.comments.length === 1 ? "comment" : "comments"}</span>
         </div>
         {detail.comments.map((commentEntry) => <article className="review-console-timeline-entry" key={commentEntry.id}><PersonHeader user={commentEntry.author} date={commentEntry.createdAt} /><Markdown text={commentEntry.body || "No comment body."} /></article>)}
-        <CommentComposer formId={commentFormId} value={comment} inputRef={commentRef} busy={mutation.kind === "comment"} submitInFooter onChange={onCommentChange} onSubmit={onSubmitComment} />
+        <CommentComposer key={itemKey} formId={commentFormId} inputRef={commentRef} busy={commentBusy} submitInFooter onSubmit={onSubmitComment} />
       </main>
       <FactsSidebar label="Issue metadata" heading="Issue details">
         <FactRow label="State"><span className={detail.state === "open" ? "capitalize is-good" : "capitalize"}>{detail.state}</span></FactRow>
@@ -418,7 +418,7 @@ function IssueOverview({ detail, comment, commentRef, commentFormId, mutation, o
       </FactsSidebar>
     </div>
   );
-}
+});
 
 function IssueAssignees({ assignees, onOpenExternalUrl }: { assignees: GitHubUserSummary[]; onOpenExternalUrl: (url: string) => void }): ReactNode {
   if (!assignees.length) return <span>None</span>;
@@ -444,32 +444,46 @@ function IssueLabels({ labels }: { labels: GitHubIssueDetail["labels"] }): React
 }
 
 // With submitInFooter the detail footer's Comment button submits this form through formId, so the composer has no button of its own.
-function CommentComposer({ formId, value, inputRef, busy, submitInFooter = false, onChange, onSubmit }: {
+const CommentComposer = memo(function CommentComposer({ formId, inputRef, busy, submitInFooter = false, onSubmit }: {
   formId?: string;
-  value: string;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   busy: boolean;
   submitInFooter?: boolean;
-  onChange: (value: string) => void;
-  onSubmit: (event: FormEvent) => void;
+  onSubmit: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
   const inputId = useId();
+  const [value, setValue] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const handleSubmit = (event: FormEvent): void => {
+    event.preventDefault();
+    if (!value.trim() || busy) return;
+    onSubmit(value, () => {
+      if (mountedRef.current) setValue("");
+    });
+  };
+
   return (
-    <form id={formId} className="review-console-composer" aria-label="Add a comment" onSubmit={onSubmit}>
+    <form id={formId} className="review-console-composer" aria-label="Add a comment" onSubmit={handleSubmit}>
       <label htmlFor={inputId} className="sr-only">Write a comment</label>
-      <textarea id={inputId} ref={inputRef} value={value} disabled={busy} placeholder="Write a comment" onChange={(event) => onChange(event.target.value)} />
+      <textarea id={inputId} ref={inputRef} value={value} disabled={busy} placeholder="Write a comment" onChange={(event) => setValue(event.target.value)} />
       <div><span>Markdown supported</span>{submitInFooter ? null : <Button type="submit" variant="outline" size="sm" disabled={busy || !value.trim()}>{busy ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Add comment</Button>}</div>
     </form>
   );
-}
+});
 
-function PersonHeader({ user, date }: { user: GitHubUserSummary; date: string }): ReactNode {
+const PersonHeader = memo(function PersonHeader({ user, date }: { user: GitHubUserSummary; date: string }): ReactNode {
   return <header className="review-console-person">{user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : <span aria-hidden="true"><UserRound /></span>}<div><strong>{user.login}</strong><time dateTime={date}>{formatDateTime(date)}</time></div></header>;
-}
+});
 
-function Markdown({ text }: { text: string }): ReactNode {
+const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
   return <div className="review-console-markdown"><Suspense fallback={<p>Loading Markdown…</p>}><MarkdownPreview text={text} /></Suspense></div>;
-}
+});
 
 function getStateTone(state: string): StateBadgeTone {
   const normalized = state.toLowerCase();

@@ -54,4 +54,33 @@ describe("createConflictCodeLines", () => {
     ]);
     expect(lines.map(({ marker }) => marker)).toEqual(["!", "-", "!", "+", "!", ""]);
   });
+
+  it("reuses precomputed changedLines and highlightedLines when provided", () => {
+    const lines = createConflictCodeLines({
+      filePath: "src/policy.ts",
+      baseText: "ignored\nbase\n",
+      text: "const a = 1;\nconst b = 2;",
+      tone: "result",
+      changedLines: [false, true],
+      highlightedLines: [
+        { kind: "highlighted", value: "<span class=\"hljs-keyword\">const</span> a = 1;" },
+        { kind: "plain", value: "const b = 2;" }
+      ]
+    });
+
+    expect(lines).toEqual([
+      {
+        number: 1,
+        kind: "context",
+        marker: "",
+        highlighted: { kind: "highlighted", value: "<span class=\"hljs-keyword\">const</span> a = 1;" }
+      },
+      {
+        number: 2,
+        kind: "add",
+        marker: "+",
+        highlighted: { kind: "plain", value: "const b = 2;" }
+      }
+    ]);
+  });
 });

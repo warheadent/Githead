@@ -300,4 +300,32 @@ describe("ReviewConsole", () => {
     expect(tooltip.textContent).toContain("conflicts");
     expect(trigger.getAttribute("aria-describedby")).toBe(tooltip.id);
   });
+
+  it("renders file patches through DiffRows in the Files tab", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({
+      ok: true,
+      data: createPullRequestDetail({
+        number: 24,
+        title: "Review console",
+        files: [
+          {
+            path: "src/example.ts",
+            previousPath: null,
+            status: "modified",
+            additions: 1,
+            deletions: 1,
+            patch: "@@ -1,1 +1,1 @@\n-const before = 1;\n+const after = 2;",
+            url: "https://github.com/openai/githead/blob/main/src/example.ts"
+          }
+        ]
+      }),
+      rateLimit: null
+    });
+    renderConsole();
+
+    await user.click(await screen.findByRole("tab", { name: /Files/ }));
+    const diffRegion = screen.getByRole("region", { name: "Diff for src/example.ts" });
+    await waitFor(() => expect(within(diffRegion).getByText(/const after = 2;/)).toBeTruthy());
+  });
 });

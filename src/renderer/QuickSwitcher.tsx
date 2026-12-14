@@ -28,6 +28,7 @@ import {
   filterBranchSwitcherSections,
   filterQuickSwitcherItems,
   getBranchSectionCounts,
+  hasAnyBranchSwitcherMatch,
   type BranchSwitcherScope,
   type BranchSwitcherSort,
   type QuickSwitcherItem,
@@ -110,10 +111,12 @@ export function QuickSwitcher({
   const [branchScope, setBranchScope] = useState<BranchSwitcherScope>("all");
   const [branchSort, setBranchSort] = useState<BranchSwitcherSort>("recent");
   const [showAllRemote, setShowAllRemote] = useState(false);
+  const [showAllLocal, setShowAllLocal] = useState(false);
 
   useEffect(() => {
     setBranchScope("all");
     setShowAllRemote(false);
+    setShowAllLocal(false);
     setActiveId(null);
   }, [mode]);
 
@@ -133,10 +136,11 @@ export function QuickSwitcher({
           scope: effectiveBranchScope,
           sort: branchSort,
           recentBranches,
-          showAllRemote
+          showAllRemote,
+          showAllLocal
         })
       : filterQuickSwitcherItems(sections, query),
-    [branchMode, branchSort, effectiveBranchScope, query, recentBranches, sections, showAllRemote]
+    [branchMode, branchSort, effectiveBranchScope, query, recentBranches, sections, showAllLocal, showAllRemote]
   );
   const items = useMemo(() => visibleSections.flatMap((section) => section.items), [visibleSections]);
   const optionIds = useMemo(() => new Map(items.map((item, index) => [item.id, `${listId}-option-${index}`])), [items, listId]);
@@ -155,8 +159,8 @@ export function QuickSwitcher({
 
   const hasAllScopeMatches = useMemo(() => {
     if (!branchMode || !searching || effectiveBranchScope === "all" || items.length > 0) return false;
-    return filterBranchSwitcherSections(sections, query, { scope: "all", sort: branchSort, recentBranches }).length > 0;
-  }, [branchMode, branchSort, effectiveBranchScope, items.length, query, recentBranches, searching, sections]);
+    return hasAnyBranchSwitcherMatch(sections, query);
+  }, [branchMode, effectiveBranchScope, items.length, query, searching, sections]);
 
   useEffect(() => {
     if (!activeOptionId) return;
@@ -176,6 +180,7 @@ export function QuickSwitcher({
   const selectScope = (nextScope: BranchSwitcherScope): void => {
     setBranchScope(nextScope);
     setShowAllRemote(false);
+    setShowAllLocal(false);
     setActiveId(null);
     inputRef.current?.focus();
   };
@@ -190,6 +195,7 @@ export function QuickSwitcher({
       const nextScope = scopes[(currentIdx + delta + scopes.length) % scopes.length] ?? "all";
       setBranchScope(nextScope);
       setShowAllRemote(false);
+      setShowAllLocal(false);
       setActiveId(null);
       return;
     }
@@ -285,6 +291,8 @@ export function QuickSwitcher({
             spellCheck={false}
             onChange={(event) => {
               onQueryChange(event.currentTarget.value);
+              setShowAllRemote(false);
+              setShowAllLocal(false);
               setActiveId(null);
             }}
             onKeyDown={handleKeyDown}
@@ -401,9 +409,17 @@ export function QuickSwitcher({
                   ) : (
                     <div className="quick-switcher-more" role="none">
                       <span>
-                        {section.omittedCount === 1
-                          ? "1 more remote branch. Type to search."
-                          : `${section.omittedCount} more remote branches. Type to search.`}
+                        {searching
+                          ? section.id === "branches-local"
+                            ? section.omittedCount === 1
+                              ? "1 more matching local branch. Refine your search."
+                              : `${section.omittedCount} more matching local branches. Refine your search.`
+                            : section.omittedCount === 1
+                              ? "1 more matching remote branch. Refine your search."
+                              : `${section.omittedCount} more matching remote branches. Refine your search.`
+                          : section.omittedCount === 1
+                            ? "1 more remote branch. Type to search."
+                            : `${section.omittedCount} more remote branches. Type to search.`}
                       </span>
                       {branchMode ? (
                         <button
@@ -411,7 +427,8 @@ export function QuickSwitcher({
                           className="quick-switcher-more-btn"
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => {
-                            setShowAllRemote(true);
+                            if (section.id === "branches-local") setShowAllLocal(true);
+                            else setShowAllRemote(true);
                             inputRef.current?.focus();
                           }}
                         >

@@ -7,7 +7,7 @@ import {
   Loader2,
   RefreshCw
 } from "lucide-react";
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
@@ -17,8 +17,8 @@ import type {
   GitRepositoryOperationState
 } from "../shared/types";
 import { containsGitConflictMarkers } from "../shared/conflictMarkers";
-import { createConflictCodeLines, type ConflictCodeLine } from "./conflictCodePresentation";
-import type { HighlightedCode } from "./syntaxHighlighter";
+import { classifyChangedLines, createConflictCodeLines, splitCodeLines, type ConflictCodeLine, type ConflictCodeLineKind } from "./conflictCodePresentation";
+import { highlightCode, type HighlightedCode } from "./syntaxHighlighter";
 
 export interface ConflictResolutionDialogProps {
   open: boolean;
@@ -266,7 +266,7 @@ export function ConflictResolutionDialog({
   );
 }
 
-function ConflictSide({
+const ConflictSide = memo(function ConflictSide({
   title,
   detail,
   filePath,
@@ -304,9 +304,9 @@ function ConflictSide({
       )}
     </section>
   );
-}
+});
 
-function ConflictResultEditor({
+const ConflictResultEditor = memo(function ConflictResultEditor({
   filePath,
   baseText,
   value,
@@ -321,13 +321,46 @@ function ConflictResultEditor({
 }): ReactNode {
   const deferredValue = useDeferredValue(value);
   const codeLayerRef = useRef<HTMLDivElement>(null);
-  const lines = useMemo(() => createConflictCodeLines({
+
+  // Defer both O(M×N) LCS diff classification and full-file syntax highlighting so
+  // urgent keystrokes avoid blocking the main thread and LCS runs once per settled edit.
+  const deferredPresentation = useMemo(() => ({
     filePath,
-    baseText,
-    text: value,
-    tone: "result",
-    syntaxHighlight: deferredValue === value
-  }), [baseText, deferredValue, filePath, value]);
+    text: deferredValue,
+    textLines: splitCodeLines(deferredValue),
+    changedLines: classifyChangedLines(baseText, deferredValue),
+    highlightedLines: highlightCode(filePath, deferredValue)
+  }), [baseText, deferredValue, filePath]);
+
+  const lines = useMemo(() => {
+    if (deferredPresentation.text === value && deferredPresentation.filePath === filePath) {
+      return createConflictCodeLines({
+        filePath,
+        baseText,
+        text: value,
+        tone: "result",
+        changedLines: deferredPresentation.changedLines,
+        highlightedLines: deferredPresentation.highlightedLines
+      });
+    }
+
+    const textLines = splitCodeLines(value);
+    const canReuseHighlight = deferredPresentation.filePath === filePath;
+    const urgentHighlightedLines: HighlightedCode[] = textLines.map((lineText, index) => (
+      canReuseHighlight && deferredPresentation.textLines[index] === lineText
+        ? deferredPresentation.highlightedLines[index] ?? { kind: "plain", value: lineText }
+        : { kind: "plain", value: lineText }
+    ));
+
+    return createConflictCodeLines({
+      filePath,
+      baseText,
+      text: value,
+      tone: "result",
+      changedLines: deferredPresentation.changedLines,
+      highlightedLines: urgentHighlightedLines
+    });
+  }, [baseText, deferredPresentation, filePath, value]);
 
   return (
     <div className="conflict-code-editor">
@@ -352,29 +385,48 @@ function ConflictResultEditor({
       />
     </div>
   );
-}
+});
 
-function ConflictCodeRows({ lines }: { lines: ConflictCodeLine[] }): ReactNode {
+const ConflictCodeRows = memo(function ConflictCodeRows({ lines }: { lines: readonly ConflictCodeLine[] }): ReactNode {
   return (
     <div className="conflict-code-lines">
       {lines.map((line) => (
-        <div className={`conflict-code-line ${line.kind}`} key={line.number}>
-          <span className="conflict-code-line-number">{line.number}</span>
-          <span className="conflict-code-marker">{line.marker}</span>
-          <HighlightedConflictCode highlighted={line.highlighted} />
-        </div>
+        <ConflictCodeRow
+          key={line.number}
+          number={line.number}
+          kind={line.kind}
+          marker={line.marker}
+          highlightedKind={line.highlighted.kind}
+          highlightedValue={line.highlighted.value}
+        />
       ))}
     </div>
   );
-}
+});
 
-function HighlightedConflictCode({ highlighted }: { highlighted: HighlightedCode }): ReactNode {
-  if (highlighted.kind === "highlighted") {
-    return <span className="conflict-code-text hljs" dangerouslySetInnerHTML={{ __html: highlighted.value || "&nbsp;" }} />;
-  }
-
-  return <span className="conflict-code-text">{highlighted.value || "\u00a0"}</span>;
-}
+const ConflictCodeRow = memo(function ConflictCodeRow({
+  number,
+  kind,
+  marker,
+  highlightedKind,
+  highlightedValue
+}: {
+  number: number;
+  kind: ConflictCodeLineKind;
+  marker: ConflictCodeLine["marker"];
+  highlightedKind: HighlightedCode["kind"];
+  highlightedValue: string;
+}): ReactNode {
+  return (
+    <div className={`conflict-code-line ${kind}`}>
+      <span className="conflict-code-line-number">{number}</span>
+      <span className="conflict-code-marker">{marker}</span>
+      {highlightedKind === "highlighted"
+        ? <span className="conflict-code-text hljs" dangerouslySetInnerHTML={{ __html: highlightedValue || "&nbsp;" }} />
+        : <span className="conflict-code-text">{highlightedValue || "\u00a0"}</span>}
+    </div>
+  );
+});
 
 function joinConflictSides(current: string | null, incoming: string | null): string {
   const left = current ?? "";

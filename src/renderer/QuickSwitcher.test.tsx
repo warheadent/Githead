@@ -7,6 +7,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { gitCapabilities, type AppUpdateState, type RepoSummary } from "../shared/types";
 import { QuickSwitcher, toAriaKeyShortcuts, type QuickSwitcherBranchFetchControl } from "./QuickSwitcher";
 import {
+  REMOTE_BRANCH_ROW_LIMIT,
   buildQuickSwitcherSections,
   type QuickSwitcherInput,
   type QuickSwitcherItem,
@@ -415,5 +416,25 @@ describe("QuickSwitcher", () => {
       kind: "branch-action",
       payload: { action: "manage-branches" }
     }));
+  });
+
+  it("caps massive single-character search matches and lets the user expand them with Show all", () => {
+    const remoteBranches = Array.from({ length: REMOTE_BRANCH_ROW_LIMIT + 15 }, (_, index) => ({
+      name: `origin/feat/topic-${index}`,
+      remote: "origin",
+      branch: `feat/topic-${index}`
+    }));
+    renderSwitcher({
+      mode: "branches",
+      input: createInput({ summary: createSummary({ remoteBranches }) })
+    });
+
+    fireEvent.change(searchField(), { target: { value: "t" } });
+    const remoteGroup = screen.getByRole("group", { name: "Remote" });
+    expect(within(remoteGroup).getAllByRole("option")).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
+    expect(within(remoteGroup).getByText("15 more matching remote branches. Refine your search.")).toBeTruthy();
+
+    fireEvent.click(within(remoteGroup).getByRole("button", { name: "Show all" }));
+    expect(within(remoteGroup).getAllByRole("option")).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 15);
   });
 });

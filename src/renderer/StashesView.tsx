@@ -13,7 +13,7 @@ import { ListDetailLayout } from "./ListDetailLayout";
 import { LoadingState } from "./LoadingState";
 import { FileStatusChip } from "./FileStatusChip";
 import { getCommitFileStatusVisuals } from "./fileStatusVisuals";
-import { formatRelativeDate } from "./relativeTime";
+import { formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
 import { fileName } from "./statusFileTree";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
 
@@ -148,7 +148,7 @@ export function StashesView({
                         <ContextMenuTrigger asChild>
                           <button type="button" role="option" aria-selected={entry.ref === selectedRef} tabIndex={entry.ref === focusableRef ? 0 : -1} title={entry.message} data-stash-ref={entry.ref} className={`stash-list-row ${entry.ref === selectedRef ? "is-selected" : ""}`} onClick={() => selectStash(entry.ref)}>
                             <Archive className="stash-list-row-icon" aria-hidden="true" />
-                            <span className="stash-list-row-top"><code>{entry.ref}</code><time dateTime={entry.createdAt} title={new Date(entry.createdAt).toLocaleString()}>{formatRelativeDate(entry.createdAt)}</time></span>
+                            <span className="stash-list-row-top"><code>{entry.ref}</code><time dateTime={entry.createdAt} title={formatLocaleDateTime(entry.createdAt)}>{formatRelativeDate(entry.createdAt)}</time></span>
                             <span className="stash-list-row-title">{entry.message}</span>
                             <span className="stash-list-row-branch">{entry.sourceBranch || "Detached HEAD"}</span>
                           </button>

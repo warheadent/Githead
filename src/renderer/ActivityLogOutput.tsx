@@ -2,6 +2,7 @@ import { ArrowDown, ChevronDown, ChevronRight, Clipboard } from "lucide-react";
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { formatOutcome, isActivityLogRunFailed, type ActivityLogBlock, type ActivityLogRun, type ActivityLogState } from "./activityLog";
+import { formatLocaleDateTime, formatLocaleTime } from "./relativeTime";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
 
 type LogRow = { key: string; block: ActivityLogBlock; run?: never } | { key: string; run: ActivityLogRun; block?: never };
@@ -152,7 +153,7 @@ export function ActivityLogOutput({ log, wrapLines, onCopyRun, runId = null }: {
               {collapsed.includes(row.run.id) ? <ChevronRight /> : <ChevronDown />}
               {row.run.action}
             </Button>
-            <time dateTime={row.run.startedAt} title={new Date(row.run.startedAt).toLocaleString()}>{new Date(row.run.startedAt).toLocaleTimeString()}</time>
+            <time dateTime={row.run.startedAt} title={formatLocaleDateTime(row.run.startedAt)}>{formatLocaleTime(row.run.startedAt)}</time>
             <span className="activity-log-run-outcome" data-failed={isActivityLogRunFailed(row.run)}>
               {formatOutcome(row.run)}
             </span>
