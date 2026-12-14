@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
-import { GitService } from "./gitService";
+import { GitService, STAGE_UPDATE_INDEX_MIN_PATHS } from "./gitService";
 import { NodeProcessRunner, type ProcessRunner } from "./processRunner";
 
 const posixOnly = process.platform === "win32" ? it.skip : it;
@@ -56,7 +56,14 @@ interface Scenario {
   method: "update-index" | "add" | "update-index, add";
   /** Paths `git add` receives in the reference repository, after submodule filtering. */
   referencePaths?: string[];
+  /**
+   * Adds enough new files to reach the bulk path, where update-index can be
+   * used (default). Without it, small selections always use git add.
+   */
+  bulk?: boolean;
 }
+
+const bulkPadding = Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => `zz-bulk/new-${index}.txt`);
 
 describe("stageFiles with real Git", () => {
   let directory = "";
@@ -82,12 +89,15 @@ describe("stageFiles with real Git", () => {
     counter += 1;
     const actualRepo = path.join(directory, `${counter}-service`);
     const referenceRepo = path.join(directory, `${counter}-git-add`);
-    await scenario.setup(actualRepo);
-    await scenario.setup(referenceRepo);
+    const padding = scenario.bulk === false ? [] : bulkPadding;
+    for (const repo of [actualRepo, referenceRepo]) {
+      await scenario.setup(repo);
+      for (const filePath of padding) await write(repo, filePath, `${filePath}\n`);
+    }
 
     const commands: string[][] = [];
-    const result = await service(commands).stageFiles({ repoPath: actualRepo, paths: scenario.paths });
-    const referencePaths = scenario.referencePaths ?? scenario.paths;
+    const result = await service(commands).stageFiles({ repoPath: actualRepo, paths: [...scenario.paths, ...padding] });
+    const referencePaths = [...scenario.referencePaths ?? scenario.paths, ...padding];
     const reference = tryGit(referenceRepo, ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], `${referencePaths.join("\0")}\0`);
 
     expect(snapshot(actualRepo)).toBe(snapshot(referenceRepo));
@@ -96,9 +106,48 @@ describe("stageFiles with real Git", () => {
       .map((args) => args.includes("update-index") ? "update-index" : args.includes("add") ? "add" : null)
       .filter(Boolean);
     expect(methods.join(", ")).toBe(scenario.method);
-    // Whenever git add ran last, its messages reach the user unchanged.
-    if (methods.at(-1) === "add") expect(result.stderr).toBe(reference.stderr);
+    expect(result.stderr).toBe(reference.stderr);
   }
+
+  it("stages small selections with git add", async () => {
+    await expectSameAsGitAdd({
+      method: "add",
+      bulk: false,
+      paths: ["a.txt", "gone.txt", "new.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { "a.txt": "a\n", "gone.txt": "gone\n" });
+        await write(repo, "a.txt", "a2\n");
+        await fs.rm(path.join(repo, "gone.txt"));
+        await write(repo, "new.txt", "new\n");
+      }
+    });
+  });
+
+  it("keeps the index case for new files with core.ignorecase", async () => {
+    const files = Object.fromEntries(Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => [`src/f${index}.txt`, `${index}\n`]));
+    const caseFolded = async (repo: string) => {
+      await initRepo(repo, files);
+      git(repo, ["config", "core.ignorecase", "true"]);
+      for (const filePath of Object.keys(files)) await write(repo, filePath, "changed\n");
+      // Only the directory's on-disk case differs from the index.
+      await fs.rename(path.join(repo, "src"), path.join(repo, "SRC"));
+    };
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: ["SRC/new.txt"],
+      setup: async (repo) => {
+        await caseFolded(repo);
+        await write(repo, "SRC/new.txt", "new\n");
+      }
+    });
+    // Tracked paths keep their index case, so update-index stays equivalent.
+    await expectSameAsGitAdd({
+      method: "update-index",
+      bulk: false,
+      paths: Object.keys(files),
+      setup: caseFolded
+    });
+  });
 
   it("stages modifications, deletions, and new files with unusual names through update-index", async () => {
     const names = [

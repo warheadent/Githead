@@ -278,6 +278,13 @@ const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
 const GIT_STATUS_PATHSPEC_CHARACTER_BUDGET = 12_000;
 /** Most pathspecs staging passes to `ls-files`; larger selections read the whole index or coarser directories. */
 const STAGE_PATHSPEC_READ_LIMIT = 32;
+/**
+ * Below this many paths `git add` costs about the same as reading the
+ * worktree and config to prove update-index equivalent (within a few ms on a
+ * 32k-file index), so small stages keep the simpler path. From here on
+ * update-index wins: 100 paths 46 vs 62 ms, 500 paths 52 vs 170 ms.
+ */
+export const STAGE_UPDATE_INDEX_MIN_PATHS = 100;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
 const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
@@ -1641,9 +1648,9 @@ export class GitService {
       // path (for example a file/directory replacement), so `git add` can
       // still produce the authoritative result and message. Paths that fail
       // Git's path verification are skipped with "Ignoring path" instead, and
-      // the index is written. The planner routes those names to `git add`;
-      // if one slips through, rerunning `git add` reports its refusal rather
-      // than a silent partial success.
+      // the index is written. The planner routes those names to `git add`.
+      // If one slips through, the other paths stay staged, and rerunning
+      // `git add` reports its refusal as an error instead of a silent success.
       if ((result.exitCode === 0 && !/^Ignoring path /mu.test(result.stderr)) || isGitIndexLockError(result.stderr)) return result;
     }
     return this.runGitOperation(request.repoPath, [
@@ -1655,13 +1662,15 @@ export class GitService {
   }
 
   /**
-   * Chooses how to stage `paths`. `update-index` is used only when it is
-   * equivalent to `git --literal-pathspecs add` for every path: tracked
-   * files (including deletions) without skip-worktree or assume-unchanged
-   * flags or untracked content beneath them, and untracked files that Git
-   * lists as addable, outside a sparse checkout. Everything else goes through
-   * `git add`. Submodules whose only changes are inside the submodule are
-   * dropped, as before.
+   * Chooses how to stage `paths`. Submodules whose only changes are inside
+   * the submodule are dropped, as before. Small selections always use `git
+   * add`, which is cheapest when there are few pathspecs to match. Bulk
+   * selections use `update-index` only when it is equivalent to
+   * `git --literal-pathspecs add` for every path: tracked files (including
+   * deletions) without skip-worktree or assume-unchanged flags or untracked
+   * content beneath them, and untracked files that Git lists as addable,
+   * outside a sparse checkout and with case-sensitive path matching.
+   * Everything else goes through `git add`.
    *
    * The plan reflects the worktree when it was read. If a selected tracked
    * file becomes a non-empty directory before update-index runs, the
@@ -1673,17 +1682,13 @@ export class GitService {
   private async planStage(repoPath: string, paths: string[]): Promise<{ method: "update-index" | "add"; paths: string[] }> {
     const allPlain = paths.every((filePath) => isPlainStagePath(filePath));
     const plainPaths = allPlain ? paths : paths.filter((filePath) => isPlainStagePath(filePath));
-    const [entries, listing, sparse] = await Promise.all([
+    const bulk = allPlain && paths.length >= STAGE_UPDATE_INDEX_MIN_PATHS;
+    const [entries, listing, config] = await Promise.all([
       this.readStageListing(repoPath, plainPaths.length <= STAGE_PATHSPEC_READ_LIMIT ? plainPaths : [], plainPaths, ["--stage", "-v"], createStageIndexParser),
-      allPlain
+      bulk
         ? this.readStageListing(repoPath, stageWalkPathspecs(plainPaths, STAGE_PATHSPEC_READ_LIMIT), plainPaths, ["-t", "--others", "--killed", "--exclude-standard"], createStageWorktreeParser)
         : null,
-      // `git add` refuses paths outside the sparse-checkout definition, tracked
-      // or not, whatever their skip-worktree bit says.
-      allPlain
-        ? this.runGit(repoPath, ["config", "--bool", "--get", "core.sparseCheckout"])
-          .then((result) => result.exitCode !== 1 && (result.exitCode !== 0 || result.stdout.trim() !== "false"))
-        : true
+      bulk ? this.readStageConfig(repoPath) : null
     ]);
     if (!entries) {
       // Index flags are unavailable; keep the original repository-wide check.
@@ -1699,18 +1704,42 @@ export class GitService {
       stagePaths = paths.filter((filePath) => !internalOnly.has(filePath));
     }
     const add = { method: "add" as const, paths: stagePaths };
-    if (!listing || sparse || stagePaths.length === 0) return add;
+    // `git add` refuses paths outside the sparse-checkout definition, tracked
+    // or not, whatever their skip-worktree bit says.
+    if (!listing || !config || config.sparseCheckout || stagePaths.length === 0) return add;
 
     for (const filePath of stagePaths) {
       const entry = entries.get(filePath);
       if (listing.shadowed.has(filePath)) return add;
-      if (entry ? entry.gitlink || !entry.plain : !listing.addable.has(filePath)) {
+      if (entry ? entry.gitlink || !entry.plain : !listing.addable.has(filePath) || config.ignoreCase) {
         // Flagged or gitlink entries; ignored, missing, or nested-repository
-        // untracked paths.
+        // untracked paths. With core.ignorecase, `git add` folds new paths to
+        // the case of existing index entries, which update-index does not.
         return add;
       }
     }
     return { method: "update-index", paths: stagePaths };
+  }
+
+  /** Reads the config that limits update-index staging. Null when it cannot be read. */
+  private async readStageConfig(repoPath: string): Promise<{ sparseCheckout: boolean; ignoreCase: boolean } | null> {
+    const result = await this.runGit(repoPath, ["config", "-z", "--bool", "--get-regexp", "^core\\.(sparsecheckout|ignorecase)$"]);
+    // Exit 1 means neither key is set; both default to false.
+    if (result.exitCode === 1 && !result.stdout) return { sparseCheckout: false, ignoreCase: false };
+    if (result.exitCode !== 0 || result.error) return null;
+    const values = new Map<string, string>();
+    for (const record of result.stdout.split("\0")) {
+      const newline = record.indexOf("\n");
+      // The last value wins, as in Git.
+      if (newline > 0) values.set(record.slice(0, newline).toLowerCase(), record.slice(newline + 1));
+    }
+    const flag = (key: string): boolean | null => {
+      const value = values.get(key);
+      return value === undefined || value === "false" ? false : value === "true" ? true : null;
+    };
+    const sparseCheckout = flag("core.sparsecheckout");
+    const ignoreCase = flag("core.ignorecase");
+    return sparseCheckout === null || ignoreCase === null ? null : { sparseCheckout, ignoreCase };
   }
 
   /**
