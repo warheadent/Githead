@@ -132,6 +132,7 @@ import { resolveScriptAction } from "./scriptParameters";
 import { buildScriptInputArguments, formatInvocation, serializeConfiguredActionForComparison } from "../shared/scriptActions";
 import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import { mapWithConcurrency } from "./asyncMap";
+import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath } from "./gitStagePlan";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { mapRepoSyncStatuses } from "./repoSyncStatus";
@@ -275,6 +276,8 @@ const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
 // Keep status pathspec arguments well below CreateProcessW's command-line
 // limit. The cost estimate allows room for quoting and the fixed Git args.
 const GIT_STATUS_PATHSPEC_CHARACTER_BUDGET = 12_000;
+/** Above this many paths, staging reads the whole index and worktree listing once instead of matching pathspecs. */
+const STAGE_PATHSPEC_READ_LIMIT = 32;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
 const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
@@ -1617,22 +1620,124 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     }
 
-    let paths = sanitizePaths(request.paths);
-    if (paths.length === 0) {
+    const requestedPaths = sanitizePaths(request.paths);
+    if (requestedPaths.length === 0) {
       return this.createOperationFailure(request.repoPath, "Select at least one file to stage.");
     }
 
-    const statuses = await this.getStatusFiles(request.repoPath, paths);
-    paths = paths.filter((_path, index) => statuses[index]?.submodule?.canStage !== false);
-    if (paths.length === 0) {
+    const plan = await this.planStage(request.repoPath, requestedPaths);
+    if (plan.paths.length === 0) {
       return this.createOperationFailure(request.repoPath, "Internal submodule changes must be staged from the submodule repository.");
+    }
+    if (plan.method === "update-index") {
+      const result = await this.runGitOperation(request.repoPath, [
+        "update-index",
+        "--add",
+        "--remove",
+        "-z",
+        "--stdin"
+      ], plan.paths);
+      // update-index exits before writing the index when any path fails (for
+      // example a file/directory replacement), so `git add` can still produce
+      // the authoritative result and message.
+      if (result.exitCode === 0 || isGitIndexLockError(result.stderr)) return result;
     }
     return this.runGitOperation(request.repoPath, [
       "--literal-pathspecs",
       "add",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
-    ], paths);
+    ], plan.paths);
+  }
+
+  /**
+   * Chooses how to stage `paths`. `update-index` is used only when it is
+   * equivalent to `git --literal-pathspecs add` for every path: tracked
+   * files (including deletions) without skip-worktree or assume-unchanged
+   * flags or untracked content beneath them, and untracked files that Git
+   * lists as addable outside a sparse checkout. Everything else goes through
+   * `git add`. Submodules whose only changes are inside the submodule are
+   * dropped, as before.
+   */
+  private async planStage(repoPath: string, paths: string[]): Promise<{ method: "update-index" | "add"; paths: string[] }> {
+    const allPlain = paths.every(isPlainStagePath);
+    const plainPaths = allPlain ? paths : paths.filter(isPlainStagePath);
+    const [entries, listing] = await Promise.all([
+      this.readStageListing(repoPath, plainPaths, ["--stage", "-v"], createStageIndexParser),
+      allPlain ? this.readStageListing(repoPath, plainPaths, ["-t", "--others", "--killed", "--exclude-standard"], createStageWorktreeParser) : null
+    ]);
+    if (!entries) {
+      // Index flags are unavailable; keep the original repository-wide check.
+      const statuses = await this.getStatusFiles(repoPath, paths);
+      return { method: "add", paths: paths.filter((_path, index) => statuses[index]?.submodule?.canStage !== false) };
+    }
+
+    let stagePaths = paths;
+    const gitlinks = plainPaths.filter((filePath) => entries.get(filePath)?.gitlink);
+    if (gitlinks.length > 0) {
+      const statuses = await this.getStatusFiles(repoPath, gitlinks);
+      const internalOnly = new Set(gitlinks.filter((_path, index) => statuses[index]?.submodule?.canStage === false));
+      stagePaths = paths.filter((filePath) => !internalOnly.has(filePath));
+    }
+    const add = { method: "add" as const, paths: stagePaths };
+    if (!listing || stagePaths.length === 0) return add;
+
+    let hasUntracked = false;
+    for (const filePath of stagePaths) {
+      const entry = entries.get(filePath);
+      if (listing.shadowed.has(filePath)) return add;
+      if (entry) {
+        if (entry.gitlink || !entry.plain) return add;
+      } else if (listing.addable.has(filePath)) {
+        hasUntracked = true;
+      } else {
+        // Ignored, missing, or inside a nested repository or submodule.
+        return add;
+      }
+    }
+    // `git add` refuses new paths outside the sparse-checkout definition.
+    if (hasUntracked) {
+      const sparse = await this.runGit(repoPath, ["config", "--bool", "--get", "core.sparseCheckout"]);
+      if (sparse.exitCode !== 1 && (sparse.exitCode !== 0 || sparse.stdout.trim() !== "false")) return add;
+    }
+    return { method: "update-index", paths: stagePaths };
+  }
+
+  /**
+   * Streams an `ls-files` listing for `paths`. A few paths are passed as
+   * pathspecs; larger sets list the whole repository once, because Git
+   * matches every entry against every pathspec. Returns null on failure.
+   */
+  private async readStageListing<T>(
+    repoPath: string,
+    paths: string[],
+    args: string[],
+    createParser: (requested: ReadonlySet<string>) => { push(text: string): void; finish(): T }
+  ): Promise<T | null> {
+    const parser = createParser(new Set(paths));
+    if (paths.length === 0) return parser.finish();
+    const batches = paths.length <= STAGE_PATHSPEC_READ_LIMIT ? chunkGitStatusPaths(paths) : [];
+    let streamed = false;
+    const result = await this.runner.run("git", [
+      "-C",
+      repoPath,
+      "--no-optional-locks",
+      "--literal-pathspecs",
+      "ls-files",
+      "-z",
+      ...args,
+      ...(batches.length === 1 ? ["--", ...batches[0]!] : [])
+    ], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => {
+        if (stream !== "stdout") return;
+        streamed = true;
+        parser.push(text);
+      }
+    });
+    if (result.error || result.exitCode !== 0 || (result.terminationReason ?? "exited") !== "exited") return null;
+    if (!streamed && result.stdout) parser.push(result.stdout);
+    return parser.finish();
   }
 
   async unstageFiles(request: GitPathRequest): Promise<GitOperationResult> {

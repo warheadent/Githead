@@ -3245,10 +3245,14 @@ describe("GitService", () => {
     expect(runner.calls).toHaveLength(1);
   });
 
-  it("stages selected files with NUL-delimited pathspec stdin", async () => {
+  const indexEntry = (filePath: string, mode = "100644", tag = "H", stage = 0): string => `${tag} ${mode} ${oid} ${stage}\t${filePath}\0`;
+
+  it("stages tracked and addable untracked files through update-index stdin", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
-      ok(),
+      ok(indexEntry("src/nested.ts")),
+      ok("? a file.ts\0"),
+      failure(""),
       ok()
     ]);
     const service = new GitService(runner);
@@ -3262,45 +3266,49 @@ describe("GitService", () => {
     });
 
     expect(result.exitCode).toBe(0);
-    expect(runner.calls.at(-1)).toMatchObject({
-      command: "git",
-      args: [
-        "-C",
-        "D:\\Repo",
-        "--literal-pathspecs",
-        "add",
-        "--pathspec-from-file=-",
-        "--pathspec-file-nul"
-      ]
-    });
+    expect(runner.calls.map((call) => call.args)).toEqual([
+      ["-C", "D:\\Repo", "rev-parse", "--is-inside-work-tree"],
+      ["-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z", "--stage", "-v", "--", "a file.ts", "src/nested.ts"],
+      ["-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z", "-t", "--others", "--killed", "--exclude-standard", "--", "a file.ts", "src/nested.ts"],
+      ["-C", "D:\\Repo", "config", "--bool", "--get", "core.sparseCheckout"],
+      ["-C", "D:\\Repo", "update-index", "--add", "--remove", "-z", "--stdin"]
+    ]);
     expect(stdinText(runner.calls.at(-1)!)).toBe("a file.ts\0src/nested.ts\0");
   });
 
-  it("uses lock-free status reads before staging without changing git add locking", async () => {
+  it("reads whole-repository listings once for large path sets", async () => {
+    const paths = Array.from({ length: 40 }, (_value, index) => `src/file-${index}.ts`);
     const runner = new FakeRunner([
       ok("true\n"),
-      ok(),
+      ok(paths.map((filePath) => indexEntry(filePath)).join("") + indexEntry("unrelated.ts")),
+      ok("? unrelated-untracked.ts\0"),
       ok()
     ]);
     const service = new GitService(runner);
 
-    await service.stageFiles({
-      repoPath: "D:\\Repo",
-      paths: ["src/app.ts"]
-    });
+    await expect(service.stageFiles({ repoPath: "D:\\Repo", paths })).resolves.toMatchObject({ exitCode: 0 });
+    expect(runner.calls[1]?.args).toEqual(["-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z", "--stage", "-v"]);
+    expect(runner.calls[2]?.args).toEqual(["-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z", "-t", "--others", "--killed", "--exclude-standard"]);
+    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "update-index", "--add", "--remove", "-z", "--stdin"]);
+    expect(runner.calls).toHaveLength(4);
+  });
 
-    expect(runner.calls[1]?.args).toEqual([
-      "-C",
-      "D:\\Repo",
-      "--no-optional-locks",
-      "status",
-      "--porcelain=v2",
-      "-z",
-      "--untracked-files=all",
-      "--",
-      "src/app.ts"
-    ]);
-    expect(runner.calls[2]?.args).toEqual([
+  it.each([
+    ["an ignored or missing untracked path", ["new.log"], "", ""],
+    ["a skip-worktree entry", ["sparse.ts"], indexEntry("sparse.ts", "100644", "S"), ""],
+    ["an assume-unchanged entry", ["pinned.ts"], indexEntry("pinned.ts", "100644", "h"), ""],
+    ["a tracked file replaced by a directory", ["dir"], indexEntry("dir"), "? dir/new.ts\0K dir/new.ts\0"],
+    ["a tracked file replaced by a nested repository", ["nested"], indexEntry("nested"), "K nested/\0"],
+    ["a directory path", ["src/"], "", ""]
+  ])("stages %s with git add", async (_name, paths, indexOutput, othersOutput) => {
+    // A non-normalized path skips both listings; it can only go through git add.
+    const listings = paths.every((filePath) => !filePath.endsWith("/")) ? [ok(indexOutput), ok(othersOutput)] : [];
+    const runner = new FakeRunner([ok("true\n"), ...listings, ok()]);
+    const service = new GitService(runner);
+
+    await expect(service.stageFiles({ repoPath: "D:\\Repo", paths })).resolves.toMatchObject({ exitCode: 0 });
+    expect(runner.calls).toHaveLength(listings.length + 2);
+    expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
       "--literal-pathspecs",
@@ -3308,11 +3316,88 @@ describe("GitService", () => {
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
     ]);
+    expect(stdinText(runner.calls.at(-1)!)).toBe(`${paths.join("\0")}\0`);
+  });
+
+  it("stages untracked files with git add in a sparse checkout", async () => {
+    const runner = new FakeRunner([ok("true\n"), ok(), ok("? new.ts\0"), ok("true\n"), ok()]);
+    const service = new GitService(runner);
+
+    await service.stageFiles({ repoPath: "D:\\Repo", paths: ["new.ts"] });
+    expect(runner.calls.at(-1)?.args).toContain("add");
+  });
+
+  it("drops submodules with only internal changes and stages the rest", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok(indexEntry("vendor/engine", "160000") + indexEntry("src/app.ts")),
+      ok(),
+      ok(`1 .M S.MU 160000 160000 160000 ${oid} ${oid} vendor/engine\0`),
+      ok()
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.stageFiles({ repoPath: "D:\\Repo", paths: ["vendor/engine", "src/app.ts"] })).resolves.toMatchObject({ exitCode: 0 });
+    expect(runner.calls[3]?.args).toEqual([
+      "-C", "D:\\Repo", "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--", "vendor/engine"
+    ]);
+    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "update-index", "--add", "--remove", "-z", "--stdin"]);
+    expect(stdinText(runner.calls.at(-1)!)).toBe("src/app.ts\0");
+  });
+
+  it("refuses to stage only internal submodule changes", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok(indexEntry("vendor/engine", "160000")),
+      ok(),
+      ok(`1 .M S.MU 160000 160000 160000 ${oid} ${oid} vendor/engine\0`)
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.stageFiles({ repoPath: "D:\\Repo", paths: ["vendor/engine"] })).resolves.toMatchObject({
+      exitCode: -1,
+      stderr: "Internal submodule changes must be staged from the submodule repository."
+    });
+    expect(runner.calls).toHaveLength(4);
+  });
+
+  it("falls back to git add when update-index rejects a path", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok(),
+      ok("? a/y\0"),
+      failure(""),
+      failure("error: 'a/y' appears as both a file and as a directory\nfatal: Unable to process path a/y\n"),
+      ok()
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.stageFiles({ repoPath: "D:\\Repo", paths: ["a/y"] })).resolves.toMatchObject({ exitCode: 0 });
+    expect(runner.calls.at(-2)?.args).toContain("update-index");
+    expect(runner.calls.at(-1)?.args).toContain("add");
+  });
+
+  it("falls back to the repository status check when the index cannot be listed", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      failure("fatal: index file corrupt"),
+      ok(),
+      ok(),
+      ok()
+    ]);
+    const service = new GitService(runner);
+
+    await expect(service.stageFiles({ repoPath: "D:\\Repo", paths: ["src/app.ts"] })).resolves.toMatchObject({ exitCode: 0 });
+    expect(runner.calls[3]?.args).toEqual([
+      "-C", "D:\\Repo", "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--", "src/app.ts"
+    ]);
+    expect(runner.calls.at(-1)?.args).toContain("add");
   });
 
   it("explains index lock failures without removing the lock", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
+      ok(indexEntry("src/app.ts")),
       ok(),
       failure("fatal: Unable to create 'D:/Repo/.git/index.lock': File exists.\n")
     ]);
@@ -3324,6 +3409,7 @@ describe("GitService", () => {
     });
 
     expect(result.exitCode).toBe(1);
+    expect(runner.calls.at(-1)?.args).toContain("update-index");
     expect(result.stderr).toContain("Unable to create 'D:/Repo/.git/index.lock'");
     expect(result.stderr).toContain("Another Git process may still be using this repository.");
     expect(result.stderr).toContain("Wait for any Git operation to finish, then retry.");
@@ -3819,6 +3905,7 @@ describe("GitService", () => {
       ok("true\n"),
       ok(),
       ok("true\n"),
+      ok(indexEntry("src/a.ts") + indexEntry("src/a.test.ts")),
       ok(),
       ok(),
       ok("true\n"),
@@ -3836,7 +3923,8 @@ describe("GitService", () => {
     expect(runner.calls[1]?.args).toEqual([
       "-C", "D:\\Repo", "diff", "--cached", "--quiet", "--no-ext-diff"
     ]);
-    expect(stdinText(runner.calls[4]!)).toBe("src/a.ts\0src/a.test.ts\0");
+    expect(runner.calls[5]?.args).toEqual(["-C", "D:\\Repo", "update-index", "--add", "--remove", "-z", "--stdin"]);
+    expect(stdinText(runner.calls[5]!)).toBe("src/a.ts\0src/a.test.ts\0");
     expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "commit", "--file=-"]);
   });
 
@@ -3863,6 +3951,7 @@ describe("GitService", () => {
       ok("true\n"),
       ok(),
       ok("true\n"),
+      ok(),
       ok(),
       ok(),
       ok("true\n"),
@@ -3900,7 +3989,9 @@ describe("GitService", () => {
       ok("? assets/logo.png\0"),
       { exitCode: 1, stdout: rawDiff, stderr: "" },
       ok("true\n"),
+      ok(),
       ok("? assets/logo.png\0"),
+      failure(""),
       ok(),
       ok("true\n"),
       ok("[main abc123] update logo\n")
