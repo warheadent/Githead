@@ -132,36 +132,18 @@ function globToRegex(glob: string): string {
     const char = glob[index] ?? "";
     if (char === "*" && glob[index + 1] === "*") {
       if (glob[index + 2] === "/") {
-        let next = index + 3;
-        while (glob.startsWith("**/", next)) next += 3;
-        if (glob[next] === "*" && glob[next + 1] === "*") {
-          next += 2;
-          while (glob[next] === "*") next += 1;
-          out += ".*";
-        } else {
+        if (!out.endsWith(".*") && !out.endsWith("(?:.*/)?") && !out.endsWith(".*/")) {
           out += "(?:.*/)?";
         }
-        index = next - 1;
+        index += 2;
       } else {
-        let next = index + 2;
-        while (glob[next] === "*") next += 1;
-        if (glob.startsWith("/**/", next)) {
-          next += 4;
-          while (glob.startsWith("**/", next)) next += 3;
-          if (glob[next] === "*" && glob[next + 1] === "*") {
-            next += 2;
-            while (glob[next] === "*") next += 1;
-            out += ".*/.*";
-          } else {
-            out += ".*/";
-          }
-        } else {
-          out += ".*";
-        }
-        index = next - 1;
+        if (out.endsWith("(?:.*/)?")) out = `${out.slice(0, -9)}.*`;
+        else if (out.endsWith("[^/]*")) out = `${out.slice(0, -5)}.*`;
+        else if (!out.endsWith(".*")) out += ".*";
+        index += 1;
       }
     } else if (char === "*") {
-      out += "[^/]*";
+      if (!out.endsWith(".*") && !out.endsWith("[^/]*")) out += "[^/]*";
     } else if (char === "?") {
       out += "[^/]";
     } else {

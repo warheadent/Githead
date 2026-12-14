@@ -663,6 +663,9 @@ export function encodeStoredHistory(key: string, history: AnalyticsHistory): Buf
     }
 
     if (hasLfsSizes && commit.lfsSizes) {
+      if (commit.lfsSizes.length !== commit.changes.length / CHANGE_STRIDE) {
+        throw new Error("Analytics commit LFS sizes must match change count.");
+      }
       const lfsBytes = commit.lfsSizes.byteLength;
       if (IS_LITTLE_ENDIAN) {
         out.set(new Uint8Array(commit.lfsSizes.buffer, commit.lfsSizes.byteOffset, lfsBytes), lfsCursor);

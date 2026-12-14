@@ -80,6 +80,15 @@ describe("compileExcludedPaths", () => {
     expect(tripleStar("ab")).toBe(false);
     expect(tripleStar("a/b")).toBe(true);
     expect(tripleStar("ax/y/b")).toBe(true);
+
+    const fourStars = compileExcludedPaths(["****/b"]);
+    expect(fourStars("xb")).toBe(true);
+    expect(fourStars("x/b")).toBe(true);
+    const fiveStars = compileExcludedPaths(["*****/b"]);
+    expect(fiveStars("xb")).toBe(false);
+    expect(fiveStars("x/b")).toBe(true);
+    const sixStars = compileExcludedPaths(["******/b"]);
+    expect(sixStars("|[[$b")).toBe(true);
   });
 });
 
