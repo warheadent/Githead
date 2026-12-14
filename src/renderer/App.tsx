@@ -311,7 +311,7 @@ import { getAheadBehindCounts, getPrimaryCommitAction, getPushableCommitCount, h
 import type { ConfiguredActionOutcome, ConfiguredActionRun } from "./configuredActionMenu";
 import { confirmAppUpdateInstall } from "./AppUpdateControl";
 import { getOperationBlockedReason } from "./branchOptions";
-import { QuickSwitcher, type QuickSwitcherBranchFetchControl } from "./QuickSwitcher";
+import { QuickSwitcher, type QuickSwitcherBranchFetchControl, type QuickSwitcherProps } from "./QuickSwitcher";
 import { readRecentBranches, recordRecentBranch } from "./recentBranches";
 import { focusActiveViewTab, RepositoryHeader, type AddViewOption, type ConfiguredActionCancelTarget } from "./RepositoryHeader";
 import { buildGoToItems, buildQuickSwitcherSections, type QuickSwitcherItem, type QuickSwitcherMode } from "./quickSwitcherItems";
@@ -340,7 +340,8 @@ import {
 import { isGitHubView, isGuestView, type GuestView } from "./workspaceViews";
 import { applyHistoryPage, fullHistoryRead, historyReadRequest, planHistoryRead, type HistoryRead } from "./historyPaging";
 import { buildCommitGraphLayout, COMMIT_GRAPH_COLOR_COUNT, COMMIT_GRAPH_ROW_HEIGHT, type CommitGraphLayout } from "./commitGraph";
-import { countDiffLineChanges, type DiffLineChangeCounts } from "./diffParser";
+import { countDiffGroupLineChanges, type DiffLineChangeCounts } from "./diffParser";
+import { parseDiffGroups } from "./diffProcessingPlain";
 import { DiffRows, type DiffHunkAction } from "./DiffRows";
 import { areFileDiffsEqual } from "./diffFreshness";
 import { getCommitFileStatusVisuals, getFileStatusVisuals, type FileStatusVisuals } from "./fileStatusVisuals";
@@ -530,7 +531,6 @@ interface AppState {
   diff: GitFileDiff | null;
   diffLoading: boolean;
   diffChanged: boolean;
-  commitMessage: string;
   commitMessageSuggestion: CommitMessageSuggestion | null;
   commitPushSafetyNotice: CommitPushSafetyNotice | null;
   commitMessageGenerationError: string;
@@ -956,7 +956,6 @@ const initialState: AppState = {
   diff: null,
   diffLoading: false,
   diffChanged: false,
-  commitMessage: "",
   commitMessageSuggestion: null,
   commitPushSafetyNotice: null,
   commitMessageGenerationError: "",
@@ -1030,6 +1029,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     activityLogStore.getAttentionSnapshot
   );
   const [workspacePanelStateStore] = useState(() => new WorkspacePanelStateStore());
+  const [commitMessageStore] = useState(() => new CommitMessageStore());
   const [performanceDiagnosticsOpen, setPerformanceDiagnosticsOpen] = useState(false);
   const [conflictResolverPath, setConflictResolverPath] = useState<string | null>(null);
   /** The script action whose input prompt is open, with the repository it belongs to. */
@@ -1067,12 +1067,20 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     Boolean(state.summary?.isValid && state.summary.capabilities.stashes),
     state.activeView === "stashes"
   );
+  const historyCommitShas = useMemo(
+    () => state.history.map((commit) => commit.hash),
+    [state.history]
+  );
+  const currentHistoryHeadSha = useMemo(
+    () => getCurrentHistoryHeadSha(state.history, state.historyScope, state.summary?.branch ?? null),
+    [state.history, state.historyScope, state.summary?.branch]
+  );
   const historyInsights = useGitHubHistoryInsights({
     repoPath: githubRepository?.repoPath ?? "",
     githubFullName: githubRepository?.githubFullName ?? "",
     currentBranch: state.summary?.branch ?? null,
-    headSha: getCurrentHistoryHeadSha(state.history, state.historyScope, state.summary?.branch ?? null),
-    commitShas: state.history.map((commit) => commit.hash),
+    headSha: currentHistoryHeadSha,
+    commitShas: historyCommitShas,
     enabled: state.activeView === "history" && state.historyRoute.kind === "repository" && state.historyLoaded && Boolean(githubRepository)
   });
   const [windowState, setWindowState] = useState<AppWindowState>(initialWindowState);
@@ -5648,13 +5656,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   const commitChanges = useCallback(async (): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
-    if (!current.summary?.isValid || isOperationRunning(current) || !canCommit(current)) {
+    const message = commitMessageStore.get();
+    if (!current.summary?.isValid || isOperationRunning(current) || !canCommit(current, message)) {
       return null;
     }
 
     const repoPath = current.repoPath;
-    const message = current.commitMessage;
-    if (!(await ensureTrustedRepo(repoPath)) || !isInvocationCurrent(repoPath, (latest) => latest.commitMessage === message && canCommit(latest))) {
+    if (!(await ensureTrustedRepo(repoPath)) || !isInvocationCurrent(repoPath, (latest) => commitMessageStore.get() === message && canCommit(latest, commitMessageStore.get()))) {
       return null;
     }
 
@@ -5674,8 +5682,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (result.exitCode === 0) {
+      commitMessageStore.set("");
       updateState({
-        commitMessage: "",
         commitMessageSuggestion: null,
         commitPushSafetyNotice: null
       });
@@ -5694,7 +5702,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       });
     }
     return result;
-  }, [commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, openGitIdentityPrompt, runRepoOperation, updateState]);
+  }, [commitMessageStore, commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, openGitIdentityPrompt, runRepoOperation, updateState]);
 
   const openAmendDialog = useCallback((source: GitAmendEntryPoint, commitHash?: string): void => {
     const current = stateRef.current;
@@ -5895,7 +5903,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   const commitAndPush = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
-    if (!current.summary?.isValid || isOperationRunning(current) || !canCommit(current)) {
+    const message = commitMessageStore.get();
+    if (!current.summary?.isValid || isOperationRunning(current) || !canCommit(current, message)) {
       return;
     }
 
@@ -5915,8 +5924,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     const repoPath = current.repoPath;
-    const message = current.commitMessage;
-    if (!(await ensureTrustedRepo(repoPath)) || !isInvocationCurrent(repoPath, (latest) => latest.commitMessage === message && canCommit(latest))) {
+    if (!(await ensureTrustedRepo(repoPath)) || !isInvocationCurrent(repoPath, (latest) => commitMessageStore.get() === message && canCommit(latest, commitMessageStore.get()))) {
       return;
     }
     updateState({ commitPushSafetyNotice: null });
@@ -5929,7 +5937,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
     if (result.exitCode === 0) {
-      updateState({ commitMessage: "", commitMessageSuggestion: null, commitPushSafetyNotice: null });
+      commitMessageStore.set("");
+      updateState({ commitMessageSuggestion: null, commitPushSafetyNotice: null });
       return;
     }
     if (result.errorKind === "missing-author-identity") {
@@ -5944,8 +5953,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           previousHeadOid: result.previousHeadOid
         }
       : null;
+    if (result.push?.branchSucceeded) {
+      commitMessageStore.set("");
+    }
     updateState({
-      ...(result.push?.branchSucceeded ? { commitMessage: "", commitMessageSuggestion: null } : {}),
+      ...(result.push?.branchSucceeded ? { commitMessageSuggestion: null } : {}),
       commitPushSafetyNotice: result.push?.partialSuccess
         ? null
         : {
@@ -5953,7 +5965,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             undoRequest
           }
     });
-  }, [commitChanges, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, openGitIdentityPrompt, runAction, runRepoOperation, updateState]);
+  }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, openGitIdentityPrompt, runAction, runRepoOperation, updateState]);
 
   const undoFailedCommitPush = useCallback(async (): Promise<void> => {
     const notice = stateRef.current.commitPushSafetyNotice;
@@ -5983,7 +5995,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       current.repoPath,
       "repo-operation"
     );
-    const startingCommitMessage = stateRef.current.commitMessage;
+    const startingCommitMessage = commitMessageStore.get();
     updateState({
       activeOperation,
       runningOperation: "Generating commit message",
@@ -6011,6 +6023,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }
       const generatedMessage = result.exitCode === 0 ? result.stdout.trim() : "";
       const repositoryChanged = result.sourceChanged === true;
+      const draftUnchanged = commitMessageStore.get() === startingCommitMessage;
+      if (result.exitCode === 0 && draftUnchanged && !repositoryChanged) {
+        commitMessageStore.set(generatedMessage);
+      }
       updateState((latest) => ({
         ...latest,
         lastOperationResult: result.exitCode === 0
@@ -6019,8 +6035,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
               stdout: "Commit message generated."
             }
           : result,
-        ...(result.exitCode === 0 && latest.commitMessage === startingCommitMessage && !repositoryChanged
-          ? { commitMessage: generatedMessage, commitMessageSuggestion: null }
+        ...(result.exitCode === 0 && draftUnchanged && !repositoryChanged
+          ? { commitMessageSuggestion: null }
           : result.exitCode === 0
             ? {
                 commitMessageSuggestion: {
@@ -6062,7 +6078,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     } finally {
       finishActiveOperation(activeOperation.token);
     }
-  }, [appendOperationLog, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
+  }, [appendOperationLog, commitMessageStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
 
   const generateStashMessage = useCallback(async (stashSelection: GitStashSelection): Promise<GitOperationResult> => {
     const current = stateRef.current;
@@ -6437,8 +6453,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       );
 
       if (result?.exitCode === 0) {
+        commitMessageStore.set("");
         updateState({
-          commitMessage: "",
           commitMessageSuggestion: null
         });
       }
@@ -6456,7 +6472,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     } finally {
       finishActiveOperation(operation.token);
     }
-  }, [commitStagedChanges, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, isInvocationCurrent, runRepoOperation, updateState]);
+  }, [commitMessageStore, commitStagedChanges, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, isInvocationCurrent, runRepoOperation, updateState]);
 
   const openExternalUrl = useCallback((url: string): void => {
     void window.githead.openExternalUrl({
@@ -7642,7 +7658,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const activityLogAttentionState = state.activeView === "activity" ? "none" : activityLogAttention;
 
   const [quickSwitcherMode, setQuickSwitcherMode] = useState<QuickSwitcherMode | null>(null);
-  const [quickSwitcherQuery, setQuickSwitcherQuery] = useState("");
+  const [quickSwitcherOpenId, setQuickSwitcherOpenId] = useState(0);
   const [showHiddenRepositories, setShowHiddenRepositories] = useState(false);
   const [recentBranches, setRecentBranches] = useState<string[]>([]);
   const [lastFetchedAtByRepo, setLastFetchedAtByRepo] = useState<Record<string, number>>({});
@@ -7666,12 +7682,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const repositoryOrganization = useRepositoryOrganization();
   const workspaceRoute = state.startupStatus === "ready" && Boolean(state.repoPath) && !state.showSetup
     && state.gitExecutableStatus?.available !== false;
-  const quickSwitcherSearching = quickSwitcherQuery.trim().length > 0;
 
   /** Opens the switcher in a mode, or changes the mode of the open switcher, with an empty query. */
   const openQuickSwitcher = useCallback((mode: QuickSwitcherMode): void => {
     switcherFocusesViewRef.current = false;
-    setQuickSwitcherQuery("");
+    setQuickSwitcherOpenId((id) => id + 1);
     setQuickSwitcherMode(mode);
     // The switcher lists every recent repository with its worktrees and sync
     // status, so it rescans them on demand when the last scan is not recent.
@@ -7682,7 +7697,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   const closeQuickSwitcher = useCallback((): void => {
     setQuickSwitcherMode(null);
-    setQuickSwitcherQuery("");
   }, []);
 
   // Leaving the workspace (setup screen, Git missing) closes the switcher so it never reappears on return.
@@ -7735,14 +7749,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     : []), [activityLogAttentionState, issueTabCount, pullRequestTabCount, stashWorkspace.state.entries.length, state.activeView, state.summary]);
   const openGuestView = useCallback((view: GuestView): void => setWorkspaceView(view), [setWorkspaceView]);
 
-  const quickSwitcherSections = useMemo(() => quickSwitcherMode ? buildQuickSwitcherSections(quickSwitcherMode, {
+  const quickSwitcherSectionInput = useMemo(() => quickSwitcherMode ? {
     repoPath: state.repoPath,
     repoRecents: state.repoRecents,
     repositoryGroups: state.repositoryGroups,
     organization: repositoryOrganization.organization,
     repoSyncStatuses: state.repoSyncStatuses,
     showHidden: showHiddenRepositories,
-    searching: quickSwitcherSearching,
     running,
     summary: state.summary,
     stashCount: stashWorkspace.state.entries.length,
@@ -7755,7 +7768,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     appUpdate: state.appUpdate,
     canGoBack: navigation.canGoBack,
     canGoForward: navigation.canGoForward
-  }) : null, [
+  } : null, [
     activityLogAttentionState,
     historyInsights.currentBranchPullRequests,
     historyInsights.branchPullRequestsLoaded,
@@ -7764,7 +7777,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     navigation.canGoForward,
     pullRequestTabCount,
     quickSwitcherMode,
-    quickSwitcherSearching,
     repositoryOrganization.organization,
     running,
     showHiddenRepositories,
@@ -7777,6 +7789,45 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     state.repositoryGroups,
     state.summary
   ]);
+
+  const handleLoadMoreHistory = useCallback(() => {
+    void loadCommitHistory(true, false, true);
+  }, [loadCommitHistory]);
+  const handleRetryHistory = useCallback(() => {
+    void loadCommitHistory(true);
+  }, [loadCommitHistory]);
+  const handleDownloadCommitImage = useCallback(() => {
+    void downloadCommitLfsPreview();
+  }, [downloadCommitLfsPreview]);
+  const renderAnalyticsGitHubFailure = useCallback((failure: GitHubFailure, retry: () => void) => (
+    <GitHubFailureState
+      failure={failure}
+      fallback={failure.message}
+      stale={false}
+      onRetry={retry}
+      onConnect={() => openSettingsDialog("integrations")}
+      onReviewAccess={() => { void window.githead.openExternalUrl({ url: GITHUB_APP_INSTALL_URL }); }}
+      onCheckRemote={openRemoteManager}
+    />
+  ), [openRemoteManager, openSettingsDialog]);
+  const handleCommitMessageChange = useCallback((commitMessage: string) => {
+    commitMessageStore.set(commitMessage);
+    if (stateRef.current.commitMessageGenerationError) {
+      updateState({ commitMessageGenerationError: "" });
+    }
+  }, [commitMessageStore, updateState]);
+  const handleApplyCommitMessageSuggestion = useCallback(() => {
+    const suggestion = stateRef.current.commitMessageSuggestion;
+    if (!suggestion) return;
+    commitMessageStore.set(suggestion.message);
+    updateState({
+      commitMessageSuggestion: null,
+      commitMessageGenerationError: ""
+    });
+  }, [commitMessageStore, updateState]);
+  const handleDismissCommitMessageSuggestion = useCallback(() => {
+    updateState({ commitMessageSuggestion: null });
+  }, [updateState]);
 
   // useWorkspaceNavigation reverts history moves while a dialog is open, so Go back and Go forward wait until the
   // switcher has unmounted.
@@ -8380,7 +8431,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   ) : null}
                   commitBox={statusWorkspaceMode === "files" && !repositoryOperationActive ? (
                     <CommitPanel
-                      commitMessage={state.commitMessage}
+                      commitMessageStore={commitMessageStore}
                       commitMessageSuggestion={state.commitMessageSuggestion}
                       commitPushSafetyNotice={state.commitPushSafetyNotice}
                       generationError={state.commitMessageGenerationError}
@@ -8397,7 +8448,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       onManualCommit={() => { void commitChanges(); }}
                       pushableCommitCount={getPushableCommitCount(state.summary)}
                       feedbackEvent={state.operationButtonFeedback?.repoPath === state.repoPath ? state.operationButtonFeedback : null}
-                      canCommit={canCommit(state)}
+                      canCommitStaged={canCommitStaged(state)}
                       canGenerateCommitMessage={canGenerateCommitMessage(state)}
                       generateTitle={getGenerateMessageTitle(state)}
                       onCommit={() => {
@@ -8429,24 +8480,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                           }
                         });
                       }}
-                      onCommitMessageChange={(commitMessage) => {
-                        updateState({
-                          commitMessage,
-                          commitMessageGenerationError: ""
-                        });
-                      }}
-                      onApplyCommitMessageSuggestion={() => {
-                        const suggestion = stateRef.current.commitMessageSuggestion;
-                        if (!suggestion) return;
-                        updateState({
-                          commitMessage: suggestion.message,
-                          commitMessageSuggestion: null,
-                          commitMessageGenerationError: ""
-                        });
-                      }}
-                      onDismissCommitMessageSuggestion={() => {
-                        updateState({ commitMessageSuggestion: null });
-                      }}
+                      onCommitMessageChange={handleCommitMessageChange}
+                      onApplyCommitMessageSuggestion={handleApplyCommitMessageSuggestion}
+                      onDismissCommitMessageSuggestion={handleDismissCommitMessageSuggestion}
                     />
                   ) : null}
                 />
@@ -8559,12 +8595,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   />
                   </OptionalFeatureBoundary>
                 ) : <HistoryView
+                  active={state.activeView === "history"}
                   summary={state.summary}
                   historyScope={state.historyScope}
                   history={state.history}
                   historyHasMore={state.historyHasMore}
-                  onLoadMoreHistory={() => { void loadCommitHistory(true, false, true); }}
-                  onRetryHistory={() => { void loadCommitHistory(true); }}
+                  onLoadMoreHistory={handleLoadMoreHistory}
+                  onRetryHistory={handleRetryHistory}
                   historyLoading={state.historyLoading}
                   historyLoadingMore={state.historyLoadingMore}
                   historyError={state.historyError}
@@ -8589,11 +8626,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   onSelectCommitFile={selectCommitFile}
                   onCopyCommit={copyCommitShaToClipboard}
                   onCommitContextAction={runCommitContextAction}
-                  currentHeadHash={getCurrentHistoryHeadSha(state.history, state.historyScope, state.summary?.branch ?? null)}
+                  currentHeadHash={currentHistoryHeadSha}
                   amendDisabledReason={getAmendDisabledReason(state)}
                   onCommitFileContextAction={runCommitFileContextAction}
                   onDownloadVideo={downloadLfsVideo}
-                  onDownloadImage={() => { void downloadCommitLfsPreview(); }}
+                  onDownloadImage={handleDownloadCommitImage}
                   onWrapLinesChange={setWrapDiffLines}
                 />}
               </PersistentWorkspaceTabsContent>
@@ -8610,17 +8647,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       onOpenFileHistory={openAnalyticsFileHistory}
                       onOpenBranchManager={openBranchManager}
                       onOpenWorkflowRuns={openWorkflowRunsForBranch}
-                      renderGitHubFailure={(failure, retry) => (
-                        <GitHubFailureState
-                          failure={failure}
-                          fallback={failure.message}
-                          stale={false}
-                          onRetry={retry}
-                          onConnect={() => openSettingsDialog("integrations")}
-                          onReviewAccess={() => { void window.githead.openExternalUrl({ url: GITHUB_APP_INSTALL_URL }); }}
-                          onCheckRemote={openRemoteManager}
-                        />
-                      )}
+                      renderGitHubFailure={renderAnalyticsGitHubFailure}
                     />
                   </OptionalFeatureBoundary>
                 </PersistentWorkspaceTabsContent>
@@ -8743,12 +8770,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         </div>
       </Tabs>
 
-      {quickSwitcherMode && quickSwitcherSections ? (
-        <QuickSwitcher
+      {quickSwitcherMode && quickSwitcherSectionInput ? (
+        <AppQuickSwitcher
           mode={quickSwitcherMode}
-          sections={quickSwitcherSections}
-          query={quickSwitcherQuery}
-          onQueryChange={setQuickSwitcherQuery}
+          openId={quickSwitcherOpenId}
+          sectionInput={quickSwitcherSectionInput}
           onSelect={runQuickSwitcherItem}
           onClose={closeQuickSwitcher}
           onModeChange={openQuickSwitcher}
@@ -9288,6 +9314,80 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       />
 
     </AppChrome>
+  );
+}
+
+class CommitMessageStore {
+  private value = "";
+  private readonly listeners = new Set<() => void>();
+
+  get = (): string => this.value;
+
+  set = (next: string): void => {
+    if (Object.is(this.value, next)) return;
+    this.value = next;
+    for (const listener of this.listeners) listener();
+  };
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+}
+
+function AppQuickSwitcher({
+  mode,
+  openId,
+  sectionInput,
+  onSelect,
+  onClose,
+  onModeChange,
+  renderItemContextMenu,
+  recentBranches,
+  branchFetch,
+  restoreFocus,
+  upstreamError
+}: {
+  mode: QuickSwitcherMode;
+  openId: number;
+  sectionInput: Omit<Parameters<typeof buildQuickSwitcherSections>[1], "searching">;
+  onSelect: (item: QuickSwitcherItem) => void;
+  onClose: () => void;
+  onModeChange: (mode: QuickSwitcherMode) => void;
+  renderItemContextMenu: QuickSwitcherProps["renderItemContextMenu"];
+  recentBranches: readonly string[];
+  branchFetch: QuickSwitcherBranchFetchControl | undefined;
+  restoreFocus: () => boolean;
+  upstreamError: string;
+}): ReactNode {
+  const [queryState, setQueryState] = useState({ openId, query: "" });
+  const query = queryState.openId === openId ? queryState.query : "";
+  const setQuery = useCallback((nextQuery: string) => {
+    setQueryState({ openId, query: nextQuery });
+  }, [openId]);
+  const searching = query.trim().length > 0;
+  const sections = useMemo(
+    () => buildQuickSwitcherSections(mode, { ...sectionInput, searching }),
+    [mode, searching, sectionInput]
+  );
+
+  return (
+    <QuickSwitcher
+      mode={mode}
+      sections={sections}
+      query={query}
+      onQueryChange={setQuery}
+      onSelect={onSelect}
+      onClose={onClose}
+      onModeChange={onModeChange}
+      renderItemContextMenu={renderItemContextMenu}
+      recentBranches={recentBranches}
+      branchFetch={branchFetch}
+      restoreFocus={restoreFocus}
+      upstreamError={upstreamError}
+    />
   );
 }
 
@@ -11388,9 +11488,17 @@ function DiffPanel({
 }): ReactNode {
   const [showPreview, setShowPreview] = useState(false);
   const fileHeader = variant !== "default";
-  const diffText = fileHeader && diff?.kind === "text" && !diff.truncated ? diff.text : null;
+  const textDiffBody = diff?.kind === "text" ? diff.text : null;
+  const textDiffTruncated = diff?.kind === "text" ? Boolean(diff.truncated) : false;
+  const parsedDiffGroups = useMemo(
+    () => textDiffBody === null ? undefined : parseDiffGroups({ filePath, text: textDiffBody, truncated: textDiffTruncated }),
+    [filePath, textDiffBody, textDiffTruncated]
+  );
   // A truncated diff would undercount, so the header shows no stats for it.
-  const lineChanges = useMemo(() => diffText === null ? null : countDiffLineChanges(diffText), [diffText]);
+  const lineChanges = useMemo(
+    () => fileHeader && parsedDiffGroups && !textDiffTruncated ? countDiffGroupLineChanges(parsedDiffGroups) : null,
+    [fileHeader, parsedDiffGroups, textDiffTruncated]
+  );
   const previewKey = previewSource
     ? `${repoPath}\0${filePath}\0${previewSource.kind}\0${previewSource.kind === "commit" ? previewSource.hash : ""}`
     : "";
@@ -11435,7 +11543,7 @@ function DiffPanel({
         : (
           <OptionalFeatureBoundary name="Markdown preview">
             <MarkdownDocument key={previewKey} text={preview.text ?? ""} repoPath={repoPath} path={filePath} source={previewSource} readingPosition={readingPosition} revision={preview.revision} refreshing={preview.loading} error={preview.error}
-              diff={diff?.kind === "text" ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} /> : undefined} />
+              diff={diff?.kind === "text" ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} groups={parsedDiffGroups} /> : undefined} />
           </OptionalFeatureBoundary>
         );
   } else if (loading && !diff) {
@@ -11443,7 +11551,7 @@ function DiffPanel({
   } else if (diff) {
     outputClass = `diff-output ${diff.kind}${diff.kind === "text" && wrapLines ? " is-wrapped" : ""}`;
     content = diff.kind === "text"
-      ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} />
+      ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} groups={parsedDiffGroups} />
       : diff.kind === "image"
         ? <ImageDiffView filePath={filePath} before={diff.before} after={diff.after} {...(onDownloadImage ? { onDownload: onDownloadImage } : {})} downloading={previewDownloadLoading} />
         : diff.text;
@@ -11584,44 +11692,8 @@ function formatDiffLineChanges({ additions, deletions }: DiffLineChangeCounts): 
   return `${additions} ${additions === 1 ? "line" : "lines"} added, ${deletions} ${deletions === 1 ? "line" : "lines"} deleted`;
 }
 
-function HistoryView({
-  summary,
-  historyScope,
-  history,
-  historyLoading,
-  historyLoadingMore,
-  historyHasMore,
-  onLoadMoreHistory,
-  onRetryHistory,
-  historyError,
-  selectedCommitHash,
-  commitDetails,
-  commitDetailsLoading,
-  commitDetailsError,
-  selectedCommitFilePath,
-  commitFileDiff,
-  commitFileDiffLoading,
-  commitFileDiffError,
-  wrapLines,
-  allowCherryPickingContainedCommits,
-  currentHeadHash,
-  amendDisabledReason,
-  disabled,
-  insights,
-  insightsLoading,
-  insightsError,
-  onRetryInsights,
-  onOpenExternalUrl,
-  onHistoryScopeChange,
-  onSelectCommit,
-  onSelectCommitFile,
-  onCommitContextAction,
-  onCopyCommit,
-  onCommitFileContextAction,
-  onDownloadImage,
-  onDownloadVideo,
-  onWrapLinesChange
-}: {
+interface HistoryViewProps {
+  active: boolean;
   summary: RepoSummary | null;
   historyScope: CommitHistoryScope;
   history: GitCommitGraphRow[];
@@ -11658,7 +11730,58 @@ function HistoryView({
   onDownloadImage: () => void;
   onDownloadVideo: DownloadVideo;
   onWrapLinesChange: (wrap: boolean) => void;
-}): ReactNode {
+}
+
+function areHistoryViewPropsEqual(previous: HistoryViewProps, next: HistoryViewProps): boolean {
+  if (!previous.active && !next.active) return true;
+  if (previous.active !== next.active) return false;
+  const keys = Object.keys(next) as Array<keyof HistoryViewProps>;
+  if (Object.keys(previous).length !== keys.length) return false;
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    if (!Object.is(previous[key], next[key])) return false;
+  }
+  return true;
+}
+
+const HistoryView = memo(function HistoryView({
+  summary,
+  historyScope,
+  history,
+  historyLoading,
+  historyLoadingMore,
+  historyHasMore,
+  onLoadMoreHistory,
+  onRetryHistory,
+  historyError,
+  selectedCommitHash,
+  commitDetails,
+  commitDetailsLoading,
+  commitDetailsError,
+  selectedCommitFilePath,
+  commitFileDiff,
+  commitFileDiffLoading,
+  commitFileDiffError,
+  wrapLines,
+  allowCherryPickingContainedCommits,
+  currentHeadHash,
+  amendDisabledReason,
+  disabled,
+  insights,
+  insightsLoading,
+  insightsError,
+  onRetryInsights,
+  onOpenExternalUrl,
+  onHistoryScopeChange,
+  onSelectCommit,
+  onSelectCommitFile,
+  onCommitContextAction,
+  onCopyCommit,
+  onCommitFileContextAction,
+  onDownloadImage,
+  onDownloadVideo,
+  onWrapLinesChange
+}: HistoryViewProps): ReactNode {
   const graphDefaultBranch = getRemoteDefaultBranch(summary);
   const graphMainBranch = graphDefaultBranch?.branch;
   const graphMainRemote = graphDefaultBranch?.name;
@@ -11794,6 +11917,66 @@ function HistoryView({
     </section>
   );
 
+  const commitActions = useMemo(() => (
+    cardCommit ? (
+      <CommitActionsMenu
+        commit={cardCommit}
+        items={getCommitActionItems({
+          tagsEnabled,
+          cherryPickDisabled: containedInCurrentBranch && !allowCherryPickingContainedCommits,
+          isHead: cardCommit.hash === currentHeadHash,
+          amendDisabled: disabled,
+          amendDisabledReason
+        })}
+        onAction={onCommitContextAction}
+      />
+    ) : null
+  ), [
+    allowCherryPickingContainedCommits,
+    amendDisabledReason,
+    cardCommit,
+    containedInCurrentBranch,
+    currentHeadHash,
+    disabled,
+    onCommitContextAction,
+    tagsEnabled
+  ]);
+  const repoPath = summary?.repoPath ?? "";
+  const commitDiff = useMemo(() => (
+    <DiffPanel
+      title={selectedCommitFilePath ?? "Select a file"}
+      eyebrow="Commit diff"
+      diff={commitFileDiff}
+      filePath={selectedCommitFilePath ?? ""}
+      loading={commitFileDiffLoading}
+      emptyMessage={commitFileDiffError || "Select a file to view the diff"}
+      onDownloadImage={onDownloadImage}
+      onDownloadVideo={onDownloadVideo}
+      previewDownloadLoading={disabled}
+      repoPath={repoPath}
+      previewSource={selectedCommitHash && selectedCommitFile && selectedCommitFile.status !== "D" && hasFilePreview(selectedCommitFile.path)
+        ? { kind: "commit", hash: selectedCommitHash }
+        : undefined}
+      wrapLines={wrapLines}
+      onWrapLinesChange={onWrapLinesChange}
+      variant="embedded"
+      status={selectedCommitFile ? getCommitFileStatusVisuals(selectedCommitFile.status) : undefined}
+    />
+  ), [
+    commitFileDiff,
+    commitFileDiffError,
+    commitFileDiffLoading,
+    disabled,
+    onDownloadImage,
+    onDownloadVideo,
+    onWrapLinesChange,
+    repoPath,
+    selectedCommitFile,
+    selectedCommitFilePath,
+    selectedCommitHash,
+    wrapLines
+  ]);
+
   return (
     <ListDetailLayout
       id="history"
@@ -11817,45 +12000,13 @@ function HistoryView({
           onSelectCommit={onSelectCommit}
           onSelectCommitFile={onSelectCommitFile}
           onCommitFileContextAction={onCommitFileContextAction}
-          actions={cardCommit ? (
-            <CommitActionsMenu
-              commit={cardCommit}
-              items={getCommitActionItems({
-                tagsEnabled,
-                cherryPickDisabled: containedInCurrentBranch && !allowCherryPickingContainedCommits,
-                isHead: cardCommit.hash === currentHeadHash,
-                amendDisabled: disabled,
-                amendDisabledReason
-              })}
-              onAction={onCommitContextAction}
-            />
-          ) : null}
-          diff={
-            <DiffPanel
-              title={selectedCommitFilePath ?? "Select a file"}
-              eyebrow="Commit diff"
-              diff={commitFileDiff}
-              filePath={selectedCommitFilePath ?? ""}
-              loading={commitFileDiffLoading}
-              emptyMessage={commitFileDiffError || "Select a file to view the diff"}
-              onDownloadImage={onDownloadImage}
-              onDownloadVideo={onDownloadVideo}
-              previewDownloadLoading={disabled}
-              repoPath={summary?.repoPath ?? ""}
-              previewSource={selectedCommitHash && selectedCommitFile && selectedCommitFile.status !== "D" && hasFilePreview(selectedCommitFile.path)
-                ? { kind: "commit", hash: selectedCommitHash }
-                : undefined}
-              wrapLines={wrapLines}
-              onWrapLinesChange={onWrapLinesChange}
-              variant="embedded"
-              status={selectedCommitFile ? getCommitFileStatusVisuals(selectedCommitFile.status) : undefined}
-            />
-          }
+          actions={commitActions}
+          diff={commitDiff}
         />
       }
     />
   );
-}
+}, areHistoryViewPropsEqual);
 
 const HISTORY_SCOPE_OPTIONS = [
   { value: "current", label: "Current branch" },
@@ -13177,7 +13328,11 @@ function CommitSubject({
   );
 }
 
-function CommitDetailsPanel({
+const COMMIT_FILE_ROW_HEIGHT = 32;
+
+const commitFileKey = (file: GitCommitChangedFile): string => file.path;
+
+const CommitDetailsPanel = memo(function CommitDetailsPanel({
   details,
   onCopyCommit,
   loading,
@@ -13218,6 +13373,31 @@ function CommitDetailsPanel({
   const [metaHeight, setMetaHeight] = usePersistentSectionHeight(COMMIT_MESSAGE_HEIGHT_STORAGE_KEY);
   const [fileListHeight, setFileListHeight] = usePersistentSectionHeight(COMMIT_FILE_LIST_HEIGHT_STORAGE_KEY);
   const getSectionMaxHeight = useCallback((section: HTMLElement) => getCommitSectionMaxHeight(panelRef.current, section), []);
+  const fileListStyle = useMemo<CSSProperties | undefined>(
+    () => (fileListHeight === null ? undefined : { maxHeight: fileListHeight }),
+    [fileListHeight]
+  );
+  const handleNavigateCommitFile = useCallback(
+    (file: GitCommitChangedFile) => onSelectCommitFile(file.path),
+    [onSelectCommitFile]
+  );
+  const totals = useMemo(
+    () => details
+      ? details.files.reduce(
+        (sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }),
+        { additions: 0, deletions: 0 }
+      )
+      : { additions: 0, deletions: 0 },
+    [details]
+  );
+  const parsedSubject = useMemo(
+    () => (details ? parseCommitSubject(details.subject) : null),
+    [details]
+  );
+  const references = useMemo(
+    () => (details ? parseGitHubReferences(`${details.subject}\n${details.body}`, repository) : []),
+    [details, repository]
+  );
 
   if (loading || error || !details) {
     return (
@@ -13236,9 +13416,6 @@ function CommitDetailsPanel({
   }
 
   const fileCount = `${details.files.length} ${details.files.length === 1 ? "file" : "files"}`;
-  const totals = details.files.reduce((sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }), { additions: 0, deletions: 0 });
-  const parsedSubject = parseCommitSubject(details.subject);
-  const references = parseGitHubReferences(`${details.subject}\n${details.body}`, repository);
 
   return (
     <section ref={panelRef} className="commit-details-panel" aria-label="Commit details">
@@ -13304,22 +13481,37 @@ function CommitDetailsPanel({
         <span className="sr-only">Sorted by file status</span>
         <span className="commit-change-summary"><span className="good">+{totals.additions}</span><span className="bad">−{totals.deletions}</span></span>
       </div>
-      <div ref={fileListRef} className="commit-file-list" role="listbox" aria-label="Changed files" style={fileListHeight === null ? undefined : { maxHeight: fileListHeight }}>
-        {details.files.length === 0 ? (
+      {details.files.length === 0 ? (
+        <div ref={fileListRef} className="commit-file-list" role="listbox" aria-label="Changed files" style={fileListStyle}>
           <EmptyState title="No changed files." />
-        ) : details.files.map((file) => (
-          <CommitFileRow
-            key={file.path}
-            file={file}
-            selected={file.path === selectedFilePath}
-            disabled={disabled}
-            fileHistoryEnabled={fileHistoryEnabled}
-            blameEnabled={blameEnabled}
-            onSelectCommitFile={onSelectCommitFile}
-            onContextAction={onCommitFileContextAction}
-          />
-        ))}
-      </div>
+        </div>
+      ) : (
+        <FixedSizeVirtualList
+          items={details.files}
+          itemKey={commitFileKey}
+          rowHeight={COMMIT_FILE_ROW_HEIGHT}
+          overscan={6}
+          ariaLabel="Changed files"
+          selectedKey={selectedFilePath}
+          className="commit-file-list"
+          style={fileListStyle}
+          listRef={fileListRef}
+          multiSelectable={false}
+          onNavigate={handleNavigateCommitFile}
+          renderItem={(file, _index, virtualRowProps) => (
+            <CommitFileRow
+              file={file}
+              selected={file.path === selectedFilePath}
+              disabled={disabled}
+              fileHistoryEnabled={fileHistoryEnabled}
+              blameEnabled={blameEnabled}
+              onSelectCommitFile={onSelectCommitFile}
+              onContextAction={onCommitFileContextAction}
+              virtualRowProps={virtualRowProps}
+            />
+          )}
+        />
+      )}
       <SectionResizeHandle
         label="Resize changed files"
         targetRef={fileListRef}
@@ -13331,13 +13523,13 @@ function CommitDetailsPanel({
       {diff}
     </section>
   );
-}
+});
 
 const COMMIT_MESSAGE_HEIGHT_STORAGE_KEY = "githead.commit-details.message-height";
 const COMMIT_FILE_LIST_HEIGHT_STORAGE_KEY = "githead.commit-details.file-list-height";
 const MIN_COMMIT_MESSAGE_HEIGHT = 48;
 /** One file row and the list padding. */
-const MIN_COMMIT_FILE_LIST_HEIGHT = 32 + 16;
+const MIN_COMMIT_FILE_LIST_HEIGHT = COMMIT_FILE_ROW_HEIGHT + 16;
 /** The diff header and a few lines stay visible below the resized sections. */
 const MIN_COMMIT_DIFF_HEIGHT = 160;
 
@@ -13393,15 +13585,7 @@ function ParentCommitLinks({
   );
 }
 
-function CommitFileRow({
-  file,
-  selected,
-  disabled,
-  fileHistoryEnabled,
-  blameEnabled,
-  onSelectCommitFile,
-  onContextAction
-}: {
+interface CommitFileRowProps {
   file: GitCommitChangedFile;
   selected: boolean;
   disabled: boolean;
@@ -13409,7 +13593,33 @@ function CommitFileRow({
   blameEnabled: boolean;
   onSelectCommitFile: (filePath: string) => void;
   onContextAction: (file: GitCommitChangedFile, action: CommitFileContextActionKind) => void;
-}): ReactNode {
+  virtualRowProps: VirtualRowProps;
+}
+
+function areCommitFileRowPropsEqual(previous: CommitFileRowProps, next: CommitFileRowProps): boolean {
+  return previous.file === next.file
+    && previous.selected === next.selected
+    && previous.disabled === next.disabled
+    && previous.fileHistoryEnabled === next.fileHistoryEnabled
+    && previous.blameEnabled === next.blameEnabled
+    && previous.onSelectCommitFile === next.onSelectCommitFile
+    && previous.onContextAction === next.onContextAction
+    && previous.virtualRowProps["aria-posinset"] === next.virtualRowProps["aria-posinset"]
+    && previous.virtualRowProps["aria-setsize"] === next.virtualRowProps["aria-setsize"]
+    && previous.virtualRowProps.tabIndex === next.virtualRowProps.tabIndex
+    && previous.virtualRowProps.style.top === next.virtualRowProps.style.top;
+}
+
+const CommitFileRow = memo(function CommitFileRow({
+  file,
+  selected,
+  disabled,
+  fileHistoryEnabled,
+  blameEnabled,
+  onSelectCommitFile,
+  onContextAction,
+  virtualRowProps
+}: CommitFileRowProps): ReactNode {
   const slashIndex = file.path.lastIndexOf("/");
   const directory = file.path.slice(0, slashIndex + 1);
   const filename = file.path.slice(slashIndex + 1);
@@ -13429,6 +13639,8 @@ function CommitFileRow({
           role="option"
           aria-selected={selected}
           aria-label={`${getCommitFileStatusVisuals(file.status).label} ${file.originalPath ? `${file.originalPath} -> ` : ""}${file.path} +${file.additions} -${file.deletions}`}
+          data-virtual-index={virtualRowProps["aria-posinset"] - 1}
+          {...virtualRowProps}
           onClick={() => onSelectCommitFile(file.path)}
         >
           <CommitFileStatusBadge status={file.status} />
@@ -13470,10 +13682,10 @@ function CommitFileRow({
       </ContextMenuContent>
     </ContextMenu>
   );
-}
+}, areCommitFileRowPropsEqual);
 
 function CommitPanel({
-  commitMessage,
+  commitMessageStore,
   commitMessageSuggestion,
   commitPushSafetyNotice,
   generationError,
@@ -13490,7 +13702,7 @@ function CommitPanel({
   onManualCommit,
   pushableCommitCount,
   feedbackEvent,
-  canCommit: commitAllowed,
+  canCommitStaged,
   canGenerateCommitMessage: generateAllowed,
   generateTitle,
   onCommit,
@@ -13507,7 +13719,7 @@ function CommitPanel({
   onApplyCommitMessageSuggestion,
   onDismissCommitMessageSuggestion
 }: {
-  commitMessage: string;
+  commitMessageStore: CommitMessageStore;
   commitMessageSuggestion: CommitMessageSuggestion | null;
   commitPushSafetyNotice: CommitPushSafetyNotice | null;
   generationError: string;
@@ -13524,7 +13736,7 @@ function CommitPanel({
   onManualCommit: () => void;
   pushableCommitCount: number;
   feedbackEvent: OperationButtonFeedbackEvent | null;
-  canCommit: boolean;
+  canCommitStaged: boolean;
   canGenerateCommitMessage: boolean;
   generateTitle: string;
   onCommit: () => void;
@@ -13541,6 +13753,12 @@ function CommitPanel({
   onApplyCommitMessageSuggestion: () => void;
   onDismissCommitMessageSuggestion: () => void;
 }): ReactNode {
+  const commitMessage = useSyncExternalStore(
+    commitMessageStore.subscribe,
+    commitMessageStore.get,
+    commitMessageStore.get
+  );
+  const commitAllowed = canCommitStaged && commitMessage.trim().length > 0;
   const [query] = usePersistentWorkspacePanelState("status-file-query", "");
   const [statusFilter] = usePersistentWorkspacePanelState<StatusFileFilter>("status-file-filter", "all");
   const quickCommitPaths = useMemo(() => getQuickCommitSelectionPaths(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);
@@ -15277,10 +15495,12 @@ function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiff
   return null;
 }
 
-function canCommit(state: AppState): boolean {
-  return !state.summary?.operationState
-    && hasStagedChanges(state.summary)
-    && state.commitMessage.trim().length > 0;
+function canCommitStaged(state: AppState): boolean {
+  return !state.summary?.operationState && hasStagedChanges(state.summary);
+}
+
+function canCommit(state: AppState, commitMessage: string): boolean {
+  return canCommitStaged(state) && commitMessage.trim().length > 0;
 }
 
 function canGenerateCommitMessage(state: AppState): boolean {

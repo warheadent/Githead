@@ -15,7 +15,7 @@ import {
   RefreshCw,
   Workflow
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button, TooltipButton } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -100,7 +100,7 @@ export interface AnalyticsViewProps {
   renderGitHubFailure: (failure: GitHubFailure, retry: () => void) => ReactNode;
 }
 
-export function AnalyticsView({
+export const AnalyticsView = memo(function AnalyticsView({
   active,
   repoPath,
   enabled,
@@ -244,7 +244,7 @@ export function AnalyticsView({
       />
     </>
   );
-}
+});
 
 function analyticsStatus(data: RepositoryAnalytics | null, loading: boolean, progress: RepositoryAnalyticsProgress | null): string {
   if (loading && progress?.phase === "history" && progress.totalCommits) return `Reading history: ${formatCount(progress.processedCommits)} of ${formatCount(progress.totalCommits)} commits`;

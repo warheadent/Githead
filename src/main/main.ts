@@ -552,10 +552,12 @@ ipcMain.handle(IPC_CHANNELS.watchRepoChanges, async (_event, repoPath: string) =
   pendingRepoWatchRequest = request;
   const targets: RepoWatchTarget[] = [{ path: repoPath, recursive: true, kind: "content" }];
   let resolveIgnoredDirectories: (() => Promise<readonly string[]>) | undefined;
+  let resolveIgnoredDirectoryCandidates: ((candidates: readonly string[]) => Promise<readonly string[]>) | undefined;
   if (await isTrustedRepo(repoPath) && await vcsRouter.resolveKind(repoPath) === "git") {
     // Ignored directories are not walked or watched; Lore and untrusted
     // repositories only skip VCS internals.
     resolveIgnoredDirectories = () => gitService.getIgnoredDirectories(repoPath);
+    resolveIgnoredDirectoryCandidates = (candidates) => gitService.filterIgnoredDirectories(repoPath, candidates);
     try {
       const admin = await gitService.getWorktreeAdminPaths(repoPath);
       // Metadata watchers are the only source of `.git` changes: the content
@@ -576,7 +578,13 @@ ipcMain.handle(IPC_CHANNELS.watchRepoChanges, async (_event, repoPath: string) =
   if (pendingRepoWatchRequest !== request) return;
   pendingRepoWatchRequest = null;
   // Returns before the content watcher walks the tree; see RepoWatchService.
-  getRepoWatchService().watchRepo(repoPath, targets, resolveIgnoredDirectories ? { resolveIgnoredDirectories } : {});
+  getRepoWatchService().watchRepo(
+    repoPath,
+    targets,
+    resolveIgnoredDirectories
+      ? { resolveIgnoredDirectories, ...(resolveIgnoredDirectoryCandidates ? { resolveIgnoredDirectoryCandidates } : {}) }
+      : {}
+  );
 });
 
 ipcMain.handle(IPC_CHANNELS.unwatchRepoChanges, async (_event, repoPath?: string) => {

@@ -39,7 +39,13 @@ export class QuickCommitService {
       }
     }
     const tree = status.files.some((file) => file.isStaged) ? await this.git.getIndexTree(request.repoPath) : undefined;
-    const diffs = await this.git.getCommitPlanDiffs({ repoPath: request.repoPath, paths: [...selectedPaths], side: request.side, signal });
+    const diffs = await this.git.getCommitPlanDiffs({
+      repoPath: request.repoPath,
+      paths: [...selectedPaths],
+      side: request.side,
+      signal,
+      ...(request.side === "unstaged" ? { statusFiles: selection.files } : {})
+    });
     signal.throwIfAborted();
     if (diffs.length !== selectedPaths.size || diffs.some((diff) => !selectedPaths.has(diff.path) || diff.kind === "error" || diff.kind === "empty")) {
       return failure("Unable to read every selected change. Refresh Changes and try Quick Commit again.");

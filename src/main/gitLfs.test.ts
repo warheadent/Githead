@@ -10,8 +10,25 @@ const pointer = (oid: string, size: number) => new TextEncoder().encode(`version
 describe("Git LFS image support", () => {
   it("parses canonical pointers and rejects malformed pointer-like text", () => {
     const oid = "a".repeat(64);
+    const enc = new TextEncoder();
     expect(parseGitLfsPointer(pointer(oid, 123))).toEqual({ oid, size: 123 });
-    expect(parseGitLfsPointer(new TextEncoder().encode(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize 123`))).toBeNull();
+    expect(parseGitLfsPointer(pointer(oid, 0))).toEqual({ oid, size: 0 });
+    expect(parseGitLfsPointer(pointer(oid, Number.MAX_SAFE_INTEGER))).toEqual({ oid, size: Number.MAX_SAFE_INTEGER });
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\next-0-foo bar\tbaz\noid sha256:${oid}\nsize 42\n`))).toEqual({ oid, size: 42 });
+
+    // Non-zero byteOffset subarray view (as produced by parseCatFileBatch)
+    const raw = pointer(oid, 999);
+    const padded = new Uint8Array(raw.byteLength + 16);
+    padded.set(raw, 7);
+    expect(parseGitLfsPointer(padded.subarray(7, 7 + raw.byteLength))).toEqual({ oid, size: 999 });
+
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize 123`))).toBeNull();
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\nsize 123\noid sha256:${oid}\n`))).toBeNull();
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize 012\n`))).toBeNull();
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${Number.MAX_SAFE_INTEGER + 1}\n`))).toBeNull();
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\next-0-foo bad\rval\noid sha256:${oid}\nsize 1\n`))).toBeNull();
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\next-0-foo café\noid sha256:${oid}\nsize 1\n`))).toBeNull();
+    expect(parseGitLfsPointer(enc.encode(`version https://git-lfs.github.com/spec/v1\n\noid sha256:${oid}\nsize 1\n`))).toBeNull();
     expect(parseGitLfsPointer(pointer(oid.toUpperCase(), 123))).toBeNull();
     expect(parseGitLfsPointer(new Uint8Array(1025))).toBeNull();
   });

@@ -32,6 +32,7 @@ interface StreamParser {
   hyperlinkEscape: boolean;
   ansiPending: string;
   discardAnsi: boolean;
+  lastUsed: number;
 }
 
 export interface ActivityLogState {
@@ -90,54 +91,116 @@ export function formatActivityAction(action: string): string {
 
 export function appendActivityLogEvent(state: ActivityLogState, event: GitOutputEvent): ActivityLogState {
   if (!event.text && event.exitCode === undefined) return state;
-  const previousRun = state.runs.find((run) => run.id === event.runId);
-  const run: ActivityLogRun = {
-    id: event.runId,
-    action: previousRun?.action ?? event.action,
-    repoPath: event.repoPath ?? previousRun?.repoPath ?? "",
-    startedAt: event.startedAt ?? previousRun?.startedAt ?? event.timestamp,
-    endedAt: event.exitCode === undefined ? previousRun?.endedAt ?? null : event.timestamp,
-    exitCode: event.exitCode ?? previousRun?.exitCode ?? null
-  };
-  const runs = previousRun ? state.runs.map((current) => current.id === run.id ? run : current) : [...state.runs, run];
-  const blocks = [...state.blocks];
-  const parsers = new Map(state.parsers);
-  const parserKey = JSON.stringify([event.runId, event.stream]);
+  let previousRunIndex = -1;
+  for (let index = state.runs.length - 1; index >= 0; index -= 1) {
+    if (state.runs[index]!.id === event.runId) {
+      previousRunIndex = index;
+      break;
+    }
+  }
+  const previousRun = previousRunIndex >= 0 ? state.runs[previousRunIndex] : undefined;
+  const action = previousRun?.action ?? event.action;
+  const repoPath = event.repoPath ?? previousRun?.repoPath ?? "";
+  const startedAt = event.startedAt ?? previousRun?.startedAt ?? event.timestamp;
+  const endedAt = event.exitCode === undefined ? previousRun?.endedAt ?? null : event.timestamp;
+  const exitCode = event.exitCode ?? previousRun?.exitCode ?? null;
+  let runs: ActivityLogRun[];
+  if (!previousRun) {
+    runs = [...state.runs, { id: event.runId, action, repoPath, startedAt, endedAt, exitCode }];
+  } else if (
+    previousRun.action === action
+    && previousRun.repoPath === repoPath
+    && previousRun.startedAt === startedAt
+    && previousRun.endedAt === endedAt
+    && previousRun.exitCode === exitCode
+  ) {
+    runs = state.runs;
+  } else {
+    runs = state.runs.slice();
+    runs[previousRunIndex] = { id: event.runId, action, repoPath, startedAt, endedAt, exitCode };
+  }
+
+  const nextVersion = state.version + 1;
+  const parserKey = `${event.stream}\0${event.runId}`;
+  let parsers = state.parsers;
   let parser = parsers.get(parserKey);
   if (!parser && event.text) {
     const converter = new AnsiUp();
     converter.escape_html = true;
     converter.use_classes = true;
     converter.url_allowlist = {};
-    parser = { converter, hyperlinkPrefix: "", inHyperlink: false, hyperlinkEscape: false, ansiPending: "", discardAnsi: false };
+    parser = {
+      converter,
+      hyperlinkPrefix: "",
+      inHyperlink: false,
+      hyperlinkEscape: false,
+      ansiPending: "",
+      discardAnsi: false,
+      lastUsed: nextVersion
+    };
+    parsers = new Map(state.parsers);
     parsers.set(parserKey, parser);
+    // Parser state also survives Clear. Bound this cache independently of visible history.
+    while (parsers.size > ACTIVITY_LOG_MAX_RUNS * 3) {
+      let oldestKey: string | undefined;
+      let oldestUsed = Infinity;
+      for (const [key, candidate] of parsers) {
+        if (candidate.lastUsed < oldestUsed) {
+          oldestUsed = candidate.lastUsed;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === undefined) break;
+      parsers.delete(oldestKey);
+    }
+  } else if (parser) {
+    parser.lastUsed = nextVersion;
   }
-  if (parser) {
-    parsers.delete(parserKey);
-    parsers.set(parserKey, parser);
-  }
+
   let nextBlockId = state.nextBlockId;
+  const existingBlocks = state.blocks;
+  const existingCount = existingBlocks.length;
+  let updatedLast: ActivityLogBlock | undefined;
+  let addedBlocks: ActivityLogBlock[] | undefined;
+  let last = existingCount > 0 ? existingBlocks[existingCount - 1] : undefined;
+
   let offset = 0;
   while (offset < event.text.length && parser) {
-    const last = blocks.at(-1);
-    const adjacent = last?.kind === "output" && last.runId === event.runId && last.stream === event.stream && last.action === event.action;
-    const append = adjacent && !last.sealed;
-    const { text, sealed } = nextSegmentText(event.text, offset, append ? last.rawText.length : 0);
+    const adjacent = last !== undefined && last.kind === "output" && last.runId === event.runId && last.stream === event.stream && last.action === event.action;
+    const openBlock = last !== undefined && adjacent && !last.sealed ? last : undefined;
+    const { text, sealed } = nextSegmentText(event.text, offset, openBlock ? openBlock.rawText.length : 0);
     const html = parser.converter.ansi_to_html(completeAnsiSequences(parser, stripTerminalHyperlinks(parser, text)));
-    if (append) {
-      blocks[blocks.length - 1] = { ...last, rawText: last.rawText + text, html: last.html + html, sealed };
+    if (openBlock) {
+      const merged: ActivityLogBlock = { ...openBlock, rawText: openBlock.rawText + text, html: openBlock.html + html, sealed };
+      if (addedBlocks && addedBlocks.length > 0) {
+        addedBlocks[addedBlocks.length - 1] = merged;
+      } else {
+        updatedLast = merged;
+      }
+      last = merged;
     } else {
-      blocks.push({
+      const created: ActivityLogBlock = {
         id: nextBlockId++, kind: "output", runId: event.runId, action: event.action,
         stream: event.stream, rawText: text, html, continuation: Boolean(adjacent), sealed
-      });
+      };
+      if (!addedBlocks) addedBlocks = [created];
+      else addedBlocks.push(created);
+      last = created;
     }
     offset += text.length;
   }
-  return trimActivityLog({
-    blocks, runs, parsers, nextBlockId, rawTextLength: state.rawTextLength + event.text.length,
-    trimmed: state.trimmed, version: state.version + 1
-  });
+
+  return trimAndBuildState(
+    existingBlocks,
+    updatedLast,
+    addedBlocks,
+    runs,
+    parsers,
+    nextBlockId,
+    state.rawTextLength + event.text.length,
+    state.trimmed,
+    nextVersion
+  );
 }
 
 export function appendActivityOperationResult(
@@ -158,13 +221,16 @@ export function appendActivityOperationResult(
 
 export function getActivityLogRawText(state: ActivityLogState, runId?: string): string {
   let previous: ActivityLogBlock | undefined;
-  return state.blocks.filter((block) => !runId || block.runId === runId || block.kind === "notice").map((block) => {
+  const parts: string[] = [];
+  for (const block of state.blocks) {
+    if (runId && block.runId !== runId && block.kind !== "notice") continue;
     const continuation = block.continuation && previous?.runId === block.runId && previous.stream === block.stream;
     const prefix = continuation || block.kind === "notice" || block.stream === "system" ? "" : `[${block.stream}] `;
     const separator = !continuation && previous && !previous.rawText.endsWith("\n") ? "\n" : "";
     previous = block;
-    return `${separator}${prefix}${block.rawText}`;
-  }).join("");
+    parts.push(separator || prefix ? `${separator}${prefix}${block.rawText}` : block.rawText);
+  }
+  return parts.join("");
 }
 
 /**
@@ -173,57 +239,155 @@ export function getActivityLogRawText(state: ActivityLogState, runId?: string): 
  * longer than the hard cap still closes the segment mid-line.
  */
 function nextSegmentText(eventText: string, offset: number, segmentLength: number): { text: string; sealed: boolean } {
+  const remaining = eventText.length - offset;
+  if (segmentLength + remaining < ACTIVITY_LOG_SEGMENT_CHARS) {
+    return { text: offset === 0 ? eventText : eventText.slice(offset), sealed: false };
+  }
   const target = Math.max(0, ACTIVITY_LOG_SEGMENT_CHARS - segmentLength);
   const hardCap = Math.max(1, ACTIVITY_LOG_SEGMENT_MAX_CHARS - segmentLength);
-  const rest = eventText.slice(offset, offset + hardCap);
-  if (segmentLength + eventText.length - offset < ACTIVITY_LOG_SEGMENT_CHARS) return { text: rest, sealed: false };
+  const rest = offset === 0 && remaining <= hardCap ? eventText : eventText.slice(offset, offset + hardCap);
   const lastNewline = rest.lastIndexOf("\n", target - 1);
   const newline = lastNewline >= 0 ? lastNewline : rest.indexOf("\n", target);
   if (newline >= 0) return { text: rest.slice(0, newline + 1), sealed: true };
   return { text: rest, sealed: rest.length === hardCap };
 }
 
-function trimActivityLog(state: ActivityLogState): ActivityLogState {
-  let { blocks, runs, rawTextLength, nextBlockId, trimmed } = state;
+function createTrimNotice(id: number): ActivityLogBlock {
+  return {
+    id,
+    kind: "notice",
+    stream: "system",
+    runId: "trimmed",
+    action: "Activity log",
+    rawText: TRIM_NOTICE_TEXT,
+    html: TRIM_NOTICE_TEXT,
+    continuation: false,
+    sealed: true
+  };
+}
+
+function trimAndBuildState(
+  existingBlocks: ActivityLogBlock[],
+  updatedLast: ActivityLogBlock | undefined,
+  addedBlocks: ActivityLogBlock[] | undefined,
+  runs: ActivityLogRun[],
+  parsers: Map<string, StreamParser>,
+  nextBlockId: number,
+  rawTextLength: number,
+  trimmed: boolean,
+  version: number
+): ActivityLogState {
+  const existingCount = existingBlocks.length;
+  const hasNotice = existingCount > 0 && existingBlocks[0]!.kind === "notice";
+  const addedCount = addedBlocks ? addedBlocks.length : 0;
+
   if (runs.length > ACTIVITY_LOG_MAX_RUNS) {
     runs = runs.slice(-ACTIVITY_LOG_MAX_RUNS);
     const retained = new Set(runs.map((run) => run.id));
-    blocks = blocks.filter((block) => {
-      if (block.kind === "notice" || retained.has(block.runId)) return true;
-      rawTextLength -= block.rawText.length;
-      return false;
-    });
+    const filtered: ActivityLogBlock[] = [];
+    if (hasNotice) rawTextLength -= TRIM_NOTICE_TEXT.length;
+    for (let index = hasNotice ? 1 : 0; index < existingCount; index += 1) {
+      const block = index === existingCount - 1 && updatedLast ? updatedLast : existingBlocks[index]!;
+      if (retained.has(block.runId)) filtered.push(block);
+      else rawTextLength -= block.rawText.length;
+    }
+    if (addedBlocks) {
+      for (let index = 0; index < addedCount; index += 1) {
+        const block = addedBlocks[index]!;
+        if (retained.has(block.runId)) filtered.push(block);
+        else rawTextLength -= block.rawText.length;
+      }
+    }
     trimmed = true;
+    // Discard complete segments. Never slice and reparse the retained history.
+    let removeCount = 0;
+    while (
+      filtered.length - removeCount > ACTIVITY_LOG_MAX_BLOCKS
+      || rawTextLength + TRIM_NOTICE_TEXT.length > ACTIVITY_LOG_MAX_RAW_CHARS
+    ) {
+      const block = filtered[removeCount++];
+      if (!block) break;
+      rawTextLength -= block.rawText.length;
+    }
+    const notice = hasNotice ? existingBlocks[0]! : createTrimNotice(nextBlockId++);
+    rawTextLength += TRIM_NOTICE_TEXT.length;
+    const blocks: ActivityLogBlock[] = [notice];
+    for (let index = removeCount; index < filtered.length; index += 1) {
+      blocks.push(filtered[index]!);
+    }
+    return { blocks, runs, parsers, nextBlockId, rawTextLength, trimmed, version };
   }
+
   // Discard complete segments. Never slice and reparse the retained history.
-  let removeCount = blocks[0]?.kind === "notice" ? 1 : 0;
-  if (removeCount) rawTextLength -= TRIM_NOTICE_TEXT.length;
-  while (blocks.length - removeCount > ACTIVITY_LOG_MAX_BLOCKS || rawTextLength + (trimmed ? TRIM_NOTICE_TEXT.length : 0) > ACTIVITY_LOG_MAX_RAW_CHARS) {
-    const block = blocks[removeCount++];
+  const totalCount = existingCount + addedCount;
+  let start = hasNotice ? 1 : 0;
+  if (hasNotice) rawTextLength -= TRIM_NOTICE_TEXT.length;
+  while (
+    totalCount - start > ACTIVITY_LOG_MAX_BLOCKS
+    || rawTextLength + (trimmed ? TRIM_NOTICE_TEXT.length : 0) > ACTIVITY_LOG_MAX_RAW_CHARS
+  ) {
+    const block = start < existingCount - 1
+      ? existingBlocks[start]
+      : start === existingCount - 1
+        ? (updatedLast ?? existingBlocks[start])
+        : addedBlocks?.[start - existingCount];
     if (!block) break;
+    start += 1;
     rawTextLength -= block.rawText.length;
     trimmed = true;
   }
-  blocks = blocks.slice(removeCount);
-  if (trimmed) {
-    const notice = state.blocks[0]?.kind === "notice" ? state.blocks[0] : {
-      id: nextBlockId++, kind: "notice" as const, stream: "system" as const, runId: "trimmed", action: "Activity log",
-      rawText: TRIM_NOTICE_TEXT, html: TRIM_NOTICE_TEXT, continuation: false, sealed: true
-    };
-    blocks.unshift(notice);
+
+  let blocks: ActivityLogBlock[];
+  if (!trimmed) {
+    if (!updatedLast && addedCount === 0) {
+      blocks = existingBlocks;
+    } else {
+      blocks = existingBlocks.slice();
+      if (updatedLast) blocks[existingCount - 1] = updatedLast;
+      if (addedBlocks) {
+        for (let index = 0; index < addedCount; index += 1) blocks.push(addedBlocks[index]!);
+      }
+    }
+  } else {
+    const notice = hasNotice ? existingBlocks[0]! : createTrimNotice(nextBlockId++);
     rawTextLength += TRIM_NOTICE_TEXT.length;
+    if (hasNotice && start === 1 && !updatedLast && addedCount === 0) {
+      blocks = existingBlocks;
+    } else if (hasNotice && start === 1) {
+      blocks = existingBlocks.slice();
+      if (updatedLast) blocks[existingCount - 1] = updatedLast;
+      if (addedBlocks) {
+        for (let index = 0; index < addedCount; index += 1) blocks.push(addedBlocks[index]!);
+      }
+    } else if (start < existingCount) {
+      if (start > 0) {
+        blocks = existingBlocks.slice(start - 1);
+        blocks[0] = notice;
+        if (updatedLast) blocks[blocks.length - 1] = updatedLast;
+      } else {
+        blocks = [notice];
+        for (let index = 0; index < existingCount; index += 1) {
+          blocks.push(index === existingCount - 1 && updatedLast ? updatedLast : existingBlocks[index]!);
+        }
+      }
+      if (addedBlocks) {
+        for (let index = 0; index < addedCount; index += 1) blocks.push(addedBlocks[index]!);
+      }
+    } else {
+      const addedStart = start - existingCount;
+      blocks = [notice];
+      if (addedBlocks) {
+        for (let index = addedStart; index < addedCount; index += 1) blocks.push(addedBlocks[index]!);
+      }
+    }
   }
-  // Parser state also survives Clear. Bound this cache independently of visible history.
-  while (state.parsers.size > ACTIVITY_LOG_MAX_RUNS * 3) {
-    const oldest = state.parsers.keys().next().value;
-    if (oldest === undefined) break;
-    state.parsers.delete(oldest);
-  }
-  return { ...state, blocks, runs, rawTextLength, nextBlockId, trimmed };
+
+  return { blocks, runs, parsers, nextBlockId, rawTextLength, trimmed, version };
 }
 
 /** Incremental OSC 8 filtering. Even an unfinished URL retains only a few characters. */
 function stripTerminalHyperlinks(parser: StreamParser, text: string): string {
+  if (!parser.inHyperlink && !parser.hyperlinkPrefix && !text.includes("\u001B")) return text;
   let output = "";
   for (let index = 0; index < text.length; index += 1) {
     if (!parser.inHyperlink && !parser.hyperlinkPrefix) {
@@ -254,6 +418,7 @@ function stripTerminalHyperlinks(parser: StreamParser, text: string): string {
 
 /** Never let the converter retain an unbounded, unfinished CSI sequence. */
 function completeAnsiSequences(parser: StreamParser, text: string): string {
+  if (!parser.ansiPending && !text.includes("\u001b")) return text;
   let output = "";
   for (let index = 0; index < text.length; index++) {
     if (!parser.ansiPending) {

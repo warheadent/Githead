@@ -10,6 +10,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
   type UIEvent
 } from "react";
 
@@ -44,6 +45,8 @@ interface FixedSizeVirtualListProps<T> {
    */
   revealSelection?: boolean;
   className?: string;
+  style?: CSSProperties | undefined;
+  listRef?: Ref<HTMLDivElement> | undefined;
   multiSelectable?: boolean;
   role?: "listbox" | "tree";
   /**
@@ -154,6 +157,8 @@ export function FixedSizeVirtualList<T>({
   selectedKey,
   revealSelection = true,
   className,
+  style,
+  listRef,
   multiSelectable = true,
   role = "listbox",
   scrollContainer,
@@ -163,6 +168,11 @@ export function FixedSizeVirtualList<T>({
   renderItem
 }: FixedSizeVirtualListProps<T>): ReactNode {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const setScrollerRef = useCallback((node: HTMLDivElement | null) => {
+    scrollerRef.current = node;
+    if (typeof listRef === "function") listRef(node);
+    else if (listRef) listRef.current = node;
+  }, [listRef]);
   const spacerRef = useRef<HTMLDivElement>(null);
   const embeddedOffsetRef = useRef(0);
   const previousSelectedKeyRef = useRef<string | null | undefined>(undefined);
@@ -184,11 +194,13 @@ export function FixedSizeVirtualList<T>({
   }, []);
 
   const getScrollFrame = useCallback((refreshEmbeddedOffset = true): ScrollFrame | null => {
+    const spacer = spacerRef.current;
     if (scrollContainer === undefined) {
       const scroller = scrollerRef.current;
-      return scroller ? { scroller, offset: 0 } : null;
+      if (!scroller) return null;
+      const offset = spacer ? getSpacerOffset(scroller, spacer, 0) : 0;
+      return { scroller, offset };
     }
-    const spacer = spacerRef.current;
     if (!scrollContainer || !spacer) return null;
     if (refreshEmbeddedOffset) {
       embeddedOffsetRef.current = getSpacerOffset(scrollContainer, spacer, embeddedOffsetRef.current);
@@ -227,9 +239,11 @@ export function FixedSizeVirtualList<T>({
   const syncStandaloneViewport = useEffectEvent(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
+    const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, 0) : 0;
+    embeddedOffsetRef.current = offset;
     const nextRange = getVisibleRange(
       items.length,
-      scroller.scrollTop,
+      scroller.scrollTop - offset,
       scroller.clientHeight,
       rowHeight,
       boundedOverscan
@@ -271,12 +285,16 @@ export function FixedSizeVirtualList<T>({
     if (!embedded) {
       const scroller = scrollerRef.current;
       if (!scroller) return;
-      const maxScrollTop = Math.max(0, items.length * rowHeight - scroller.clientHeight);
+      const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, 0) : 0;
+      embeddedOffsetRef.current = offset;
+      const paddingBottom = Number.parseFloat(window.getComputedStyle(scroller).paddingBottom);
+      const bottomInset = Number.isFinite(paddingBottom) ? paddingBottom : 0;
+      const maxScrollTop = Math.max(0, offset + items.length * rowHeight + bottomInset - scroller.clientHeight);
       if (scroller.scrollTop > maxScrollTop) {
         scroller.scrollTop = maxScrollTop;
       }
       updateVisibleRange(
-        getVisibleRange(items.length, scroller.scrollTop, scroller.clientHeight, rowHeight, boundedOverscan)
+        getVisibleRange(items.length, scroller.scrollTop - offset, scroller.clientHeight, rowHeight, boundedOverscan)
       );
       return;
     }
@@ -430,7 +448,7 @@ export function FixedSizeVirtualList<T>({
     const scroller = event.currentTarget;
     const nextRange = getVisibleRange(
       items.length,
-      scroller.scrollTop,
+      scroller.scrollTop - embeddedOffsetRef.current,
       scroller.clientHeight,
       rowHeight,
       boundedOverscan
@@ -441,8 +459,9 @@ export function FixedSizeVirtualList<T>({
 
   return (
     <div
-      ref={scrollerRef}
+      ref={setScrollerRef}
       className={embedded ? (className ? `${className} is-embedded` : "is-embedded") : className}
+      style={style}
       role={role}
       aria-label={ariaLabel}
       aria-multiselectable={multiSelectable}

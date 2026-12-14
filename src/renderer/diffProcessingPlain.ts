@@ -17,14 +17,18 @@ export function processDiffPlain(input: DiffProcessingInput): PlainProcessedDiff
 
   return {
     groups,
-    highlightedRows: groups.map((group) => group.rows.map((row) => ({
-      kind: "plain",
-      value: row.text
-    })))
+    highlightedRows: createPlainHighlightedRows(groups)
   };
+}
+
+export function createPlainHighlightedRows(groups: readonly DiffRowGroup[]): HighlightedCode[][] {
+  return groups.map((group) => group.rows.map((row) => ({
+    kind: "plain",
+    value: row.text
+  })));
 }
 
 export function parseDiffGroups(input: DiffProcessingInput): DiffRowGroup[] {
   const notices = input.truncated ? ["Diff truncated."] : [];
-  return groupDiffRowsByHunk(parseUnifiedDiff(input.text, notices));
+  return groupDiffRowsByHunk(parseUnifiedDiff(input.text, notices), { includePatches: false });
 }

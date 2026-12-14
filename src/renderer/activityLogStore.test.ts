@@ -169,3 +169,83 @@ it("does not rerender the current repository for another repository's output", (
   expect(store.getSnapshot()).toBe(snapshot);
   expect(listener).not.toHaveBeenCalled();
 });
+
+it("batches rapid streamed chunk notifications and flushes immediately on completion", () => {
+  vi.useFakeTimers();
+  try {
+    const store = new ActivityLogStore();
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+
+    store.append(output("chunk-1\n"));
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    store.append(output("chunk-2\n"));
+    store.append(output("chunk-3\n"));
+    store.append(output("chunk-4\n"));
+    // Snapshot and raw text stay immediately readable while rapid notifications coalesce.
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(store.getRawText()).toBe("[stdout] chunk-1\nchunk-2\nchunk-3\nchunk-4\n");
+
+    vi.advanceTimersByTime(16);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    // Another burst followed immediately by completion flushes synchronously without extra trailing calls.
+    store.append(output("chunk-5\n"));
+    expect(listener).toHaveBeenCalledTimes(2);
+    store.append({ ...output(""), stream: "system", exitCode: 0 });
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    vi.advanceTimersByTime(64);
+    expect(listener).toHaveBeenCalledTimes(3);
+    unsubscribe();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("updates multi-repo snapshots incrementally for active repo chunks and reflects trimming", () => {
+  const store = new ActivityLogStore();
+  store.setRepository("/repo/a");
+  store.append({ ...output("a-1\n"), repoPath: "/repo/a", runId: "run-a" });
+  store.append({ ...output("b-1\n"), repoPath: "/repo/b", runId: "run-b" });
+  store.append({ ...output("a-2\n"), repoPath: "/repo/a", runId: "run-a" });
+  store.append({ ...output("a-err\n"), repoPath: "/repo/a", runId: "run-a", stream: "stderr" });
+
+  expect(store.getRawText()).toBe("[stdout] a-1\n[stdout] a-2\n[stderr] a-err\n");
+  expect(store.getSnapshot().rawTextLength).toBe("a-1\n".length + "a-2\n".length + "a-err\n".length);
+
+  store.setRepository("/repo/b");
+  expect(store.getRawText()).toBe("[stdout] b-1\n");
+  expect(store.getSnapshot().rawTextLength).toBe("b-1\n".length);
+});
+
+it("keeps multi-repo snapshots accurate through steady-state trimming from active and other repos", () => {
+  const store = new ActivityLogStore();
+  store.setRepository("/repo/a");
+  store.append({ ...output("b-seed\n"), repoPath: "/repo/b", runId: "run-b" });
+
+  // Exceed the 2 MiB retention limit while filtering on /repo/a with another repo present.
+  const chunk = `${"x".repeat(4_095)}\n`;
+  for (let index = 0; index < 700; index += 1) {
+    store.append({ ...output(chunk), repoPath: "/repo/a", runId: "run-a" });
+  }
+
+  const afterActiveTrim = store.getSnapshot();
+  expect(afterActiveTrim.trimmed).toBe(true);
+  const expectedActiveBytes = afterActiveTrim.blocks
+    .reduce((sum, block) => sum + block.rawText.length, 0);
+  expect(afterActiveTrim.rawTextLength).toBe(expectedActiveBytes);
+  expect(afterActiveTrim.rawTextLength).toBeLessThanOrEqual(2 * 1024 * 1024);
+
+  // Output from another repository that evicts /repo/a's oldest blocks must also refresh /repo/a's snapshot.
+  const beforeOtherRepoCount = afterActiveTrim.blocks.length;
+  for (let index = 0; index < 100; index += 1) {
+    store.append({ ...output(chunk), repoPath: "/repo/b", runId: "run-b-2" });
+  }
+  const afterOtherTrim = store.getSnapshot();
+  expect(afterOtherTrim.blocks.length).toBeLessThan(beforeOtherRepoCount);
+  const expectedAfterOther = afterOtherTrim.blocks
+    .reduce((sum, block) => sum + block.rawText.length, 0);
+  expect(afterOtherTrim.rawTextLength).toBe(expectedAfterOther);
+});

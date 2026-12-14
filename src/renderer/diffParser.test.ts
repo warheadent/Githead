@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
-import { countDiffLineChanges, createLinePatch, groupDiffRowsByHunk, isTechnicalFileHeader, parseUnifiedDiff } from "./diffParser";
+import {
+  countDiffGroupLineChanges,
+  countDiffLineChanges,
+  createHunkPatch,
+  createLinePatch,
+  groupDiffRowsByHunk,
+  hasHunkPatch,
+  isTechnicalFileHeader,
+  parseUnifiedDiff
+} from "./diffParser";
 
 describe("parseUnifiedDiff", () => {
   it("classifies file headers and metadata", () => {
@@ -291,6 +300,29 @@ describe("groupDiffRowsByHunk", () => {
       ""
     ].join("\n"));
   });
+
+  it("supports deferred hunk patch materialization when includePatches is false", () => {
+    const diff = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "index 1234567..89abcde 100644",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -10,2 +10,3 @@ render()",
+      " shared",
+      "-old",
+      "+new",
+      "+extra"
+    ].join("\n");
+    const rows = parseUnifiedDiff(diff);
+    const eager = groupDiffRowsByHunk(rows);
+    const lazy = groupDiffRowsByHunk(rows, { includePatches: false });
+
+    expect(lazy[1]!.patch).toBeNull();
+    expect(hasHunkPatch(lazy[0]!)).toBe(false);
+    expect(hasHunkPatch(lazy[1]!)).toBe(true);
+    expect(createHunkPatch(lazy[1]!)).toBe(eager[1]!.patch);
+    expect(createLinePatch(lazy[1]!, 3)).toBe(createLinePatch(eager[1]!, 3));
+  });
 });
 
 describe("createLinePatch", () => {
@@ -453,5 +485,21 @@ describe("countDiffLineChanges", () => {
   it("returns zero for text without hunks", () => {
     expect(countDiffLineChanges("")).toEqual({ additions: 0, deletions: 0 });
     expect(countDiffLineChanges("Binary files a/image.png and b/image.png differ\n+not a hunk line")).toEqual({ additions: 0, deletions: 0 });
+  });
+
+  it("matches countDiffGroupLineChanges on parsed groups", () => {
+    const text = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,2 +1,3 @@",
+      " context",
+      "-removed",
+      "+added 1",
+      "+added 2"
+    ].join("\n");
+    const groups = groupDiffRowsByHunk(parseUnifiedDiff(text), { includePatches: false });
+
+    expect(countDiffGroupLineChanges(groups)).toEqual(countDiffLineChanges(text));
   });
 });
