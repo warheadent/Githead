@@ -53,6 +53,10 @@ interface GraphVerification {
 interface RepoGraphState {
   /** History tips token last found to need nothing more. */
   settledToken?: string | undefined;
+  /** True when the settled state relies on a sidecar graph existing. */
+  settledWithGraph?: boolean | undefined;
+  /** Why the last check found the sidecar not needed. */
+  notNeededReason?: string | undefined;
   /** No check before this time, after a failure or a small count. */
   retryAt?: number | undefined;
   failures: number;
@@ -76,6 +80,8 @@ export interface SidecarCheckFailure {
 export interface SidecarCheckReport {
   outcome: EnsureOutcome;
   failure?: SidecarCheckFailure;
+  /** Which check made the sidecar unnecessary, for "notNeeded". */
+  reason?: string;
 }
 
 interface PersistedState {
@@ -150,7 +156,16 @@ export class HistoryCommitGraphSidecar {
     const objectDir = await this.objectDir(commonDir);
     const graphPath = path.join(objectDir, "info", "commit-graph");
     const stat = await fileStat(graphPath);
-    if (!stat) return without;
+    if (!stat) {
+      const state = this.states.get(stateKey(commonDir));
+      if (state?.settledWithGraph) {
+        // Evicted by another repository's write, or removed from outside:
+        // let the next history read check this repository again.
+        state.settledToken = undefined;
+        state.settledWithGraph = false;
+      }
+      return without;
+    }
     const state = this.state(commonDir);
     if (state.quarantined) return without;
     // Checked once per file identity. Hashing reads asynchronously in 1 MB
@@ -211,13 +226,18 @@ export class HistoryCommitGraphSidecar {
       await this.loadBackoff(state, objectDir);
       if (state.retryAt !== undefined && this.now() < state.retryAt) return;
       let outcome: EnsureOutcome;
+      state.notNeededReason = undefined;
       try {
         outcome = await this.ensure(repoPath, commonDir, state);
       } catch (error) {
         outcome = error instanceof AbortedError ? "aborted" : "failed";
         if (outcome === "failed") this.checkFailure ??= { step: "check", exitCode: null, stderr: error instanceof Error ? error.message : String(error) };
       }
-      state.lastCheck = { outcome, ...(this.checkFailure ? { failure: this.checkFailure } : {}) };
+      state.lastCheck = {
+        outcome,
+        ...(this.checkFailure && outcome !== "notNeeded" ? { failure: this.checkFailure } : {}),
+        ...(outcome === "notNeeded" && state.notNeededReason ? { reason: state.notNeededReason } : {})
+      };
       switch (outcome) {
         case "aborted":
           // Interrupted, not refused: the next read checks again.
@@ -228,11 +248,13 @@ export class HistoryCommitGraphSidecar {
         case "small":
           await this.clearFailures(state, objectDir);
           state.settledToken = tipsToken;
+          state.settledWithGraph = false;
           state.retryAt = this.now() + HISTORY_COMMIT_GRAPH_SMALL_RECHECK_MS;
           return;
         default:
           await this.clearFailures(state, objectDir);
           state.settledToken = tipsToken;
+          state.settledWithGraph = outcome === "fresh" || outcome === "written";
           state.retryAt = undefined;
       }
     };
@@ -248,7 +270,16 @@ export class HistoryCommitGraphSidecar {
   }
 
   private async ensure(repoPath: string, commonDir: string, state: RepoGraphState): Promise<EnsureOutcome> {
-    if (!await this.graphUsable(repoPath, commonDir)) return "notNeeded";
+    const unusable = await this.sidecarUnusableReason(repoPath, commonDir);
+    if (unusable !== null) {
+      state.notNeededReason = unusable;
+      // Git would never read it, so stop checksumming it every session.
+      if (state.verification || state.quarantined || await fileExists(path.join(await this.objectDir(commonDir), "info", "commit-graph"))) {
+        state.verification = undefined;
+        state.quarantined = !await removeSidecarGraph(await this.objectDir(commonDir));
+      }
+      return "notNeeded";
+    }
 
     const objectDir = await this.objectDir(commonDir);
     const graphPath = path.join(objectDir, "info", "commit-graph");
@@ -274,20 +305,27 @@ export class HistoryCommitGraphSidecar {
     return await this.write(repoPath, commonDir, state, keepOldGraph) ? "written" : "failed";
   }
 
-  /** False when Git would not use a sidecar graph for this repository. */
-  private async graphUsable(repoPath: string, commonDir: string): Promise<boolean> {
-    const [ownGraph, ownChain, grafts, shallow] = await Promise.all([
-      fileExists(path.join(commonDir, "objects", "info", "commit-graph")),
-      fileExists(path.join(commonDir, "objects", "info", "commit-graphs", "commit-graph-chain")),
-      fileExists(path.join(commonDir, "info", "grafts")),
-      fileExists(path.join(commonDir, "shallow"))
-    ]);
-    // Git reads the repository's own graph first, and ignores commit-graphs in
-    // shallow repositories and with grafts or replace refs.
-    if (ownGraph || ownChain || grafts || shallow) return false;
+  /**
+   * Why Git would not use a sidecar graph for this repository, or null when
+   * it would. Git reads the repository's own graph first (Git 2.56 and later
+   * write one during automatic maintenance after commits and merges), and
+   * ignores commit-graphs in shallow repositories and with grafts or replace
+   * refs.
+   */
+  private async sidecarUnusableReason(repoPath: string, commonDir: string): Promise<string | null> {
+    const checks: Array<[string, string]> = [
+      ["repository has its own commit-graph", path.join(commonDir, "objects", "info", "commit-graph")],
+      ["repository has its own commit-graph chain", path.join(commonDir, "objects", "info", "commit-graphs", "commit-graph-chain")],
+      ["repository has grafts", path.join(commonDir, "info", "grafts")],
+      ["repository is shallow", path.join(commonDir, "shallow")]
+    ];
+    const present = await Promise.all(checks.map(([, filePath]) => fileExists(filePath)));
+    const index = present.indexOf(true);
+    if (index !== -1) return `${checks[index]![0]}: ${checks[index]![1]}`;
     const replaceRefs = await this.git(repoPath, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"], CHECK_TIMEOUT_MS);
     if (replaceRefs.exitCode !== 0) throw new Error("Unable to list replace refs.");
-    return replaceRefs.stdout.trim() === "";
+    const replaceRef = replaceRefs.stdout.trim();
+    return replaceRef ? `repository has replace refs: ${replaceRef}` : null;
   }
 
   /** Counts commits reachable from all refs and HEAD, excluding the ancestry of `exclude`, up to `limit`. */

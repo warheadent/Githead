@@ -227,10 +227,18 @@ describe("HistoryCommitGraphSidecar", () => {
       ["shallow", () => fs.writeFile(path.join(commonDir, "shallow"), ""), () => fs.rm(path.join(commonDir, "shallow"))],
       ["replace refs", async () => { replaceRefs = "refs/replace/abc\n"; }, async () => { replaceRefs = ""; }]
     ];
+    const reasons: Record<string, RegExp> = {
+      "own graph": /^repository has its own commit-graph: .*commit-graph$/,
+      "own chain": /^repository has its own commit-graph chain: .*commit-graph-chain$/,
+      grafts: /^repository has grafts: .*grafts$/,
+      shallow: /^repository is shallow: .*shallow$/,
+      "replace refs": /^repository has replace refs: refs\/replace\/abc$/
+    };
     for (const [name, apply, undo] of cases) {
       await apply();
       await note(sidecar, `skip-${name}`);
       expect(writes(), name).toHaveLength(0);
+      expect(sidecar.lastCheck(commonDir), name).toEqual({ outcome: "notNeeded", reason: expect.stringMatching(reasons[name]!) });
       await undo();
     }
     // Not a failure: changed tips are checked again right away.
@@ -472,6 +480,39 @@ describe("HistoryCommitGraphSidecar", () => {
 
     await note(sidecar, "t1");
     await expect(sidecar.readEnv(path.join(alias, ".git"), {})).resolves.toMatchObject({ usesGraph: true });
+  });
+
+  it("removes its sidecar once the repository has a commit-graph of its own", async () => {
+    const sidecar = createSidecar();
+    await note(sidecar, "t1");
+    await expect(fs.stat(await graphPathOf(sidecar))).resolves.toBeTruthy();
+    // As Git 2.56 automatic maintenance does after commits and merges.
+    await fs.mkdir(path.join(commonDir, "objects", "info", "commit-graphs"));
+    await fs.writeFile(path.join(commonDir, "objects", "info", "commit-graphs", "commit-graph-chain"), "");
+    await note(sidecar, "t2");
+    expect(sidecar.lastCheck(commonDir)).toMatchObject({ outcome: "notNeeded" });
+    await expect(fs.stat(await graphPathOf(sidecar))).rejects.toThrow();
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
+  });
+
+  it("checks a repository again when its sidecar was evicted while its tips stayed the same", async () => {
+    const sidecar = createSidecar({ maxRepos: 1 });
+    const other = path.join(directory, "other", ".git");
+    await fs.mkdir(path.join(other, "objects", "info"), { recursive: true });
+    await note(sidecar, "t1");
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
+
+    // Another repository's write evicts this one's sidecar.
+    now += 1_000;
+    await note(sidecar, "t1", other);
+    await expect(fs.stat(await sidecar.objectDir(commonDir))).rejects.toThrow();
+    expect(writes()).toHaveLength(2);
+
+    // Unchanged tips: the read finds no graph, so the next note rebuilds it.
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(3);
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
   });
 
   it("never throws from noteHistory when Git cannot run", async () => {

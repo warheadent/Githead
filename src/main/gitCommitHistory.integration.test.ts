@@ -66,6 +66,12 @@ describe("commit history pages with real Git", () => {
     git("init", "-q", "-b", "main");
     git("config", "user.name", "Githead Test");
     git("config", "user.email", "githead@example.test");
+    // Git 2.56 and later run automatic maintenance with the "geometric"
+    // strategy after commits and merges, which writes a commit-graph into
+    // the repository once 100 commits are not covered. A repository with its
+    // own graph needs no sidecar, so keep this one without.
+    git("config", "maintenance.auto", "false");
+    git("config", "gc.auto", "0");
     execFileSync("git", ["-C", repo, "fast-import", "--quiet"], { input: createHistoryStream(), env: gitEnv });
     git("reset", "-q", "--hard", "main");
   }, 60_000);
@@ -209,6 +215,28 @@ describe("commit history pages with real Git", () => {
       await fs.rm(sidecarRoot, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("writes no sidecar for a repository with a commit-graph of its own", async () => {
+    const sidecarRoot = path.join(directory, "sidecars-own-graph");
+    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), minCommits: 1 });
+    const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
+    const graphsDir = path.join(serviceCommonDir(), "objects", "info", "commit-graphs");
+    try {
+      // What Git 2.56's automatic maintenance writes.
+      git("commit-graph", "write", "--split", "--reachable");
+      await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
+      await sidecar.whenIdle();
+      expect(sidecar.lastCheck(serviceCommonDir())).toEqual({
+        outcome: "notNeeded",
+        reason: expect.stringMatching(/^repository has its own commit-graph chain: /)
+      });
+      await expect(sidecar.readEnv(serviceCommonDir(), gitEnv)).resolves.toMatchObject({ usesGraph: false });
+    } finally {
+      await fs.rm(graphsDir, { recursive: true, force: true });
+      await fs.rm(path.join(serviceCommonDir(), "objects", "info", "commit-graph"), { force: true });
+      await fs.rm(sidecarRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("keeps writing the sidecar when the history read that scheduled it is cancelled", async () => {
     const sidecarRoot = path.join(directory, "sidecars-cancel");
