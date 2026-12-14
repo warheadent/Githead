@@ -183,7 +183,8 @@ describe("LoreService", () => {
       const header = Buffer.from("000000146674797069736f6d", "hex");
       await fs.writeFile(path.join(dir, "clip.mp4"), Buffer.concat([header, Buffer.from("working")]));
       const hash = "a".repeat(64);
-      const runner = new FakeRunner([ok("On branch main"), ok("On branch main"), ok("On branch main"), ok("written")]);
+      // Repository validation runs once and is reused across the preview reads.
+      const runner = new FakeRunner([ok("On branch main"), ok("written")]);
       const run = runner.run.bind(runner);
       vi.spyOn(runner, "run").mockImplementation(async (command, args, options) => {
         const result = await run(command, args, options);
@@ -209,8 +210,9 @@ describe("LoreService", () => {
       const svg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>`;
       await fs.writeFile(path.join(dir, "mark.svg"), svg("working"));
       const revision = "7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4";
+      // Repository validation runs once and is reused by later reads.
       const runner = new FakeRunner([
-        ok("On branch main"), ok("On branch main"), ok("written"), ok("On branch main"),
+        ok("On branch main"), ok("written"),
         ok("mark.svg\n--- mark.svg@1\n+++ mark.svg\n@@ -1 +1 @@\n-old\n+working\n")
       ]);
       const run = runner.run.bind(runner);
@@ -237,7 +239,7 @@ describe("LoreService", () => {
       const png = Buffer.from("89504e470d0a1a0a", "hex");
       await fs.writeFile(path.join(dir, "image.png"), Buffer.concat([png, Buffer.from("working")]));
       const revision = "7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4";
-      const runner = new FakeRunner([ok("On branch main"), ok("On branch main"), ok("written")]);
+      const runner = new FakeRunner([ok("On branch main"), ok("written")]);
       const run = runner.run.bind(runner);
       let exported = "";
       vi.spyOn(runner, "run").mockImplementation(async (command, args, options) => {
@@ -254,7 +256,8 @@ describe("LoreService", () => {
       const historical = await service.getFilePreviewImage({ repoPath: dir, path: "image.png", source: { kind: "commit", hash: revision } });
       expect(Buffer.from(working.data).subarray(8).toString()).toBe("working");
       expect(Buffer.from(historical.data).subarray(8).toString()).toBe("historical");
-      expect(runner.calls[2]?.args).toContain(revision);
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[1]?.args).toContain(revision);
       await expect(fs.stat(exported)).rejects.toMatchObject({ code: "ENOENT" });
     });
   });
@@ -264,7 +267,6 @@ describe("LoreService", () => {
       await fs.writeFile(path.join(dir, "README.mdx"), "# Working Lore\n", "utf8");
       const revision = "7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4";
       const runner = new FakeRunner([
-        ok("On branch main"),
         ok("On branch main"),
         ok("written")
       ]);
@@ -281,11 +283,12 @@ describe("LoreService", () => {
         .resolves.toEqual({ path: "README.mdx", text: "# Working Lore\n" });
 
       const historical = await service.getFilePreview({ repoPath: dir, path: "README.mdx", source: { kind: "commit", hash: revision } });
-      const outputIndex = runner.calls[2]?.args.indexOf("--output") ?? -1;
-      const outputPath = runner.calls[2]?.args[outputIndex + 1];
+      const outputIndex = runner.calls[1]?.args.indexOf("--output") ?? -1;
+      const outputPath = runner.calls[1]?.args[outputIndex + 1];
       expect(outputPath).toBeTruthy();
       expect(historical).toEqual({ path: "README.mdx", text: "# Historical Lore\n" });
-      expect(runner.calls[2]?.args).toEqual([
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[1]?.args).toEqual([
         "--repository", dir, "-P", "file", "write", "--path", "README.mdx", "--revision", revision, "--output", outputPath
       ]);
     });
@@ -294,7 +297,6 @@ describe("LoreService", () => {
   it("builds a lore repo summary from status and branch output", async () => {
     await withLoreRepo(async (dir) => {
       const runner = new FakeRunner([
-        ok("On branch main revision 1 -> abc"),
         ok(STATUS_MIXED),
         ok(BRANCH_LIST)
       ]);
@@ -324,14 +326,15 @@ describe("LoreService", () => {
         "hello.txt",
         "notes.md"
       ]);
-      expect(runner.calls[1]?.args).toEqual([
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[0]?.args).toEqual([
         "--repository",
         dir,
         "-P",
         "status",
         "--scan"
       ]);
-      expect(runner.calls[1]?.options?.cwd).toBe(dir);
+      expect(runner.calls[0]?.options?.cwd).toBe(dir);
     });
   });
 
@@ -342,7 +345,6 @@ describe("LoreService", () => {
         recursive: true
       });
       const runner = new FakeRunner([
-        ok("On branch main revision 1 -> abc"),
         ok(STATUS_MIXED),
         ok(BRANCH_LIST)
       ]);
@@ -352,18 +354,20 @@ describe("LoreService", () => {
 
       expect(summary.isValid).toBe(true);
       expect(summary.repoPath).toBe(dir);
+      expect(runner.calls).toHaveLength(2);
       expect(runner.calls[0]?.args).toEqual([
-        "--repository",
-        dir,
-        "-P",
-        "status"
-      ]);
-      expect(runner.calls[1]?.args).toEqual([
         "--repository",
         dir,
         "-P",
         "status",
         "--scan"
+      ]);
+      expect(runner.calls[1]?.args).toEqual([
+        "--repository",
+        dir,
+        "-P",
+        "branch",
+        "list"
       ]);
     });
   });
@@ -894,5 +898,227 @@ Committer : Bot <bot@example.com>
 
     expect(result.exitCode).toBe(-1);
     expect(result.stderr).toContain("not supported for Lore");
+  });
+
+  it("runs a single status --scan for getRepoStatus and reports status failures cleanly", async () => {
+    await withLoreRepo(async (dir) => {
+      const runner = new FakeRunner([
+        ok(STATUS_MIXED),
+        { exitCode: 1, stdout: "", stderr: "Repository corrupted" }
+      ]);
+      const service = new LoreService(runner);
+
+      const status = await service.getRepoStatus({ repoPath: dir, generation: 1 });
+      expect(status.files.map((file) => file.path)).toEqual(["hello.txt", "notes.md"]);
+      expect(runner.calls).toHaveLength(1);
+      expect(runner.calls[0]?.args).toEqual(["--repository", dir, "-P", "status", "--scan"]);
+
+      await expect(service.getRepoStatus({ repoPath: dir, generation: 2 })).rejects.toThrow("Repository corrupted");
+      expect(runner.calls).toHaveLength(2);
+    });
+  });
+
+  it("returns an invalid summary when status --scan fails in getRepoSummary", async () => {
+    await withLoreRepo(async (dir) => {
+      const runner = new FakeRunner([
+        { exitCode: 1, stdout: "", stderr: "Lock held by another process" },
+        ok(BRANCH_LIST)
+      ]);
+      const service = new LoreService(runner);
+
+      const summary = await service.getRepoSummary(dir);
+      expect(summary.isValid).toBe(false);
+      expect(summary.validationErrors).toEqual(["Lock held by another process"]);
+    });
+  });
+
+  it("avoids a duplicate status spawn for cold working raster image diffs and caches revision images", async () => {
+    await withLoreRepo(async (dir) => {
+      const png = Buffer.from("89504e470d0a1a0a", "hex");
+      await fs.writeFile(path.join(dir, "sprite.png"), Buffer.concat([png, Buffer.from("working")]));
+      const revision = "7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4";
+      const runner = new FakeRunner([
+        ok(STATUS_MIXED),
+        ok("sprite.png\n--- sprite.png@1\n+++ sprite.png\n@@ -1 +1 @@\nBinary files differ\n"),
+        ok("written"),
+        // Second working diff reuses validation, runs diff + status, and reuses the cached before image.
+        ok("sprite.png\n--- sprite.png@1\n+++ sprite.png\n@@ -1 +1 @@\nBinary files differ\n"),
+        ok(STATUS_MIXED)
+      ]);
+      const run = runner.run.bind(runner);
+      vi.spyOn(runner, "run").mockImplementation(async (command, args, options) => {
+        const result = await run(command, args, options);
+        const index = args.indexOf("--output");
+        if (index >= 0) await fs.writeFile(args[index + 1]!, Buffer.concat([png, Buffer.from("before")]));
+        return result;
+      });
+      const service = new LoreService(runner);
+
+      const first = await service.getFileDiff({ repoPath: dir, path: "sprite.png", side: "unstaged" });
+      expect(first.kind).toBe("image");
+      expect(runner.calls.filter((call) => call.args.includes("status"))).toHaveLength(1);
+      expect(runner.calls.filter((call) => call.args.includes("write"))).toHaveLength(1);
+      expect(runner.calls[2]?.args).toContain(revision);
+
+      const second = await service.getFileDiff({ repoPath: dir, path: "sprite.png", side: "unstaged" });
+      expect(second.kind).toBe("image");
+      expect(runner.calls.filter((call) => call.args.includes("write"))).toHaveLength(1);
+      expect(runner.calls).toHaveLength(5);
+    });
+  });
+
+  it("caches immutable revision reads and reuses parent signatures across details and diffs", async () => {
+    await withLoreRepo(async (dir) => {
+      const hash = "0b939d06488b9a58aff2287684193f2676f708d5c04756d8bde6c2dc1ebb0033";
+      const parent = "7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4";
+      const png = Buffer.from("89504e470d0a1a0a", "hex");
+      const runner: ProcessRunner = {
+        run: vi.fn(async (_command: string, args: string[]) => {
+          if (args.includes("status")) return ok(STATUS_MIXED);
+          if (args.includes("revision") && args.includes("info")) {
+            return ok(`Revision  : 2\nSignature : ${hash}\nDate      : Sat, 20 Jun 2026 04:17:48 +0000\n    Edit hello\nCreator   : Test <t@example.com>\nCommitter : Test <t@example.com>\n\nM hello.txt\n`);
+          }
+          if (args.includes("history")) return ok(HISTORY_TWO);
+          if (args.includes("diff")) return ok(DIFF);
+          const output = args.indexOf("--output");
+          if (output >= 0) {
+            const target = args[output + 1]!;
+            if (args.includes("README.md")) {
+              await fs.writeFile(target, "# Cached\n", "utf8");
+            } else {
+              await fs.writeFile(target, Buffer.concat([png, Buffer.from("img")]));
+            }
+            return ok("written");
+          }
+          return ok("");
+        })
+      };
+      const service = new LoreService(runner);
+
+      const details1 = await service.getCommitDetails({ repoPath: dir, hash });
+      const details2 = await service.getCommitDetails({ repoPath: dir, hash });
+      expect(details1).toEqual(details2);
+      expect(details1.parents).toEqual([parent]);
+      expect(runner.run).toHaveBeenCalledTimes(3); // status + revision info + history
+
+      const diff1 = await service.getCommitFileDiff({ repoPath: dir, hash, path: "hello.txt" });
+      const diff2 = await service.getCommitFileDiff({ repoPath: dir, hash, path: "hello.txt" });
+      expect(diff1).toEqual(diff2);
+      expect(diff1.kind).toBe("text");
+      // Only 1 diff spawn: validation and parent signature were both reused, repeat diff hit cache.
+      expect(runner.run).toHaveBeenCalledTimes(4);
+
+      const preview1 = await service.getFilePreview({ repoPath: dir, path: "README.md", source: { kind: "commit", hash } });
+      const preview2 = await service.getFilePreview({ repoPath: dir, path: "README.md", source: { kind: "commit", hash } });
+      expect(preview1).toEqual(preview2);
+      expect(runner.run).toHaveBeenCalledTimes(5);
+
+      const image1 = await service.getFilePreviewImage({ repoPath: dir, path: "art.png", source: { kind: "commit", hash } });
+      const image2 = await service.getFilePreviewImage({ repoPath: dir, path: "art.png", source: { kind: "commit", hash } });
+      expect(image1).toEqual(image2);
+      expect(runner.run).toHaveBeenCalledTimes(6);
+    });
+  });
+
+  it("does not cache abbreviated signatures, errors, or interrupted reads and invalidates on config change", async () => {
+    await withLoreRepo(async (dir) => {
+      const fullHash = "0b939d06488b9a58aff2287684193f2676f708d5c04756d8bde6c2dc1ebb0033";
+      const shortSig = "0b939d06";
+      let abortNextHistory = true;
+      const calls: string[][] = [];
+      const runner: ProcessRunner = {
+        run: async (_command: string, args: string[]) => {
+          calls.push(args);
+          if (args.includes("status")) return ok(STATUS_MIXED);
+          if (args.includes("revision") && args.includes("info")) {
+            return ok(`Revision  : 2\nSignature : ${fullHash}\nDate      : Sat, 20 Jun 2026 04:17:48 +0000\n    Edit\nCreator   : Test <t@example.com>\nCommitter : Test <t@example.com>\n\nM hello.txt\n`);
+          }
+          if (args.includes("history")) {
+            if (abortNextHistory) {
+              abortNextHistory = false;
+              return { exitCode: -1, stdout: "", stderr: "", terminationReason: "aborted" };
+            }
+            return ok(HISTORY_TWO);
+          }
+          return ok("");
+        }
+      };
+      const service = new LoreService(runner);
+
+      // Abbreviated signature is never cached.
+      abortNextHistory = false;
+      await service.getCommitDetails({ repoPath: dir, hash: shortSig });
+      const afterFirstShort = calls.length;
+      await service.getCommitDetails({ repoPath: dir, hash: shortSig });
+      expect(calls.length).toBeGreaterThan(afterFirstShort);
+
+      // Interrupted parent probe prevents caching commit details.
+      abortNextHistory = true;
+      const interrupted = await service.getCommitDetails({ repoPath: dir, hash: fullHash });
+      expect(interrupted.parents).toEqual([]);
+      const afterInterrupted = calls.length;
+      const recovered = await service.getCommitDetails({ repoPath: dir, hash: fullHash });
+      expect(recovered.parents).toEqual(["7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4"]);
+      expect(calls.length).toBeGreaterThan(afterInterrupted);
+
+      // Subsequent read hits cache.
+      const afterRecovered = calls.length;
+      await service.getCommitDetails({ repoPath: dir, hash: fullHash });
+      expect(calls.length).toBe(afterRecovered);
+
+      // Modifying .lore/config.toml invalidates the repo cache.
+      const configPath = path.join(dir, ".lore", "config.toml");
+      await fs.writeFile(configPath, 'remote_url = "lore://127.0.0.1:41338"\n', "utf8");
+      await service.getCommitDetails({ repoPath: dir, hash: fullHash });
+      expect(calls.length).toBeGreaterThan(afterRecovered);
+    });
+  });
+
+  it("revalidates and reports invalid-repo errors when a cached repository is removed or corrupted", async () => {
+    await withLoreRepo(async (dir) => {
+      const hash = "0b939d06488b9a58aff2287684193f2676f708d5c04756d8bde6c2dc1ebb0033";
+      const runner = new FakeRunner([
+        ok(STATUS_MIXED),
+        ok(DIFF),
+        // Second diff fails after repo becomes unreadable; revalidation runs lore status.
+        { exitCode: 1, stdout: "", stderr: "diff failed" },
+        { exitCode: 1, stdout: "", stderr: "Lore repository is corrupt." },
+        // Subsequent sync status probes the invalidated repo freshly.
+        { exitCode: 1, stdout: "", stderr: "Lore repository is corrupt." }
+      ]);
+      const service = new LoreService(runner);
+
+      const first = await service.getFileDiff({ repoPath: dir, path: "hello.txt", side: "unstaged" });
+      expect(first.kind).toBe("text");
+
+      const second = await service.getFileDiff({ repoPath: dir, path: "hello.txt", side: "unstaged" });
+      expect(second).toMatchObject({ kind: "error", text: "Lore repository is corrupt." });
+
+      // Removing .lore immediately invalidates sync status and cached commit reads.
+      const validSync = await service.getRepoSyncStatus(dir);
+      expect(validSync.isValid).toBe(false);
+
+      // Re-seed with a fresh service, cache a commit, then delete .lore.
+      const runner2: ProcessRunner = {
+        run: vi.fn(async (_command: string, args: string[]) => {
+          if (args.includes("status")) return ok(STATUS_MIXED);
+          if (args.includes("revision")) {
+            return ok(`Revision  : 2\nSignature : ${hash}\nDate      : Sat, 20 Jun 2026 04:17:48 +0000\n    Edit\nCreator   : Test <t@example.com>\nCommitter : Test <t@example.com>\n\nM hello.txt\n`);
+          }
+          if (args.includes("history")) return ok(HISTORY_TWO);
+          return ok("");
+        })
+      };
+      const service2 = new LoreService(runner2);
+      await service2.getCommitDetails({ repoPath: dir, hash });
+      await expect(service2.getRepoSyncStatus(dir)).resolves.toMatchObject({ isValid: true });
+
+      await fs.rm(path.join(dir, ".lore"), { recursive: true, force: true });
+      await expect(service2.getRepoSyncStatus(dir)).resolves.toMatchObject({
+        isValid: false,
+        error: "Selected folder is not a Lore repository."
+      });
+      await expect(service2.getCommitDetails({ repoPath: dir, hash })).rejects.toThrow("Selected folder is not a Lore repository.");
+    });
   });
 });
