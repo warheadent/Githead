@@ -189,6 +189,8 @@ interface GitHubGraphQlResponse {
 export class GitHubService {
   private readonly observedOpenCounts = new Map<string, Partial<Record<GitHubOpenKind, ObservedOpenCount>>>();
   private readonly historyInsightsCache: GitHubHistoryInsightsCache;
+  /** History insight reads still running; a read started before a push may cache pre-push "unknown" results. */
+  private activeHistoryInsightReads = 0;
 
   constructor(
     private readonly repositoryProvider: GitHubRepositoryProvider,
@@ -311,15 +313,21 @@ export class GitHubService {
     return this.mutate(() => this.mergePullRequestData(request, signal));
   }
   async getHistoryInsights(request: GitHubHistoryInsightsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubHistoryInsights>> {
-    return this.read(() => this.getHistoryInsightsData(request, signal));
+    this.activeHistoryInsightReads += 1;
+    try {
+      return await this.read(() => this.getHistoryInsightsData(request, signal));
+    } finally {
+      this.activeHistoryInsightReads -= 1;
+    }
   }
   /**
    * Drops cached "GitHub does not know this commit" results after a successful push from Githead, so
    * newly published commits gain badges on the next History refresh. Resolving the repository runs
-   * Git, so this returns early when nothing unknown is cached.
+   * Git, so this returns early when nothing unknown is cached and no read is running. A running read
+   * may have asked GitHub before the push, so invalidating advances the epoch and drops its writes.
    */
   async forgetUnpublishedHistoryCommits(repoPath: string): Promise<void> {
-    if (!this.historyInsightsCache.hasUnknownCommits()) return;
+    if (!this.historyInsightsCache.hasUnknownCommits() && this.activeHistoryInsightReads === 0) return;
     try {
       const repository = await this.repositoryProvider.getGitHubRepository(repoPath);
       if (repository) this.historyInsightsCache.invalidateUnknownCommits(normalizeRepository(repository));

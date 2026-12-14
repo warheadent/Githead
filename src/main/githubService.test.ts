@@ -791,6 +791,26 @@ describe("GitHubService history insights cache", () => {
     expect(repositories.getGitHubRepository).not.toHaveBeenCalled();
   });
 
+  it("drops unknown results from a read that was running when the push finished", async () => {
+    const client = new GraphQlCommitClient();
+    client.shape = () => null;
+    let release!: () => void;
+    client.gate = () => new Promise<void>((resolve) => { release = resolve; });
+    const service = new GitHubService(provider(repository), client);
+    const prePush = service.getHistoryInsights(request(range(1)));
+    await vi.waitFor(() => expect(client.calls).toHaveLength(1));
+    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
+    release();
+    await prePush;
+
+    client.gate = undefined;
+    client.shape = () => ({ prState: "MERGED", checks: "SUCCESS" });
+    client.calls.length = 0;
+    const afterPush = await service.getHistoryInsights(request(range(1)));
+    expect(client.requestedShas()).toEqual(range(1));
+    expect(afterPush.ok && afterPush.data.commits[0]?.pullRequests).toHaveLength(1);
+  });
+
   it("keeps unknown commits cached when the repository cannot be resolved after a push", async () => {
     const client = new GraphQlCommitClient();
     client.shape = () => null;
