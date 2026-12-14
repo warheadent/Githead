@@ -2,131 +2,158 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   GitIndexRefreshScheduler,
   observeWorkingTreeRewrites,
-  workingTreeRewriteRepoPath
+  workingTreeRewriteRepoPath,
+  type GitIndexRefreshOutcome
 } from "./gitIndexRefresh";
 import type { ProcessResult, ProcessRunner } from "./processRunner";
 
-function createScheduler() {
+function createScheduler(outcome: GitIndexRefreshOutcome = "refreshed") {
   let now = 0;
-  const pending: Array<{ repoPath: string; start: () => void; finish: () => void }> = [];
-  const refresh = vi.fn((repoPath: string, onStart: () => void) => new Promise<void>((resolve) => {
-    pending.push({ repoPath, start: onStart, finish: resolve });
-  }));
-  const scheduler = new GitIndexRefreshScheduler({ refresh, now: () => now, settleMs: 0, slowStatusReadMs: 200, minIntervalMs: 30_000, maxIntervalMs: 120_000 });
+  const refresh = vi.fn(async (_repoPath: string): Promise<GitIndexRefreshOutcome> => {
+    now += 10;
+    return outcome;
+  });
+  const scheduler = new GitIndexRefreshScheduler({
+    refresh, now: () => now, settleMs: 1_100, slowStatusReadMs: 200, intervalMs: 30_000, maxUnhelpfulRefreshes: 3
+  });
   const read = (repoPath: string, durationMs: number) => {
     const finish = scheduler.statusReadStarted(repoPath);
     now += durationMs;
     finish();
   };
-  const runPending = async () => {
-    await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0));
-    const next = pending.shift()!;
-    next.start();
-    now += 10;
-    next.finish();
-    // Let the scheduler record completion.
-    await new Promise((resolve) => setImmediate(resolve));
+  // Advances both the scheduler clock and the fake timers.
+  const advance = async (ms: number) => {
+    now += ms;
+    await vi.advanceTimersByTimeAsync(ms);
   };
-  return { scheduler, refresh, read, runPending, advance: (ms: number) => { now += ms; } };
+  return { scheduler, refresh, read, advance };
 }
 
 describe("GitIndexRefreshScheduler", () => {
-  it("refreshes after a slow status read but not after fast ones", async () => {
-    const { refresh, read, runPending } = createScheduler();
-    read("/repo", 50);
-    read("/repo", 199);
-    await Promise.resolve();
-    expect(refresh).not.toHaveBeenCalled();
-    read("/repo", 600);
-    await runPending();
-    expect(refresh).toHaveBeenCalledTimes(1);
-    expect(refresh.mock.calls[0]?.[0]).toBe("/repo");
+  it("refreshes after a slow status read, once the racy window has passed", async () => {
+    vi.useFakeTimers();
+    try {
+      const { refresh, read, advance } = createScheduler();
+      read("/repo", 50);
+      read("/repo", 199);
+      await advance(5_000);
+      expect(refresh).not.toHaveBeenCalled();
+      read("/repo", 600);
+      await advance(1_000);
+      expect(refresh).not.toHaveBeenCalled();
+      await advance(100);
+      expect(refresh).toHaveBeenCalledWith("/repo");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("rate-limits slow-read refreshes per repository and backs off when they do not help", async () => {
-    const { refresh, read, runPending, advance } = createScheduler();
-    read("/repo", 600);
-    await runPending();
-    // Still slow after the refresh: the interval doubles to 60 s.
-    read("/repo", 600);
-    advance(40_000);
-    read("/repo", 600);
-    await Promise.resolve();
-    expect(refresh).toHaveBeenCalledTimes(1);
-    advance(20_000);
-    read("/repo", 600);
-    await runPending();
-    expect(refresh).toHaveBeenCalledTimes(2);
-    // Another repository has its own budget.
-    read("/other", 600);
-    await runPending();
-    expect(refresh).toHaveBeenCalledTimes(3);
-    // A fast read after the refresh resets the interval.
-    read("/repo", 20);
-    advance(30_000);
-    read("/repo", 600);
-    await runPending();
-    expect(refresh).toHaveBeenCalledTimes(4);
+  it("rate-limits slow-read refreshes per repository", async () => {
+    vi.useFakeTimers();
+    try {
+      const { refresh, read, advance } = createScheduler();
+      read("/repo", 600);
+      await advance(1_100);
+      read("/repo", 20);
+      read("/repo", 600);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      read("/other", 600);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(2);
+      await advance(30_000);
+      read("/repo", 600);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops after refreshes that do not help until the working tree is rewritten", async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, refresh, read, advance } = createScheduler();
+      for (let attempt = 0; attempt < 6; attempt++) {
+        read("/repo", 600);
+        await advance(31_100);
+      }
+      // Three refreshes, each followed by a read that was still slow.
+      expect(refresh).toHaveBeenCalledTimes(3);
+      scheduler.workingTreeRewritten("/repo");
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(4);
+      await advance(30_000);
+      read("/repo", 600);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ignores status reads that overlap a refresh", async () => {
-    const { scheduler, refresh, read, runPending } = createScheduler();
-    const finishOverlapping = scheduler.statusReadStarted("/repo");
-    read("/repo", 600);
-    await runPending();
-    finishOverlapping();
-    // The overlapping read neither re-triggers nor counts as "did not help".
-    read("/repo", 20);
-    await Promise.resolve();
-    expect(refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it("refreshes after every working-tree rewrite, coalescing queued requests", async () => {
-    const { scheduler, refresh, read, runPending } = createScheduler();
-    read("/repo", 600);
-    await runPending();
-    // Rewrites bypass the slow-read interval.
-    scheduler.workingTreeRewritten("/repo");
-    scheduler.workingTreeRewritten("/repo");
-    await runPending();
-    expect(refresh).toHaveBeenCalledTimes(2);
-  });
-
-  it("waits out the racy window after the last rewrite before refreshing", async () => {
     vi.useFakeTimers();
     try {
-      const refresh = vi.fn(async () => undefined);
-      const scheduler = new GitIndexRefreshScheduler({ refresh });
-      scheduler.workingTreeRewritten("/repo");
-      await vi.advanceTimersByTimeAsync(1_000);
-      scheduler.workingTreeRewritten("/repo");
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(refresh).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(100);
+      const { scheduler, refresh, read, advance } = createScheduler();
+      read("/repo", 600);
+      const finishOverlapping = scheduler.statusReadStarted("/repo");
+      await advance(1_100);
+      finishOverlapping();
+      read("/repo", 20);
+      await advance(60_000);
       expect(refresh).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("runs again when a rewrite lands while a refresh is pending", async () => {
-    let start!: () => void;
-    let finish!: () => void;
-    const refresh = vi.fn((_repoPath: string, onStart: () => void) => new Promise<void>((resolve) => {
-      start = onStart;
-      finish = resolve;
-    }));
+  it("refreshes after rewrites, bypassing the interval and restarting the settle delay", async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, refresh, read, advance } = createScheduler();
+      read("/repo", 600);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      scheduler.workingTreeRewritten("/repo");
+      await advance(1_000);
+      scheduler.workingTreeRewritten("/repo");
+      await advance(1_000);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      await advance(100);
+      expect(refresh).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries while an operation holds the worktree", async () => {
+    vi.useFakeTimers();
+    try {
+      const outcomes: GitIndexRefreshOutcome[] = ["busy", "busy", "refreshed"];
+      const refresh = vi.fn(async () => outcomes.shift()!);
+      const scheduler = new GitIndexRefreshScheduler({ refresh, settleMs: 1_100 });
+      scheduler.workingTreeRewritten("/repo");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(refresh).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("runs again when a rewrite lands while a refresh is running", async () => {
+    let finish!: (outcome: GitIndexRefreshOutcome) => void;
+    const refresh = vi.fn(() => new Promise<GitIndexRefreshOutcome>((resolve) => { finish = resolve; }));
     const scheduler = new GitIndexRefreshScheduler({ refresh, settleMs: 0 });
     scheduler.workingTreeRewritten("/repo");
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
-    start();
     scheduler.workingTreeRewritten("/repo");
-    finish();
+    finish("refreshed");
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
   });
 
   it("survives a failing refresh", async () => {
-    const refresh = vi.fn(async () => { throw new Error("index.lock exists"); });
+    const refresh = vi.fn(async (): Promise<GitIndexRefreshOutcome> => { throw new Error("spawn failed"); });
     const scheduler = new GitIndexRefreshScheduler({ refresh, settleMs: 0 });
     scheduler.workingTreeRewritten("/repo");
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
@@ -134,30 +161,56 @@ describe("GitIndexRefreshScheduler", () => {
     scheduler.workingTreeRewritten("/repo");
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
   });
+
+  it("starts nothing new after stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const { scheduler, refresh, read, advance } = createScheduler();
+      scheduler.workingTreeRewritten("/repo");
+      scheduler.stop();
+      read("/other", 600);
+      scheduler.workingTreeRewritten("/repo");
+      await advance(10_000);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("workingTreeRewriteRepoPath", () => {
   it.each([
     [["-C", "/repo", "switch", "--no-guess", "main"], "/repo"],
-    [["-C", "/repo", "checkout", "--detach", "v1"], "/repo"],
+    [["-C", "/repo", "switch", "--detach", "abc"], "/repo"],
+    [["-C", "/repo", "switch", "-c", "pr", "FETCH_HEAD"], "/repo"],
+    [["-C", "/repo", "switch", "-c", "feature", "--track", "origin/feature"], "/repo"],
+    [["-C", "/repo", "switch", "--no-track", "-c", "tagged", "abc"], "/repo"],
+    [["-C", "/repo", "checkout", "--", "file.txt"], "/repo"],
     [["-C", "/repo", "-c", "core.editor=true", "cherry-pick", "--continue"], "/repo"],
     [["-C", "/repo", "pull", "--ff-only"], "/repo"],
     [["-C", "/repo", "merge", "--no-edit", "abc"], "/repo"],
     [["-C", "/repo", "rebase", "abc"], "/repo"],
     [["-C", "/repo", "reset", "--hard", "abc"], "/repo"],
+    [["-C", "/repo", "restore", "--worktree", "--pathspec-from-file=-"], "/repo"],
     [["-C", "/repo", "stash", "pop", "stash@{0}"], "/repo"],
     [["-C", "/repo", "stash", "push", "-m", "x"], "/repo"],
+    [["-C", "/repo", "switch", "-c", "new"], null],
+    [["-C", "/repo", "checkout", "-b", "new"], null],
+    [["-C", "/repo", "switch", "--create=new"], null],
     [["-C", "/repo", "reset", "--soft", "abc"], null],
+    [["-C", "/repo", "reset", "--mixed", "abc"], null],
+    [["-C", "/repo", "--literal-pathspecs", "reset", "--quiet", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"], null],
+    [["-C", "/repo", "restore", "--staged", "--pathspec-from-file=-"], null],
     [["-C", "/repo", "stash", "list"], null],
     [["-C", "/repo", "--no-optional-locks", "status", "--porcelain=v2"], null],
-    [["-C", "/repo", "update-index", "-q", "--refresh"], null],
+    [["-C", "/repo", "status", "--porcelain", "--untracked-files=no"], null],
     [["switch", "main"], null]
   ] as const)("classifies git %j", (args, expected) => {
     expect(workingTreeRewriteRepoPath("git", [...args])).toBe(expected);
   });
 
   it("ignores commands that use a temporary index and other executables", () => {
-    expect(workingTreeRewriteRepoPath("git", ["-C", "/repo", "restore", "--staged", "."], { env: { GIT_INDEX_FILE: "/tmp/index" } })).toBeNull();
+    expect(workingTreeRewriteRepoPath("git", ["-C", "/repo", "restore", "--worktree", "."], { env: { GIT_INDEX_FILE: "/tmp/index" } })).toBeNull();
     expect(workingTreeRewriteRepoPath("C:\\Git\\cmd\\git.exe", ["-C", "D:\\Repo", "switch", "main"])).toBe("D:\\Repo");
     expect(workingTreeRewriteRepoPath("lore", ["-C", "/repo", "switch", "main"])).toBeNull();
   });

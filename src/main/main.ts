@@ -199,7 +199,7 @@ import {
 } from "./repositoryOperationCoordinator";
 import { AppUpdateService } from "./updateService";
 import { createUtilityProcessHostFactory, UtilityProcessRunner } from "./utilityProcessRunner";
-import { GitIndexRefreshScheduler } from "./gitIndexRefresh";
+import { GitIndexRefreshScheduler, type GitIndexRefreshOutcome } from "./gitIndexRefresh";
 import { VcsRouter } from "./vcsRouter";
 import { MIN_WINDOW_BOUNDS, WindowStateService } from "./windowStateService";
 import { initializeSentry, setSentryTelemetryEnabled } from "./sentry";
@@ -438,6 +438,7 @@ app.on("will-quit", (event) => {
 });
 
 app.on("before-quit", () => {
+  gitIndexRefresh.stop();
   gitOutputBatcher.flushAll();
   performanceDiagnosticsSessions.stopAll();
   appUpdateService?.stop();
@@ -1953,19 +1954,18 @@ async function withOwnedGitOutput<T extends Pick<GitOperationResult, "repoPath" 
 }
 
 /**
- * Refreshes the index in the background process lane once no Githead
- * operation holds the repository or its linked worktrees. Requests can come
- * from inside an operation, so the refresh runs under its own signal: a
- * cancelled operation must not kill Git while it holds index.lock.
+ * Refreshes the index in the background process lane unless a Githead
+ * operation is running on this worktree. Requests can come from inside an
+ * operation, so the refresh runs under its own signal: cancelling that
+ * operation must not kill Git while it writes the index.
  */
-async function refreshRepositoryIndex(repoPath: string, onStart: () => void): Promise<void> {
-  const detached = <T>(operation: () => Promise<T>) =>
-    processRunner.runWithSignal(new AbortController().signal, () => processLanes.runInBackground(operation));
-  const scopePath = await detached(() => gitService.resolveMutationScope(repoPath)).catch(() => repoPath);
-  await repositoryOperations.runMaintenance([repoPath, scopePath], () => detached(() => {
-    onStart();
-    return gitService.refreshIndexStat(repoPath);
-  }));
+async function refreshRepositoryIndex(repoPath: string): Promise<GitIndexRefreshOutcome> {
+  if (repositoryOperations.hasExclusiveOperationOn(repoPath)) return "busy";
+  await processRunner.runWithSignal(
+    new AbortController().signal,
+    () => processLanes.runInBackground(() => gitService.refreshIndexStat(repoPath))
+  );
+  return "refreshed";
 }
 
 function runTrustedExclusiveGitOperation(

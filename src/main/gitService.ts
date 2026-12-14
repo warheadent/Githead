@@ -335,8 +335,17 @@ export class GitService {
   }
 
   async getRepoStatus(request: RepoSectionRequest): Promise<RepoStatusSection> {
-    const finishStatusRead = this.indexRefresh?.statusReadStarted(request.repoPath);
-    const result = await this.runGitStatus(request.repoPath, ["--porcelain=v2", "-z", "--branch", "--untracked-files=all"], GIT_STATUS_OUTPUT_OPTIONS);
+    const indexRefresh = this.indexRefresh;
+    let finishStatusRead: (() => void) | undefined;
+    // Time the Git process from spawn, so a busy process host or a slow
+    // process start does not look like a stale index.
+    const options: ProcessRunOptions = indexRefresh
+      ? { ...GIT_STATUS_OUTPUT_OPTIONS, onInputReady: (input) => {
+        input.end();
+        finishStatusRead = indexRefresh.statusReadStarted(request.repoPath);
+      } }
+      : GIT_STATUS_OUTPUT_OPTIONS;
+    const result = await this.runGitStatus(request.repoPath, ["--porcelain=v2", "-z", "--branch", "--untracked-files=all"], options);
     if (result.exitCode !== 0 || result.exceededLimit || (result.terminationReason && result.terminationReason !== "exited")) {
       throw new Error(result.stderr.trim() || result.error || "Unable to read repository file status.");
     }
@@ -412,11 +421,13 @@ export class GitService {
 
   /**
    * Writes refreshed stat data back to the index so later status reads stop
-   * hashing unchanged files. Best effort: it never throws, and a held
-   * index.lock makes Git exit without changes, which is a silent skip.
+   * hashing unchanged files. Best effort: it never throws, and when another
+   * process holds index.lock or changed the index meanwhile, Git skips the
+   * write. See GIT_INDEX_REFRESH_ARGS.
    */
   async refreshIndexStat(repoPath: string): Promise<void> {
-    await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { timeoutMs: INDEX_REFRESH_TIMEOUT_MS }).catch(() => undefined);
+    // The output is not needed; streaming without a listener discards it.
+    await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { streamStdout: true, timeoutMs: INDEX_REFRESH_TIMEOUT_MS }).catch(() => undefined);
   }
 
   async getRepoMetadata(request: RepoSectionRequest): Promise<RepoMetadataSection> {

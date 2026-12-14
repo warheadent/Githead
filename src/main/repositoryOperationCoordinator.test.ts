@@ -359,103 +359,24 @@ describe("RepositoryOperationCoordinator", () => {
     await expect(first).resolves.toEqual({ started: true, value: undefined });
   });
 
-  describe("maintenance", () => {
-    it("queues maintenance behind an exclusive operation and starts it on release", async () => {
-      const coordinator = new RepositoryOperationCoordinator();
-      const repoPath = path.resolve("Repo");
-      let finishCheckout!: () => void;
-      const checkout = coordinator.run(operationOptions("checkout", repoPath), () => new Promise<void>((resolve) => { finishCheckout = resolve; }));
-      const task = vi.fn(async () => undefined);
-      const maintenance = coordinator.runMaintenance([repoPath], task);
-      await Promise.resolve();
-      expect(task).not.toHaveBeenCalled();
-      finishCheckout();
-      await checkout;
-      await maintenance;
-      expect(task).toHaveBeenCalledTimes(1);
-    });
-
-    it("does not wait for snapshot reads or network sync", async () => {
-      const coordinator = new RepositoryOperationCoordinator();
-      const repoPath = path.resolve("Repo");
-      let finishFetch!: () => void;
-      const fetch = coordinator.run({ ...operationOptions("fetch", repoPath), access: "remote-sync" },
-        () => new Promise<void>((resolve) => { finishFetch = resolve; }));
-      const task = vi.fn(async () => undefined);
-      await coordinator.runMaintenance([repoPath], task);
-      expect(task).toHaveBeenCalledTimes(1);
-      finishFetch();
-      await fetch;
-    });
-
-    it("holds maintenance for an operation on a linked worktree that shares the scope", async () => {
-      const coordinator = new RepositoryOperationCoordinator();
-      const commonDir = path.resolve("Shared", ".git");
-      let finishOther!: () => void;
-      const other = coordinator.run({ ...operationOptions("other", path.resolve("Other")), resolveScopePath: async () => commonDir },
-        () => new Promise<void>((resolve) => { finishOther = resolve; }));
-      await vi.waitFor(() => expect(coordinator.isRunning(commonDir)).toBe(true));
-      const task = vi.fn(async () => undefined);
-      const maintenance = coordinator.runMaintenance([path.resolve("Main"), commonDir], task);
-      await Promise.resolve();
-      expect(task).not.toHaveBeenCalled();
-      finishOther();
-      await other;
-      await maintenance;
-      expect(task).toHaveBeenCalledTimes(1);
-    });
-
-    it("makes exclusive operations wait for running maintenance", async () => {
-      const coordinator = new RepositoryOperationCoordinator();
-      const repoPath = path.resolve("Repo");
-      const events: string[] = [];
-      let finishTask!: () => void;
-      const commonDir = path.resolve("Repo", ".git");
-      const maintenance = coordinator.runMaintenance([repoPath, commonDir], () => new Promise<void>((resolve) => {
-        events.push("maintenance-start");
-        finishTask = () => { events.push("maintenance-end"); resolve(); };
-      }));
-      await vi.waitFor(() => expect(events).toEqual(["maintenance-start"]));
-      const checkout = coordinator.run(operationOptions("checkout", repoPath), async () => { events.push("checkout"); });
-      const scoped = coordinator.run({ ...operationOptions("scoped", path.resolve("Linked")), resolveScopePath: async () => commonDir }, async () => { events.push("scoped"); });
-      const read = coordinator.run({ ...operationOptions("read", repoPath), access: "read" }, async () => { events.push("read"); });
-      await read;
-      expect(events).toEqual(["maintenance-start", "read"]);
-      finishTask();
-      await Promise.all([maintenance, checkout, scoped]);
-      expect(events).toEqual(["maintenance-start", "read", "maintenance-end", "checkout", "scoped"]);
-    });
-
-    it("stops waiting for maintenance at the wait limit or on cancellation", async () => {
-      vi.useFakeTimers();
-      try {
-        const coordinator = new RepositoryOperationCoordinator(1_000, 5_000);
-        const repoPath = path.resolve("Repo");
-        void coordinator.runMaintenance([repoPath], () => new Promise<void>(() => undefined));
-        await vi.advanceTimersByTimeAsync(0);
-        const checkout = coordinator.run(operationOptions("checkout", repoPath), async () => "ran");
-        const cancelled = coordinator.run(operationOptions("cancelled", path.resolve("Repo2")), async () => "other");
-        await expect(cancelled).resolves.toEqual({ started: true, value: "other" });
-        await vi.advanceTimersByTimeAsync(5_000);
-        await expect(checkout).resolves.toEqual({ started: true, value: "ran" });
-
-        const operation = vi.fn(async () => "never");
-        const waiting = coordinator.run(operationOptions("waiting", repoPath), operation);
-        const rejection = expect(waiting).rejects.toMatchObject({ name: "AbortError" });
-        expect(coordinator.cancel("waiting", "owner-1").accepted).toBe(true);
-        await rejection;
-        expect(operation).not.toHaveBeenCalled();
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("swallows maintenance failures", async () => {
-      const coordinator = new RepositoryOperationCoordinator();
-      const repoPath = path.resolve("Repo");
-      await expect(coordinator.runMaintenance([repoPath], async () => { throw new Error("index.lock exists"); })).resolves.toBeUndefined();
-      await expect(coordinator.run(operationOptions("checkout", repoPath), async () => "ok")).resolves.toEqual({ started: true, value: "ok" });
-    });
+  it("reports exclusive operations per requested worktree, not per shared scope", async () => {
+    const coordinator = new RepositoryOperationCoordinator();
+    const commonDir = path.resolve("Shared", ".git");
+    const main = path.resolve("Main");
+    const linked = path.resolve("Linked");
+    let finish!: () => void;
+    const operation = coordinator.run({ ...operationOptions("switch", linked), resolveScopePath: async () => commonDir },
+      () => new Promise<void>((resolve) => { finish = resolve; }));
+    let finishFetch!: () => void;
+    const fetch = coordinator.run({ ...operationOptions("fetch", main), access: "remote-sync" },
+      () => new Promise<void>((resolve) => { finishFetch = resolve; }));
+    await vi.waitFor(() => expect(coordinator.isRunning(commonDir)).toBe(true));
+    expect(coordinator.hasExclusiveOperationOn(linked)).toBe(true);
+    expect(coordinator.hasExclusiveOperationOn(main)).toBe(false);
+    finish();
+    finishFetch();
+    await Promise.all([operation, fetch]);
+    expect(coordinator.hasExclusiveOperationOn(linked)).toBe(false);
   });
 });
 
