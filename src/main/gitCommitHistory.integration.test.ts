@@ -7,7 +7,7 @@ import type { CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
 import { buildCommitGraphLayout } from "../renderer/commitGraph";
 import { applyHistoryPage, historyReadRequest, planHistoryRead, type HistoryRead } from "../renderer/historyPaging";
 import { GitService } from "./gitService";
-import { NodeProcessRunner } from "./processRunner";
+import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
 
@@ -167,6 +167,272 @@ describe("commit history pages with real Git", () => {
     }
     await expect(service.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10, skip: 10, tipsToken: first.tipsToken! }))
       .resolves.toMatchObject({ tipsChanged: false });
+  }, 30_000);
+
+  it("reuses read validation, ref tips, and unchanged first-page refreshes", async () => {
+    const calls: string[][] = [];
+    const baseRunner = new NodeProcessRunner();
+    const countingRunner: ProcessRunner = {
+      run(command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
+        calls.push(args);
+        return baseRunner.run(command, args, options);
+      }
+    };
+    const countedService = new GitService(countingRunner);
+    const single = await readSingle("all");
+
+    const first = await countedService.getCommitHistoryPage({ repoPath: repo, scope: "all", limit: 100 });
+    expect(first.tipsChanged).toBe(false);
+    expect(first.tipsToken).toBeTruthy();
+
+    // Unchanged skip=0 refresh hits the cached first page with zero Git spawns.
+    const callsAfterFirst = calls.length;
+    const refreshed = await countedService.getCommitHistoryPage({
+      repoPath: repo,
+      scope: "all",
+      limit: 100,
+      skip: 0,
+      tipsToken: first.tipsToken!
+    });
+    expect(refreshed).toEqual(first);
+    expect(calls.length).toBe(callsAfterFirst);
+
+    const rows = [...first.rows];
+    while (rows.length < single.length) {
+      const page = await countedService.getCommitHistoryPage({
+        repoPath: repo,
+        scope: "all",
+        limit: 100,
+        skip: rows.length,
+        tipsToken: first.tipsToken!
+      });
+      expect(page.tipsChanged).toBe(false);
+      rows.push(...page.rows);
+      if (page.rows.length < 100) break;
+    }
+
+    expect(rows).toEqual(single);
+    // Validation and for-each-ref run only once across all pages.
+    expect(calls.filter((args) => args.includes("--is-inside-work-tree"))).toHaveLength(1);
+    expect(calls.filter((args) => args.includes("for-each-ref"))).toHaveLength(1);
+  }, 30_000);
+
+  it("keeps the same tips token across pack-refs storage repacking", async () => {
+    const first = await service.getCommitHistoryPage({ repoPath: repo, scope: "all", limit: 50 });
+    git("pack-refs", "--all");
+    const second = await service.getCommitHistoryPage({
+      repoPath: repo,
+      scope: "all",
+      limit: 50,
+      skip: 50,
+      tipsToken: first.tipsToken!
+    });
+    expect(second).toMatchObject({ tipsToken: first.tipsToken, tipsChanged: false });
+    expect(second.rows).toHaveLength(50);
+  }, 30_000);
+
+  it("detects shallow boundary changes as moved history", async () => {
+    const shallowDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-shallow-"));
+    try {
+      const shallowRepo = path.join(shallowDir, "repo");
+      await fs.mkdir(shallowRepo);
+      const runShallowGit = (...args: string[]) => execFileSync("git", ["-C", shallowRepo, ...args], { encoding: "utf8", env: gitEnv }).trim();
+      runShallowGit("init", "-q", "-b", "main");
+      runShallowGit("config", "user.name", "Githead Test");
+      runShallowGit("config", "user.email", "githead@example.test");
+      for (let i = 0; i < 6; i += 1) {
+        runShallowGit("commit", "-q", "--allow-empty", "-m", `c${i}`);
+      }
+      const shallowService = new GitService(new NodeProcessRunner());
+      const first = await shallowService.getCommitHistoryPage({ repoPath: shallowRepo, scope: "current", limit: 2 });
+      const boundary = runShallowGit("rev-parse", "HEAD~2");
+      await fs.writeFile(path.join(shallowRepo, ".git", "shallow"), `${boundary}\n`);
+
+      const afterShallow = await shallowService.getCommitHistoryPage({
+        repoPath: shallowRepo,
+        scope: "current",
+        limit: 2,
+        skip: 2,
+        tipsToken: first.tipsToken!
+      });
+      expect(afterShallow.tipsChanged).toBe(true);
+      expect(afterShallow.tipsToken).not.toBe(first.tipsToken);
+    } finally {
+      await fs.rm(shallowDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
+  }, 30_000);
+
+  it("tracks linked worktree HEAD changes and revalidates when a repo is removed between pages", async () => {
+    const worktreeRoot = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-worktree-"));
+    const linked = path.join(worktreeRoot, "linked");
+    let worktreeRemoved = false;
+    try {
+      git("worktree", "add", "-q", "-b", "wt-branch", linked, "HEAD~5");
+      const wtService = new GitService(new NodeProcessRunner());
+      const first = await wtService.getCommitHistoryPage({ repoPath: linked, scope: "current", limit: 5 });
+      expect(first.rows).toHaveLength(5);
+
+      execFileSync("git", ["-C", linked, "commit", "-q", "--allow-empty", "-m", "wt commit"], { env: gitEnv });
+      const moved = await wtService.getCommitHistoryPage({
+        repoPath: linked,
+        scope: "current",
+        limit: 5,
+        skip: 5,
+        tipsToken: first.tipsToken!
+      });
+      expect(moved.tipsChanged).toBe(true);
+
+      // Removing the repository between cached pages must revalidate and throw.
+      git("worktree", "remove", "--force", linked);
+      worktreeRemoved = true;
+      await expect(wtService.getCommitHistoryPage({
+        repoPath: linked,
+        scope: "current",
+        limit: 5,
+        skip: 5,
+        tipsToken: moved.tipsToken!
+      })).rejects.toThrow(/Repository folder does not exist|not a git repository/i);
+    } finally {
+      if (!worktreeRemoved) {
+        try {
+          git("worktree", "remove", "--force", linked);
+        } catch {
+          // Ignore if worktree creation failed.
+        }
+      }
+      try {
+        git("branch", "-q", "-D", "wt-branch");
+      } catch {
+        // Ignore if branch was never created.
+      }
+      await fs.rm(worktreeRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
+  }, 30_000);
+
+  it("revalidates and invalidates cached history when a symlinked repo path is retargeted", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-symlink-"));
+    const repoA = path.join(root, "repo-a");
+    const repoB = path.join(root, "repo-b");
+    const linkPath = path.join(root, "current-link");
+    try {
+      for (const [dir, label] of [[repoA, "repo-a"], [repoB, "repo-b"]] as const) {
+        await fs.mkdir(dir);
+        const run = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: gitEnv });
+        run("init", "-q", "-b", "main");
+        run("config", "user.name", "Githead Test");
+        run("config", "user.email", "githead@example.test");
+        for (let i = 0; i < 4; i += 1) {
+          run("commit", "-q", "--allow-empty", "-m", `${label}-commit-${i}`);
+        }
+      }
+      try {
+        await fs.symlink(repoA, linkPath, process.platform === "win32" ? "junction" : "dir");
+      } catch {
+        return;
+      }
+
+      const symlinkService = new GitService(new NodeProcessRunner());
+      const firstA = await symlinkService.getCommitHistoryPage({ repoPath: linkPath, scope: "current", limit: 2 });
+      expect(firstA.rows.map((row) => row.subject)).toEqual(["repo-a-commit-3", "repo-a-commit-2"]);
+
+      // Retarget the symlink from repo-a to repo-b.
+      await fs.rm(linkPath, { recursive: true, force: true });
+      await fs.symlink(repoB, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+      // Appending with repo-a's token must detect the changed repository instead of mixing repo-b rows.
+      const appendAfterRetarget = await symlinkService.getCommitHistoryPage({
+        repoPath: linkPath,
+        scope: "current",
+        limit: 2,
+        skip: 2,
+        tipsToken: firstA.tipsToken!
+      });
+      expect(appendAfterRetarget.tipsChanged).toBe(true);
+
+      // Refreshing must return repo-b's commits, never repo-a's cached first page.
+      const freshB = await symlinkService.getCommitHistoryPage({ repoPath: linkPath, scope: "current", limit: 2 });
+      expect(freshB.rows.map((row) => row.subject)).toEqual(["repo-b-commit-3", "repo-b-commit-2"]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
+  }, 30_000);
+
+  it("does not cache tips from an interrupted HEAD probe", async () => {
+    const baseRunner = new NodeProcessRunner();
+    let timeoutNextHeadProbe = true;
+    let headProbeCalls = 0;
+    const flakyService = new GitService({
+      run: async (command, args, options) => {
+        if (args.includes("--git-path") && args.includes("shallow")) {
+          headProbeCalls += 1;
+          if (timeoutNextHeadProbe) {
+            timeoutNextHeadProbe = false;
+            return {
+              exitCode: -1,
+              stdout: `${path.join(repo, ".git", "shallow")}\n`,
+              stderr: "",
+              terminationReason: "timedOut"
+            };
+          }
+        }
+        return baseRunner.run(command, args, options);
+      }
+    });
+
+    const interrupted = await flakyService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 });
+    expect(interrupted.tipsToken).toBeNull();
+    expect(interrupted.rows).toEqual([]);
+
+    // Next healthy read must re-run the HEAD probe and return real commits instead of reusing an empty cached tip.
+    const recovered = await flakyService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 });
+    expect(headProbeCalls).toBe(2);
+    expect(recovered.tipsToken).toBeTruthy();
+    expect(recovered.rows).toHaveLength(5);
+  }, 30_000);
+
+  it("supports reftable repositories and detects reftable updates", async () => {
+    const reftableDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-reftable-"));
+    try {
+      const initResult = (() => {
+        try {
+          execFileSync("git", ["-C", reftableDir, "init", "-q", "-b", "main", "--ref-format=reftable"], { env: gitEnv });
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+      if (!initResult) return;
+
+      const runGit = (...args: string[]) => execFileSync("git", ["-C", reftableDir, ...args], { encoding: "utf8", env: gitEnv }).trim();
+      runGit("config", "user.name", "Githead Test");
+      runGit("config", "user.email", "githead@example.test");
+      for (let i = 0; i < 8; i += 1) {
+        runGit("commit", "-q", "--allow-empty", "-m", `rt-${i}`);
+      }
+
+      const calls: string[][] = [];
+      const baseRunner = new NodeProcessRunner();
+      const rtService = new GitService({
+        run(command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
+          calls.push(args);
+          return baseRunner.run(command, args, options);
+        }
+      });
+
+      const page1 = await rtService.getCommitHistoryPage({ repoPath: reftableDir, scope: "current", limit: 3 });
+      const page2 = await rtService.getCommitHistoryPage({ repoPath: reftableDir, scope: "current", limit: 3, skip: 3, tipsToken: page1.tipsToken! });
+      const page3 = await rtService.getCommitHistoryPage({ repoPath: reftableDir, scope: "current", limit: 3, skip: 6, tipsToken: page1.tipsToken! });
+      expect(page2.tipsChanged).toBe(false);
+      expect(page3.tipsChanged).toBe(false);
+      expect([...page1.rows, ...page2.rows, ...page3.rows]).toHaveLength(8);
+      expect(calls.filter((args) => args.includes("for-each-ref"))).toHaveLength(1);
+
+      runGit("commit", "-q", "--allow-empty", "-m", "rt-moved");
+      const moved = await rtService.getCommitHistoryPage({ repoPath: reftableDir, scope: "current", limit: 3, skip: 3, tipsToken: page1.tipsToken! });
+      expect(moved.tipsChanged).toBe(true);
+    } finally {
+      await fs.rm(reftableDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
   }, 30_000);
 });
 

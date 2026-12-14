@@ -10,6 +10,12 @@ import {
 } from "./performanceDiagnostics";
 import { DEFAULT_PROCESS_MAX_OUTPUT_BYTES } from "./processRunner";
 import { IMMUTABLE_READ_CACHE_MAX_BYTES, IMMUTABLE_READ_CACHE_MAX_ENTRY_BYTES } from "./immutableReadCache";
+import {
+  HISTORY_PAGE_CACHE_IDLE_TTL_MS,
+  HISTORY_PAGE_CACHE_MAX_BYTES,
+  HISTORY_PAGE_CACHE_MAX_SESSIONS,
+  HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES
+} from "./gitHistoryPageCache";
 
 describe("deterministic performance contracts", () => {
   it("keeps buffered text process output at or below eight MiB", () => {
@@ -30,5 +36,12 @@ describe("deterministic performance contracts", () => {
   it("keeps the immutable Git read cache bounded by bytes", () => {
     expect(IMMUTABLE_READ_CACHE_MAX_BYTES).toBeLessThanOrEqual(64 * 1024 * 1024);
     expect(IMMUTABLE_READ_CACHE_MAX_ENTRY_BYTES).toBeLessThanOrEqual(IMMUTABLE_READ_CACHE_MAX_BYTES / 4);
+  });
+
+  it("keeps the commit history page cache explicitly bounded by bytes, sessions, and idle TTL", () => {
+    expect(HISTORY_PAGE_CACHE_MAX_BYTES).toBeLessThanOrEqual(32 * 1024 * 1024);
+    expect(HISTORY_PAGE_CACHE_MAX_SESSIONS).toBeLessThanOrEqual(16);
+    expect(HISTORY_PAGE_CACHE_IDLE_TTL_MS).toBeLessThanOrEqual(120_000);
+    expect(HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES).toBeLessThanOrEqual(10_000);
   });
 });
