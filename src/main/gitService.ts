@@ -146,7 +146,7 @@ import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
-import { selectPatchSectionsForPath } from "./gitPatchSections";
+import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
 import { runProcessEffect } from "./processEffect";
@@ -218,6 +218,7 @@ export interface GitCommitPlanDiffRequest {
   repoPath: string;
   paths: string[];
   signal?: AbortSignal;
+  statusFiles?: readonly GitStatusFile[];
 }
 
 interface PullRecoverySnapshot {
@@ -730,30 +731,68 @@ export class GitService {
       }));
     }
 
-    const statuses = side === "staged" ? [] : await this.getStatusFiles(request.repoPath, pathsResult.paths, request.signal);
+    const statuses = await this.resolveCommitPlanStatuses(
+      request.repoPath,
+      pathsResult.paths,
+      side,
+      request.statusFiles,
+      request.signal
+    );
     request.signal?.throwIfAborted();
-    return mapWithConcurrency(pathsResult.paths, 4, async (filePath, index) => {
-      request.signal?.throwIfAborted();
+
+    const statusByPath = new Map<string, GitStatusFile | undefined>();
+    const trackedPaths: string[] = [];
+    const untrackedPaths: string[] = [];
+    pathsResult.paths.forEach((filePath, index) => {
       const status = statuses[index];
-      const result = await this.getCommitPlanDiffResult(request.repoPath, filePath, status, side, request.signal);
+      statusByPath.set(filePath, status);
+      if (status?.indexStatus === "?") {
+        untrackedPaths.push(filePath);
+      } else {
+        trackedPaths.push(filePath);
+      }
+    });
+
+    type CommitPlanDiffTask =
+      | { kind: "tracked-batch"; paths: string[] }
+      | { kind: "untracked"; path: string };
+
+    const tasks: CommitPlanDiffTask[] = [
+      ...chunkGitStatusPaths(trackedPaths).map((paths): CommitPlanDiffTask => ({ kind: "tracked-batch", paths })),
+      ...untrackedPaths.map((filePath): CommitPlanDiffTask => ({ kind: "untracked", path: filePath }))
+    ];
+
+    const diffsByPath = new Map<string, GitFileDiff>();
+    await mapWithConcurrency(tasks, 4, async (task) => {
       request.signal?.throwIfAborted();
-      const normalized = normalizeDiffResult({
-        repoPath: request.repoPath,
-        path: filePath,
-        side
-      }, result, Number.MAX_SAFE_INTEGER);
-      if (normalized.kind === "empty" && status?.submodule && (status.submodule.trackedChanges || status.submodule.untrackedChanges)) {
-        return {
-          path: filePath,
-          side,
-          kind: "text" as const,
-          text: "This submodule contains internal working-tree changes. Open the submodule repository to inspect, stage, or commit them."
-        };
+      if (task.kind === "untracked") {
+        const result = await this.getUntrackedCommitPlanDiffResult(request.repoPath, task.path, request.signal);
+        request.signal?.throwIfAborted();
+        diffsByPath.set(
+          task.path,
+          normalizeCommitPlanDiff(request.repoPath, task.path, side, statusByPath.get(task.path), result)
+        );
+        return;
       }
-      if (normalized.kind === "binary" && result.stdout.trim()) {
-        return { ...normalized, text: result.stdout };
+
+      const batchDiffs = await this.getTrackedCommitPlanDiffBatch(
+        request.repoPath,
+        task.paths,
+        side,
+        statusByPath,
+        request.signal
+      );
+      request.signal?.throwIfAborted();
+      for (const diff of batchDiffs) {
+        diffsByPath.set(diff.path, diff);
       }
-      return normalized;
+    });
+
+    return pathsResult.paths.map((filePath) => diffsByPath.get(filePath) ?? {
+      path: filePath,
+      side,
+      kind: "empty",
+      text: "No diff is available for this file."
     });
   }
 
@@ -4287,10 +4326,112 @@ export class GitService {
     ]);
   }
 
-  private getCommitPlanDiffResult(
+  private async resolveCommitPlanStatuses(
+    repoPath: string,
+    filePaths: string[],
+    side: GitDiffSide,
+    statusFiles: readonly GitStatusFile[] | undefined,
+    signal?: AbortSignal
+  ): Promise<Array<GitStatusFile | undefined>> {
+    if (side === "staged") return [];
+    if (statusFiles && statusFiles.length > 0) {
+      const providedByPath = new Map(statusFiles.map((file) => [file.path, file] as const));
+      if (filePaths.every((filePath) => providedByPath.has(filePath))) {
+        return filePaths.map((filePath) => providedByPath.get(filePath));
+      }
+    }
+    return this.getStatusFiles(repoPath, filePaths, signal);
+  }
+
+  private async getTrackedCommitPlanDiffBatch(
+    repoPath: string,
+    batchPaths: string[],
+    side: GitDiffSide,
+    statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
+    signal?: AbortSignal
+  ): Promise<GitFileDiff[]> {
+    const result = await this.getTrackedCommitPlanDiffResult(repoPath, batchPaths, side, signal);
+    signal?.throwIfAborted();
+
+    if (batchPaths.length === 1) {
+      const filePath = batchPaths[0]!;
+      return [normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result)];
+    }
+
+    if (result.exitCode !== 0) {
+      if (result.error || result.terminationReason) {
+        return batchPaths.map((filePath) =>
+          normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result)
+        );
+      }
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+    }
+
+    if (result.stdoutTruncated) {
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+    }
+
+    const split = splitPatchSectionsByPath(result.stdout, batchPaths);
+    if (split.unmatched) {
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+    }
+
+    return batchPaths.map((filePath) => {
+      const section = split.sectionsByPath.get(filePath) ?? "";
+      return normalizeCommitPlanDiff(
+        repoPath,
+        filePath,
+        side,
+        statusByPath.get(filePath),
+        { ...result, stdout: section }
+      );
+    });
+  }
+
+  private getTrackedCommitPlanDiffsIndividually(
+    repoPath: string,
+    filePaths: string[],
+    side: GitDiffSide,
+    statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
+    signal?: AbortSignal
+  ): Promise<GitFileDiff[]> {
+    return mapWithConcurrency(filePaths, 4, async (filePath) => {
+      signal?.throwIfAborted();
+      const result = await this.getTrackedCommitPlanDiffResult(repoPath, [filePath], side, signal);
+      signal?.throwIfAborted();
+      return normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result);
+    });
+  }
+
+  private getUntrackedCommitPlanDiffResult(
     repoPath: string,
     filePath: string,
-    status: GitStatusFile | undefined,
+    signal?: AbortSignal
+  ): Promise<ProcessResult> {
+    const options: ProcessRunOptions = {
+      maxOutputBytes: Number.MAX_SAFE_INTEGER,
+      cwd: repoPath,
+      ...(signal ? { signal } : {})
+    };
+    return this.runner.run("git", [
+      "diff",
+      "--no-index",
+      "--no-color",
+      "--full-index",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--",
+      "/dev/null",
+      filePath
+    ], options).then((result) => ({
+      ...result,
+      exitCode: result.exitCode === 1 ? 0 : result.exitCode
+    }));
+  }
+
+  private getTrackedCommitPlanDiffResult(
+    repoPath: string,
+    filePaths: string[],
     side: GitDiffSide,
     signal?: AbortSignal
   ): Promise<ProcessResult> {
@@ -4298,36 +4439,21 @@ export class GitService {
       maxOutputBytes: Number.MAX_SAFE_INTEGER,
       ...(signal ? { signal } : {})
     };
-    if (status?.indexStatus === "?") {
-      return this.runner.run("git", [
-        "diff",
-        "--no-index",
-        "--no-color",
-        "--full-index",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--",
-        "/dev/null",
-        filePath
-      ], { ...options, cwd: repoPath }).then((result) => ({
-        ...result,
-        exitCode: result.exitCode === 1 ? 0 : result.exitCode
-      }));
-    }
-
     return this.runner.run("git", [
       "-C",
       repoPath,
+      "--no-optional-locks",
       "--literal-pathspecs",
       "diff",
       ...(side === "staged" ? ["--cached"] : []),
+      "--no-renames",
       "--submodule=short",
       "--no-color",
       "--full-index",
       "--no-ext-diff",
       "--no-textconv",
       "--",
-      filePath
+      ...filePaths
     ], options);
   }
 
@@ -6061,6 +6187,32 @@ function parseGitlinkCommits(text: string): Map<string, string> {
     if (match?.[1] && match[2]) commits.set(match[2], match[1]);
   }
   return commits;
+}
+
+function normalizeCommitPlanDiff(
+  repoPath: string,
+  filePath: string,
+  side: GitDiffSide,
+  status: GitStatusFile | undefined,
+  result: ProcessResult
+): GitFileDiff {
+  const normalized = normalizeDiffResult({
+    repoPath,
+    path: filePath,
+    side
+  }, result, Number.MAX_SAFE_INTEGER);
+  if (normalized.kind === "empty" && status?.submodule && (status.submodule.trackedChanges || status.submodule.untrackedChanges)) {
+    return {
+      path: filePath,
+      side,
+      kind: "text" as const,
+      text: "This submodule contains internal working-tree changes. Open the submodule repository to inspect, stage, or commit them."
+    };
+  }
+  if (normalized.kind === "binary" && result.stdout.trim()) {
+    return { ...normalized, text: result.stdout };
+  }
+  return normalized;
 }
 
 function normalizeDiffResult(request: GitFileDiffRequest, result: ProcessResult, textLimit = DIFF_TEXT_LIMIT): GitFileDiff {
