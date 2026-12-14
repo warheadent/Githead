@@ -1198,6 +1198,7 @@ export class GitService {
       if (cachedFirstPage !== null) {
         // Cached first-page rows were already verified consistent for `before.token`,
         // and `fpBefore` just confirmed the ref store is still in that exact state.
+        if (context.paths) this.historyCommitGraph?.noteHistory(request.repoPath, context.paths.commonDir, before.token);
         return { rows: cachedFirstPage, tipsToken: before.token, tipsChanged: false };
       }
     }
@@ -1259,6 +1260,9 @@ export class GitService {
     }
 
     if (consistent) {
+      if (context.paths && before.token !== null) {
+        this.historyCommitGraph?.noteHistory(request.repoPath, context.paths.commonDir, before.token);
+      }
       if (skip.skip === 0 && before.token !== null && repoFingerprint !== null) {
         const repoFingerprintAfter = await this.readFingerprint(context);
         if (repoFingerprintAfter === repoFingerprint) {
@@ -1318,12 +1322,7 @@ export class GitService {
         "--tags"
       ]
       : [];
-    const commonDir = context?.paths?.commonDir;
-    const graph = commonDir && this.historyCommitGraph
-      ? await this.historyCommitGraph.readEnv(commonDir, env)
-      : { env, usesGraph: false };
-    const startedAt = performance.now();
-    const result = await this.runGit(repoPath, [
+    const args = [
       "log",
       "--topo-order",
       "--parents",
@@ -1333,13 +1332,28 @@ export class GitService {
       "--decorate=full",
       "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1e",
       ...revisions
-    ], undefined, undefined, graph.env);
+    ];
+    const failed = (output: ProcessResult) => output.exitCode !== 0 || output.exceededLimit === true
+      || (output.terminationReason !== undefined && output.terminationReason !== "exited");
+    const commonDir = context?.paths?.commonDir;
+    const graph = commonDir && this.historyCommitGraph
+      ? await this.historyCommitGraph.readEnv(commonDir, env)
+      : { env, usesGraph: false };
+    let result = await this.runGit(repoPath, args, undefined, undefined, graph.env);
+    if (failed(result) && result.terminationReason !== "aborted" && graph.usesGraph && commonDir) {
+      // Git does not checksum a commit-graph on read, so a damaged sidecar can
+      // fail the read. Retry once without it and drop it if that succeeds.
+      const retry = await this.runGit(repoPath, args, undefined, undefined, env);
+      if (!failed(retry)) {
+        await this.historyCommitGraph?.discard(commonDir);
+        result = retry;
+      }
+    }
 
-    if (result.exitCode !== 0 || result.exceededLimit || (result.terminationReason && result.terminationReason !== "exited")) {
+    if (failed(result)) {
       const fallback = result.stderr.trim() || result.error || "Unable to read commit history.";
       throw new Error(context ? await this.readFailureMessage(repoPath, context, result, fallback) : fallback);
     }
-    if (commonDir) this.historyCommitGraph?.noteRead(repoPath, commonDir, scope, performance.now() - startedAt, graph.usesGraph);
 
     return parseCommitHistory(result.stdout);
   }

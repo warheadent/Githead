@@ -225,20 +225,19 @@ const backgroundHostedProcessRunner = new UtilityProcessRunner(
   hostedProcessRunner
 );
 const processLanes = new LaneProcessRunner(hostedProcessRunner, backgroundHostedProcessRunner);
-const processRunner = new CancellableProcessRunner(
-  new InstrumentedProcessRunner(processLanes, performanceDiagnostics)
-);
+const instrumentedProcessRunner = new InstrumentedProcessRunner(processLanes, performanceDiagnostics);
+const processRunner = new CancellableProcessRunner(instrumentedProcessRunner);
 const gitIndexRefresh = new GitIndexRefreshScheduler({ refresh: refreshRepositoryIndex });
-const repositoryOperations = new RepositoryOperationCoordinator();
 const gitService = new GitService(processRunner, undefined, {
   indexRefresh: gitIndexRefresh,
   // History reads stream with a commit-graph. For repositories without one,
   // a graph is kept under user data so the repository itself never changes.
   historyCommitGraph: new HistoryCommitGraphSidecar({
     rootDir: path.join(app.getPath("userData"), "history-commit-graphs"),
-    runner: processRunner,
-    runInBackground: (operation) => processLanes.runInBackground(operation),
-    isRepoBusy: (repoPath) => repositoryOperations.isRunning(repoPath)
+    // Below the cancellable layer: cancelling the history read that
+    // scheduled a background write must not kill the write.
+    runner: instrumentedProcessRunner,
+    runInBackground: (operation) => processLanes.runInBackground(operation)
   })
 });
 const gitIndexLockService = new GitIndexLockService(processRunner);
@@ -246,6 +245,7 @@ const gitConfigService = new GitConfigService(processRunner);
 const gitExecutableService = new GitExecutableService(processRunner);
 const loreService = new LoreService(processRunner);
 const vcsRouter = new VcsRouter(gitService, loreService);
+const repositoryOperations = new RepositoryOperationCoordinator();
 const gitOutputBatcher = new GitOutputBatcher({
   getBroadcastTargets: () => BrowserWindow.getAllWindows().map((window) => window.webContents)
 });

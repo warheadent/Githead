@@ -8,6 +8,7 @@ import { buildCommitGraphLayout } from "../renderer/commitGraph";
 import { applyHistoryPage, historyReadRequest, planHistoryRead, type HistoryRead } from "../renderer/historyPaging";
 import { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { GitService } from "./gitService";
+import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
@@ -123,6 +124,18 @@ describe("commit history pages with real Git", () => {
     }, 30_000);
   }
 
+  // Reads every page in small steps, as load-more does.
+  const readPages = async (pagedService: GitService, scope: CommitHistoryScope) => {
+    const first = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37 });
+    const rows = [...first.rows];
+    for (;;) {
+      const page = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37, skip: rows.length, tipsToken: first.tipsToken! });
+      expect(page.tipsChanged).toBe(false);
+      if (page.rows.length === 0) return rows;
+      rows.push(...page.rows);
+    }
+  };
+
   it("serves identical pages from an app-owned commit-graph without touching the repository", async () => {
     const snapshotGitDir = async () => {
       const entries: string[] = [];
@@ -137,19 +150,9 @@ describe("commit history pages with real Git", () => {
       await walk(path.join(repo, ".git"));
       return entries.sort();
     };
-    const readPages = async (pagedService: GitService, scope: CommitHistoryScope) => {
-      const first = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37 });
-      const rows = [...first.rows];
-      for (;;) {
-        const page = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37, skip: rows.length, tipsToken: first.tipsToken! });
-        expect(page.tipsChanged).toBe(false);
-        if (page.rows.length === 0) return rows;
-        rows.push(...page.rows);
-      }
-    };
 
     const sidecarRoot = path.join(directory, "sidecars");
-    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), slowReadMs: 0 });
+    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), minCommits: 1 });
     const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
     const before = await snapshotGitDir();
     const commonDir = path.join(repo, ".git");
@@ -192,6 +195,60 @@ describe("commit history pages with real Git", () => {
       await fs.rm(sidecarRoot, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("keeps writing the sidecar when the history read that scheduled it is cancelled", async () => {
+    const sidecarRoot = path.join(directory, "sidecars-cancel");
+    const baseRunner = new NodeProcessRunner();
+    // As in the app: reads run under a cancellable runner; the sidecar uses the runner below it.
+    const readRunner = new CancellableProcessRunner(baseRunner);
+    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: baseRunner, minCommits: 1 });
+    const cancellableService = new GitService(readRunner, undefined, { historyCommitGraph: sidecar });
+    const controller = new AbortController();
+    try {
+      await readRunner.runWithSignal(controller.signal, () => cancellableService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 }));
+      controller.abort();
+      await sidecar.whenIdle();
+      await expect(sidecar.readEnv(path.join(repo, ".git"), gitEnv)).resolves.toMatchObject({ usesGraph: true });
+    } finally {
+      await fs.rm(sidecarRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("drops a damaged sidecar and serves the history without it", async () => {
+    const sidecarRoot = path.join(directory, "sidecars-corrupt");
+    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), minCommits: 1 });
+    const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
+    const commonDir = path.join(repo, ".git");
+    try {
+      await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
+      await sidecar.whenIdle();
+      // Point every parent in the commit data chunk past the end of the graph.
+      const graphPath = path.join(sidecar.objectDir(commonDir), "info", "commit-graph");
+      const graph = Buffer.from(await fs.readFile(graphPath));
+      const chunkCount = graph[6]!;
+      let commitData = -1;
+      for (let index = 0; index < chunkCount; index += 1) {
+        if (graph.toString("latin1", 8 + index * 12, 12 + index * 12) === "CDAT") commitData = Number(graph.readBigUInt64BE(12 + index * 12));
+      }
+      expect(commitData).toBeGreaterThan(0);
+      const hashLength = 20;
+      for (let offset = commitData; offset + hashLength + 16 <= graph.length && offset < commitData + 50 * (hashLength + 16); offset += hashLength + 16) {
+        graph.writeUInt32BE(0x007f_ffff, offset + hashLength);
+      }
+      await fs.chmod(graphPath, 0o644);
+      await fs.writeFile(graphPath, graph);
+      const damaged = await sidecar.readEnv(commonDir, gitEnv);
+      expect(() => execFileSync("git", ["-C", repo, "log", "--topo-order", "--parents", "-n", "200", "--format=%H"], { env: damaged.env, stdio: "pipe" })).toThrow();
+
+      const plain = await readPages(new GitService(new NodeProcessRunner()), "current");
+      await expect(readPages(graphService, "current")).resolves.toEqual(plain);
+      await sidecar.whenIdle();
+      // Dropped, and not rewritten until the failure backoff ends.
+      await expect(fs.stat(sidecar.objectDir(commonDir))).rejects.toThrow();
+    } finally {
+      await fs.rm(sidecarRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("refreshes only the first page and keeps the loaded tail while history is unchanged", async () => {
     const loaded = await readLikeRenderer("all");

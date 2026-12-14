@@ -3,55 +3,86 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import {
-  HISTORY_COMMIT_GRAPH_REWRITE_COOLDOWN_MS,
+  HISTORY_COMMIT_GRAPH_MIN_COMMITS,
+  HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS,
+  HISTORY_COMMIT_GRAPH_SMALL_RECHECK_MS,
+  HISTORY_COMMIT_GRAPH_STALE_COMMITS,
   HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS,
   HistoryCommitGraphSidecar,
   withAlternateObjectDir
 } from "./gitHistoryCommitGraph";
 import type { ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 
+const TIP_A = "a".repeat(40);
+const TIP_B = "b".repeat(40);
+
 describe("HistoryCommitGraphSidecar", () => {
   let directory = "";
   let rootDir = "";
   let commonDir = "";
-  let now = 1_000_000;
+  let now = 0;
   let calls: Array<{ args: string[]; options: ProcessRunOptions | undefined }> = [];
-  let exitCode = 0;
-  let busy = false;
+  // Scripted Git state.
+  let totalCommits = 0;
+  let uncoveredCommits = 0;
+  let tips: string[] = [];
+  let replaceRefs = "";
+  let writeResult: Partial<ProcessResult> = {};
+  let writeCreatesGraph = true;
   let backgroundRuns = 0;
 
+  const ok = (stdout = ""): ProcessResult => ({ exitCode: 0, stdout, stderr: "", terminationReason: "exited" });
   const runner: ProcessRunner = {
     async run(_command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
       calls.push({ args, options });
-      if (exitCode === 0) {
-        const objectDir = args[args.indexOf("--object-dir") + 1]!;
-        await fs.writeFile(path.join(objectDir, "info", "commit-graph"), "graph");
+      const gitArgs = args.slice(2);
+      if (gitArgs[0] === "for-each-ref") return ok(replaceRefs);
+      if (gitArgs[0] === "rev-list" && gitArgs.includes("--no-walk")) return ok(tips.join("\n"));
+      if (gitArgs[0] === "rev-list") {
+        const limit = Number(gitArgs.find((arg) => arg.startsWith("--max-count="))!.split("=")[1]);
+        return ok(String(Math.min(limit, gitArgs.includes("--stdin") ? uncoveredCommits : totalCommits)));
       }
-      return { exitCode, stdout: "", stderr: exitCode === 0 ? "" : "fatal: Unable to create lock", terminationReason: "exited" };
+      if (gitArgs.includes("commit-graph")) {
+        const result = { ...ok(), ...writeResult };
+        if (result.exitCode === 0 && result.terminationReason === "exited" && writeCreatesGraph) {
+          const objectDir = gitArgs[gitArgs.indexOf("--object-dir") + 1]!;
+          await fs.writeFile(path.join(objectDir, "info", "commit-graph"), "graph");
+        }
+        return result;
+      }
+      throw new Error(`Unexpected git ${args.join(" ")}`);
     }
   };
 
-  const createSidecar = (options: { maxRepos?: number } = {}) => new HistoryCommitGraphSidecar({
+  const createSidecar = (options: { maxRepos?: number; runner?: ProcessRunner } = {}) => new HistoryCommitGraphSidecar({
     rootDir,
     runner,
     now: () => now,
-    isRepoBusy: () => busy,
     runInBackground: (operation) => {
       backgroundRuns += 1;
       return operation();
     },
     ...options
   });
+  const writes = () => calls.filter((call) => call.args.includes("commit-graph"));
+  const note = async (sidecar: HistoryCommitGraphSidecar, token: string, dir = commonDir) => {
+    sidecar.noteHistory("/repo", dir, token);
+    await sidecar.whenIdle();
+  };
 
   beforeEach(async () => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), "githead-commit-graph-sidecar-"));
     rootDir = path.join(directory, "sidecars");
     commonDir = path.join(directory, "repo", ".git");
     await fs.mkdir(path.join(commonDir, "objects", "info"), { recursive: true });
-    now = 1_000_000;
+    now = Date.now();
     calls = [];
-    exitCode = 0;
-    busy = false;
+    totalCommits = HISTORY_COMMIT_GRAPH_MIN_COMMITS * 2;
+    uncoveredCommits = 0;
+    tips = [TIP_A, TIP_B];
+    replaceRefs = "";
+    writeResult = {};
+    writeCreatesGraph = true;
     backgroundRuns = 0;
   });
 
@@ -64,8 +95,7 @@ describe("HistoryCommitGraphSidecar", () => {
     const base = { PATH: "/bin" };
     await expect(sidecar.readEnv(commonDir, base)).resolves.toEqual({ env: base, usesGraph: false });
 
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
+    await note(sidecar, "t1");
     const objectDir = sidecar.objectDir(commonDir);
     expect(objectDir.startsWith(rootDir)).toBe(true);
     await expect(sidecar.readEnv(commonDir, base)).resolves.toEqual({
@@ -83,146 +113,189 @@ describe("HistoryCommitGraphSidecar", () => {
       .toBe(`"/x${path.delimiter}y\\\\\\"z"`);
   });
 
-  it("writes in the background only after a slow read, once per cooldown", async () => {
+  it("writes a graph for a large repository in the background, covering the recorded tips", async () => {
     const sidecar = createSidecar();
-    sidecar.noteRead("/repo", commonDir, "current", 5, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(0);
-
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    // Single flight: a second slow read while writing does not start another write.
-    sidecar.noteRead("/repo", commonDir, "all", 500, false);
+    sidecar.noteHistory("/repo", commonDir, "t1");
+    // Single flight: another note while the check runs starts nothing.
+    sidecar.noteHistory("/repo", commonDir, "t2");
     await sidecar.whenIdle();
     expect(backgroundRuns).toBe(1);
-    expect(calls).toHaveLength(1);
-    const { args, options } = calls[0]!;
+    expect(writes()).toHaveLength(1);
+    const { args, options } = writes()[0]!;
     const objectDir = sidecar.objectDir(commonDir);
-    expect(args).toEqual(["-C", "/repo", "-c", "core.commitGraph=true", "commit-graph", "write", "--reachable", "--no-progress", "--object-dir", objectDir]);
+    expect(args).toEqual(["-C", "/repo", "-c", "core.commitGraph=true", "commit-graph", "write", "--stdin-commits", "--no-progress", "--object-dir", objectDir]);
+    expect(options?.stdin).toBe(`${TIP_A}\n${TIP_B}\n`);
     expect(options?.env).toMatchObject({ GIT_ALTERNATE_OBJECT_DIRECTORIES: expect.stringContaining(objectDir), GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" });
     expect(options?.timeoutMs).toBe(HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS);
+    expect(options?.signal).toBeUndefined();
+    await expect(fs.readFile(path.join(objectDir, "githead-commit-graph.json"), "utf8").then(JSON.parse)).resolves.toEqual({ version: 1, tips: [TIP_A, TIP_B] });
     // Nothing is written into the repository.
     await expect(fs.readdir(path.join(commonDir, "objects", "info"))).resolves.toEqual([]);
+
+    // The same tips need no further work.
+    const before = calls.length;
+    await note(sidecar, "t1");
+    expect(calls).toHaveLength(before);
   });
 
-  it("does not rewrite a fresh graph for reads that are slow for other reasons", async () => {
+  it("does not write for small repositories and counts again only after a while", async () => {
+    totalCommits = 100;
     const sidecar = createSidecar();
-    sidecar.noteRead("/repo", commonDir, "all", 400, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(0);
+    expect(calls.find((call) => call.args.includes("rev-list"))!.args).toContain(`--max-count=${HISTORY_COMMIT_GRAPH_MIN_COMMITS}`);
 
-    now += HISTORY_COMMIT_GRAPH_REWRITE_COOLDOWN_MS * 10;
-    // Old tags keep an all-refs listing slow even with a fresh graph.
-    sidecar.noteRead("/repo", commonDir, "all", 90, true);
-    sidecar.noteRead("/repo", commonDir, "all", 120, true);
-    sidecar.noteRead("/repo", commonDir, "current", 60, true);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
+    const before = calls.length;
+    await note(sidecar, "t2");
+    expect(calls).toHaveLength(before);
 
-    // Reads several times slower than with the fresh graph mean it went stale.
-    sidecar.noteRead("/repo", commonDir, "all", 400, true);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(2);
+    now += HISTORY_COMMIT_GRAPH_SMALL_RECHECK_MS;
+    totalCommits = HISTORY_COMMIT_GRAPH_MIN_COMMITS;
+    await note(sidecar, "t2");
+    expect(writes()).toHaveLength(1);
   });
 
-  it("refreshes a graph left by an earlier session once", async () => {
+  it("rewrites only once many commits fall outside the graph's coverage", async () => {
     const sidecar = createSidecar();
-    sidecar.noteRead("/repo", commonDir, "current", 300, true);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
-    now += HISTORY_COMMIT_GRAPH_REWRITE_COOLDOWN_MS * 10;
-    sidecar.noteRead("/repo", commonDir, "current", 300, true);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(1);
+
+    uncoveredCommits = HISTORY_COMMIT_GRAPH_STALE_COMMITS - 1;
+    await note(sidecar, "t2");
+    expect(writes()).toHaveLength(1);
+    const staleness = calls.filter((call) => call.args.includes("--stdin") && call.args.includes("rev-list")).at(-1)!;
+    expect(staleness.args).toEqual(["-C", "/repo", "rev-list", "--count", `--max-count=${HISTORY_COMMIT_GRAPH_STALE_COMMITS}`, "--all", "--ignore-missing", "--stdin"]);
+    expect(staleness.options?.stdin).toBe(`^${TIP_A}\n^${TIP_B}\n`);
+
+    uncoveredCommits = HISTORY_COMMIT_GRAPH_STALE_COMMITS;
+    await note(sidecar, "t3");
+    expect(writes()).toHaveLength(2);
   });
 
-  it("skips repositories with their own commit-graph and while an operation runs", async () => {
+  it("keeps a still-valid sidecar from an earlier session without rewriting it", async () => {
+    await note(createSidecar(), "t1");
+    expect(writes()).toHaveLength(1);
+
+    const nextSession = createSidecar();
+    uncoveredCommits = 10;
+    await note(nextSession, "t2");
+    expect(writes()).toHaveLength(1);
+    await expect(nextSession.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
+  });
+
+  it("skips repositories where Git would not use the graph, without backing off", async () => {
     const sidecar = createSidecar();
-    busy = true;
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(0);
-
-    busy = false;
-    await fs.mkdir(path.join(commonDir, "objects", "info", "commit-graphs"));
-    await fs.writeFile(path.join(commonDir, "objects", "info", "commit-graphs", "commit-graph-chain"), "");
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(0);
-    await expect(fs.stat(rootDir)).rejects.toThrow();
+    const cases: Array<[string, () => Promise<void>, () => Promise<void>]> = [
+      ["own graph", () => fs.writeFile(path.join(commonDir, "objects", "info", "commit-graph"), ""), () => fs.rm(path.join(commonDir, "objects", "info", "commit-graph"))],
+      ["own chain", async () => {
+        await fs.mkdir(path.join(commonDir, "objects", "info", "commit-graphs"));
+        await fs.writeFile(path.join(commonDir, "objects", "info", "commit-graphs", "commit-graph-chain"), "");
+      }, () => fs.rm(path.join(commonDir, "objects", "info", "commit-graphs"), { recursive: true })],
+      ["grafts", async () => {
+        await fs.mkdir(path.join(commonDir, "info"), { recursive: true });
+        await fs.writeFile(path.join(commonDir, "info", "grafts"), "");
+      }, () => fs.rm(path.join(commonDir, "info", "grafts"))],
+      ["shallow", () => fs.writeFile(path.join(commonDir, "shallow"), ""), () => fs.rm(path.join(commonDir, "shallow"))],
+      ["replace refs", async () => { replaceRefs = "refs/replace/abc\n"; }, async () => { replaceRefs = ""; }]
+    ];
+    for (const [name, apply, undo] of cases) {
+      await apply();
+      await note(sidecar, `skip-${name}`);
+      expect(writes(), name).toHaveLength(0);
+      await undo();
+    }
+    // Not a failure: changed tips are checked again right away.
+    await note(sidecar, "usable");
+    expect(writes()).toHaveLength(1);
   });
 
-  it("backs off silently after failed writes and removes stale locks", async () => {
+  it("backs off after failed writes and removes stale locks", async () => {
     const sidecar = createSidecar();
     const lockPath = path.join(sidecar.objectDir(commonDir), "info", "commit-graph.lock");
     await fs.mkdir(path.dirname(lockPath), { recursive: true });
     await fs.writeFile(lockPath, "");
-    exitCode = 128;
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
+    writeResult = { exitCode: 128, stderr: "fatal: Unable to create lock" };
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(1);
     // A fresh lock may belong to a running write and is kept.
     await expect(fs.stat(lockPath)).resolves.toBeTruthy();
 
-    // After one failure the cooldown doubles.
-    now += HISTORY_COMMIT_GRAPH_REWRITE_COOLDOWN_MS * 1.5;
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
+    // After two failures the wait doubles.
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(2);
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS * 1.5;
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(2);
 
-    now += HISTORY_COMMIT_GRAPH_REWRITE_COOLDOWN_MS;
-    const abandoned = new Date(Date.now() - HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS * 2);
-    await fs.utimes(lockPath, abandoned, abandoned);
-    exitCode = 0;
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(2);
+    now += HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS + HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
+    writeResult = {};
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(3);
     await expect(fs.stat(lockPath)).rejects.toThrow();
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
   });
 
-  it("keeps only the most recently written sidecars", async () => {
-    const sidecar = createSidecar({ maxRepos: 2 });
-    const write = async (index: number) => {
-      const dir = path.join(directory, `repo-${index}`, ".git");
-      await fs.mkdir(path.join(dir, "objects", "info"), { recursive: true });
-      sidecar.noteRead(`/repo-${index}`, dir, "current", 500, false);
-      await sidecar.whenIdle();
-      const time = new Date(1_700_000_000_000 + index * 1_000);
-      await fs.utimes(path.join(sidecar.objectDir(dir), "info", "commit-graph"), time, time);
-      return sidecar.objectDir(dir);
-    };
-    await write(0);
-    const second = await write(1);
-    const third = await write(2);
-    await expect(fs.readdir(rootDir).then((names) => names.sort())).resolves.toEqual([path.basename(second), path.basename(third)].sort());
-  });
-
   it("treats a clean exit without a graph as unsuccessful", async () => {
-    const sidecar = new HistoryCommitGraphSidecar({
-      rootDir,
-      runner: { run: async (_command, args) => {
-        calls.push({ args, options: undefined });
-        return { exitCode: 0, stdout: "", stderr: "", terminationReason: "exited" };
-      } },
-      now: () => now
-    });
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    // Backed off: the base cooldown is not enough after an unsuccessful attempt.
-    now += HISTORY_COMMIT_GRAPH_REWRITE_COOLDOWN_MS * 1.5;
-    sidecar.noteRead("/repo", commonDir, "current", 500, false);
-    await sidecar.whenIdle();
-    expect(calls).toHaveLength(1);
+    writeCreatesGraph = false;
+    const sidecar = createSidecar();
+    await note(sidecar, "t1");
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS / 2;
+    await note(sidecar, "t2");
+    expect(writes()).toHaveLength(1);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
   });
 
-  it("never throws from noteRead when the write fails unexpectedly", async () => {
-    const sidecar = new HistoryCommitGraphSidecar({
-      rootDir,
-      runner: { run: () => Promise.reject(new Error("process host crashed")) },
-      now: () => now
-    });
-    expect(() => sidecar.noteRead("/repo", commonDir, "current", 500, false)).not.toThrow();
+  it("retries an aborted write on the next read instead of backing off", async () => {
+    writeResult = { exitCode: 1, terminationReason: "aborted" };
+    const sidecar = createSidecar();
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(1);
+    writeResult = {};
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(2);
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
+  });
+
+  it("evicts the least recently used sidecars, counting only directories", async () => {
+    const sidecar = createSidecar({ maxRepos: 2 });
+    const repo = async (index: number) => {
+      const dir = path.join(directory, `repo-${index}`, ".git");
+      await fs.mkdir(path.join(dir, "objects", "info"), { recursive: true });
+      return dir;
+    };
+    const [first, second, third] = [await repo(0), await repo(1), await repo(2)];
+    await note(sidecar, "t", first);
+    now += 1_000;
+    await note(sidecar, "t", second);
+    await fs.writeFile(path.join(rootDir, "stray-file"), "");
+    // Reading the first repository's history marks its sidecar as recently used.
+    now += 1_000;
+    await sidecar.readEnv(first, {});
+    now += 1_000;
+    await note(sidecar, "t", third);
+    await expect(fs.readdir(rootDir).then((names) => names.sort())).resolves.toEqual(
+      [path.basename(sidecar.objectDir(first)), path.basename(sidecar.objectDir(third)), "stray-file"].sort()
+    );
+  });
+
+  it("discards a sidecar and its state", async () => {
+    const sidecar = createSidecar();
+    await note(sidecar, "t1");
+    await sidecar.discard(commonDir);
+    await expect(fs.stat(sidecar.objectDir(commonDir))).rejects.toThrow();
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
+    // A broken graph is written again only after the failure backoff.
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(1);
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(2);
+  });
+
+  it("never throws from noteHistory when Git cannot run", async () => {
+    const sidecar = createSidecar({ runner: { run: () => Promise.reject(new Error("process host crashed")) } });
+    expect(() => sidecar.noteHistory("/repo", commonDir, "t1")).not.toThrow();
     await expect(sidecar.whenIdle()).resolves.toBeUndefined();
   });
 });
