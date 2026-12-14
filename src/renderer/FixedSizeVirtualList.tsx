@@ -10,6 +10,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
   type UIEvent
 } from "react";
 
@@ -33,6 +34,8 @@ interface FixedSizeVirtualListProps<T> {
    */
   revealSelection?: boolean;
   className?: string;
+  style?: CSSProperties | undefined;
+  listRef?: Ref<HTMLDivElement> | undefined;
   multiSelectable?: boolean;
   role?: "listbox" | "tree";
   /**
@@ -128,6 +131,8 @@ export function FixedSizeVirtualList<T>({
   selectedKey,
   revealSelection = true,
   className,
+  style,
+  listRef,
   multiSelectable = true,
   role = "listbox",
   scrollContainer,
@@ -137,6 +142,11 @@ export function FixedSizeVirtualList<T>({
   renderItem
 }: FixedSizeVirtualListProps<T>): ReactNode {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const setScrollerRef = useCallback((node: HTMLDivElement | null) => {
+    scrollerRef.current = node;
+    if (typeof listRef === "function") listRef(node);
+    else if (listRef) listRef.current = node;
+  }, [listRef]);
   const spacerRef = useRef<HTMLDivElement>(null);
   const embeddedOffsetRef = useRef(0);
   const previousSelectedKeyRef = useRef<string | null | undefined>(undefined);
@@ -330,8 +340,9 @@ export function FixedSizeVirtualList<T>({
 
   return (
     <div
-      ref={scrollerRef}
+      ref={setScrollerRef}
       className={embedded ? (className ? `${className} is-embedded` : "is-embedded") : className}
+      style={style}
       role={role}
       aria-label={ariaLabel}
       aria-multiselectable={multiSelectable}

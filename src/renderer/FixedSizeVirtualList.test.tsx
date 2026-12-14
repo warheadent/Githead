@@ -156,11 +156,16 @@ describe("FixedSizeVirtualList", () => {
   });
 
   it("supports a single-selection listbox contract", () => {
+    const listRef = { current: null as HTMLDivElement | null };
     render(
       <FixedSizeVirtualList items={["line"]} itemKey={(item) => item} rowHeight={20} ariaLabel="Blame" multiSelectable={false}
+        listRef={listRef} style={{ maxHeight: 160 }}
         renderItem={(item, index, props) => <div role="option" aria-selected="false" data-virtual-index={index} {...props}>{item}</div>} />
     );
-    expect(screen.getByRole("listbox", { name: "Blame" }).getAttribute("aria-multiselectable")).toBe("false");
+    const list = screen.getByRole("listbox", { name: "Blame" });
+    expect(list.getAttribute("aria-multiselectable")).toBe("false");
+    expect(listRef.current).toBe(list);
+    expect(list.style.maxHeight).toBe("160px");
   });
 
   it("supports a virtual tree contract", () => {

@@ -16,6 +16,7 @@ import {
   getStatusTone,
   githead,
   openAddRepository,
+  openWorkspaceView,
   repoPath,
   repositoryRecents,
   switchToRepository,
@@ -31,6 +32,9 @@ import {
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCommitGraphLayout, COMMIT_GRAPH_PADDING_X, COMMIT_GRAPH_ROW_HEIGHT } from "./commitGraph";
+import * as columnLayoutModule from "./columnLayout";
+import * as useGitHubHistoryInsightsModule from "./useGitHubHistoryInsights";
+import * as useRepositoryAnalyticsModule from "./useRepositoryAnalytics";
 import { App } from "./App";
 
 describe("App", { timeout: 10_000 }, () => {
@@ -2480,6 +2484,134 @@ describe("App", { timeout: 10_000 }, () => {
 
     expect(vi.mocked(githead.getFileDiff).mock.calls.every(([request]) => request.repoPath === repoPath)).toBe(true);
     expect(screen.queryByText("repository-b")).toBeNull();
+  });
+  it("virtualizes large commit file lists while preserving selection, keyboard navigation, resize handle, and context menu", async () => {
+    const user = userEvent.setup();
+    const commit = createCommit({
+      hash: "f".repeat(40),
+      shortHash: "fffffff",
+      subject: "feat(history): virtualize commit file list"
+    });
+    const files = Array.from({ length: 600 }, (_, index) => ({
+      path: `src/pkg/file-${String(index).padStart(4, "0")}.ts`,
+      status: "M",
+      additions: index + 1,
+      deletions: index % 5
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash, { files }));
+
+    render(<App />);
+
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("tab", { name: /^History$/ }));
+
+    expect(await screen.findByText("600 files")).toBeTruthy();
+    const fileList = screen.getByRole("listbox", { name: "Changed files" });
+    expect(fileList.className).toContain("commit-file-list");
+    expect(fileList.getAttribute("aria-multiselectable")).toBe("false");
+
+    const initialOptions = within(fileList).getAllByRole("option");
+    expect(initialOptions.length).toBeLessThan(30);
+    expect(initialOptions[0]?.getAttribute("aria-posinset")).toBe("1");
+    expect(initialOptions[0]?.getAttribute("aria-setsize")).toBe("600");
+    expect(fileList.querySelector<HTMLElement>(".virtual-list-spacer")?.style.height).toBe(`${600 * 32}px`);
+    expect(within(fileList).queryByRole("option", { name: /file-0599\.ts/ })).toBeNull();
+
+    // Keyboard End jumps to the last file, mounts it, and loads its diff.
+    initialOptions[0]!.focus();
+    fireEvent.keyDown(initialOptions[0]!, { key: "End" });
+    const lastOption = await within(fileList).findByRole("option", { name: /file-0599\.ts/ });
+    expect(lastOption.getAttribute("aria-selected")).toBe("true");
+    expect(lastOption.getAttribute("aria-posinset")).toBe("600");
+    await waitFor(() => {
+      expect(githead.getCommitFileDiff).toHaveBeenLastCalledWith(expect.objectContaining({
+        repoPath,
+        hash: commit.hash,
+        path: "src/pkg/file-0599.ts"
+      }));
+    });
+
+    // Context menu actions still work on a virtualized row.
+    fireEvent.contextMenu(lastOption);
+    await user.click(await screen.findByRole("menuitem", { name: /Copy path to clipboard/ }));
+    await waitFor(() => {
+      expect(githead.copyPathToClipboard).toHaveBeenCalledWith({
+        repoPath,
+        path: "src/pkg/file-0599.ts"
+      });
+    });
+
+    // Resize handle still controls maxHeight directly on the virtualized file list.
+    vi.spyOn(fileList, "getBoundingClientRect").mockReturnValue({ height: 224 } as DOMRect);
+    Object.defineProperty(fileList, "scrollHeight", { configurable: true, value: 600 * 32 });
+    const resizeHandle = screen.getByRole("separator", { name: "Resize changed files" });
+    fireEvent.keyDown(resizeHandle, { key: "Home" });
+    expect(fileList.style.maxHeight).toBe("48px");
+  });
+
+  it("does not re-render hidden HistoryView or AnalyticsView or recompute commitShas while typing", async () => {
+    const user = userEvent.setup();
+    const commits = Array.from({ length: 12 }, (_, index) => createCommit({
+      hash: `${index.toString(16).padStart(8, "0")}${"e".repeat(32)}`,
+      shortHash: index.toString(16).padStart(7, "0"),
+      subject: `feat(perf): commit ${index}`
+    }));
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [createStatusFile("src/staged.ts", { isStaged: true, indexStatus: "M" })]
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue(commits);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commits[0]!.hash));
+
+    const insightsSpy = vi.spyOn(useGitHubHistoryInsightsModule, "useGitHubHistoryInsights");
+    const analyticsHookSpy = vi.spyOn(useRepositoryAnalyticsModule, "useRepositoryAnalytics");
+    const historyColumnSpy = vi.spyOn(columnLayoutModule, "usePersistentColumnLayout");
+
+    render(<App />);
+    await waitForRepositoryWorkspace();
+
+    // Visit History and Analytics so both preserveMount tabs stay mounted when hidden.
+    await user.click(screen.getByRole("tab", { name: /^History$/ }));
+    await screen.findByRole("option", { name: /commit 0/ });
+    await openWorkspaceView("Analytics", user);
+    await user.click(screen.getByRole("tab", { name: /^Changes/ }));
+    const commitInput = await screen.findByLabelText("Commit message");
+    const baselineCommitShas = insightsSpy.mock.calls.at(-1)?.[0].commitShas;
+    expect(baselineCommitShas).toHaveLength(commits.length);
+
+    insightsSpy.mockClear();
+    analyticsHookSpy.mockClear();
+    historyColumnSpy.mockClear();
+
+    // Typing in the commit message box does not re-render root App, hidden tabs, or history insights.
+    for (const nextValue of ["f", "fi", "fix", "fix:", "fix: fast typing"]) {
+      fireEvent.change(commitInput, { target: { value: nextValue } });
+    }
+    expect(historyColumnSpy).not.toHaveBeenCalled();
+    expect(analyticsHookSpy).not.toHaveBeenCalled();
+    expect(insightsSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /^Commit 1 file$/ }).hasAttribute("disabled")).toBe(false);
+
+    // Typing in the QuickSwitcher also avoids re-rendering root App or hidden tabs.
+    await user.click(screen.getByRole("button", { name: /^Switch repository/ }));
+    const switcherInput = await screen.findByRole("combobox");
+    insightsSpy.mockClear();
+    analyticsHookSpy.mockClear();
+    historyColumnSpy.mockClear();
+    for (const query of ["m", "ma", "mai", "main"]) {
+      fireEvent.change(switcherInput, { target: { value: query } });
+    }
+    expect(historyColumnSpy).not.toHaveBeenCalled();
+    expect(analyticsHookSpy).not.toHaveBeenCalled();
+    expect(insightsSpy).not.toHaveBeenCalled();
+
+    // Even when root App re-renders (closing the switcher), commitShas keeps its reference and hidden tabs stay idle.
+    fireEvent.keyDown(switcherInput, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("combobox")).toBeNull());
+    expect(insightsSpy).toHaveBeenCalled();
+    expect(insightsSpy.mock.calls.every(([scope]) => scope.commitShas === baselineCommitShas)).toBe(true);
+    expect(historyColumnSpy).not.toHaveBeenCalled();
+    expect(analyticsHookSpy).not.toHaveBeenCalled();
   });
 });
 

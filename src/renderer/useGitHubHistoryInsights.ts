@@ -74,5 +74,8 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
   const branchPullRequestsLoaded = state.loaded && branchKeyPrefix !== null && state.key.startsWith(branchKeyPrefix);
   const currentBranchPullRequests = branchPullRequestsLoaded ? state.data.currentBranchPullRequests : NO_PULL_REQUESTS;
 
-  return { ...state, retry, currentBranchPullRequests, branchPullRequestsLoaded };
+  return useMemo(
+    () => ({ ...state, retry, currentBranchPullRequests, branchPullRequestsLoaded }),
+    [branchPullRequestsLoaded, currentBranchPullRequests, retry, state]
+  );
 }
