@@ -59,6 +59,8 @@ interface ScrollFrame {
   offset: number;
 }
 
+const EMPTY_RANGE: VisibleRange = { start: 0, end: 0 };
+
 function getVisibleRange(
   itemCount: number,
   scrollTop: number,
@@ -66,7 +68,7 @@ function getVisibleRange(
   rowHeight: number,
   overscan: number
 ): VisibleRange {
-  if (itemCount === 0) return { start: 0, end: 0 };
+  if (itemCount === 0) return EMPTY_RANGE;
 
   const firstVisible = Math.floor(Math.max(0, scrollTop) / rowHeight);
   const visibleCount = Math.max(1, Math.ceil(Math.max(0, viewportHeight) / rowHeight));
@@ -91,6 +93,19 @@ function getEmbeddedVisibleRange(
   const top = Math.min(Math.max(0, viewTop), Math.max(0, listHeight - rowHeight));
   const bottom = Math.min(listHeight, viewTop + viewportHeight);
   return getVisibleRange(itemCount, top, bottom - top, rowHeight, overscan);
+}
+
+function computeVisibleRange(
+  embedded: boolean,
+  itemCount: number,
+  scrollTop: number,
+  viewportHeight: number,
+  rowHeight: number,
+  overscan: number
+): VisibleRange {
+  return embedded
+    ? getEmbeddedVisibleRange(itemCount, scrollTop, viewportHeight, rowHeight, overscan)
+    : getVisibleRange(itemCount, scrollTop, viewportHeight, rowHeight, overscan);
 }
 
 /**
@@ -140,34 +155,46 @@ export function FixedSizeVirtualList<T>({
   const spacerRef = useRef<HTMLDivElement>(null);
   const embeddedOffsetRef = useRef(0);
   const previousSelectedKeyRef = useRef<string | null | undefined>(undefined);
-  const [viewportHeight, setViewportHeight] = useState(0);
-  // Embedded lists store the outer scroll position relative to their first row, so it can be negative.
-  const [scrollTop, setScrollTop] = useState(0);
-  const [focusedKey, setFocusedKey] = useState<string | null>(null);
-  const pendingFocusRef = useRef<number | null>(null);
   const embedded = scrollContainer !== undefined;
   const boundedOverscan = Math.max(0, overscan);
+  const [visibleRange, setVisibleRange] = useState<VisibleRange>(() =>
+    computeVisibleRange(embedded, items.length, 0, 0, rowHeight, boundedOverscan)
+  );
+  const visibleRangeRef = useRef<VisibleRange>(visibleRange);
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const pendingFocusRef = useRef<number | null>(null);
+  const hasOnNavigate = Boolean(onNavigate);
 
-  const measure = useCallback(() => {
-    const nextHeight = scrollerRef.current?.clientHeight ?? 0;
-    setViewportHeight((current) => current === nextHeight ? current : nextHeight);
+  const updateVisibleRange = useCallback((nextRange: VisibleRange) => {
+    const current = visibleRangeRef.current;
+    if (current.start === nextRange.start && current.end === nextRange.end) return;
+    visibleRangeRef.current = nextRange;
+    setVisibleRange(nextRange);
   }, []);
 
-  const getScrollFrame = useCallback((): ScrollFrame | null => {
+  const getScrollFrame = useCallback((refreshEmbeddedOffset = true): ScrollFrame | null => {
     if (scrollContainer === undefined) {
       const scroller = scrollerRef.current;
       return scroller ? { scroller, offset: 0 } : null;
     }
     const spacer = spacerRef.current;
     if (!scrollContainer || !spacer) return null;
-    embeddedOffsetRef.current = getSpacerOffset(scrollContainer, spacer, embeddedOffsetRef.current);
+    if (refreshEmbeddedOffset) {
+      embeddedOffsetRef.current = getSpacerOffset(scrollContainer, spacer, embeddedOffsetRef.current);
+    }
     return { scroller: scrollContainer, offset: embeddedOffsetRef.current };
   }, [scrollContainer]);
 
   const syncScrollState = useCallback((frame: Readonly<ScrollFrame>) => {
-    setScrollTop(frame.scroller.scrollTop - frame.offset);
-    setViewportHeight(frame.scroller.clientHeight);
-  }, []);
+    updateVisibleRange(computeVisibleRange(
+      embedded,
+      items.length,
+      frame.scroller.scrollTop - frame.offset,
+      frame.scroller.clientHeight,
+      rowHeight,
+      boundedOverscan
+    ));
+  }, [boundedOverscan, embedded, items.length, rowHeight, updateVisibleRange]);
 
   const getScrollPadding = useCallback(
     (frame: Readonly<ScrollFrame>) => scrollContainer ? getScrollPaddingTop(frame.scroller) : 0,
@@ -186,76 +213,110 @@ export function FixedSizeVirtualList<T>({
     }
   }, []);
 
-  useLayoutEffect(() => {
-    if (!embedded) measure();
-  }, [embedded, measure]);
+  const syncStandaloneViewport = useEffectEvent(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const nextRange = getVisibleRange(
+      items.length,
+      scroller.scrollTop,
+      scroller.clientHeight,
+      rowHeight,
+      boundedOverscan
+    );
+    keepFocusInList(nextRange);
+    updateVisibleRange(nextRange);
+  });
 
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (embedded || !scroller) return;
+    const handleResize = (): void => syncStandaloneViewport();
 
     if (typeof ResizeObserver === "function") {
-      const observer = new ResizeObserver(measure);
+      const observer = new ResizeObserver(handleResize);
       observer.observe(scroller);
       return () => observer.disconnect();
     }
 
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [embedded, measure]);
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [embedded]);
 
-  const syncEmbeddedViewport = useEffectEvent(() => {
-    const frame = getScrollFrame();
+  const syncEmbeddedViewport = useEffectEvent((refreshOffset: boolean) => {
+    const frame = getScrollFrame(refreshOffset);
     if (!frame) return;
-    keepFocusInList(getEmbeddedVisibleRange(
+    const nextRange = getEmbeddedVisibleRange(
       items.length,
       frame.scroller.scrollTop - frame.offset,
       frame.scroller.clientHeight,
       rowHeight,
       boundedOverscan
-    ));
-    syncScrollState(frame);
+    );
+    keepFocusInList(nextRange);
+    updateVisibleRange(nextRange);
   });
 
   useLayoutEffect(() => {
-    if (!scrollContainer) return;
-    const frame = getScrollFrame();
-    if (frame) syncScrollState(frame);
-  }, [getScrollFrame, scrollContainer, syncScrollState]);
+    if (!embedded) {
+      const scroller = scrollerRef.current;
+      if (!scroller) return;
+      const maxScrollTop = Math.max(0, items.length * rowHeight - scroller.clientHeight);
+      if (scroller.scrollTop > maxScrollTop) {
+        scroller.scrollTop = maxScrollTop;
+      }
+      updateVisibleRange(
+        getVisibleRange(items.length, scroller.scrollTop, scroller.clientHeight, rowHeight, boundedOverscan)
+      );
+      return;
+    }
+
+    const frame = getScrollFrame(true);
+    if (!frame) {
+      updateVisibleRange(getEmbeddedVisibleRange(items.length, 0, 0, rowHeight, boundedOverscan));
+      return;
+    }
+    syncScrollState(frame);
+  }, [boundedOverscan, embedded, getScrollFrame, items.length, rowHeight, scrollContainer, syncScrollState, updateVisibleRange]);
 
   useEffect(() => {
     if (!scrollContainer) return;
     const container = scrollContainer;
-    const handleViewportChange = (): void => syncEmbeddedViewport();
-    container.addEventListener("scroll", handleViewportChange, { passive: true });
+    const handleScrollChange = (): void => syncEmbeddedViewport(false);
+    const handleLayoutChange = (): void => syncEmbeddedViewport(true);
+    container.addEventListener("scroll", handleScrollChange, { passive: true });
 
     if (typeof ResizeObserver !== "function") {
-      window.addEventListener("resize", handleViewportChange);
+      window.addEventListener("resize", handleLayoutChange);
       return () => {
-        container.removeEventListener("scroll", handleViewportChange);
-        window.removeEventListener("resize", handleViewportChange);
+        container.removeEventListener("scroll", handleScrollChange);
+        window.removeEventListener("resize", handleLayoutChange);
       };
     }
 
     // Content above the list, such as a sibling list that grows, moves it without a scroll event.
-    const observer = new ResizeObserver(handleViewportChange);
+    const observer = new ResizeObserver(handleLayoutChange);
     observer.observe(container);
     for (const child of container.children) observer.observe(child);
     return () => {
-      container.removeEventListener("scroll", handleViewportChange);
+      container.removeEventListener("scroll", handleScrollChange);
       observer.disconnect();
     };
   }, [scrollContainer]);
 
-  useLayoutEffect(() => {
-    const scroller = scrollerRef.current;
-    // The outer scroller clamps itself when embedded content shrinks.
-    if (embedded || !scroller) return;
-    const maxScrollTop = Math.max(0, items.length * rowHeight - scroller.clientHeight);
-    if (scroller.scrollTop <= maxScrollTop) return;
-    scroller.scrollTop = maxScrollTop;
-    setScrollTop(maxScrollTop);
-  }, [embedded, items.length, rowHeight]);
+  const findIndexByKey = useMemo(() => {
+    let indexByKey: Map<string, number> | null = null;
+    return (key: string | null | undefined): number => {
+      if (!key) return -1;
+      if (indexByKey === null) {
+        indexByKey = new Map<string, number>();
+        for (let index = 0; index < items.length; index += 1) {
+          const currentKey = itemKey(items[index]!);
+          if (!indexByKey.has(currentKey)) indexByKey.set(currentKey, index);
+        }
+      }
+      return indexByKey.get(key) ?? -1;
+    };
+  }, [itemKey, items]);
 
   useLayoutEffect(() => {
     if (!selectedKey || selectedKey === previousSelectedKeyRef.current || !revealSelection) {
@@ -263,21 +324,28 @@ export function FixedSizeVirtualList<T>({
       return;
     }
 
-    const frame = getScrollFrame();
+    const frame = getScrollFrame(true);
     // An embedded list reveals the selection once its scroller is available.
     if (!frame) return;
     previousSelectedKeyRef.current = selectedKey;
-    const index = items.findIndex((item) => itemKey(item) === selectedKey);
+    const index = findIndexByKey(selectedKey);
     if (index === -1) return;
     revealRow(frame, index, rowHeight, getScrollPadding(frame));
     syncScrollState(frame);
-  }, [getScrollFrame, getScrollPadding, itemKey, items, revealSelection, rowHeight, selectedKey, syncScrollState]);
+  }, [findIndexByKey, getScrollFrame, getScrollPadding, revealSelection, rowHeight, selectedKey, syncScrollState]);
 
-  const range = embedded
-    ? getEmbeddedVisibleRange(items.length, scrollTop, viewportHeight, rowHeight, boundedOverscan)
-    : getVisibleRange(items.length, scrollTop, viewportHeight, rowHeight, boundedOverscan);
+  const range = useMemo<VisibleRange>(() => {
+    if (items.length === 0) return EMPTY_RANGE;
+    const start = Math.min(visibleRange.start, items.length);
+    const end = Math.min(visibleRange.end, items.length);
+    return start === visibleRange.start && end === visibleRange.end ? visibleRange : { start, end };
+  }, [items.length, visibleRange]);
   const visibleItems = useMemo(() => items.slice(range.start, range.end), [items, range.end, range.start]);
-  const focusIndex = onNavigate ? items.findIndex((item) => itemKey(item) === (focusedKey ?? selectedKey)) : -1;
+  const targetFocusKey = focusedKey ?? selectedKey ?? null;
+  const focusIndex = useMemo(
+    () => (hasOnNavigate ? findIndexByKey(targetFocusKey) : -1),
+    [findIndexByKey, hasOnNavigate, targetFocusKey]
+  );
   const tabStopIndex = focusIndex >= range.start && focusIndex < range.end ? focusIndex : range.start;
 
   useLayoutEffect(() => {
@@ -306,7 +374,7 @@ export function FixedSizeVirtualList<T>({
     const nextItem = nextIndex === undefined ? undefined : items[nextIndex];
     if (nextIndex === undefined || nextItem === undefined) return;
     event.preventDefault();
-    const frame = getScrollFrame();
+    const frame = getScrollFrame(true);
     if (!frame) return;
     revealRow(frame, nextIndex, rowHeight, getScrollPadding(frame));
     pendingFocusRef.current = nextIndex;
@@ -323,9 +391,15 @@ export function FixedSizeVirtualList<T>({
 
   const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
     const scroller = event.currentTarget;
-    const nextScrollTop = scroller.scrollTop;
-    keepFocusInList(getVisibleRange(items.length, nextScrollTop, scroller.clientHeight, rowHeight, boundedOverscan));
-    setScrollTop(nextScrollTop);
+    const nextRange = getVisibleRange(
+      items.length,
+      scroller.scrollTop,
+      scroller.clientHeight,
+      rowHeight,
+      boundedOverscan
+    );
+    keepFocusInList(nextRange);
+    updateVisibleRange(nextRange);
   };
 
   return (

@@ -35,4 +35,19 @@ describe("buildStatusFileTree", () => {
     const collapsedRows = flattenStatusFileTree(tree, new Set(["src"]));
     expect(collapsedRows.map((row) => row.kind === "folder" ? row.folder.id : row.file.path)).toEqual(["src", "README.md"]);
   });
+
+  it("ignores empty path segments and preserves descendant order across nested folders", () => {
+    const tree = buildStatusFileTree([
+      file("/src//nested/b.ts"),
+      file("src/nested/a.ts"),
+      file("src/root.ts")
+    ]);
+    expect(tree.folders.map((folder) => folder.id)).toEqual(["src"]);
+    expect(tree.folders[0]?.folders.map((folder) => folder.id)).toEqual(["src/nested"]);
+    expect(tree.folders[0]?.descendantFiles.map((entry) => entry.path)).toEqual([
+      "src/root.ts",
+      "src/nested/a.ts",
+      "/src//nested/b.ts"
+    ]);
+  });
 });

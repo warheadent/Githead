@@ -13,24 +13,64 @@ export type StatusFileTreeRow =
   | { kind: "folder"; folder: StatusFileTreeFolder; level: number; position: number; setSize: number }
   | { kind: "file"; file: GitStatusFile; level: number; position: number; setSize: number };
 
+const nameCollator = new Intl.Collator();
+
+interface FolderBuilder {
+  folder: StatusFileTreeFolder;
+  children: Map<string, FolderBuilder> | null;
+}
+
 export function buildStatusFileTree(files: GitStatusFile[]): StatusFileTreeFolder {
   const root: StatusFileTreeFolder = { kind: "folder", id: "", name: "", folders: [], files: [], descendantFiles: [] };
-  const folders = new Map<string, StatusFileTreeFolder>([["", root]]);
+  if (files.length === 0) return root;
 
-  for (const file of files) {
-    const parts = file.path.split("/").filter(Boolean);
-    let parent = root;
-    for (let index = 0; index < parts.length - 1; index += 1) {
-      const id = parts.slice(0, index + 1).join("/");
-      let folder = folders.get(id);
-      if (!folder) {
-        folder = { kind: "folder", id, name: parts[index]!, folders: [], files: [], descendantFiles: [] };
-        folders.set(id, folder);
-        parent.folders.push(folder);
+  const rootBuilder: FolderBuilder = { folder: root, children: null };
+
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
+    const file = files[fileIndex]!;
+    const path = file.path;
+    let parent = rootBuilder;
+    let segmentStart = 0;
+    let pendingStart = -1;
+    let pendingEnd = -1;
+
+    while (segmentStart < path.length) {
+      const slash = path.indexOf("/", segmentStart);
+      const segmentEnd = slash === -1 ? path.length : slash;
+      if (segmentEnd > segmentStart) {
+        if (pendingStart !== -1) {
+          const folderName = path.slice(pendingStart, pendingEnd);
+          let childMap = parent.children;
+          if (!childMap) {
+            childMap = new Map<string, FolderBuilder>();
+            parent.children = childMap;
+          }
+          let child = childMap.get(folderName);
+          if (!child) {
+            const parentId = parent.folder.id;
+            const id = parentId.length > 0 ? `${parentId}/${folderName}` : folderName;
+            const folder: StatusFileTreeFolder = {
+              kind: "folder",
+              id,
+              name: folderName,
+              folders: [],
+              files: [],
+              descendantFiles: []
+            };
+            child = { folder, children: null };
+            childMap.set(folderName, child);
+            parent.folder.folders.push(folder);
+          }
+          parent = child;
+        }
+        pendingStart = segmentStart;
+        pendingEnd = segmentEnd;
       }
-      parent = folder;
+      if (slash === -1) break;
+      segmentStart = slash + 1;
     }
-    parent.files.push(file);
+
+    parent.folder.files.push(file);
   }
 
   populateAndSort(root);
@@ -52,27 +92,69 @@ function appendVisibleRows(
   collapsedFolders: ReadonlySet<string>,
   rows: StatusFileTreeRow[]
 ): void {
-  const setSize = folder.folders.length + folder.files.length;
-  for (const [index, child] of folder.folders.entries()) {
+  const folderCount = folder.folders.length;
+  const fileCount = folder.files.length;
+  const setSize = folderCount + fileCount;
+  for (let index = 0; index < folderCount; index += 1) {
+    const child = folder.folders[index]!;
     rows.push({ kind: "folder", folder: child, level, position: index + 1, setSize });
     if (!collapsedFolders.has(child.id)) {
       appendVisibleRows(child, level + 1, collapsedFolders, rows);
     }
   }
 
-  for (const [index, file] of folder.files.entries()) {
-    rows.push({ kind: "file", file, level, position: folder.folders.length + index + 1, setSize });
+  for (let index = 0; index < fileCount; index += 1) {
+    rows.push({ kind: "file", file: folder.files[index]!, level, position: folderCount + index + 1, setSize });
   }
 }
 
 function populateAndSort(folder: StatusFileTreeFolder): GitStatusFile[] {
-  folder.folders.sort((left, right) => left.name.localeCompare(right.name));
-  folder.files.sort((left, right) => fileName(left.path).localeCompare(fileName(right.path)));
-  folder.descendantFiles = [
-    ...folder.files,
-    ...folder.folders.flatMap(populateAndSort)
-  ];
-  return folder.descendantFiles;
+  const folderCount = folder.folders.length;
+  const fileCount = folder.files.length;
+
+  if (folderCount > 1) {
+    folder.folders.sort((left, right) => nameCollator.compare(left.name, right.name));
+  }
+  if (fileCount > 1) {
+    const entries: { file: GitStatusFile; name: string }[] = [];
+    entries.length = fileCount;
+    for (let index = 0; index < fileCount; index += 1) {
+      const file = folder.files[index]!;
+      entries[index] = { file, name: fileName(file.path) };
+    }
+    entries.sort((left, right) => nameCollator.compare(left.name, right.name));
+    for (let index = 0; index < fileCount; index += 1) {
+      folder.files[index] = entries[index]!.file;
+    }
+  }
+
+  if (folderCount === 0) {
+    folder.descendantFiles = folder.files;
+    return folder.descendantFiles;
+  }
+
+  let total = fileCount;
+  for (let index = 0; index < folderCount; index += 1) {
+    total += populateAndSort(folder.folders[index]!).length;
+  }
+
+  const descendants: GitStatusFile[] = [];
+  descendants.length = total;
+  let cursor = 0;
+  for (let index = 0; index < fileCount; index += 1) {
+    descendants[cursor] = folder.files[index]!;
+    cursor += 1;
+  }
+  for (let index = 0; index < folderCount; index += 1) {
+    const childFiles = folder.folders[index]!.descendantFiles;
+    for (let fileIndex = 0; fileIndex < childFiles.length; fileIndex += 1) {
+      descendants[cursor] = childFiles[fileIndex]!;
+      cursor += 1;
+    }
+  }
+
+  folder.descendantFiles = descendants;
+  return descendants;
 }
 
 export function fileName(path: string): string {
