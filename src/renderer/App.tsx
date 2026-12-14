@@ -346,11 +346,12 @@ import { areFileDiffsEqual } from "./diffFreshness";
 import { getCommitFileStatusVisuals, getFileStatusVisuals, type FileStatusVisuals } from "./fileStatusVisuals";
 import { FileStatusChip } from "./FileStatusChip";
 import { filterStatusFiles, type StatusFileFilter } from "./statusFileFilter";
-import { FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
+import { areVirtualRowPropsEqual, FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
 import {
   buildStatusFileTree,
   fileName,
   flattenStatusFileTree,
+  statusFileNameCollator,
   type StatusFileTreeFolder,
   type StatusFileTreeRow
 } from "./statusFileTree";
@@ -11011,11 +11012,7 @@ function areStatusFileTreeFolderRowPropsEqual(
     && previous.virtualIndex === next.virtualIndex
     && previous.onToggle === next.onToggle
     && previous.onContextAction === next.onContextAction
-    && previous.virtualRowProps.tabIndex === next.virtualRowProps.tabIndex
-    && previous.virtualRowProps["aria-posinset"] === next.virtualRowProps["aria-posinset"]
-    && previous.virtualRowProps["aria-setsize"] === next.virtualRowProps["aria-setsize"]
-    && previous.virtualRowProps.style.top === next.virtualRowProps.style.top
-    && previous.virtualRowProps.style.height === next.virtualRowProps.style.height;
+    && areVirtualRowPropsEqual(previous.virtualRowProps, next.virtualRowProps);
 }
 
 function StatusFileTreeFolderMenuItems({
@@ -15007,7 +15004,6 @@ function shouldOfferPublishAfterFailedPush(result: GitRunResult, summary: RepoSu
 }
 
 const EMPTY_STATUS_FILE_TREE_ROWS: StatusFileTreeRow[] = [];
-const statusFilePathCollator = new Intl.Collator();
 
 function getHistoryCommitKey(commit: GitCommitGraphRow): string {
   return commit.hash;
@@ -15143,7 +15139,7 @@ function getOrderedSelectionPaths(files: GitStatusFile[], paths: string[]): stri
 function getSortedFiles(summary: RepoSummary | null, predicate: (file: GitStatusFile) => boolean): GitStatusFile[] {
   return (summary?.files ?? [])
     .filter(predicate)
-    .sort((left, right) => statusFilePathCollator.compare(left.path, right.path));
+    .sort((left, right) => statusFileNameCollator.compare(left.path, right.path));
 }
 
 function createSettingsDraftProviderModels(settings: AiSettings | null): Record<AiCommitMessageProvider, string> {

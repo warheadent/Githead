@@ -20,6 +20,17 @@ export interface VirtualRowProps {
   "aria-setsize": number;
 }
 
+export function areVirtualRowPropsEqual(previous: VirtualRowProps, next: VirtualRowProps): boolean {
+  return previous.tabIndex === next.tabIndex
+    && previous["aria-posinset"] === next["aria-posinset"]
+    && previous["aria-setsize"] === next["aria-setsize"]
+    && previous.style.position === next.style.position
+    && previous.style.top === next.style.top
+    && previous.style.left === next.style.left
+    && previous.style.right === next.style.right
+    && previous.style.height === next.style.height;
+}
+
 interface FixedSizeVirtualListProps<T> {
   items: readonly T[];
   itemKey: (item: T) => string;
@@ -293,12 +304,38 @@ export function FixedSizeVirtualList<T>({
       };
     }
 
-    // Content above the list, such as a sibling list that grows, moves it without a scroll event.
+    // Content above the list, such as a sibling list that grows or a banner inserted later,
+    // moves it without a scroll event.
     const observer = new ResizeObserver(handleLayoutChange);
+    const observedChildren = new Set<Element>();
+    const syncObservedChildren = (): void => {
+      const currentChildren = new Set(Array.from(container.children));
+      for (const child of observedChildren) {
+        if (!currentChildren.has(child)) {
+          observer.unobserve(child);
+          observedChildren.delete(child);
+        }
+      }
+      for (const child of currentChildren) {
+        if (!observedChildren.has(child)) {
+          observer.observe(child);
+          observedChildren.add(child);
+        }
+      }
+    };
     observer.observe(container);
-    for (const child of container.children) observer.observe(child);
+    syncObservedChildren();
+    let mutationObserver: MutationObserver | null = null;
+    if (typeof MutationObserver === "function") {
+      mutationObserver = new MutationObserver(() => {
+        syncObservedChildren();
+        handleLayoutChange();
+      });
+      mutationObserver.observe(container, { childList: true });
+    }
     return () => {
       container.removeEventListener("scroll", handleScrollChange);
+      mutationObserver?.disconnect();
       observer.disconnect();
     };
   }, [scrollContainer]);

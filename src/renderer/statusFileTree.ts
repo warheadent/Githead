@@ -5,23 +5,32 @@ export interface StatusFileTreeFolder {
   id: string;
   name: string;
   folders: StatusFileTreeFolder[];
-  files: GitStatusFile[];
-  descendantFiles: GitStatusFile[];
+  files: readonly GitStatusFile[];
+  descendantFiles: readonly GitStatusFile[];
 }
 
 export type StatusFileTreeRow =
   | { kind: "folder"; folder: StatusFileTreeFolder; level: number; position: number; setSize: number }
   | { kind: "file"; file: GitStatusFile; level: number; position: number; setSize: number };
 
-const nameCollator = new Intl.Collator();
+export const statusFileNameCollator = new Intl.Collator();
+
+interface MutableStatusFileTreeFolder {
+  kind: "folder";
+  id: string;
+  name: string;
+  folders: MutableStatusFileTreeFolder[];
+  files: GitStatusFile[];
+  descendantFiles: readonly GitStatusFile[];
+}
 
 interface FolderBuilder {
-  folder: StatusFileTreeFolder;
+  folder: MutableStatusFileTreeFolder;
   children: Map<string, FolderBuilder> | null;
 }
 
 export function buildStatusFileTree(files: GitStatusFile[]): StatusFileTreeFolder {
-  const root: StatusFileTreeFolder = { kind: "folder", id: "", name: "", folders: [], files: [], descendantFiles: [] };
+  const root: MutableStatusFileTreeFolder = { kind: "folder", id: "", name: "", folders: [], files: [], descendantFiles: [] };
   if (files.length === 0) return root;
 
   const rootBuilder: FolderBuilder = { folder: root, children: null };
@@ -49,7 +58,7 @@ export function buildStatusFileTree(files: GitStatusFile[]): StatusFileTreeFolde
           if (!child) {
             const parentId = parent.folder.id;
             const id = parentId.length > 0 ? `${parentId}/${folderName}` : folderName;
-            const folder: StatusFileTreeFolder = {
+            const folder: MutableStatusFileTreeFolder = {
               kind: "folder",
               id,
               name: folderName,
@@ -108,21 +117,20 @@ function appendVisibleRows(
   }
 }
 
-function populateAndSort(folder: StatusFileTreeFolder): GitStatusFile[] {
+function populateAndSort(folder: MutableStatusFileTreeFolder): readonly GitStatusFile[] {
   const folderCount = folder.folders.length;
   const fileCount = folder.files.length;
 
   if (folderCount > 1) {
-    folder.folders.sort((left, right) => nameCollator.compare(left.name, right.name));
+    folder.folders.sort((left, right) => statusFileNameCollator.compare(left.name, right.name));
   }
   if (fileCount > 1) {
     const entries: { file: GitStatusFile; name: string }[] = [];
-    entries.length = fileCount;
     for (let index = 0; index < fileCount; index += 1) {
       const file = folder.files[index]!;
-      entries[index] = { file, name: fileName(file.path) };
+      entries.push({ file, name: fileName(file.path) });
     }
-    entries.sort((left, right) => nameCollator.compare(left.name, right.name));
+    entries.sort((left, right) => statusFileNameCollator.compare(left.name, right.name));
     for (let index = 0; index < fileCount; index += 1) {
       folder.files[index] = entries[index]!.file;
     }
@@ -133,23 +141,18 @@ function populateAndSort(folder: StatusFileTreeFolder): GitStatusFile[] {
     return folder.descendantFiles;
   }
 
-  let total = fileCount;
   for (let index = 0; index < folderCount; index += 1) {
-    total += populateAndSort(folder.folders[index]!).length;
+    populateAndSort(folder.folders[index]!);
   }
 
   const descendants: GitStatusFile[] = [];
-  descendants.length = total;
-  let cursor = 0;
   for (let index = 0; index < fileCount; index += 1) {
-    descendants[cursor] = folder.files[index]!;
-    cursor += 1;
+    descendants.push(folder.files[index]!);
   }
   for (let index = 0; index < folderCount; index += 1) {
     const childFiles = folder.folders[index]!.descendantFiles;
     for (let fileIndex = 0; fileIndex < childFiles.length; fileIndex += 1) {
-      descendants[cursor] = childFiles[fileIndex]!;
-      cursor += 1;
+      descendants.push(childFiles[fileIndex]!);
     }
   }
 

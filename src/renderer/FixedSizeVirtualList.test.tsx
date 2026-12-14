@@ -402,6 +402,37 @@ describe("FixedSizeVirtualList", () => {
       expect(itemKey).toHaveBeenCalledTimes(9);
       expect(getRect).not.toHaveBeenCalled();
     });
+
+    it("refreshes the cached embedded offset when a sibling grows or is inserted before scrolling", async () => {
+      const offsets = { Files: 200 };
+      const { container, host, scrollTo } = createScrollContainer(offsets);
+      render(<EmbeddedList label="Files" container={container} />, { container: host });
+
+      scrollTo(400);
+      expect(optionNames("Files")[0]).toBe("file-8");
+
+      // A new sibling element inserted above the list shifts its offset; MutationObserver triggers a refresh.
+      const banner = document.createElement("div");
+      offsets.Files = 300;
+      act(() => {
+        container.prepend(banner);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(observedElements).toContain(banner);
+      expect(optionNames("Files")[0]).toBe("file-3");
+
+      // Further growth of that dynamically added sibling updates the cached offset before subsequent scrolls.
+      offsets.Files = 360;
+      act(() => {
+        for (const callback of resizeCallbacks) {
+          callback([], {} as ResizeObserver);
+        }
+      });
+      scrollTo(460);
+      expect(optionNames("Files")[0]).toBe("file-3");
+    });
   });
 
   it("skips re-renders when standalone scroll stays within the same visible range", () => {
