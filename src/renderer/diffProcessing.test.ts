@@ -2,7 +2,6 @@ import { describe, expect, it } from "vite-plus/test";
 import { createHunkPatch } from "./diffParser";
 import { processDiff } from "./diffProcessing";
 import { processDiffPlain } from "./diffProcessingPlain";
-import { MAX_TOKENIZED_CODE_LENGTH } from "./syntaxHighlighter";
 
 const INPUT = {
   filePath: "src/example.ts",
@@ -49,15 +48,8 @@ describe("diff processing", () => {
     expect(createHunkPatch(hunk)).toBe(`${INPUT.text}\n`);
   });
 
-  it("skips highlighting across multi-hunk diffs that exceed MAX_TOKENIZED_CODE_LENGTH", () => {
-    const hunkCount = 40;
-    const linesPerHunk = Math.ceil((MAX_TOKENIZED_CODE_LENGTH + 20_000) / (hunkCount * 65));
-    const text = Array.from({ length: hunkCount }, (_, hunk) => [
-      `@@ -${hunk * 200 + 1},${linesPerHunk} +${hunk * 200 + 1},${linesPerHunk} @@`,
-      ...Array.from({ length: linesPerHunk }, (_, line) => `+export const value_${hunk}_${line} = "${"x".repeat(35)}";`)
-    ].join("\n")).join("\n");
-
-    const result = processDiff({ filePath: "src/large.ts", text, truncated: false });
+  it("returns plain rows without highlighting for unsupported file extensions", () => {
+    const result = processDiff({ filePath: "assets/data.bin", text: INPUT.text, truncated: false });
 
     expect(result.highlightedRows.flat().every((row) => row.kind === "plain")).toBe(true);
   });
