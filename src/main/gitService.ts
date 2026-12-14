@@ -147,6 +147,7 @@ import { readGitFileBlame } from "./gitBlame";
 import { GIT_CONFIG_LIST_ARGS, GIT_INDEX_REFRESH_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
+import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
@@ -258,6 +259,15 @@ const emptySummary = (
   validationErrors
 });
 
+/**
+ * Git's report of a commit-graph it could not use, as in "error: commit-graph
+ * signature ... does not match" or "error: improper chunk offset(s) ...".
+ * Matched in English only: the history read keeps the user's locale because
+ * relative dates are localized, so translated messages go undetected here
+ * (the sidecar's checksum check still catches damaged files).
+ */
+const MALFORMED_COMMIT_GRAPH_WARNING = /^(?:error|warning|fatal): (?:.*commit-graph|improper chunk offset)/m;
+
 const DIFF_TEXT_LIMIT = 250_000;
 // UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
 // count still decodes to more than DIFF_TEXT_LIMIT characters.
@@ -280,6 +290,8 @@ interface RepoReadContext {
 export interface GitServiceOptions {
   immutableReadCache?: ImmutableReadCache;
   historyPageCache?: CommitHistoryPageCache;
+  /** App-owned commit-graphs that let paged `--topo-order` history reads stream. */
+  historyCommitGraph?: HistoryCommitGraphSidecar;
   /** Overrides the stat used for history-rewriting input fingerprints. */
   fingerprintStat?: StatLike;
   /** Observes status reads and working-tree rewrites to keep the index stat data fresh. */
@@ -295,6 +307,7 @@ export class GitService {
   private readonly runner: ProcessRunner;
   private readonly immutableReads: ImmutableReadCache;
   private readonly historyPages: CommitHistoryPageCache;
+  private readonly historyCommitGraph: HistoryCommitGraphSidecar | undefined;
   private readonly fingerprintStat: StatLike | undefined;
   private readonly indexRefresh: GitIndexRefreshObserver | undefined;
   /** Successful read validations keyed by normalized repository path. */
@@ -307,6 +320,7 @@ export class GitService {
     this.runner = trackProcessInterruptions(runner);
     this.immutableReads = options.immutableReadCache ?? new ImmutableReadCache();
     this.historyPages = options.historyPageCache ?? new CommitHistoryPageCache();
+    this.historyCommitGraph = options.historyCommitGraph;
     this.fingerprintStat = options.fingerprintStat;
     this.operationRecovery = operationRecovery ?? new GitOperationRecoveryService(runner);
     this.integration = new GitIntegrationService(runner, this.operationRecovery);
@@ -1193,6 +1207,7 @@ export class GitService {
       if (cachedFirstPage !== null) {
         // Cached first-page rows were already verified consistent for `before.token`,
         // and `fpBefore` just confirmed the ref store is still in that exact state.
+        if (context.paths) this.historyCommitGraph?.noteHistory(request.repoPath, context.paths.commonDir, before.token);
         return { rows: cachedFirstPage, tipsToken: before.token, tipsChanged: false };
       }
     }
@@ -1254,6 +1269,9 @@ export class GitService {
     }
 
     if (consistent) {
+      if (context.paths && before.token !== null) {
+        this.historyCommitGraph?.noteHistory(request.repoPath, context.paths.commonDir, before.token);
+      }
       if (skip.skip === 0 && before.token !== null && repoFingerprint !== null) {
         const repoFingerprintAfter = await this.readFingerprint(context);
         if (repoFingerprintAfter === repoFingerprint) {
@@ -1313,7 +1331,7 @@ export class GitService {
         "--tags"
       ]
       : [];
-    const result = await this.runGit(repoPath, [
+    const args = [
       "log",
       "--topo-order",
       "--parents",
@@ -1323,9 +1341,33 @@ export class GitService {
       "--decorate=full",
       "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1e",
       ...revisions
-    ], undefined, undefined, env);
+    ];
+    const failed = (output: ProcessResult) => output.exitCode !== 0 || output.exceededLimit === true
+      || (output.terminationReason !== undefined && output.terminationReason !== "exited");
+    const commonDir = context?.paths?.commonDir;
+    const graph = commonDir && this.historyCommitGraph
+      ? await this.historyCommitGraph.readEnv(commonDir, env)
+      : { env, usesGraph: false };
+    let result = await this.runGit(repoPath, args, undefined, undefined, graph.env);
+    if (graph.usesGraph && commonDir && this.historyCommitGraph) {
+      const exitedWithError = result.exitCode !== 0 && !result.exceededLimit
+        && (result.terminationReason ?? "exited") === "exited";
+      if (exitedWithError) {
+        // The sidecar passed its checksum, but Git still failed while using
+        // it. Retry once without it and drop it if that succeeds. Timeouts,
+        // cancellation, and output limits say nothing about the graph.
+        const retry = await this.runGit(repoPath, args, undefined, undefined, env);
+        if (!failed(retry)) {
+          await this.historyCommitGraph.discard(commonDir);
+          result = retry;
+        }
+      } else if (!failed(result) && MALFORMED_COMMIT_GRAPH_WARNING.test(result.stderr)) {
+        // Git reported a malformed graph and read without it; the rows are fine.
+        await this.historyCommitGraph.discard(commonDir);
+      }
+    }
 
-    if (result.exitCode !== 0 || result.exceededLimit || (result.terminationReason && result.terminationReason !== "exited")) {
+    if (failed(result)) {
       const fallback = result.stderr.trim() || result.error || "Unable to read commit history.";
       throw new Error(context ? await this.readFailureMessage(repoPath, context, result, fallback) : fallback);
     }

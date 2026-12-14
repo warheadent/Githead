@@ -159,6 +159,7 @@ import { GitIdentityService } from "./gitIdentityService";
 import { GitOutputBatcher, runWithRepositoryGitOutput } from "./gitOutputBatcher";
 import { snapshotGitPushExecutionOptions } from "./gitPushBehavior";
 import { GitService } from "./gitService";
+import { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { DefaultGitHubClient, type GitHubClient } from "./githubClient";
 import { GitHubAuthService } from "./githubAuthService";
 import { forgetUnpublishedHistoryAfterPush, GitHubService } from "./githubService";
@@ -224,11 +225,21 @@ const backgroundHostedProcessRunner = new UtilityProcessRunner(
   hostedProcessRunner
 );
 const processLanes = new LaneProcessRunner(hostedProcessRunner, backgroundHostedProcessRunner);
-const processRunner = new CancellableProcessRunner(
-  new InstrumentedProcessRunner(processLanes, performanceDiagnostics)
-);
+const instrumentedProcessRunner = new InstrumentedProcessRunner(processLanes, performanceDiagnostics);
+const processRunner = new CancellableProcessRunner(instrumentedProcessRunner);
 const gitIndexRefresh = new GitIndexRefreshScheduler({ refresh: refreshRepositoryIndex });
-const gitService = new GitService(processRunner, undefined, { indexRefresh: gitIndexRefresh });
+const gitService = new GitService(processRunner, undefined, {
+  indexRefresh: gitIndexRefresh,
+  // History reads stream with a commit-graph. For repositories without one,
+  // a graph is kept under user data so the repository itself never changes.
+  historyCommitGraph: new HistoryCommitGraphSidecar({
+    rootDir: path.join(app.getPath("userData"), "history-commit-graphs"),
+    // Below the cancellable layer: cancelling the history read that
+    // scheduled a background write must not kill the write.
+    runner: instrumentedProcessRunner,
+    runInBackground: (operation) => processLanes.runInBackground(operation)
+  })
+});
 const gitIndexLockService = new GitIndexLockService(processRunner);
 const gitConfigService = new GitConfigService(processRunner);
 const gitExecutableService = new GitExecutableService(processRunner);
