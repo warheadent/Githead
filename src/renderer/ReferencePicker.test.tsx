@@ -250,4 +250,45 @@ describe("ReferencePicker", () => {
     expect(filterReferenceOptions(ties, "feature").map((option) => option.value)).toEqual(["x/feature-b", "x/feature-a"]);
     expect(filterReferenceOptions(ties, "")).toBe(ties);
   });
+
+  it("keeps Tab out of the virtual list so keyboard focus stays on the search field or moves past it", async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <ReferencePicker
+        value=""
+        options={manyOptions(50)}
+        actions={[{ label: "Manage branches…", onSelect }]}
+        ariaLabel="Select ref"
+        searchPlaceholder="Search"
+        onValueChange={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Select ref" }));
+    const search = screen.getByRole("combobox", { name: "Search" });
+    expect(document.activeElement).toBe(search);
+    expect(screen.getByRole("listbox", { name: "Select ref" }).tabIndex).toBe(-1);
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Manage branches…" }));
+  });
+
+  it("drops aria-activedescendant while a scroll has unmounted the active row", async () => {
+    const user = userEvent.setup();
+    render(<ReferencePicker value="" options={manyOptions(500)} ariaLabel="Select ref" searchPlaceholder="Search" onValueChange={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: "Select ref" }));
+    const search = screen.getByRole("combobox", { name: "Search" });
+    const list = screen.getByRole("listbox", { name: "Select ref" });
+    expect(activeOption(search)?.textContent).toBe("ref-0");
+
+    list.scrollTop = 5_000;
+    fireEvent.scroll(list);
+    expect(screen.queryByText("ref-0")).toBeNull();
+    expect(search.getAttribute("aria-activedescendant")).toBeNull();
+
+    // The keyboard brings the active row back into view and restores the reference.
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(activeOption(search)?.textContent).toBe("ref-1");
+  });
 });

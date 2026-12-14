@@ -1287,7 +1287,6 @@ function splitRecentLocalBranches(
   return { recent, remaining };
 }
 
-
 function getSearchText(item: QuickSwitcherItem): string {
   let text = searchTextCache.get(item);
   if (text === undefined) {

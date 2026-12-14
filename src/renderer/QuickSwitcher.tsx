@@ -158,7 +158,8 @@ export function QuickSwitcher({
     return { newBranch, manageBranches };
   }, [branchMode, sections]);
 
-  // Screen readers get the "N more" hints through the search field's description, outside the listbox.
+  // Screen readers get the "N more" hints through the search field's description, outside the listbox. It is not a
+  // live region: it changes on most keystrokes and would be announced twice alongside the description.
   const truncationSummary = useMemo(
     () => visibleSections
       .filter((section) => section.omittedCount && !section.omittedInPreview)
@@ -479,7 +480,7 @@ export function QuickSwitcher({
             </div>
           ) : null}
         </div>
-        <p id={truncationId} className="sr-only" role="status">{truncationSummary}</p>
+        <p id={truncationId} className="sr-only">{truncationSummary}</p>
         {branchMode && (branchActionItems.newBranch || branchActionItems.manageBranches) ? (
           <div className="quick-switcher-footer">
             <div className="quick-switcher-footer-actions">

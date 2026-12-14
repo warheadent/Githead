@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { areVirtualRowPropsEqual, FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
+import { areVirtualRowPropsEqual, FixedSizeVirtualList, type VisibleRange, type VirtualRowProps } from "./FixedSizeVirtualList";
 import { rankMatches, scoreReferenceMatch } from "./referenceMatch";
 
 /** Height of every list row, option or group heading. It matches the .reference-picker-row CSS. */
@@ -73,7 +73,9 @@ export function ReferencePicker({
   const selected = options.find((option) => option.value === value) ?? null;
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filteredOptions = useMemo(() => filterReferenceOptions(options, normalizedQuery), [normalizedQuery, options]);
-  const rows = useMemo(() => buildRows(filteredOptions), [filteredOptions]);
+  const { rows, rowIndexByOption } = useMemo(() => buildRows(filteredOptions), [filteredOptions]);
+  // The rows the virtual list has mounted; null until it first reports them.
+  const [renderedRange, setRenderedRange] = useState<VisibleRange | null>(null);
   const trimmedQuery = query.trim();
   const showCustomValue = Boolean(
     customValueLabel &&
@@ -83,6 +85,10 @@ export function ReferencePicker({
   // Options can shrink while the picker is open, so the stored index is clamped to the current list.
   const resolvedActiveIndex = Math.min(activeIndex, Math.max(0, filteredOptions.length - 1));
   const activeOption = filteredOptions[resolvedActiveIndex] ?? null;
+  // A wheel scroll can unmount the active row; aria-activedescendant must not point at a missing element.
+  const activeRowIndex = activeOption ? rowIndexByOption[resolvedActiveIndex] ?? -1 : -1;
+  const activeRowRendered = activeRowIndex >= 0
+    && (!renderedRange || (activeRowIndex >= renderedRange.start && activeRowIndex < renderedRange.end));
 
   const close = useCallback((): void => {
     setOpen(false);
@@ -182,7 +188,7 @@ export function ReferencePicker({
             aria-label={searchPlaceholder}
             aria-controls={listId}
             aria-expanded={open}
-            aria-activedescendant={activeOption ? `${listId}-${resolvedActiveIndex}` : undefined}
+            aria-activedescendant={activeRowRendered ? `${listId}-${resolvedActiveIndex}` : undefined}
             autoComplete="off"
             placeholder={searchPlaceholder}
             value={query}
@@ -204,6 +210,9 @@ export function ReferencePicker({
           overscan={6}
           ariaLabel={ariaLabel}
           multiSelectable={false}
+          // Keyboard focus stays in the search field, which drives the list through aria-activedescendant.
+          focusable={false}
+          onVisibleRangeChange={setRenderedRange}
           selectedKey={activeOption ? getOptionRowKey(activeOption) : null}
           renderItem={renderRow}
         />
@@ -303,18 +312,20 @@ function getRowKey(row: ReferencePickerRowItem): string {
   return row.key;
 }
 
-/** Adds a heading row wherever the group changes. */
-function buildRows(options: readonly ReferencePickerOption[]): ReferencePickerRowItem[] {
+/** Adds a heading row wherever the group changes, and maps each option to its row. */
+function buildRows(options: readonly ReferencePickerOption[]): { rows: ReferencePickerRowItem[]; rowIndexByOption: number[] } {
   const rows: ReferencePickerRowItem[] = [];
+  const rowIndexByOption: number[] = [];
   let previousGroup: string | undefined;
   options.forEach((option, optionIndex) => {
     if (option.group && option.group !== previousGroup) {
       rows.push({ kind: "group", key: `group:${rows.length}:${option.group}`, label: option.group });
     }
     previousGroup = option.group;
+    rowIndexByOption.push(rows.length);
     rows.push({ kind: "option", key: getOptionRowKey(option), option, optionIndex });
   });
-  return rows;
+  return { rows, rowIndexByOption };
 }
 
 /**

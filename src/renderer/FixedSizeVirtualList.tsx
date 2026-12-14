@@ -60,11 +60,19 @@ interface FixedSizeVirtualListProps<T> {
   scrollContainer?: HTMLElement | null;
   onNavigate?: (item: T, event: KeyboardEvent<HTMLDivElement>) => void;
   onItemKeyDown?: (item: T, index: number, event: KeyboardEvent<HTMLDivElement>) => number | undefined;
+  /**
+   * False leaves the list out of the Tab order, for a list that a combobox input drives through
+   * aria-activedescendant, so keyboard focus stays on the input.
+   */
+  focusable?: boolean;
+  /** Called after the rendered row range [start, end) changes, such as on scroll or resize. */
+  onVisibleRangeChange?: (range: Readonly<VisibleRange>) => void;
   renderOverlay?: (range: Readonly<VisibleRange>) => ReactNode;
   renderItem: (item: T, index: number, rowProps: VirtualRowProps) => ReactNode;
 }
 
-interface VisibleRange {
+/** A rendered row range: indexes from start up to, not including, end. */
+export interface VisibleRange {
   start: number;
   end: number;
 }
@@ -126,17 +134,19 @@ function computeVisibleRange(
 
 /**
  * Measures the spacer rather than the list root, so the root's padding is not counted as rows.
- * A container without a layout box, such as a hidden tab, keeps the last known offset. Client rects include CSS
- * transforms, such as a popover's zoom-in animation, so the distance is divided by the container's vertical scale;
- * otherwise a scaled list deep in its scroll range would compute an offset of thousands of pixels and render the
- * wrong rows.
+ * A container without a layout box, such as a hidden tab, keeps the last known offset.
+ *
+ * Client rects include CSS transforms, such as a popover's zoom-in animation, while scrollTop does not, so the rect
+ * distance is divided by the spacer's vertical scale. The scale comes from the spacer because its layout height is
+ * exactly `spacerHeight` (rows × row height). A ratio against offsetHeight would compare a fractional rect with an
+ * integer-rounded height, and that small error grows with the scroll distance.
  */
-function getSpacerOffset(container: HTMLElement, spacer: HTMLElement, lastOffset: number): number {
+function getSpacerOffset(container: HTMLElement, spacer: HTMLElement, spacerHeight: number, lastOffset: number): number {
   const containerRect = container.getBoundingClientRect();
   if (containerRect.width === 0 && containerRect.height === 0) return lastOffset;
-  const layoutHeight = container.offsetHeight;
-  const scale = layoutHeight > 0 && containerRect.height > 0 ? containerRect.height / layoutHeight : 1;
-  return (spacer.getBoundingClientRect().top - containerRect.top) / scale - container.clientTop + container.scrollTop;
+  const spacerRect = spacer.getBoundingClientRect();
+  const scale = spacerHeight > 0 && spacerRect.height > 0 ? spacerRect.height / spacerHeight : 1;
+  return (spacerRect.top - containerRect.top) / scale - container.clientTop + container.scrollTop;
 }
 
 function getScrollPaddingTop(container: HTMLElement): number {
@@ -172,6 +182,8 @@ export function FixedSizeVirtualList<T>({
   scrollContainer,
   onNavigate,
   onItemKeyDown,
+  focusable = true,
+  onVisibleRangeChange,
   renderOverlay,
   renderItem
 }: FixedSizeVirtualListProps<T>): ReactNode {
@@ -206,15 +218,15 @@ export function FixedSizeVirtualList<T>({
     if (scrollContainer === undefined) {
       const scroller = scrollerRef.current;
       if (!scroller) return null;
-      const offset = spacer ? getSpacerOffset(scroller, spacer, 0) : 0;
+      const offset = spacer ? getSpacerOffset(scroller, spacer, items.length * rowHeight, 0) : 0;
       return { scroller, offset };
     }
     if (!scrollContainer || !spacer) return null;
     if (refreshEmbeddedOffset) {
-      embeddedOffsetRef.current = getSpacerOffset(scrollContainer, spacer, embeddedOffsetRef.current);
+      embeddedOffsetRef.current = getSpacerOffset(scrollContainer, spacer, items.length * rowHeight, embeddedOffsetRef.current);
     }
     return { scroller: scrollContainer, offset: embeddedOffsetRef.current };
-  }, [scrollContainer]);
+  }, [items.length, rowHeight, scrollContainer]);
 
   const syncScrollState = useCallback((frame: Readonly<ScrollFrame>) => {
     updateVisibleRange(computeVisibleRange(
@@ -247,7 +259,7 @@ export function FixedSizeVirtualList<T>({
   const syncStandaloneViewport = useEffectEvent(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, 0) : 0;
+    const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, items.length * rowHeight, 0) : 0;
     embeddedOffsetRef.current = offset;
     const nextRange = getVisibleRange(
       items.length,
@@ -293,7 +305,7 @@ export function FixedSizeVirtualList<T>({
     if (!embedded) {
       const scroller = scrollerRef.current;
       if (!scroller) return;
-      const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, 0) : 0;
+      const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, items.length * rowHeight, 0) : 0;
       embeddedOffsetRef.current = offset;
       const paddingBottom = Number.parseFloat(window.getComputedStyle(scroller).paddingBottom);
       const bottomInset = Number.isFinite(paddingBottom) ? paddingBottom : 0;
@@ -404,6 +416,8 @@ export function FixedSizeVirtualList<T>({
     return start === visibleRange.start && end === visibleRange.end ? visibleRange : { start, end };
   }, [items.length, visibleRange]);
   const visibleItems = useMemo(() => items.slice(range.start, range.end), [items, range.end, range.start]);
+  const notifyVisibleRange = useEffectEvent((nextRange: Readonly<VisibleRange>) => onVisibleRangeChange?.(nextRange));
+  useEffect(() => notifyVisibleRange(range), [range]);
   const targetFocusKey = focusedKey ?? selectedKey ?? null;
   const focusIndex = useMemo(
     () => (hasOnNavigate ? findIndexByKey(targetFocusKey) : -1),
@@ -474,7 +488,7 @@ export function FixedSizeVirtualList<T>({
       role={role}
       aria-label={ariaLabel}
       aria-multiselectable={multiSelectable}
-      tabIndex={onNavigate && items.length > 0 ? -1 : 0}
+      tabIndex={!focusable || (onNavigate && items.length > 0) ? -1 : 0}
       onKeyDown={handleKeyDown}
       onFocusCapture={onNavigate ? (event) => {
         const row = event.target.closest<HTMLElement>("[data-virtual-index]");

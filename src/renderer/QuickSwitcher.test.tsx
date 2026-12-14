@@ -466,9 +466,12 @@ describe("QuickSwitcher", () => {
 
     // The visual hint is hidden from the accessibility tree; the search field describes the truncation instead.
     const describedBy = searchField().getAttribute("aria-describedby");
-    expect(describedBy && document.getElementById(describedBy)?.textContent).toBe("41 more matching remote branches. Refine your search.");
-    expect(screen.getByRole("status").textContent).toBe("41 more matching remote branches. Refine your search.");
-    expect(remoteGroup.contains(screen.getByRole("status"))).toBe(false);
+    const description = describedBy ? document.getElementById(describedBy) : null;
+    expect(description?.textContent).toBe("41 more matching remote branches. Refine your search.");
+    expect(screen.getByRole("listbox").contains(description)).toBe(false);
+    // A description only, not a live region, so it is not announced twice per keystroke.
+    expect(description?.getAttribute("role")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
 
     fireEvent.change(searchField(), { target: { value: "topic-139" } });
     fireEvent.keyDown(searchField(), { key: "Enter" });
@@ -486,6 +489,6 @@ describe("QuickSwitcher", () => {
     const localGroup = screen.getByRole("group", { name: "Branches" });
     expect(within(localGroup).getAllByRole("option")).toHaveLength(BRANCH_ROW_LIMIT);
     expect(within(localGroup).getByText("6 more local branches. Type to search.")).toBeTruthy();
-    expect(screen.getByRole("status").textContent).toBe("6 more local branches. Type to search.");
+    expect(document.getElementById(searchField().getAttribute("aria-describedby") ?? "")?.textContent).toBe("6 more local branches. Type to search.");
   });
 });
