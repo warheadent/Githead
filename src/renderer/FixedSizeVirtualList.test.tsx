@@ -201,6 +201,50 @@ describe("FixedSizeVirtualList", () => {
     expect(screen.getByText("file-50")).toBeTruthy();
   });
 
+  it.each([
+    { name: "no transform with a fractional viewport height", scale: 1 },
+    { name: "a 95% zoom-in transform", scale: 0.95 },
+    { name: "a 125% transform", scale: 1.25 }
+  ])("measures its offset in layout pixels deep in a long list under $name", ({ scale }) => {
+    // 10,000 rows of 20px: a 200,000px spacer scrolled to 150,000px, where the true offset is 0.
+    renderList(Array.from({ length: 10_000 }, (_, index) => `file-${index}`));
+    const list = screen.getByRole("listbox", { name: "Files" });
+    const spacer = list.querySelector<HTMLElement>(".virtual-list-spacer")!;
+    Object.defineProperty(list, "scrollTop", { configurable: true, writable: true, value: 150_000 });
+    // Layout sizes round to whole pixels while client rects stay fractional and include transforms.
+    Object.defineProperty(list, "offsetHeight", { configurable: true, value: 700 });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 41.3, height: 700.4 * scale, width: 200 } as DOMRect);
+    vi.spyOn(spacer, "getBoundingClientRect").mockImplementation(() => ({
+      top: 41.3 - list.scrollTop * scale,
+      height: 200_000 * scale,
+      width: 200
+    } as DOMRect));
+    act(() => resizeCallback?.([], {} as ResizeObserver));
+    const options = screen.getAllByRole("option");
+    // Rows 7,500-7,504 fill the 100px viewport, plus two rows of overscan on each side.
+    expect(options[0]?.textContent).toBe("file-7498");
+    expect(options.at(-1)?.textContent).toBe("file-7506");
+  });
+
+  it("reveals a selection deep in a long list without drifting by a row", () => {
+    const items = Array.from({ length: 10_000 }, (_, index) => `file-${index}`);
+    const view = renderList(items);
+    const list = screen.getByRole("listbox", { name: "Files" });
+    const spacer = list.querySelector<HTMLElement>(".virtual-list-spacer")!;
+    // Start deep in the list, where a measuring error is largest.
+    Object.defineProperty(list, "scrollTop", { configurable: true, writable: true, value: 100_000 });
+    Object.defineProperty(list, "offsetHeight", { configurable: true, value: 700 });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 0, height: 700.4, width: 200 } as DOMRect);
+    vi.spyOn(spacer, "getBoundingClientRect").mockImplementation(() => ({ top: -list.scrollTop, height: 200_000, width: 200 } as DOMRect));
+    view.rerender(
+      <FixedSizeVirtualList items={items} itemKey={(item) => item} rowHeight={20} overscan={2} ariaLabel="Files"
+        selectedKey="file-9000" className="file-list" renderItem={(item, index, props) => <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>} />
+    );
+    // The row's bottom (9,001 × 20) meets the bottom of the 100px viewport exactly.
+    expect(list.scrollTop).toBe(179_920);
+    expect(screen.getByText("file-9000")).toBeTruthy();
+  });
+
   it("clamps scroll position when the item set shrinks", () => {
     const items = Array.from({ length: 100 }, (_, index) => `file-${index}`);
     const view = renderList(items);
@@ -516,7 +560,8 @@ describe("FixedSizeVirtualList", () => {
     const getBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this === list) return { top: 40, width: 300, height: 100 } as DOMRect;
-      if (this === spacer) return { top: 40 + 8 - scrollTop, width: 284, height: items.length * 20 } as DOMRect;
+      // The spacer's rect follows its rendered height, which shrinks with the items.
+      if (this === spacer) return { top: 40 + 8 - scrollTop, width: 284, height: Number.parseFloat(spacer.style.height) } as DOMRect;
       return getBoundingClientRect.call(this);
     });
     const getComputedStyle = window.getComputedStyle.bind(window);

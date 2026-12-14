@@ -101,6 +101,7 @@ export function QuickSwitcher({
 }: QuickSwitcherProps): ReactNode {
   const id = useId();
   const listId = `${id}-list`;
+  const truncationId = `${id}-truncation`;
   const inputRef = useRef<HTMLInputElement>(null);
   // The control that had focus when the switcher opened, such as the header's branch pill. Mode changes keep it.
   const [opener] = useState(() => {
@@ -156,6 +157,16 @@ export function QuickSwitcher({
     const manageBranches = actionsSection?.items.find((item) => item.kind === "branch-action" && item.payload.action === "manage-branches") ?? null;
     return { newBranch, manageBranches };
   }, [branchMode, sections]);
+
+  // Screen readers get the "N more" hints through the search field's description, outside the listbox. It is not a
+  // live region: it changes on most keystrokes and would be announced twice alongside the description.
+  const truncationSummary = useMemo(
+    () => visibleSections
+      .filter((section) => section.omittedCount && !section.omittedInPreview)
+      .map((section) => describeOmittedBranches(section, searching))
+      .join(" "),
+    [searching, visibleSections]
+  );
 
   const hasAllScopeMatches = useMemo(() => {
     if (!branchMode || !searching || effectiveBranchScope === "all" || items.length > 0) return false;
@@ -285,6 +296,7 @@ export function QuickSwitcher({
             aria-expanded="true"
             aria-controls={listId}
             aria-activedescendant={activeOptionId}
+            aria-describedby={truncationSummary ? truncationId : undefined}
             placeholder={PLACEHOLDERS[mode]}
             value={query}
             autoComplete="off"
@@ -408,19 +420,7 @@ export function QuickSwitcher({
                     </div>
                   ) : (
                     <div className="quick-switcher-more" role="none">
-                      <span>
-                        {searching
-                          ? section.id === "branches-local"
-                            ? section.omittedCount === 1
-                              ? "1 more matching local branch. Refine your search."
-                              : `${section.omittedCount} more matching local branches. Refine your search.`
-                            : section.omittedCount === 1
-                              ? "1 more matching remote branch. Refine your search."
-                              : `${section.omittedCount} more matching remote branches. Refine your search.`
-                          : section.omittedCount === 1
-                            ? "1 more remote branch. Type to search."
-                            : `${section.omittedCount} more remote branches. Type to search.`}
-                      </span>
+                      <span aria-hidden="true">{describeOmittedBranches(section, searching)}</span>
                       {branchMode ? (
                         <button
                           type="button"
@@ -480,6 +480,7 @@ export function QuickSwitcher({
             </div>
           ) : null}
         </div>
+        <p id={truncationId} className="sr-only">{truncationSummary}</p>
         {branchMode && (branchActionItems.newBranch || branchActionItems.manageBranches) ? (
           <div className="quick-switcher-footer">
             <div className="quick-switcher-footer-actions">
@@ -519,6 +520,16 @@ export function QuickSwitcher({
       </DialogContent>
     </Dialog>
   );
+}
+
+/** The "N more" hint for a capped branch section. */
+function describeOmittedBranches(section: QuickSwitcherSection, searching: boolean): string {
+  const count = section.omittedCount ?? 0;
+  const kind = section.id === "branches-local" ? "local" : "remote";
+  const noun = count === 1 ? "branch" : "branches";
+  return searching
+    ? `${count} more matching ${kind} ${noun}. Refine your search.`
+    : `${count} more ${kind} ${noun}. Type to search.`;
 }
 
 /** Builds a row as a plain element so a context menu trigger can merge its props into it. */

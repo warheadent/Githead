@@ -4385,6 +4385,30 @@ textarea,
   text-align: center;
 }
 
+.reference-picker-list.is-empty {
+  flex-basis: auto;
+  padding-bottom: 0;
+}
+
+/* Virtual rows share one fixed height (REFERENCE_PICKER_ROW_HEIGHT in ReferencePicker.tsx). */
+.reference-picker-row {
+  box-sizing: border-box;
+  height: 34px;
+}
+
+.reference-picker-group.reference-picker-row {
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+  padding: 0 8px 4px;
+  white-space: nowrap;
+}
+
+.reference-picker-custom {
+  flex: 0 0 auto;
+  padding: 0 6px 6px;
+}
+
 .reference-picker-actions {
   flex: 0 0 auto;
   border-top: 1px solid var(--border);

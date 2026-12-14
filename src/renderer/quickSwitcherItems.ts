@@ -36,6 +36,7 @@ import {
   repositoryPreference,
   type RepositoryOrganization
 } from "./repositoryOrganization";
+import { rankMatches, scoreReferenceMatch } from "./referenceMatch";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 import { formatRepoSyncStatusDescription } from "./SyncCountChip";
 import type { WorkspaceView } from "./useWorkspaceNavigation";
@@ -59,8 +60,12 @@ export type QuickSwitcherSectionId =
 export type BranchSwitcherScope = "all" | "local" | "remote";
 export type BranchSwitcherSort = "recent" | "name";
 
-/** Remote branch rows shown until the user types a query or expands them. */
-export const REMOTE_BRANCH_ROW_LIMIT = 100;
+/**
+ * Most rows a branch section renders before it reports the rest as "N more". The command palette caps its local and
+ * remote branch sections with and without a query, ranking matches first while searching. The branch pill caps
+ * remote branches, and local branches while searching, and offers Show all.
+ */
+export const BRANCH_ROW_LIMIT = 100;
 /** Minimum number of local branches before branch mode separates a top Recent group. */
 export const RECENT_BRANCH_GROUP_THRESHOLD = 6;
 /** Maximum branches shown in the top Recent group (including the current branch). */
@@ -909,8 +914,8 @@ export function buildQuickSwitcherSections(mode: QuickSwitcherMode, input: Quick
 }
 
 export interface QuickSwitcherFilterOptions {
-  /** Maximum branch rows kept per section before truncation. Defaults to REMOTE_BRANCH_ROW_LIMIT. */
-  remoteBranchLimit?: number;
+  /** Maximum branch rows kept per section before truncation. Defaults to BRANCH_ROW_LIMIT. */
+  branchRowLimit?: number;
 }
 
 export interface BranchSwitcherFilterOptions extends QuickSwitcherFilterOptions {
@@ -952,28 +957,38 @@ function capItems(
 
 /**
  * Keeps the items whose label, title or keywords contain every whitespace-separated query token, ignoring case.
- * Section order and item order are kept and empty sections are dropped. Large branch sections are capped and
- * report how many items they left out.
+ * Section order is kept and empty sections are dropped. Item order is kept, except that matching branches are ranked
+ * by match quality (the current branch first among equal scores, then input order). Local and remote branch sections
+ * are capped at `branchRowLimit` with or without a query, after ranking, so the palette renders a bounded list while
+ * exact and best matches stay visible. Capped sections report how many items they left out.
  */
 export function filterQuickSwitcherItems(
   sections: readonly QuickSwitcherSection[],
   query: string,
-  { remoteBranchLimit = REMOTE_BRANCH_ROW_LIMIT }: QuickSwitcherFilterOptions = {}
+  { branchRowLimit = BRANCH_ROW_LIMIT }: QuickSwitcherFilterOptions = {}
 ): QuickSwitcherSection[] {
   const tokens = tokenizeQuery(query);
   const result: QuickSwitcherSection[] = [];
 
   for (const section of sections) {
-    if (!tokens.length) {
-      if (section.id === "branches-remote" && section.items.length > remoteBranchLimit) {
-        result.push({
-          ...section,
-          items: section.items.slice(0, remoteBranchLimit),
-          omittedCount: section.items.length - remoteBranchLimit
-        });
-      } else if (section.items.length) {
+    if (section.id === "branches-local" || section.id === "branches-remote") {
+      const items = tokens.length ? rankBranchMatches(section.items, tokens, compareCurrentFirst) : section.items;
+      if (!items.length) continue;
+      if (items.length <= branchRowLimit && items === section.items) {
         result.push(section);
+        continue;
       }
+      const capped = capItems(items, branchRowLimit, false);
+      result.push({
+        ...section,
+        items: capped.items,
+        ...(capped.omittedCount ? { omittedCount: capped.omittedCount } : {})
+      });
+      continue;
+    }
+
+    if (!tokens.length) {
+      if (section.items.length) result.push(section);
       continue;
     }
 
@@ -1020,7 +1035,7 @@ export function filterBranchSwitcherSections(
     recentBranches = [],
     showAllRemote = false,
     showAllLocal = false,
-    remoteBranchLimit = REMOTE_BRANCH_ROW_LIMIT
+    branchRowLimit = BRANCH_ROW_LIMIT
   }: BranchSwitcherFilterOptions = {}
 ): QuickSwitcherSection[] {
   const tokens = tokenizeQuery(query);
@@ -1048,7 +1063,7 @@ export function filterBranchSwitcherSections(
       }
       return out;
     }
-    const capped = searching ? capItems(items, remoteBranchLimit, showAllLocal) : { items };
+    const capped = searching ? capItems(items, branchRowLimit, showAllLocal) : { items };
     return [{
       id: "branches-local",
       key: "branches-local",
@@ -1061,7 +1076,7 @@ export function filterBranchSwitcherSections(
   if (scope === "remote") {
     const items = remoteSection ? filterAndRankBranchItems(remoteSection.items, tokens, sort, mruRank) : [];
     if (!items.length) return [];
-    const capped = capItems(items, remoteBranchLimit, showAllRemote);
+    const capped = capItems(items, branchRowLimit, showAllRemote);
     return [{
       id: "branches-remote",
       key: "branches-remote",
@@ -1089,7 +1104,7 @@ export function filterBranchSwitcherSections(
   if (searching) {
     const out: QuickSwitcherSection[] = [];
     if (filteredLocal.length) {
-      const cappedLocal = capItems(filteredLocal, remoteBranchLimit, showAllLocal);
+      const cappedLocal = capItems(filteredLocal, branchRowLimit, showAllLocal);
       out.push({
         id: "branches-local",
         key: "branches-local",
@@ -1099,7 +1114,7 @@ export function filterBranchSwitcherSections(
       });
     }
     if (filteredRemote.length) {
-      const cappedRemote = capItems(filteredRemote, remoteBranchLimit, showAllRemote);
+      const cappedRemote = capItems(filteredRemote, branchRowLimit, showAllRemote);
       out.push({
         id: "branches-remote",
         key: "branches-remote",
@@ -1144,7 +1159,7 @@ export function filterBranchSwitcherSections(
       out.push({ id: "branches-local", key: "branches-local", label: localSection?.label ?? "Local", items: filteredLocal });
     }
     if (filteredRemote.length) {
-      const cappedRemote = capItems(filteredRemote, remoteBranchLimit, showAllRemote);
+      const cappedRemote = capItems(filteredRemote, branchRowLimit, showAllRemote);
       out.push({
         id: "branches-remote",
         key: "branches-remote",
@@ -1227,22 +1242,36 @@ function filterAndRankBranchItems(
   mruRank: ReadonlyMap<string, number>
 ): QuickSwitcherItem[] {
   if (!tokens.length) return sortBranchItems(items, sort, mruRank);
+  return rankBranchMatches(items, tokens, (left, right) => compareBranchItems(left, right, sort, mruRank));
+}
 
-  // Filter before sorting and precompute each match score once (Schwartzian transform) so
-  // sorting only touches matched items and never recomputes scores inside the comparator.
+/**
+ * Keeps the branch items that match every token and orders them by match quality. A remote branch scores the better
+ * of its short name and its full ref name, so `origin/feat` finds `origin/feat` first. Ties use `tieBreak`, or keep
+ * their input order when it is absent.
+ */
+function rankBranchMatches(
+  items: readonly QuickSwitcherItem[],
+  tokens: readonly string[],
+  tieBreak?: (left: QuickSwitcherItem, right: QuickSwitcherItem) => number
+): QuickSwitcherItem[] {
   const fullQuery = tokens.join(" ");
-  const scored: Array<{ item: QuickSwitcherItem; score: number }> = [];
-  for (let index = 0; index < items.length; index += 1) {
-    const item = items[index]!;
-    if (!matchesTokens(item, tokens)) continue;
-    scored.push({ item, score: scoreBranchMatch(item, tokens, fullQuery) });
-  }
-  if (scored.length <= 1) return scored.map((entry) => entry.item);
+  return rankMatches(
+    items,
+    (item) => matchesTokens(item, tokens),
+    (item) => {
+      const titleScore = scoreReferenceMatch(item.title, tokens, fullQuery);
+      const branch = item.kind === "branch" ? item.payload.item : null;
+      return branch?.kind === "remote"
+        ? Math.max(titleScore, scoreReferenceMatch(branch.remoteBranch.name, tokens, fullQuery))
+        : titleScore;
+    },
+    tieBreak
+  );
+}
 
-  scored.sort((left, right) => (
-    right.score - left.score || compareBranchItems(left.item, right.item, sort, mruRank)
-  ));
-  return scored.map((entry) => entry.item);
+function compareCurrentFirst(left: QuickSwitcherItem, right: QuickSwitcherItem): number {
+  return left.current === right.current ? 0 : left.current ? -1 : 1;
 }
 
 function splitRecentLocalBranches(
@@ -1256,22 +1285,6 @@ function splitRecentLocalBranches(
   const recentIds = new Set(recent.map((item) => item.id));
   const remaining = sortedLocal.filter((item) => !recentIds.has(item.id));
   return { recent, remaining };
-}
-
-function scoreBranchMatch(item: QuickSwitcherItem, tokens: readonly string[], fullQuery: string): number {
-  const title = item.title.toLocaleLowerCase();
-  const slashIndex = title.lastIndexOf("/");
-  const leaf = slashIndex >= 0 ? title.slice(slashIndex + 1) : title;
-  let score = 0;
-  if (title === fullQuery || leaf === fullQuery) score += 100;
-  else if (leaf.startsWith(fullQuery)) score += 60;
-  else if (title.startsWith(fullQuery)) score += 45;
-  for (const token of tokens) {
-    if (leaf.startsWith(token)) score += 20;
-    else if (leaf.includes(token)) score += 10;
-    else if (title.includes(token)) score += 5;
-  }
-  return score;
 }
 
 function getSearchText(item: QuickSwitcherItem): string {

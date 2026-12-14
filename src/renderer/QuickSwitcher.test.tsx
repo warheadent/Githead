@@ -7,7 +7,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { gitCapabilities, type AppUpdateState, type RepoSummary } from "../shared/types";
 import { QuickSwitcher, toAriaKeyShortcuts, type QuickSwitcherBranchFetchControl } from "./QuickSwitcher";
 import {
-  REMOTE_BRANCH_ROW_LIMIT,
+  BRANCH_ROW_LIMIT,
   buildQuickSwitcherSections,
   type QuickSwitcherInput,
   type QuickSwitcherItem,
@@ -419,7 +419,7 @@ describe("QuickSwitcher", () => {
   });
 
   it("caps massive single-character search matches and lets the user expand them with Show all", () => {
-    const remoteBranches = Array.from({ length: REMOTE_BRANCH_ROW_LIMIT + 15 }, (_, index) => ({
+    const remoteBranches = Array.from({ length: BRANCH_ROW_LIMIT + 15 }, (_, index) => ({
       name: `origin/feat/topic-${index}`,
       remote: "origin",
       branch: `feat/topic-${index}`
@@ -431,10 +431,64 @@ describe("QuickSwitcher", () => {
 
     fireEvent.change(searchField(), { target: { value: "t" } });
     const remoteGroup = screen.getByRole("group", { name: "Remote" });
-    expect(within(remoteGroup).getAllByRole("option")).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
+    expect(within(remoteGroup).getAllByRole("option")).toHaveLength(BRANCH_ROW_LIMIT);
     expect(within(remoteGroup).getByText("15 more matching remote branches. Refine your search.")).toBeTruthy();
 
     fireEvent.click(within(remoteGroup).getByRole("button", { name: "Show all" }));
-    expect(within(remoteGroup).getAllByRole("option")).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 15);
+    expect(within(remoteGroup).getAllByRole("option")).toHaveLength(BRANCH_ROW_LIMIT + 15);
+  });
+
+  it("renders a bounded, ranked branch list in the command palette and keeps the exact match first", () => {
+    const remoteBranches = [
+      ...Array.from({ length: BRANCH_ROW_LIMIT + 40 }, (_, index) => ({
+        name: `origin/feat/topic-${index}`,
+        remote: "origin",
+        branch: `feat/topic-${index}`
+      })),
+      { name: "origin/feat", remote: "origin", branch: "feat" }
+    ];
+    const { onSelect } = renderSwitcher({ input: createInput({ summary: createSummary({ remoteBranches }) }) });
+
+    fireEvent.change(searchField(), { target: { value: "feat" } });
+    const remoteGroup = screen.getByRole("group", { name: "Remote branches" });
+    const rows = within(remoteGroup).getAllByRole("option");
+    expect(rows).toHaveLength(BRANCH_ROW_LIMIT);
+    expect(rows[0]?.getAttribute("aria-label")).toMatch(/^feat, /);
+    expect(within(remoteGroup).getByText("41 more matching remote branches. Refine your search.")).toBeTruthy();
+    // The palette has no Show all; refining the query is the way to reach omitted rows.
+    expect(within(remoteGroup).queryByRole("button", { name: "Show all" })).toBeNull();
+
+    // Keyboard navigation moves through the bounded list and wraps at its end.
+    const first = screen.getAllByRole("option")[0]!;
+    expect(searchField().getAttribute("aria-activedescendant")).toBe(first.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField().getAttribute("aria-activedescendant")).toBe(screen.getAllByRole("option").at(-1)?.id);
+
+    // The visual hint is hidden from the accessibility tree; the search field describes the truncation instead.
+    const describedBy = searchField().getAttribute("aria-describedby");
+    const description = describedBy ? document.getElementById(describedBy) : null;
+    expect(description?.textContent).toBe("41 more matching remote branches. Refine your search.");
+    expect(screen.getByRole("listbox").contains(description)).toBe(false);
+    // A description only, not a live region, so it is not announced twice per keystroke.
+    expect(description?.getAttribute("role")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    fireEvent.change(searchField(), { target: { value: "topic-139" } });
+    fireEvent.keyDown(searchField(), { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "branch", title: "feat/topic-139" }));
+    expect(searchField().getAttribute("aria-describedby")).toBeNull();
+  });
+
+  it("bounds local branches in the command palette before the user types", () => {
+    const branches = [
+      { name: "main", current: true, upstream: "origin/main" },
+      ...Array.from({ length: BRANCH_ROW_LIMIT + 5 }, (_, index) => ({ name: `topic-${index}`, current: false, upstream: null }))
+    ];
+    renderSwitcher({ input: createInput({ summary: createSummary({ branches }) }) });
+
+    const localGroup = screen.getByRole("group", { name: "Branches" });
+    expect(within(localGroup).getAllByRole("option")).toHaveLength(BRANCH_ROW_LIMIT);
+    expect(within(localGroup).getByText("6 more local branches. Type to search.")).toBeTruthy();
+    expect(document.getElementById(searchField().getAttribute("aria-describedby") ?? "")?.textContent).toBe("6 more local branches. Type to search.");
   });
 });
