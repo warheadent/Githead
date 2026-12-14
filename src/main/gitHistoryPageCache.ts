@@ -7,31 +7,25 @@ import { mapWithConcurrency } from "./asyncMap";
 import { estimateRetainedBytes, type RepoReadPaths } from "./immutableReadCache";
 
 /**
- * Total retained heap budget for cached commit history page windows across all
- * repositories and scopes.
+ * Total retained heap budget for cached first-page commit history snapshots
+ * across all repositories and scopes.
  */
-export const HISTORY_PAGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
-/**
- * Maximum retained bytes for one `(repo, scope)` sliding window. Holds roughly
- * 10 000 typical commit rows while capping per-session memory.
- */
-export const HISTORY_PAGE_CACHE_MAX_SESSION_BYTES = 8 * 1024 * 1024;
-/** Maximum number of `(repo, scope)` windows retained simultaneously. */
+export const HISTORY_PAGE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+/** Maximum number of `(repo, scope)` first-page snapshots retained simultaneously. */
 export const HISTORY_PAGE_CACHE_MAX_SESSIONS = 8;
-/** Idle lifetime before cached windows are dropped and relative dates refresh. */
+/** Lifetime before cached first-page snapshots expire so relative dates stay fresh. */
 export const HISTORY_PAGE_CACHE_IDLE_TTL_MS = 60_000;
 /** Maximum repositories retained in the ref-store-keyed tips cache. */
 export const HISTORY_TIPS_CACHE_MAX_REPOS = 32;
-/** Minimum rows prefetched when paging past the first page (`skip > 0`). */
-export const HISTORY_PREFETCH_MIN_CHUNK_ROWS = 1_000;
-/** Maximum rows prefetched in a single speculative chunk. */
-export const HISTORY_PREFETCH_MAX_CHUNK_ROWS = 4_000;
 /** Loose-ref walk cap before falling back to Git's `for-each-ref`. */
 export const HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES = 4_000;
 /** Files up to this size (`packed-refs`, `HEAD`, `shallow`, `tables.list`) are hashed by content. */
 export const HISTORY_REF_FINGERPRINT_CONTENT_LIMIT_BYTES = 1 * 1024 * 1024;
 
 const LOOSE_REF_STAT_CONCURRENCY = 64;
+/** Loose refs modified within this window are content-hashed to avoid same-tick mtime aliasing on coarse filesystems. */
+const RACY_LOOSE_REF_WINDOW_MS = 2_500;
+const RACY_LOOSE_REF_MAX_BYTES = 256;
 
 export interface HistoryTipsSnapshot {
   token: string | null;
@@ -45,29 +39,24 @@ export interface CachedHistoryTips {
   tips: HistoryTipsSnapshot & { token: string };
 }
 
-export type HistoryWindowReadPlan =
-  | { kind: "hit"; rows: GitCommitGraphRow[] }
-  | { kind: "extend"; prefixRows: GitCommitGraphRow[]; fetchSkip: number; fetchCount: number }
-  | { kind: "replace"; fetchSkip: number; fetchCount: number };
+export type HistoryRefStoreFingerprintResult =
+  | { kind: "ok"; fingerprint: string }
+  | { kind: "transient" }
+  | { kind: "unsupported" };
 
-interface HistoryWindowSession {
+interface CachedFirstPage {
   key: string;
   repoKey: string;
-  scope: CommitHistoryScope;
   tipsToken: string;
   repoFingerprint: string;
-  windowStart: number;
+  limit: number;
   rows: GitCommitGraphRow[];
-  rowBytes: number[];
-  exhausted: boolean;
   bytes: number;
   createdAt: number;
-  lastAccessedAt: number;
 }
 
 export interface CommitHistoryPageCacheOptions {
   maxBytes?: number;
-  maxSessionBytes?: number;
   maxSessions?: number;
   idleTtlMs?: number;
   maxTipsRepos?: number;
@@ -79,26 +68,27 @@ export interface CommitHistoryPageCacheOptions {
  * - Maps a cheap filesystem ref-store fingerprint to the last verified
  *   `HistoryTipsSnapshot` so unchanged pages skip spawning `rev-parse` and
  *   streaming `for-each-ref`.
- * - Keeps a byte- and TTL-bounded sliding window of parsed `git log` rows per
- *   `(repo, scope)` keyed by `(tipsToken, repoFingerprint)` so sequential
- *   scrolling grows geometrically in O(N) total commits walked instead of
- *   re-walking O(K^2) commits with repeated `--skip`.
+ * - Caches the first page (`skip === 0`) per `(repo, scope)` keyed by
+ *   `(tipsToken, repoFingerprint, limit)` with a bounded byte budget and TTL
+ *   so unchanged refreshes serve in 0 Git spawns while leaving multi-page
+ *   sizing owned solely by the renderer's `historyPaging`.
+ * - Remembers repositories whose loose-ref count exceeds the fingerprint walk
+ *   cap so subsequent pages skip aborted directory walks.
  */
 export class CommitHistoryPageCache {
   private readonly maxBytes: number;
-  private readonly maxSessionBytes: number;
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
   private readonly maxTipsRepos: number;
   private readonly now: () => number;
   private readonly tipsByRepo = new Map<string, CachedHistoryTips>();
-  private readonly sessions = new Map<string, HistoryWindowSession>();
+  private readonly unsupportedUntilByRepo = new Map<string, number>();
+  private readonly firstPages = new Map<string, CachedFirstPage>();
   private totalBytes = 0;
   private cleanupTimer: NodeJS.Timeout | undefined;
 
   constructor(options: CommitHistoryPageCacheOptions = {}) {
     this.maxBytes = options.maxBytes ?? HISTORY_PAGE_CACHE_MAX_BYTES;
-    this.maxSessionBytes = Math.min(options.maxSessionBytes ?? HISTORY_PAGE_CACHE_MAX_SESSION_BYTES, this.maxBytes);
     this.maxSessions = options.maxSessions ?? HISTORY_PAGE_CACHE_MAX_SESSIONS;
     this.idleTtlMs = options.idleTtlMs ?? HISTORY_PAGE_CACHE_IDLE_TTL_MS;
     this.maxTipsRepos = options.maxTipsRepos ?? HISTORY_TIPS_CACHE_MAX_REPOS;
@@ -106,7 +96,7 @@ export class CommitHistoryPageCache {
   }
 
   get sessionCount(): number {
-    return this.sessions.size;
+    return this.firstPages.size;
   }
 
   get bytes(): number {
@@ -126,6 +116,7 @@ export class CommitHistoryPageCache {
   }
 
   setTips(repoKey: string, entry: CachedHistoryTips): void {
+    this.unsupportedUntilByRepo.delete(repoKey);
     this.tipsByRepo.delete(repoKey);
     this.tipsByRepo.set(repoKey, entry);
     while (this.tipsByRepo.size > this.maxTipsRepos) {
@@ -135,145 +126,104 @@ export class CommitHistoryPageCache {
     }
   }
 
-  planWindowRead(
+  isFingerprintUnsupported(repoKey: string): boolean {
+    const until = this.unsupportedUntilByRepo.get(repoKey);
+    if (until === undefined) return false;
+    if (this.now() >= until) {
+      this.unsupportedUntilByRepo.delete(repoKey);
+      return false;
+    }
+    return true;
+  }
+
+  markFingerprintUnsupported(repoKey: string): void {
+    this.tipsByRepo.delete(repoKey);
+    this.unsupportedUntilByRepo.delete(repoKey);
+    this.unsupportedUntilByRepo.set(repoKey, this.now() + this.idleTtlMs);
+    while (this.unsupportedUntilByRepo.size > this.maxTipsRepos) {
+      const oldestKey = this.unsupportedUntilByRepo.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.unsupportedUntilByRepo.delete(oldestKey);
+    }
+  }
+
+  getFirstPage(
     repoKey: string,
     scope: CommitHistoryScope,
     tipsToken: string,
     repoFingerprint: string,
-    skip: number,
-    limit: number,
-    isRefresh: boolean
-  ): HistoryWindowReadPlan {
+    limit: number
+  ): GitCommitGraphRow[] | null {
     const now = this.now();
     this.pruneExpired(now);
     const key = sessionKey(repoKey, scope);
-    const session = this.sessions.get(key);
-    if (session) {
-      const stale = session.tipsToken !== tipsToken
-        || session.repoFingerprint !== repoFingerprint
-        || (isRefresh && now - session.createdAt > this.idleTtlMs);
-      if (stale) {
-        this.deleteSession(key);
-      } else {
-        session.lastAccessedAt = now;
-        this.sessions.delete(key);
-        this.sessions.set(key, session);
-        return planAgainstSession(session, skip, limit);
-      }
+    const entry = this.firstPages.get(key);
+    if (!entry) return null;
+    if (
+      entry.tipsToken !== tipsToken
+      || entry.repoFingerprint !== repoFingerprint
+      || entry.limit !== limit
+      || now - entry.createdAt > this.idleTtlMs
+    ) {
+      this.deleteFirstPage(key);
+      return null;
     }
-    return planWithoutSession(skip, limit);
+    this.firstPages.delete(key);
+    this.firstPages.set(key, entry);
+    return entry.rows.slice();
   }
 
-  storeWindowChunk(
+  setFirstPage(
     repoKey: string,
     scope: CommitHistoryScope,
     tipsToken: string,
     repoFingerprint: string,
-    fetchSkip: number,
-    fetchCount: number,
-    fetchedRows: readonly GitCommitGraphRow[]
+    limit: number,
+    rows: readonly GitCommitGraphRow[]
   ): void {
     const now = this.now();
     this.pruneExpired(now);
     const key = sessionKey(repoKey, scope);
-    const exhausted = fetchedRows.length < fetchCount;
-    const fetchedEnd = fetchSkip + fetchedRows.length;
-    const existing = this.sessions.get(key);
+    const bytes = estimateRetainedBytes(rows);
+    this.deleteFirstPage(key);
+    if (bytes > this.maxBytes) return;
 
-    let windowStart = fetchSkip;
-    let rows: GitCommitGraphRow[];
-    let rowBytes: number[];
-    let bytes: number;
-    let createdAt = now;
-
-    if (existing && existing.tipsToken === tipsToken && existing.repoFingerprint === repoFingerprint) {
-      const existingEnd = existing.windowStart + existing.rows.length;
-      if (existing.windowStart <= fetchSkip && (existingEnd >= fetchedEnd || (existing.exhausted && existingEnd >= fetchSkip))) {
-        existing.lastAccessedAt = now;
-        this.sessions.delete(key);
-        this.sessions.set(key, existing);
-        this.scheduleCleanup();
-        return;
-      }
-      if (fetchSkip >= existing.windowStart && fetchSkip <= existingEnd) {
-        const overlap = existingEnd - fetchSkip;
-        const tail = overlap > 0 ? fetchedRows.slice(overlap) : fetchedRows;
-        const tailBytes = tail.map(estimateRowBytes);
-        windowStart = existing.windowStart;
-        rows = [...existing.rows, ...tail];
-        rowBytes = [...existing.rowBytes, ...tailBytes];
-        bytes = existing.bytes + sumNumbers(tailBytes);
-        createdAt = existing.createdAt;
-      } else {
-        rowBytes = fetchedRows.map(estimateRowBytes);
-        rows = [...fetchedRows];
-        bytes = sumNumbers(rowBytes);
-      }
-    } else {
-      rowBytes = fetchedRows.map(estimateRowBytes);
-      rows = [...fetchedRows];
-      bytes = sumNumbers(rowBytes);
-    }
-
-    // Trim from the front to stay strictly inside the per-session byte budget,
-    // retaining the trailing window where sequential scrolling continues.
-    if (bytes > this.maxSessionBytes && rows.length > 0) {
-      let dropCount = 0;
-      let droppedBytes = 0;
-      while (dropCount < rows.length && bytes - droppedBytes > this.maxSessionBytes) {
-        droppedBytes += rowBytes[dropCount] ?? 0;
-        dropCount += 1;
-      }
-      if (dropCount >= rows.length) {
-        this.deleteSession(key);
-        return;
-      }
-      windowStart += dropCount;
-      rows = rows.slice(dropCount);
-      rowBytes = rowBytes.slice(dropCount);
-      bytes -= droppedBytes;
-    }
-
-    this.deleteSession(key);
-    const session: HistoryWindowSession = {
+    this.firstPages.set(key, {
       key,
       repoKey,
-      scope,
       tipsToken,
       repoFingerprint,
-      windowStart,
-      rows,
-      rowBytes,
-      exhausted,
+      limit,
+      rows: rows.slice(),
       bytes,
-      createdAt,
-      lastAccessedAt: now
-    };
-    this.sessions.set(key, session);
+      createdAt: now
+    });
     this.totalBytes += bytes;
 
-    for (const [oldestKey] of this.sessions) {
-      if (this.sessions.size <= this.maxSessions && this.totalBytes <= this.maxBytes) break;
+    for (const [oldestKey] of this.firstPages) {
+      if (this.firstPages.size <= this.maxSessions && this.totalBytes <= this.maxBytes) break;
       if (oldestKey === key) break;
-      this.deleteSession(oldestKey);
+      this.deleteFirstPage(oldestKey);
     }
     this.scheduleCleanup();
   }
 
   invalidateScope(repoKey: string, scope: CommitHistoryScope): void {
-    this.deleteSession(sessionKey(repoKey, scope));
+    this.deleteFirstPage(sessionKey(repoKey, scope));
   }
 
   invalidateRepo(repoKey: string): void {
     this.tipsByRepo.delete(repoKey);
-    for (const [key, session] of this.sessions) {
-      if (session.repoKey === repoKey) this.deleteSession(key);
+    this.unsupportedUntilByRepo.delete(repoKey);
+    for (const [key, entry] of this.firstPages) {
+      if (entry.repoKey === repoKey) this.deleteFirstPage(key);
     }
   }
 
   clear(): void {
     this.tipsByRepo.clear();
-    this.sessions.clear();
+    this.unsupportedUntilByRepo.clear();
+    this.firstPages.clear();
     this.totalBytes = 0;
     if (this.cleanupTimer) {
       clearTimeout(this.cleanupTimer);
@@ -282,31 +232,31 @@ export class CommitHistoryPageCache {
   }
 
   private pruneExpired(now: number): void {
-    for (const [key, session] of this.sessions) {
-      if (now - session.lastAccessedAt > this.idleTtlMs) {
-        this.deleteSession(key);
+    for (const [key, entry] of this.firstPages) {
+      if (now - entry.createdAt > this.idleTtlMs) {
+        this.deleteFirstPage(key);
       }
     }
   }
 
-  private deleteSession(key: string): void {
-    const existing = this.sessions.get(key);
+  private deleteFirstPage(key: string): void {
+    const existing = this.firstPages.get(key);
     if (!existing) return;
-    this.sessions.delete(key);
+    this.firstPages.delete(key);
     this.totalBytes -= existing.bytes;
-    if (this.sessions.size === 0 && this.cleanupTimer) {
+    if (this.firstPages.size === 0 && this.cleanupTimer) {
       clearTimeout(this.cleanupTimer);
       this.cleanupTimer = undefined;
     }
   }
 
   private scheduleCleanup(): void {
-    if (this.sessions.size === 0 || !Number.isFinite(this.idleTtlMs) || this.idleTtlMs <= 0) return;
+    if (this.firstPages.size === 0 || !Number.isFinite(this.idleTtlMs) || this.idleTtlMs <= 0) return;
     if (this.cleanupTimer) clearTimeout(this.cleanupTimer);
     this.cleanupTimer = setTimeout(() => {
       this.cleanupTimer = undefined;
       this.pruneExpired(this.now());
-      if (this.sessions.size > 0) this.scheduleCleanup();
+      if (this.firstPages.size > 0) this.scheduleCleanup();
     }, this.idleTtlMs);
     this.cleanupTimer.unref();
   }
@@ -314,46 +264,6 @@ export class CommitHistoryPageCache {
 
 function sessionKey(repoKey: string, scope: CommitHistoryScope): string {
   return `${repoKey}\0${scope}`;
-}
-
-function planAgainstSession(session: HistoryWindowSession, skip: number, limit: number): HistoryWindowReadPlan {
-  const windowEnd = session.windowStart + session.rows.length;
-  const requestedEnd = skip + limit;
-  if (skip >= session.windowStart && (session.exhausted || requestedEnd <= windowEnd)) {
-    const offset = skip - session.windowStart;
-    return { kind: "hit", rows: session.rows.slice(offset, offset + limit) };
-  }
-  if (skip >= session.windowStart && skip <= windowEnd) {
-    const needed = requestedEnd - windowEnd;
-    const geometricTarget = Math.min(
-      HISTORY_PREFETCH_MAX_CHUNK_ROWS,
-      Math.max(HISTORY_PREFETCH_MIN_CHUNK_ROWS, session.rows.length * 2)
-    );
-    return {
-      kind: "extend",
-      prefixRows: session.rows.slice(skip - session.windowStart),
-      fetchSkip: windowEnd,
-      fetchCount: Math.max(needed, geometricTarget)
-    };
-  }
-  return planWithoutSession(skip, limit);
-}
-
-function planWithoutSession(skip: number, limit: number): HistoryWindowReadPlan {
-  // Keep initial first-page loads minimal so opening a repository does no
-  // speculative work; start prefetching once the caller actually pages forward.
-  const fetchCount = skip === 0 ? limit : Math.max(limit, HISTORY_PREFETCH_MIN_CHUNK_ROWS);
-  return { kind: "replace", fetchSkip: skip, fetchCount };
-}
-
-function estimateRowBytes(row: GitCommitGraphRow): number {
-  return estimateRetainedBytes(row);
-}
-
-function sumNumbers(values: readonly number[]): number {
-  let total = 0;
-  for (const value of values) total += value;
-  return total;
 }
 
 /**
@@ -369,8 +279,20 @@ export async function readHistoryRefStoreFingerprint(
   repoPath: string,
   paths: RepoReadPaths,
   shallowPath = path.join(paths.commonDir, "shallow"),
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  maxLooseEntries = HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES
 ): Promise<string | null> {
+  const result = await readHistoryRefStoreFingerprintResult(repoPath, paths, shallowPath, env, maxLooseEntries);
+  return result.kind === "ok" ? result.fingerprint : null;
+}
+
+export async function readHistoryRefStoreFingerprintResult(
+  repoPath: string,
+  paths: RepoReadPaths,
+  shallowPath = path.join(paths.commonDir, "shallow"),
+  env: NodeJS.ProcessEnv = process.env,
+  maxLooseEntries = HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES
+): Promise<HistoryRefStoreFingerprintResult> {
   const separateWorktree = paths.gitDir !== paths.commonDir;
   const headPath = path.join(paths.gitDir, "HEAD");
   const packedRefsPath = path.join(paths.commonDir, "packed-refs");
@@ -391,8 +313,8 @@ export async function readHistoryRefStoreFingerprint(
     commonReftableIdentity,
     worktreeReftableIdentity,
     anyLockPresent,
-    commonLooseDigest,
-    worktreeLooseDigest
+    commonLooseResult,
+    worktreeLooseResult
   ] = await Promise.all([
     pathExists(repoPath),
     readRequiredSmallFile(headPath, 64 * 1024),
@@ -403,11 +325,15 @@ export async function readHistoryRefStoreFingerprint(
       ? readOptionalFileIdentity(worktreeReftablePath, HISTORY_REF_FINGERPRINT_CONTENT_LIMIT_BYTES, true)
       : Promise.resolve("same"),
     hasAnyFile(lockPaths),
-    fingerprintLooseRefsTree(path.join(paths.commonDir, "refs"), HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES),
+    fingerprintLooseRefsTree(path.join(paths.commonDir, "refs"), maxLooseEntries),
     separateWorktree
-      ? fingerprintLooseRefsTree(path.join(paths.gitDir, "refs"), HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES)
-      : Promise.resolve("same")
+      ? fingerprintLooseRefsTree(path.join(paths.gitDir, "refs"), maxLooseEntries)
+      : Promise.resolve({ kind: "ok" as const, digest: "same" })
   ]);
+
+  if (commonLooseResult.kind === "unsupported" || worktreeLooseResult.kind === "unsupported") {
+    return { kind: "unsupported" };
+  }
 
   if (
     !repoExists
@@ -417,30 +343,32 @@ export async function readHistoryRefStoreFingerprint(
     || commonReftableIdentity === null
     || worktreeReftableIdentity === null
     || anyLockPresent
-    || commonLooseDigest === null
-    || worktreeLooseDigest === null
+    || commonLooseResult.kind !== "ok"
+    || worktreeLooseResult.kind !== "ok"
   ) {
-    return null;
+    return { kind: "transient" };
   }
 
   // Also hash the content of HEAD's symbolic target loose ref when present so
   // commits on the checked-out branch never depend on timestamp resolution.
   const headTargetIdentity = await readSymbolicHeadTargetIdentity(headBytes, paths);
-  if (headTargetIdentity === null) return null;
+  if (headTargetIdentity === null) return { kind: "transient" };
 
-  return createHash("sha256")
+  const fingerprint = createHash("sha256")
     .update(`shallowPath:${shallowPath}\0`)
     .update(`shallowEnv:${env.GIT_SHALLOW_FILE ?? ""}\0`)
-    .update(`head:`)
+    .update("head:")
     .update(headBytes)
     .update(`\0headTarget:${headTargetIdentity}\0`)
     .update(`shallow:${shallowIdentity}\0`)
     .update(`packed:${packedRefsIdentity}\0`)
     .update(`reftableCommon:${commonReftableIdentity}\0`)
     .update(`reftableWorktree:${worktreeReftableIdentity}\0`)
-    .update(`looseCommon:${commonLooseDigest}\0`)
-    .update(`looseWorktree:${worktreeLooseDigest}`)
+    .update(`looseCommon:${commonLooseResult.digest}\0`)
+    .update(`looseWorktree:${worktreeLooseResult.digest}`)
     .digest("hex");
+
+  return { kind: "ok", fingerprint };
 }
 
 async function readSymbolicHeadTargetIdentity(headBytes: Buffer, paths: RepoReadPaths): Promise<string | null> {
@@ -511,26 +439,31 @@ async function readOptionalFileIdentity(
   return `content:${content.byteLength}:${createHash("sha256").update(content).digest("hex")}`;
 }
 
-async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Promise<string | null> {
+type LooseRefsTreeResult =
+  | { kind: "ok"; digest: string }
+  | { kind: "transient" }
+  | { kind: "unsupported" };
+
+async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Promise<LooseRefsTreeResult> {
   let rootEntries: Dirent[];
   try {
     rootEntries = await fs.readdir(rootDir, { withFileTypes: true });
   } catch (error) {
-    return isMissingError(error) ? "missing" : null;
+    return isMissingError(error) ? { kind: "ok", digest: "missing" } : { kind: "transient" };
   }
 
   const fileEntries: { relativePath: string; fullPath: string }[] = [];
   const dirMarkers: string[] = [];
   let seenCount = 0;
 
-  const visit = async (dirPath: string, relativePrefix: string, entries: Dirent[]): Promise<boolean> => {
+  const visit = async (dirPath: string, relativePrefix: string, entries: Dirent[]): Promise<"ok" | "transient" | "unsupported"> => {
     entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     const subdirs: { fullPath: string; relativePath: string }[] = [];
     for (const entry of entries) {
-      if (entry.name.endsWith(".lock")) return false;
-      if (entry.isSymbolicLink()) return false;
+      if (entry.name.endsWith(".lock")) return "transient";
+      if (entry.isSymbolicLink()) return "transient";
       seenCount += 1;
-      if (seenCount > maxEntries) return false;
+      if (seenCount > maxEntries) return "unsupported";
       const fullPath = path.join(dirPath, entry.name);
       const relativePath = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -539,7 +472,7 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
       } else if (entry.isFile()) {
         fileEntries.push({ relativePath, fullPath });
       } else {
-        return false;
+        return "transient";
       }
     }
     for (const subdir of subdirs) {
@@ -547,15 +480,18 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
       try {
         children = await fs.readdir(subdir.fullPath, { withFileTypes: true });
       } catch {
-        return false;
+        return "transient";
       }
-      if (!(await visit(subdir.fullPath, subdir.relativePath, children))) return false;
+      const childOutcome = await visit(subdir.fullPath, subdir.relativePath, children);
+      if (childOutcome !== "ok") return childOutcome;
     }
-    return true;
+    return "ok";
   };
 
-  if (!(await visit(rootDir, "", rootEntries))) return null;
+  const walkOutcome = await visit(rootDir, "", rootEntries);
+  if (walkOutcome !== "ok") return { kind: walkOutcome };
 
+  const nowMs = Date.now();
   let statFailed = false;
   const fileIdentities = await mapWithConcurrency(fileEntries, LOOSE_REF_STAT_CONCURRENCY, async (entry) => {
     try {
@@ -564,13 +500,29 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
         statFailed = true;
         return "";
       }
+      // On coarse-mtime filesystems (FAT/SMB/NFS), a loose ref rewritten twice
+      // inside one timestamp tick could alias if we only hashed stat metadata.
+      // Content-hash any recently modified loose ref directly (typically 41 bytes).
+      const mtimeMs = Number(stats.mtimeNs / 1_000_000n);
+      if (Math.abs(nowMs - mtimeMs) <= RACY_LOOSE_REF_WINDOW_MS) {
+        if (stats.size > BigInt(RACY_LOOSE_REF_MAX_BYTES)) {
+          statFailed = true;
+          return "";
+        }
+        const content = await readFileUpTo(entry.fullPath, Number(stats.size));
+        if (!content) {
+          statFailed = true;
+          return "";
+        }
+        return `${entry.relativePath}\0racy:${content.toString("hex")}`;
+      }
       return `${entry.relativePath}\0${formatBigIntStat(stats)}`;
     } catch {
       statFailed = true;
       return "";
     }
   });
-  if (statFailed) return null;
+  if (statFailed) return { kind: "transient" };
 
   const hash = createHash("sha256");
   for (const dir of dirMarkers) {
@@ -579,7 +531,7 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
   for (const identity of fileIdentities) {
     hash.update(`f:${identity}\0`);
   }
-  return hash.digest("hex");
+  return { kind: "ok", digest: hash.digest("hex") };
 }
 
 function formatBigIntStat(stats: BigIntStats): string {
@@ -590,22 +542,18 @@ async function readFileUpTo(filePath: string, expectedSize: number): Promise<Buf
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(filePath, "r");
-    const buffer = Buffer.allocUnsafe(expectedSize + 1);
-    let length = 0;
-    while (length < buffer.byteLength) {
-      const { bytesRead } = await handle.read(buffer, length, buffer.byteLength - length, length);
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    return length > expectedSize ? null : buffer.subarray(0, length);
+    const buffer = Buffer.alloc(expectedSize + 1);
+    const { bytesRead } = await handle.read(buffer, 0, expectedSize + 1, 0);
+    if (bytesRead !== expectedSize) return null;
+    return buffer.subarray(0, bytesRead);
   } catch {
     return null;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await handle?.close().catch(() => {});
   }
 }
 
 function isMissingError(error: unknown): boolean {
-  const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
+  const code = error instanceof Error && "code" in error ? String((error as NodeJS.ErrnoException).code) : "";
   return code === "ENOENT" || code === "ENOTDIR";
 }

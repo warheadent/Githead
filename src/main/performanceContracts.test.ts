@@ -14,7 +14,6 @@ import {
   HISTORY_PAGE_CACHE_IDLE_TTL_MS,
   HISTORY_PAGE_CACHE_MAX_BYTES,
   HISTORY_PAGE_CACHE_MAX_SESSIONS,
-  HISTORY_PAGE_CACHE_MAX_SESSION_BYTES,
   HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES
 } from "./gitHistoryPageCache";
 
@@ -41,7 +40,6 @@ describe("deterministic performance contracts", () => {
 
   it("keeps the commit history page cache explicitly bounded by bytes, sessions, and idle TTL", () => {
     expect(HISTORY_PAGE_CACHE_MAX_BYTES).toBeLessThanOrEqual(32 * 1024 * 1024);
-    expect(HISTORY_PAGE_CACHE_MAX_SESSION_BYTES).toBeLessThanOrEqual(HISTORY_PAGE_CACHE_MAX_BYTES);
     expect(HISTORY_PAGE_CACHE_MAX_SESSIONS).toBeLessThanOrEqual(16);
     expect(HISTORY_PAGE_CACHE_IDLE_TTL_MS).toBeLessThanOrEqual(120_000);
     expect(HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES).toBeLessThanOrEqual(10_000);

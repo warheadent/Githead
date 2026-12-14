@@ -169,7 +169,7 @@ describe("commit history pages with real Git", () => {
       .resolves.toMatchObject({ tipsChanged: false });
   }, 30_000);
 
-  it("reuses read validation, ref tips, and prefetched windows across unchanged pages", async () => {
+  it("reuses read validation, ref tips, and unchanged first-page refreshes", async () => {
     const calls: string[][] = [];
     const baseRunner = new NodeProcessRunner();
     const countingRunner: ProcessRunner = {
@@ -184,6 +184,18 @@ describe("commit history pages with real Git", () => {
     const first = await countedService.getCommitHistoryPage({ repoPath: repo, scope: "all", limit: 100 });
     expect(first.tipsChanged).toBe(false);
     expect(first.tipsToken).toBeTruthy();
+
+    // Unchanged skip=0 refresh hits the cached first page with zero Git spawns.
+    const callsAfterFirst = calls.length;
+    const refreshed = await countedService.getCommitHistoryPage({
+      repoPath: repo,
+      scope: "all",
+      limit: 100,
+      skip: 0,
+      tipsToken: first.tipsToken!
+    });
+    expect(refreshed).toEqual(first);
+    expect(calls.length).toBe(callsAfterFirst);
 
     const rows = [...first.rows];
     while (rows.length < single.length) {
@@ -200,11 +212,9 @@ describe("commit history pages with real Git", () => {
     }
 
     expect(rows).toEqual(single);
-    // Validation and for-each-ref run only once across all 6+ pages, and log
-    // spawns stay logarithmic instead of one per page.
+    // Validation and for-each-ref run only once across all pages.
     expect(calls.filter((args) => args.includes("--is-inside-work-tree"))).toHaveLength(1);
     expect(calls.filter((args) => args.includes("for-each-ref"))).toHaveLength(1);
-    expect(calls.filter((args) => args.includes("log")).length).toBeLessThanOrEqual(3);
   }, 30_000);
 
   it("keeps the same tips token across pack-refs storage repacking", async () => {

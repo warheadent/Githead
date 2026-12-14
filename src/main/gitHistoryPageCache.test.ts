@@ -5,9 +5,8 @@ import { describe, expect, it } from "vite-plus/test";
 import type { GitCommitGraphRow } from "../shared/types";
 import {
   CommitHistoryPageCache,
-  HISTORY_PREFETCH_MAX_CHUNK_ROWS,
-  HISTORY_PREFETCH_MIN_CHUNK_ROWS,
-  readHistoryRefStoreFingerprint
+  readHistoryRefStoreFingerprint,
+  readHistoryRefStoreFingerprintResult
 } from "./gitHistoryPageCache";
 
 const makeRow = (index: number, subject = `Commit ${index}`): GitCommitGraphRow => ({
@@ -34,125 +33,66 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 }
 
 describe("CommitHistoryPageCache", () => {
-  it("keeps initial skip=0 reads minimal and grows prefetch chunks geometrically when paging", () => {
+  it("caches first-page rows by tipsToken, repoFingerprint, and limit, and invalidates on mismatch", () => {
     const cache = new CommitHistoryPageCache();
-    const firstPlan = cache.planWindowRead("repo", "current", "token-1", "fp-1", 0, 200, false);
-    expect(firstPlan).toEqual({ kind: "replace", fetchSkip: 0, fetchCount: 200 });
+    const rows = makeRows(0, 200);
+    cache.setFirstPage("repo", "current", "token-1", "fp-1", 200, rows);
 
-    cache.storeWindowChunk("repo", "current", "token-1", "fp-1", 0, 200, makeRows(0, 200));
-
-    // Request inside the cached prefix is a direct hit.
-    expect(cache.planWindowRead("repo", "current", "token-1", "fp-1", 0, 100, true)).toEqual({
-      kind: "hit",
-      rows: makeRows(0, 100)
-    });
-
-    // Request extending past the cached prefix overlaps cleanly and prefetches at least the minimum chunk.
-    const extendPlan = cache.planWindowRead("repo", "current", "token-1", "fp-1", 199, 201, false);
-    expect(extendPlan).toEqual({
-      kind: "extend",
-      prefixRows: makeRows(199, 1),
-      fetchSkip: 200,
-      fetchCount: HISTORY_PREFETCH_MIN_CHUNK_ROWS
-    });
-
-    cache.storeWindowChunk("repo", "current", "token-1", "fp-1", 200, HISTORY_PREFETCH_MIN_CHUNK_ROWS, makeRows(200, HISTORY_PREFETCH_MIN_CHUNK_ROWS));
-
-    // Pages inside [0, 1200) are pure cache hits.
-    expect(cache.planWindowRead("repo", "current", "token-1", "fp-1", 400, 200, false)).toEqual({
-      kind: "hit",
-      rows: makeRows(400, 200)
-    });
-
-    // Next extension doubles the existing window size up to the max chunk cap.
-    const secondExtend = cache.planWindowRead("repo", "current", "token-1", "fp-1", 1200, 200, false);
-    expect(secondExtend).toEqual({
-      kind: "extend",
-      prefixRows: [],
-      fetchSkip: 1200,
-      fetchCount: Math.min(HISTORY_PREFETCH_MAX_CHUNK_ROWS, 1200 * 2)
-    });
-
-    // A short fetch marks the session exhausted so trailing requests hit without refetching.
-    cache.storeWindowChunk("repo", "current", "token-1", "fp-1", 1200, 2400, makeRows(1200, 150));
-    expect(cache.planWindowRead("repo", "current", "token-1", "fp-1", 1250, 200, false)).toEqual({
-      kind: "hit",
-      rows: makeRows(1250, 100)
-    });
-    cache.clear();
-  });
-
-  it("evicts sessions immediately when tipsToken or repoFingerprint changes", () => {
-    const cache = new CommitHistoryPageCache();
-    cache.storeWindowChunk("repo", "all", "token-1", "fp-1", 0, 200, makeRows(0, 200));
     expect(cache.sessionCount).toBe(1);
+    expect(cache.getFirstPage("repo", "current", "token-1", "fp-1", 200)).toEqual(rows);
 
-    const movedTips = cache.planWindowRead("repo", "all", "token-2", "fp-1", 200, 200, false);
-    expect(movedTips).toEqual({ kind: "replace", fetchSkip: 200, fetchCount: HISTORY_PREFETCH_MIN_CHUNK_ROWS });
+    // Mismatched tipsToken, repoFingerprint, or limit invalidates the cached page.
+    expect(cache.getFirstPage("repo", "current", "token-2", "fp-1", 200)).toBeNull();
     expect(cache.sessionCount).toBe(0);
 
-    cache.storeWindowChunk("repo", "all", "token-2", "fp-1", 0, 200, makeRows(0, 200));
-    const movedRepoFp = cache.planWindowRead("repo", "all", "token-2", "fp-2", 0, 200, false);
-    expect(movedRepoFp).toEqual({ kind: "replace", fetchSkip: 0, fetchCount: 200 });
+    cache.setFirstPage("repo", "current", "token-2", "fp-1", 200, rows);
+    expect(cache.getFirstPage("repo", "current", "token-2", "fp-2", 200)).toBeNull();
+    expect(cache.sessionCount).toBe(0);
+
+    cache.setFirstPage("repo", "current", "token-2", "fp-2", 200, rows);
+    expect(cache.getFirstPage("repo", "current", "token-2", "fp-2", 500)).toBeNull();
     expect(cache.sessionCount).toBe(0);
     cache.clear();
   });
 
-  it("trims the oldest prefix rows to stay within the per-session byte budget and enforces global LRU bounds", () => {
+  it("enforces maxSessions, maxBytes, and TTL expiry for cached first pages", () => {
+    let clock = 1_000;
     const cache = new CommitHistoryPageCache({
       maxBytes: 24_000,
-      maxSessionBytes: 12_000,
-      maxSessions: 2
-    });
-    const bigRows = Array.from({ length: 40 }, (_, index) => makeRow(index, "x".repeat(300)));
-    cache.storeWindowChunk("repo-a", "current", "t1", "fp", 0, 40, bigRows);
-
-    expect(cache.bytes).toBeLessThanOrEqual(12_000);
-    // The trailing rows remain cached while the trimmed prefix requires a fresh read.
-    expect(cache.planWindowRead("repo-a", "current", "t1", "fp", 35, 5, false)).toEqual({
-      kind: "hit",
-      rows: bigRows.slice(35, 40)
-    });
-    expect(cache.planWindowRead("repo-a", "current", "t1", "fp", 0, 5, false)).toEqual({
-      kind: "replace",
-      fetchSkip: 0,
-      fetchCount: 5
+      maxSessions: 2,
+      idleTtlMs: 5_000,
+      now: () => clock
     });
 
-    cache.storeWindowChunk("repo-b", "current", "t1", "fp", 0, 5, makeRows(0, 5));
-    cache.storeWindowChunk("repo-c", "current", "t1", "fp", 0, 5, makeRows(0, 5));
+    cache.setFirstPage("repo-a", "current", "t1", "fp", 5, makeRows(0, 5));
+    cache.setFirstPage("repo-b", "current", "t1", "fp", 5, makeRows(0, 5));
+    cache.setFirstPage("repo-c", "current", "t1", "fp", 5, makeRows(0, 5));
+
     expect(cache.sessionCount).toBeLessThanOrEqual(2);
     expect(cache.bytes).toBeLessThanOrEqual(24_000);
-    // Oldest session (repo-a) was evicted by maxSessions=2.
-    expect(cache.planWindowRead("repo-a", "current", "t1", "fp", 35, 5, false)).toMatchObject({ kind: "replace" });
+    expect(cache.getFirstPage("repo-a", "current", "t1", "fp", 5)).toBeNull();
+    expect(cache.getFirstPage("repo-c", "current", "t1", "fp", 5)).toEqual(makeRows(0, 5));
+
+    // Expire after TTL so relative dates refresh.
+    clock = 7_000;
+    expect(cache.getFirstPage("repo-c", "current", "t1", "fp", 5)).toBeNull();
+    expect(cache.sessionCount).toBe(0);
     cache.clear();
   });
 
-  it("expires idle sessions and refresh windows once TTL elapses", () => {
+  it("caches unsupported fingerprint state until TTL elapses", () => {
     let clock = 1_000;
     const cache = new CommitHistoryPageCache({ idleTtlMs: 5_000, now: () => clock });
-    cache.storeWindowChunk("repo", "current", "t1", "fp", 0, 200, makeRows(0, 200));
+    expect(cache.isFingerprintUnsupported("big-repo")).toBe(false);
 
-    clock = 4_000;
-    expect(cache.planWindowRead("repo", "current", "t1", "fp", 0, 100, false)).toMatchObject({ kind: "hit" });
+    cache.markFingerprintUnsupported("big-repo");
+    expect(cache.isFingerprintUnsupported("big-repo")).toBe(true);
 
-    // Even though lastAccessedAt was refreshed at 4_000, createdAt was 1_000 so a
-    // refresh at 7_000 (> 5_000 after createdAt) re-reads to keep relative dates fresh.
-    clock = 7_000;
-    expect(cache.planWindowRead("repo", "current", "t1", "fp", 0, 100, true)).toEqual({
-      kind: "replace",
-      fetchSkip: 0,
-      fetchCount: 100
-    });
+    clock = 5_999;
+    expect(cache.isFingerprintUnsupported("big-repo")).toBe(true);
 
-    cache.storeWindowChunk("repo", "current", "t1", "fp", 0, 200, makeRows(0, 200));
-    clock = 13_000;
-    expect(cache.planWindowRead("repo", "current", "t1", "fp", 50, 50, false)).toEqual({
-      kind: "replace",
-      fetchSkip: 50,
-      fetchCount: HISTORY_PREFETCH_MIN_CHUNK_ROWS
-    });
-    expect(cache.sessionCount).toBe(0);
+    clock = 6_000;
+    expect(cache.isFingerprintUnsupported("big-repo")).toBe(false);
     cache.clear();
   });
 });
@@ -176,16 +116,23 @@ describe("readHistoryRefStoreFingerprint", () => {
       const afterTargetEdit = await readHistoryRefStoreFingerprint(dir, paths);
       expect(afterTargetEdit).not.toBe(initial);
 
-      // Adding a nested loose ref changes fingerprint.
+      // Adding a nested loose ref and rewriting it with identical mtime & size still changes fingerprint (racy guard).
       await fs.mkdir(path.join(gitDir, "refs", "heads", "feature"), { recursive: true });
-      await fs.writeFile(path.join(gitDir, "refs", "heads", "feature", "topic"), `${"b".repeat(40)}\n`);
+      const topicRef = path.join(gitDir, "refs", "heads", "feature", "topic");
+      await fs.writeFile(topicRef, `${"b".repeat(40)}\n`);
+      const topicStat = await fs.lstat(topicRef);
       const afterNestedRef = await readHistoryRefStoreFingerprint(dir, paths);
       expect(afterNestedRef).not.toBe(afterTargetEdit);
+
+      await fs.writeFile(topicRef, `${"d".repeat(40)}\n`);
+      await fs.utimes(topicRef, topicStat.atime, topicStat.mtime);
+      const afterRacyOverwrite = await readHistoryRefStoreFingerprint(dir, paths);
+      expect(afterRacyOverwrite).not.toBe(afterNestedRef);
 
       // Updating packed-refs changes fingerprint.
       await fs.writeFile(path.join(gitDir, "packed-refs"), `# pack-refs\n${"c".repeat(40)} refs/tags/v1\n`);
       const afterPacked = await readHistoryRefStoreFingerprint(dir, paths);
-      expect(afterPacked).not.toBe(afterNestedRef);
+      expect(afterPacked).not.toBe(afterRacyOverwrite);
 
       // Adding shallow file changes fingerprint.
       await fs.writeFile(path.join(gitDir, "shallow"), `${"a".repeat(40)}\n`);
@@ -200,19 +147,25 @@ describe("readHistoryRefStoreFingerprint", () => {
     });
   });
 
-  it("returns null when HEAD is missing, a lock file is active, or the repo folder is deleted", async () => {
+  it("returns transient/unsupported outcomes cleanly for locks, missing files, and oversized loose-ref trees", async () => {
     await withTempDir(async (dir) => {
       const gitDir = path.join(dir, ".git");
       await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
       await fs.writeFile(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+      await fs.writeFile(path.join(gitDir, "refs", "heads", "main"), `${"a".repeat(40)}\n`);
+      await fs.writeFile(path.join(gitDir, "refs", "heads", "other"), `${"b".repeat(40)}\n`);
       const paths = { topLevel: dir, gitDir, commonDir: gitDir };
 
       expect(await readHistoryRefStoreFingerprint(dir, paths)).not.toBeNull();
 
-      // Active lock file forces fallback to Git.
+      // Exceeding maxLooseEntries returns explicit "unsupported" so callers can cache the fallback.
+      const overCap = await readHistoryRefStoreFingerprintResult(dir, paths, undefined, process.env, 2);
+      expect(overCap).toEqual({ kind: "unsupported" });
+
+      // Active lock file forces transient fallback to Git.
       const lockFile = path.join(gitDir, "refs", "heads", "main.lock");
       await fs.writeFile(lockFile, "");
-      expect(await readHistoryRefStoreFingerprint(dir, paths)).toBeNull();
+      expect(await readHistoryRefStoreFingerprintResult(dir, paths)).toEqual({ kind: "transient" });
       await fs.unlink(lockFile);
       expect(await readHistoryRefStoreFingerprint(dir, paths)).not.toBeNull();
 

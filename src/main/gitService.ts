@@ -145,7 +145,7 @@ import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
-import { CommitHistoryPageCache, readHistoryRefStoreFingerprint, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
+import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
@@ -967,17 +967,21 @@ export class GitService {
       return { rows: [], tipsToken: null, tipsChanged: true };
     }
     const hasRows = (tips: Pick<HistoryTips, "hasHead" | "hasHistoryRefs">) => tips.hasHead || (scope === "all" && tips.hasHistoryRefs);
-    const isRefresh = expected !== null && skip.skip === 0;
 
-    const cachedTips = context.paths ? this.historyPages.getTips(context.repoKey) : undefined;
+    const fingerprintUnsupported = this.historyPages.isFingerprintUnsupported(context.repoKey);
+    const cachedTips = context.paths && !fingerprintUnsupported ? this.historyPages.getTips(context.repoKey) : undefined;
     const shallowPathHint = cachedTips?.shallowPath
       ?? (context.paths ? path.join(context.paths.commonDir, "shallow") : undefined);
-    const [fpBefore, repoFingerprint] = await Promise.all([
-      context.paths
-        ? readHistoryRefStoreFingerprint(request.repoPath, context.paths, shallowPathHint)
-        : Promise.resolve(null),
-      this.readFingerprint(context)
+    const [fpBeforeResult, repoFingerprint] = await Promise.all([
+      context.paths && !fingerprintUnsupported
+        ? readHistoryRefStoreFingerprintResult(request.repoPath, context.paths, shallowPathHint)
+        : Promise.resolve({ kind: "transient" as const }),
+      skip.skip === 0 ? this.readFingerprint(context) : Promise.resolve(null)
     ]);
+    if (fpBeforeResult.kind === "unsupported") {
+      this.historyPages.markFingerprintUnsupported(context.repoKey);
+    }
+    const fpBefore = fpBeforeResult.kind === "ok" ? fpBeforeResult.fingerprint : null;
 
     let before: HistoryTips;
     let beforeShallowPath: string | null = null;
@@ -988,9 +992,9 @@ export class GitService {
       before = cachedTips.tips;
       beforeShallowPath = cachedTips.shallowPath;
       beforeFromCache = true;
-    } else if (expected && !cachedTips && fpBefore === null) {
-      // Uncached fallback (e.g. non-absolute test paths): overlap the tips
-      // check with the commit log read just like the uncached path.
+    } else if (expected && skip.skip > 0) {
+      // Cold append (after a ref change or without a usable fingerprint):
+      // overlap the tips check with the commit log read just like baseline.
       const [tips, read] = await Promise.allSettled([
         this.readHistoryTips(request.repoPath, context, noLazyFetchEnv),
         hasRows(expected)
@@ -1002,6 +1006,7 @@ export class GitService {
       beforeShallowPath = tips.value.shallowPath;
       if (before.token !== request.tipsToken) {
         this.historyPages.invalidateScope(context.repoKey, scope);
+        await this.maybeCacheHistoryTips(request.repoPath, context, before, beforeShallowPath, shallowPathHint, fpBefore);
         return { rows: [], tipsToken: before.token, tipsChanged: true };
       }
       if (read.status === "rejected") throw read.reason;
@@ -1028,57 +1033,37 @@ export class GitService {
       return { rows: [], tipsToken: before.token, tipsChanged: false };
     }
 
-    const canUseWindowCache = before.token !== null && repoFingerprint !== null && prefetchedRows === null;
-    const plan = canUseWindowCache
-      ? this.historyPages.planWindowRead(context.repoKey, scope, before.token!, repoFingerprint!, skip.skip, limit, isRefresh)
-      : null;
-
-    if (plan?.kind === "hit" && beforeFromCache) {
-      // Cached rows were already verified consistent for `before.token`, and
-      // `fpBefore` just confirmed the ref store is still in that exact state.
-      return { rows: plan.rows, tipsToken: before.token, tipsChanged: false };
+    if (skip.skip === 0 && beforeFromCache && before.token !== null && repoFingerprint !== null) {
+      const cachedFirstPage = this.historyPages.getFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit);
+      if (cachedFirstPage !== null) {
+        // Cached first-page rows were already verified consistent for `before.token`,
+        // and `fpBefore` just confirmed the ref store is still in that exact state.
+        return { rows: cachedFirstPage, tipsToken: before.token, tipsChanged: false };
+      }
     }
 
-    let rows: GitCommitGraphRow[];
-    let fetchedChunk: { fetchSkip: number; fetchCount: number; fetchedRows: GitCommitGraphRow[] } | null = null;
-    if (prefetchedRows !== null) {
-      rows = prefetchedRows;
-    } else if (plan?.kind === "hit") {
-      rows = plan.rows;
-    } else if (plan !== null) {
-      const fetched = await this.readCommitHistoryRows(
-        request.repoPath,
-        scope,
-        before.hasHead,
-        plan.fetchCount,
-        plan.fetchSkip,
-        noLazyFetchEnv,
-        context
-      );
-      fetchedChunk = { fetchSkip: plan.fetchSkip, fetchCount: plan.fetchCount, fetchedRows: fetched };
-      rows = plan.kind === "extend"
-        ? [...plan.prefixRows, ...fetched].slice(0, limit)
-        : fetched.slice(0, limit);
-    } else {
-      rows = await this.readCommitHistoryRows(
-        request.repoPath,
-        scope,
-        before.hasHead,
-        limit,
-        skip.skip,
-        noLazyFetchEnv,
-        context
-      );
-    }
+    const rows = prefetchedRows ?? await this.readCommitHistoryRows(
+      request.repoPath,
+      scope,
+      before.hasHead,
+      limit,
+      skip.skip,
+      noLazyFetchEnv,
+      context
+    );
 
     const canCompareFingerprint = context.paths !== null
       && fpBefore !== null
       && before.token !== null
       && beforeShallowPath !== null
       && beforeShallowPath === shallowPathHint;
-    const fpAfter = canCompareFingerprint
-      ? await readHistoryRefStoreFingerprint(request.repoPath, context.paths!, beforeShallowPath!)
-      : null;
+    const fpAfterResult = canCompareFingerprint
+      ? await readHistoryRefStoreFingerprintResult(request.repoPath, context.paths!, beforeShallowPath!)
+      : { kind: "transient" as const };
+    if (fpAfterResult.kind === "unsupported") {
+      this.historyPages.markFingerprintUnsupported(context.repoKey);
+    }
+    const fpAfter = fpAfterResult.kind === "ok" ? fpAfterResult.fingerprint : null;
 
     let consistent = false;
     let afterToken: string | null = null;
@@ -1094,9 +1079,13 @@ export class GitService {
       }
     } else {
       const afterShallowHint = beforeShallowPath ?? shallowPathHint;
-      const afterFpBefore = context.paths
-        ? await readHistoryRefStoreFingerprint(request.repoPath, context.paths, afterShallowHint)
-        : null;
+      const afterFpBeforeResult = context.paths && !this.historyPages.isFingerprintUnsupported(context.repoKey)
+        ? await readHistoryRefStoreFingerprintResult(request.repoPath, context.paths, afterShallowHint)
+        : { kind: "transient" as const };
+      if (afterFpBeforeResult.kind === "unsupported") {
+        this.historyPages.markFingerprintUnsupported(context.repoKey);
+      }
+      const afterFpBefore = afterFpBeforeResult.kind === "ok" ? afterFpBeforeResult.fingerprint : null;
       const afterResolved = await this.readHistoryTips(request.repoPath, context, noLazyFetchEnv);
       afterToken = afterResolved.tips.token;
       consistent = afterToken !== null && afterToken === before.token;
@@ -1111,18 +1100,10 @@ export class GitService {
     }
 
     if (consistent) {
-      if (fetchedChunk && before.token !== null && repoFingerprint !== null) {
+      if (skip.skip === 0 && before.token !== null && repoFingerprint !== null) {
         const repoFingerprintAfter = await this.readFingerprint(context);
         if (repoFingerprintAfter === repoFingerprint) {
-          this.historyPages.storeWindowChunk(
-            context.repoKey,
-            scope,
-            before.token,
-            repoFingerprint,
-            fetchedChunk.fetchSkip,
-            fetchedChunk.fetchCount,
-            fetchedChunk.fetchedRows
-          );
+          this.historyPages.setFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit, rows);
         }
       }
       return { rows, tipsToken: before.token, tipsChanged: false };
@@ -1147,10 +1128,14 @@ export class GitService {
     if (!context.paths || tips.token === null || shallowPath === null || fpBefore === null || shallowPath !== shallowPathHint) {
       return;
     }
-    const fpAfter = await readHistoryRefStoreFingerprint(repoPath, context.paths, shallowPath);
-    if (fpAfter === fpBefore) {
+    const fpAfterResult = await readHistoryRefStoreFingerprintResult(repoPath, context.paths, shallowPath);
+    if (fpAfterResult.kind === "unsupported") {
+      this.historyPages.markFingerprintUnsupported(context.repoKey);
+      return;
+    }
+    if (fpAfterResult.kind === "ok" && fpAfterResult.fingerprint === fpBefore) {
       this.historyPages.setTips(context.repoKey, {
-        refStoreFingerprint: fpAfter,
+        refStoreFingerprint: fpAfterResult.fingerprint,
         shallowPath,
         tips: { ...tips, token: tips.token }
       });
@@ -1174,20 +1159,7 @@ export class GitService {
         "--tags"
       ]
       : [];
-    const rows: GitCommitGraphRow[] = [];
-    let pendingLine = "";
-    let sawStreamedOutput = false;
-    const pushChunk = (text: string): void => {
-      const lines = (pendingLine + text).split(/\r?\n/);
-      pendingLine = lines.pop() ?? "";
-      for (const line of lines) {
-        const row = parseCommitHistoryLine(line);
-        if (row) rows.push(row);
-      }
-    };
-    const result = await this.runner.run("git", [
-      "-C",
-      repoPath,
+    const result = await this.runGit(repoPath, [
       "log",
       "--topo-order",
       "--parents",
@@ -1197,30 +1169,14 @@ export class GitService {
       "--decorate=full",
       "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1e",
       ...revisions
-    ], {
-      ...(env ? { env } : {}),
-      streamStdout: true,
-      onOutput: (output) => {
-        if (output.stream === "stdout") {
-          sawStreamedOutput = true;
-          pushChunk(output.text);
-        }
-      }
-    });
+    ], undefined, undefined, env);
 
     if (result.exitCode !== 0 || result.exceededLimit || (result.terminationReason && result.terminationReason !== "exited")) {
       const fallback = result.stderr.trim() || result.error || "Unable to read commit history.";
       throw new Error(context ? await this.readFailureMessage(repoPath, context, result, fallback) : fallback);
     }
 
-    if (!sawStreamedOutput && result.stdout) {
-      return parseCommitHistory(result.stdout);
-    }
-    if (pendingLine) {
-      const row = parseCommitHistoryLine(pendingLine.replace(/\r$/, ""));
-      if (row) rows.push(row);
-    }
-    return rows;
+    return parseCommitHistory(result.stdout);
   }
 
   /**
