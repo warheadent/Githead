@@ -1340,13 +1340,22 @@ export class GitService {
       ? await this.historyCommitGraph.readEnv(commonDir, env)
       : { env, usesGraph: false };
     let result = await this.runGit(repoPath, args, undefined, undefined, graph.env);
-    if (failed(result) && result.terminationReason !== "aborted" && graph.usesGraph && commonDir) {
-      // Git does not checksum a commit-graph on read, so a damaged sidecar can
-      // fail the read. Retry once without it and drop it if that succeeds.
-      const retry = await this.runGit(repoPath, args, undefined, undefined, env);
-      if (!failed(retry)) {
-        await this.historyCommitGraph?.discard(commonDir);
-        result = retry;
+    if (graph.usesGraph && commonDir && this.historyCommitGraph) {
+      const exitedWithError = result.exitCode !== 0 && !result.exceededLimit
+        && (result.terminationReason ?? "exited") === "exited";
+      if (exitedWithError) {
+        // The sidecar passed its checksum, but Git still failed while using
+        // it. Retry once without it and drop it if that succeeds. Timeouts,
+        // cancellation, and output limits say nothing about the graph.
+        const retry = await this.runGit(repoPath, args, undefined, undefined, env);
+        if (!failed(retry)) {
+          await this.historyCommitGraph.discard(commonDir);
+          result = retry;
+        }
+      } else if (!failed(result) && /commit-graph|chunk/i.test(result.stderr)) {
+        // Git reported a malformed graph ("commit-graph ...", "improper chunk
+        // offset(s)") and read without it; the rows are fine.
+        await this.historyCommitGraph.discard(commonDir);
       }
     }
 

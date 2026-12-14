@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,12 +10,22 @@ import {
   HISTORY_COMMIT_GRAPH_STALE_COMMITS,
   HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS,
   HistoryCommitGraphSidecar,
+  verifyCommitGraphFile,
   withAlternateObjectDir
 } from "./gitHistoryCommitGraph";
 import type { ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 
 const TIP_A = "a".repeat(40);
 const TIP_B = "b".repeat(40);
+
+// A minimal file with a valid header, chunk table terminator, and trailing checksum.
+function fakeGraph(seed: number, hashVersion: 1 | 2 = 1): Buffer {
+  const header = Buffer.from([0x43, 0x47, 0x50, 0x48, 1, hashVersion, 0, 0]);
+  const table = Buffer.alloc(12);
+  table.writeBigUInt64BE(20n, 4);
+  const body = Buffer.concat([header, table, Buffer.from(`commit data ${seed}`)]);
+  return Buffer.concat([body, createHash(hashVersion === 1 ? "sha1" : "sha256").update(body).digest()]);
+}
 
 describe("HistoryCommitGraphSidecar", () => {
   let directory = "";
@@ -30,6 +41,8 @@ describe("HistoryCommitGraphSidecar", () => {
   let writeResult: Partial<ProcessResult> = {};
   let writeCreatesGraph = true;
   let backgroundRuns = 0;
+  let graphWrites = 0;
+  let graphExistedAtWrite: boolean[] = [];
 
   const ok = (stdout = ""): ProcessResult => ({ exitCode: 0, stdout, stderr: "", terminationReason: "exited" });
   const runner: ProcessRunner = {
@@ -44,9 +57,14 @@ describe("HistoryCommitGraphSidecar", () => {
       }
       if (gitArgs.includes("commit-graph")) {
         const result = { ...ok(), ...writeResult };
+        const objectDir = gitArgs[gitArgs.indexOf("--object-dir") + 1]!;
+        graphExistedAtWrite.push(await fs.stat(path.join(objectDir, "info", "commit-graph")).then(() => true, () => false));
         if (result.exitCode === 0 && result.terminationReason === "exited" && writeCreatesGraph) {
-          const objectDir = gitArgs[gitArgs.indexOf("--object-dir") + 1]!;
-          await fs.writeFile(path.join(objectDir, "info", "commit-graph"), "graph");
+          // Like Git: write a new file and rename it into place.
+          graphWrites += 1;
+          const graphPath = path.join(objectDir, "info", "commit-graph");
+          await fs.writeFile(`${graphPath}.tmp`, fakeGraph(graphWrites));
+          await fs.rename(`${graphPath}.tmp`, graphPath);
         }
         return result;
       }
@@ -54,7 +72,7 @@ describe("HistoryCommitGraphSidecar", () => {
     }
   };
 
-  const createSidecar = (options: { maxRepos?: number; runner?: ProcessRunner } = {}) => new HistoryCommitGraphSidecar({
+  const createSidecar = (options: { maxRepos?: number; runner?: ProcessRunner; inlineVerifyMaxBytes?: number } = {}) => new HistoryCommitGraphSidecar({
     rootDir,
     runner,
     now: () => now,
@@ -65,6 +83,12 @@ describe("HistoryCommitGraphSidecar", () => {
     ...options
   });
   const writes = () => calls.filter((call) => call.args.includes("commit-graph"));
+  const graphPathOf = (sidecar: HistoryCommitGraphSidecar, dir = commonDir) => path.join(sidecar.objectDir(dir), "info", "commit-graph");
+  const damage = async (graphPath: string, offset: number) => {
+    const bytes = await fs.readFile(graphPath);
+    bytes[offset] = bytes[offset]! ^ 0xff;
+    await fs.writeFile(graphPath, bytes);
+  };
   const note = async (sidecar: HistoryCommitGraphSidecar, token: string, dir = commonDir) => {
     sidecar.noteHistory("/repo", dir, token);
     await sidecar.whenIdle();
@@ -84,6 +108,8 @@ describe("HistoryCommitGraphSidecar", () => {
     writeResult = {};
     writeCreatesGraph = true;
     backgroundRuns = 0;
+    graphWrites = 0;
+    graphExistedAtWrite = [];
   });
 
   afterEach(async () => {
@@ -166,6 +192,8 @@ describe("HistoryCommitGraphSidecar", () => {
     const staleness = calls.filter((call) => call.args.includes("--stdin") && call.args.includes("rev-list")).at(-1)!;
     expect(staleness.args).toEqual(["-C", "/repo", "rev-list", "--count", `--max-count=${HISTORY_COMMIT_GRAPH_STALE_COMMITS}`, "--all", "--ignore-missing", "--stdin"]);
     expect(staleness.options?.stdin).toBe(`^${TIP_A}\n^${TIP_B}\n`);
+    // The count runs with the graph, so refs at old commits stay cheap to count.
+    expect(staleness.options?.env?.GIT_ALTERNATE_OBJECT_DIRECTORIES).toContain(sidecar.objectDir(commonDir));
 
     uncoveredCommits = HISTORY_COMMIT_GRAPH_STALE_COMMITS;
     await note(sidecar, "t3");
@@ -283,7 +311,8 @@ describe("HistoryCommitGraphSidecar", () => {
     const sidecar = createSidecar();
     await note(sidecar, "t1");
     await sidecar.discard(commonDir);
-    await expect(fs.stat(sidecar.objectDir(commonDir))).rejects.toThrow();
+    // Only the saved backoff remains.
+    await expect(fs.readdir(sidecar.objectDir(commonDir))).resolves.toEqual(["githead-backoff.json"]);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
     // A broken graph is written again only after the failure backoff.
     await note(sidecar, "t1");
@@ -291,6 +320,99 @@ describe("HistoryCommitGraphSidecar", () => {
     now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
     await note(sidecar, "t1");
     expect(writes()).toHaveLength(2);
+  });
+
+  it("verifies the trailing checksum of SHA-1 and SHA-256 graphs", async () => {
+    const file = path.join(directory, "graph");
+    for (const hashVersion of [1, 2] as const) {
+      await fs.writeFile(file, fakeGraph(1, hashVersion));
+      await expect(verifyCommitGraphFile(file)).resolves.toBe("ok");
+    }
+    const valid = fakeGraph(1);
+    const cases: Array<[string, Buffer]> = [
+      ["flipped body byte", Buffer.concat([valid.subarray(0, 25), Buffer.from([valid[25]! ^ 1]), valid.subarray(26)])],
+      ["flipped trailer byte", Buffer.concat([valid.subarray(0, -1), Buffer.from([valid.at(-1)! ^ 1])])],
+      ["truncated", valid.subarray(0, valid.length - 7)],
+      ["empty", Buffer.alloc(0)],
+      ["garbage header", Buffer.concat([Buffer.from("XXXX"), valid.subarray(4)])],
+      ["unknown hash version", Buffer.concat([valid.subarray(0, 5), Buffer.from([9]), valid.subarray(6)])]
+    ];
+    for (const [name, bytes] of cases) {
+      await fs.writeFile(file, bytes);
+      await expect(verifyCommitGraphFile(file), name).resolves.toBe("corrupt");
+    }
+  });
+
+  it("discards a damaged graph instead of handing it to a read, and backs off", async () => {
+    const sidecar = createSidecar();
+    await note(sidecar, "t1");
+    await damage(graphPathOf(sidecar), 30);
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toEqual({ env: {}, usesGraph: false });
+    await expect(fs.stat(graphPathOf(sidecar))).rejects.toThrow();
+
+    await note(sidecar, "t2");
+    expect(writes()).toHaveLength(1);
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
+    await note(sidecar, "t2");
+    expect(writes()).toHaveLength(2);
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
+  });
+
+  it("rewrites a damaged graph found by a background check without letting Git read it", async () => {
+    await note(createSidecar(), "t1");
+    const sidecar = createSidecar();
+    await damage(graphPathOf(sidecar), 30);
+    await note(sidecar, "t2");
+    expect(writes()).toHaveLength(2);
+    // The damaged file is gone before Git runs, so Git cannot read it while writing.
+    expect(graphExistedAtWrite).toEqual([false, false]);
+    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
+  });
+
+  it("checksums large graphs in the background instead of during a read", async () => {
+    await note(createSidecar(), "t1");
+    const nextSession = createSidecar({ inlineVerifyMaxBytes: 1 });
+    await expect(nextSession.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
+    let usesGraph = false;
+    for (let attempt = 0; attempt < 100 && !usesGraph; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      ({ usesGraph } = await nextSession.readEnv(commonDir, {}));
+    }
+    expect(usesGraph).toBe(true);
+  });
+
+  it("keeps the backoff across sessions", async () => {
+    writeResult = { exitCode: 128, stderr: "fatal: out of memory" };
+    await note(createSidecar(), "t1");
+    expect(writes()).toHaveLength(1);
+
+    const callsBefore = calls.length;
+    const nextSession = createSidecar();
+    await note(nextSession, "t2");
+    expect(calls).toHaveLength(callsBefore);
+
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
+    writeResult = {};
+    await note(nextSession, "t2");
+    expect(writes()).toHaveLength(2);
+    // Success clears the saved backoff.
+    await expect(fs.stat(path.join(nextSession.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("stops using a damaged sidecar it cannot remove", async () => {
+    const sidecar = createSidecar();
+    await note(sidecar, "t1");
+    const infoDir = path.dirname(graphPathOf(sidecar));
+    await fs.chmod(rootDir, 0o555);
+    await fs.chmod(infoDir, 0o555);
+    try {
+      await sidecar.discard(commonDir);
+      await expect(fs.stat(graphPathOf(sidecar))).resolves.toBeTruthy();
+      await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
+    } finally {
+      await fs.chmod(infoDir, 0o755);
+      await fs.chmod(rootDir, 0o755);
+    }
   });
 
   it("never throws from noteHistory when Git cannot run", async () => {

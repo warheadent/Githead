@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ProcessResult, ProcessRunner } from "./processRunner";
@@ -16,10 +17,18 @@ export const HISTORY_COMMIT_GRAPH_MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 /** Sidecar graphs retained on disk; the least recently used are removed first. */
 export const HISTORY_COMMIT_GRAPH_MAX_REPOS = 16;
 export const HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * Graphs up to this size are checksummed before the first read that uses
+ * them (about 5 ms for 6 MB, the size for 100k commits). Larger graphs are
+ * checksummed in the background while reads go without them.
+ */
+export const HISTORY_COMMIT_GRAPH_INLINE_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
 const CHECK_TIMEOUT_MS = 60_000;
 const MAX_TRACKED_REPOS = 256;
 const STATE_FILE = "githead-commit-graph.json";
+const BACKOFF_FILE = "githead-backoff.json";
 const STATE_VERSION = 1;
+const HASH_READ_CHUNK_BYTES = 1024 * 1024;
 
 export interface HistoryCommitGraphSidecarOptions {
   /** App-owned directory that holds one alternate object directory per repository. */
@@ -35,9 +44,18 @@ export interface HistoryCommitGraphSidecarOptions {
   minCommits?: number;
   staleCommits?: number;
   maxRepos?: number;
+  inlineVerifyMaxBytes?: number;
 }
 
 type EnsureOutcome = "fresh" | "written" | "notNeeded" | "small" | "failed" | "aborted";
+type GraphCheck = "ok" | "corrupt" | "changed";
+
+interface GraphVerification {
+  /** Identity of the file that was checked: inode, size, and mtime. */
+  stamp: string;
+  result: Promise<GraphCheck>;
+  settled?: GraphCheck;
+}
 
 interface RepoGraphState {
   /** History tips token last found to need nothing more. */
@@ -45,14 +63,25 @@ interface RepoGraphState {
   /** No check before this time, after a failure or a small count. */
   retryAt?: number | undefined;
   failures: number;
-  /** True once a read bumped the sidecar's use time this session. */
+  /** True once the backoff saved by an earlier session was read. */
+  backoffLoaded: boolean;
+  /** True once a read recorded the sidecar's use this session. */
   touched: boolean;
+  /** Set when a sidecar broke a read and could not be removed; unused until rewritten. */
+  quarantined: boolean;
+  verification?: GraphVerification | undefined;
 }
 
 interface PersistedState {
   version: number;
   /** Commits whose ancestry the graph covers. */
   tips: string[];
+}
+
+interface PersistedBackoff {
+  version: number;
+  failures: number;
+  retryAt: number;
 }
 
 class AbortedError extends Error {}
@@ -71,7 +100,9 @@ class AbortedError extends Error {}
  * history tips change, the commits outside that ancestry are counted and the
  * graph is rewritten only once there are many. Commit-graph entries are keyed
  * by object id, so a stale graph is still correct: Git parses commits it does
- * not cover.
+ * not cover. A damaged graph is not: Git does not verify the trailing
+ * checksum on read and can list wrong parents, so every graph file is
+ * checksummed here before its first use.
  */
 export class HistoryCommitGraphSidecar {
   private readonly states = new Map<string, RepoGraphState>();
@@ -80,12 +111,14 @@ export class HistoryCommitGraphSidecar {
   private readonly minCommits: number;
   private readonly staleCommits: number;
   private readonly maxRepos: number;
+  private readonly inlineVerifyMaxBytes: number;
 
   constructor(private readonly options: HistoryCommitGraphSidecarOptions) {
     this.now = options.now ?? Date.now;
     this.minCommits = options.minCommits ?? HISTORY_COMMIT_GRAPH_MIN_COMMITS;
     this.staleCommits = options.staleCommits ?? HISTORY_COMMIT_GRAPH_STALE_COMMITS;
     this.maxRepos = options.maxRepos ?? HISTORY_COMMIT_GRAPH_MAX_REPOS;
+    this.inlineVerifyMaxBytes = options.inlineVerifyMaxBytes ?? HISTORY_COMMIT_GRAPH_INLINE_VERIFY_MAX_BYTES;
   }
 
   /** The sidecar object directory for a repository's common Git directory. */
@@ -93,27 +126,47 @@ export class HistoryCommitGraphSidecar {
     return path.join(this.options.rootDir, repoKeyHash(commonDir));
   }
 
-  /** Returns the environment for a history read, with the sidecar graph when one exists. */
+  /** Returns the environment for a history read, with the sidecar graph when it exists and its checksum holds. */
   async readEnv(commonDir: string, env: NodeJS.ProcessEnv | undefined): Promise<{ env: NodeJS.ProcessEnv | undefined; usesGraph: boolean }> {
+    const without = { env, usesGraph: false };
     const objectDir = this.objectDir(commonDir);
     const graphPath = path.join(objectDir, "info", "commit-graph");
-    if (!await fileExists(graphPath)) return { env, usesGraph: false };
+    const stat = await fileStat(graphPath);
+    if (!stat) return without;
     const state = this.state(commonDir);
+    if (state.quarantined) return without;
+    const verification = this.verify(state, graphPath, stat);
+    // Never hash a large graph on a read's critical path; use it once the background check passes.
+    if (verification.settled === undefined && stat.size > this.inlineVerifyMaxBytes) return without;
+    const check = await verification.result;
+    if (check === "corrupt") {
+      await this.discard(commonDir);
+      return without;
+    }
+    if (check !== "ok") return without;
     if (!state.touched) {
       // Eviction keeps the most recently used sidecars; record this use once per session.
       state.touched = true;
       const time = new Date(this.now());
-      await fs.utimes(graphPath, time, time).catch(() => undefined);
+      await fs.utimes(path.join(objectDir, STATE_FILE), time, time).catch(() => undefined);
     }
     return { env: withAlternateObjectDir(env ?? process.env, objectDir), usesGraph: true };
   }
 
-  /** Removes a sidecar that broke a history read. A new one is written only after the failure backoff. */
+  /**
+   * Removes a sidecar that broke a history read and backs off before writing
+   * a new one. If the files cannot be removed, for example while another
+   * process maps them on Windows, the sidecar stays unused this session.
+   * Never throws.
+   */
   async discard(commonDir: string): Promise<void> {
     const state = this.state(commonDir);
     state.settledToken = undefined;
-    this.recordFailure(state);
-    await fs.rm(this.objectDir(commonDir), { recursive: true, force: true }).catch(() => undefined);
+    state.verification = undefined;
+    const objectDir = this.objectDir(commonDir);
+    const removed = await removeSidecar(objectDir);
+    state.quarantined = !removed;
+    await this.recordFailure(state, objectDir);
   }
 
   /**
@@ -127,10 +180,21 @@ export class HistoryCommitGraphSidecar {
     if (state.retryAt !== undefined && this.now() < state.retryAt) return;
     if (this.running) return;
 
+    const objectDir = this.objectDir(commonDir);
     const check = async () => {
+      if (!state.backoffLoaded) {
+        state.backoffLoaded = true;
+        const backoff = await readPersistedBackoff(objectDir);
+        if (backoff && backoff.retryAt > this.now()) {
+          // An earlier session's attempts kept failing; keep waiting.
+          state.failures = backoff.failures;
+          state.retryAt = backoff.retryAt;
+          return;
+        }
+      }
       let outcome: EnsureOutcome;
       try {
-        outcome = await this.ensure(repoPath, commonDir);
+        outcome = await this.ensure(repoPath, commonDir, state);
       } catch (error) {
         outcome = error instanceof AbortedError ? "aborted" : "failed";
       }
@@ -139,21 +203,21 @@ export class HistoryCommitGraphSidecar {
           // Interrupted, not refused: the next read checks again.
           return;
         case "failed":
-          this.recordFailure(state);
+          await this.recordFailure(state, objectDir);
           return;
         case "small":
-          state.failures = 0;
+          await this.clearFailures(state, objectDir);
           state.settledToken = tipsToken;
           state.retryAt = this.now() + HISTORY_COMMIT_GRAPH_SMALL_RECHECK_MS;
           return;
         default:
-          state.failures = 0;
+          await this.clearFailures(state, objectDir);
           state.settledToken = tipsToken;
           state.retryAt = undefined;
       }
     };
     const run = this.options.runInBackground ?? ((operation) => operation());
-    this.running = run(check).finally(() => {
+    this.running = run(check).catch(() => undefined).finally(() => {
       this.running = null;
     });
   }
@@ -163,21 +227,31 @@ export class HistoryCommitGraphSidecar {
     await this.running;
   }
 
-  private async ensure(repoPath: string, commonDir: string): Promise<EnsureOutcome> {
+  private async ensure(repoPath: string, commonDir: string, state: RepoGraphState): Promise<EnsureOutcome> {
     if (!await this.graphUsable(repoPath, commonDir)) return "notNeeded";
 
     const objectDir = this.objectDir(commonDir);
-    const persisted = await readPersistedState(objectDir);
-    if (persisted && await fileExists(path.join(objectDir, "info", "commit-graph"))) {
-      const uncovered = await this.countCommits(repoPath, this.staleCommits, persisted.tips);
+    const graphPath = path.join(objectDir, "info", "commit-graph");
+    const [persisted, stat] = await Promise.all([readPersistedState(objectDir), fileStat(graphPath)]);
+    let graphCheck: GraphCheck | null = null;
+    if (stat && !state.quarantined) {
+      graphCheck = await this.verify(state, graphPath, stat).result;
+      if (graphCheck === "changed") return "aborted";
+    }
+    if (persisted && graphCheck === "ok") {
+      // Counting through the graph keeps this fast when refs point at old commits.
+      const uncovered = await this.countCommits(repoPath, this.staleCommits, persisted.tips, objectDir);
       if (uncovered === null) return "failed";
       if (uncovered < this.staleCommits) return "fresh";
-    } else {
-      const total = await this.countCommits(repoPath, this.minCommits, []);
+    } else if (graphCheck !== "corrupt") {
+      const total = await this.countCommits(repoPath, this.minCommits, [], null);
       if (total === null) return "failed";
       if (total < this.minCommits) return "small";
     }
-    return await this.write(repoPath, objectDir) ? "written" : "failed";
+    // Git reads the existing graph while writing the next one (`--object-dir`
+    // must name an alternate), so anything not verified is removed first.
+    const keepOldGraph = graphCheck === "ok";
+    return await this.write(repoPath, commonDir, state, keepOldGraph) ? "written" : "failed";
   }
 
   /** False when Git would not use a sidecar graph for this repository. */
@@ -197,26 +271,33 @@ export class HistoryCommitGraphSidecar {
   }
 
   /** Counts commits reachable from all refs and HEAD, excluding the ancestry of `exclude`, up to `limit`. */
-  private async countCommits(repoPath: string, limit: number, exclude: readonly string[]): Promise<number | null> {
+  private async countCommits(repoPath: string, limit: number, exclude: readonly string[], objectDir: string | null): Promise<number | null> {
     const result = await this.git(repoPath, [
       "rev-list",
       "--count",
       `--max-count=${limit}`,
       "--all",
       ...(exclude.length > 0 ? ["--ignore-missing", "--stdin"] : [])
-    ], CHECK_TIMEOUT_MS, exclude.length > 0 ? exclude.map((tip) => `^${tip}\n`).join("") : undefined);
+    ], CHECK_TIMEOUT_MS, exclude.length > 0 ? exclude.map((tip) => `^${tip}\n`).join("") : undefined, objectDir);
     const count = Number.parseInt(result.stdout.trim(), 10);
     return result.exitCode === 0 && Number.isFinite(count) ? count : null;
   }
 
-  private async write(repoPath: string, objectDir: string): Promise<boolean> {
+  private async write(repoPath: string, commonDir: string, state: RepoGraphState, keepOldGraph: boolean): Promise<boolean> {
     // The graph covers exactly the ancestry of the tips recorded with it.
     const tipsResult = await this.git(repoPath, ["rev-list", "--no-walk", "--all"], CHECK_TIMEOUT_MS);
     if (tipsResult.exitCode !== 0) return false;
     const tips = tipsResult.stdout.split(/\r?\n/).filter((line) => /^[0-9a-f]{40,64}$/.test(line));
     if (tips.length === 0) return false;
 
+    const objectDir = this.objectDir(commonDir);
     const infoDir = path.join(objectDir, "info");
+    const graphPath = path.join(infoDir, "commit-graph");
+    if (!keepOldGraph) {
+      state.verification = undefined;
+      await fs.rm(path.join(objectDir, STATE_FILE), { force: true });
+      await fs.rm(graphPath, { force: true, maxRetries: 3, retryDelay: 100 });
+    }
     await fs.mkdir(infoDir, { recursive: true });
     await removeStaleLock(path.join(infoDir, "commit-graph.lock"), this.now());
     const result = await this.git(repoPath, [
@@ -231,16 +312,17 @@ export class HistoryCommitGraphSidecar {
     ], HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS, `${tips.join("\n")}\n`, objectDir);
     if (result.exitCode !== 0) return false;
     // Git exits cleanly without writing when graphs are unsupported for the repository.
-    if (!await fileExists(path.join(infoDir, "commit-graph"))) return false;
-    const statePath = path.join(objectDir, STATE_FILE);
-    const temporary = `${statePath}.${process.pid}.tmp`;
-    await fs.writeFile(temporary, JSON.stringify({ version: STATE_VERSION, tips } satisfies PersistedState));
-    await fs.rename(temporary, statePath);
+    const stat = await fileStat(graphPath);
+    if (!stat) return false;
+    // Check the new file now, in the background, so the next read need not.
+    if (await this.verify(state, graphPath, stat).result !== "ok") return false;
+    await writeJsonAtomic(path.join(objectDir, STATE_FILE), { version: STATE_VERSION, tips } satisfies PersistedState);
+    state.quarantined = false;
     await this.prune(objectDir).catch(() => undefined);
     return true;
   }
 
-  private async git(repoPath: string, args: string[], timeoutMs: number, stdin?: string, objectDir?: string): Promise<ProcessResult> {
+  private async git(repoPath: string, args: string[], timeoutMs: number, stdin?: string, objectDir?: string | null): Promise<ProcessResult> {
     const result = await this.options.runner.run("git", ["-C", repoPath, ...args], {
       env: {
         ...(objectDir ? withAlternateObjectDir(process.env, objectDir) : process.env),
@@ -257,30 +339,59 @@ export class HistoryCommitGraphSidecar {
     return complete ? result : { ...result, exitCode: result.exitCode || 1 };
   }
 
+  /** Checksums a graph file once per file identity. */
+  private verify(state: RepoGraphState, graphPath: string, stat: Stats): GraphVerification {
+    const stamp = fileStamp(stat);
+    if (state.verification?.stamp === stamp && state.verification.settled !== "changed") return state.verification;
+    const verification: GraphVerification = {
+      stamp,
+      result: verifyCommitGraphFile(graphPath, stamp).then((check) => {
+        verification.settled = check;
+        return check;
+      })
+    };
+    state.verification = verification;
+    return verification;
+  }
+
   /** Removes the least recently used sidecars beyond the retention limit. */
   private async prune(keep: string): Promise<void> {
     const entries = (await fs.readdir(this.options.rootDir, { withFileTypes: true })).filter((entry) => entry.isDirectory());
     if (entries.length <= this.maxRepos) return;
     const dirs = await Promise.all(entries.map(async (entry) => {
       const dir = path.join(this.options.rootDir, entry.name);
-      const stat = await fs.stat(path.join(dir, "info", "commit-graph")).catch(() => null);
+      // Reads bump the state file's time; it is written after the graph.
+      const stat = await fileStat(path.join(dir, STATE_FILE)) ?? await fileStat(path.join(dir, "info", "commit-graph"));
       return { dir, mtimeMs: stat?.mtimeMs ?? 0 };
     }));
     dirs.sort((left, right) => right.mtimeMs - left.mtimeMs);
     for (const { dir } of dirs.slice(this.maxRepos)) {
       if (dir === keep) continue;
-      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
     }
   }
 
-  private recordFailure(state: RepoGraphState): void {
+  /** Backs off and saves the wait so a restart does not retry a failing repository at once. */
+  private async recordFailure(state: RepoGraphState, objectDir: string): Promise<void> {
     state.failures = Math.min(state.failures + 1, 16);
     state.retryAt = this.now() + Math.min(HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS * 2 ** (state.failures - 1), HISTORY_COMMIT_GRAPH_MAX_COOLDOWN_MS);
+    state.backoffLoaded = true;
+    try {
+      await fs.mkdir(objectDir, { recursive: true });
+      await writeJsonAtomic(path.join(objectDir, BACKOFF_FILE), { version: STATE_VERSION, failures: state.failures, retryAt: state.retryAt } satisfies PersistedBackoff);
+    } catch {
+      // The in-memory backoff still applies this session.
+    }
+  }
+
+  private async clearFailures(state: RepoGraphState, objectDir: string): Promise<void> {
+    state.failures = 0;
+    await fs.rm(path.join(objectDir, BACKOFF_FILE), { force: true }).catch(() => undefined);
   }
 
   private state(commonDir: string): RepoGraphState {
     const key = stateKey(commonDir);
-    const state = this.states.get(key) ?? { failures: 0, touched: false };
+    const state = this.states.get(key) ?? { failures: 0, backoffLoaded: false, touched: false, quarantined: false };
     this.states.delete(key);
     this.states.set(key, state);
     while (this.states.size > MAX_TRACKED_REPOS) {
@@ -289,6 +400,48 @@ export class HistoryCommitGraphSidecar {
       this.states.delete(oldest);
     }
     return state;
+  }
+}
+
+/**
+ * Checks a commit-graph file's trailing checksum: the SHA-1 or SHA-256 (as
+ * the header names) of everything before it. Reads through one handle, so a
+ * file replaced meanwhile reports "changed" instead of a false mismatch.
+ */
+export async function verifyCommitGraphFile(graphPath: string, expectedStamp?: string): Promise<GraphCheck> {
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(graphPath, "r");
+  } catch {
+    return "changed";
+  }
+  try {
+    const stat = await handle.stat();
+    if (expectedStamp !== undefined && fileStamp(stat) !== expectedStamp) return "changed";
+    const header = Buffer.alloc(8);
+    await handle.read(header, 0, 8, 0);
+    const algorithm = header[5] === 1 ? "sha1" : header[5] === 2 ? "sha256" : null;
+    const hashLength = algorithm === "sha1" ? 20 : 32;
+    // Header, the chunk table's terminating entry, and the trailer at least.
+    if (header.toString("latin1", 0, 4) !== "CGPH" || header[4] !== 1 || algorithm === null || stat.size < 8 + 12 + hashLength) {
+      return "corrupt";
+    }
+    const hash = createHash(algorithm);
+    const bodyLength = stat.size - hashLength;
+    const buffer = Buffer.alloc(Math.min(HASH_READ_CHUNK_BYTES, bodyLength));
+    for (let position = 0; position < bodyLength;) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, bodyLength - position), position);
+      if (bytesRead === 0) return "corrupt";
+      hash.update(buffer.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    const trailer = Buffer.alloc(hashLength);
+    const { bytesRead } = await handle.read(trailer, 0, hashLength, bodyLength);
+    return bytesRead === hashLength && hash.digest().equals(trailer) ? "ok" : "corrupt";
+  } catch {
+    return "corrupt";
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -316,6 +469,34 @@ function repoKeyHash(commonDir: string): string {
   return createHash("sha256").update(stateKey(commonDir)).digest("hex").slice(0, 32);
 }
 
+function fileStamp(stat: Stats): string {
+  return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+}
+
+/** Removes a sidecar directory; on failure, at least its graph file. True when no graph remains. */
+async function removeSidecar(objectDir: string): Promise<boolean> {
+  try {
+    await fs.rm(objectDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    return true;
+  } catch {
+    const graphPath = path.join(objectDir, "info", "commit-graph");
+    await fs.rm(path.join(objectDir, STATE_FILE), { force: true }).catch(() => undefined);
+    try {
+      await fs.rm(graphPath, { force: true, maxRetries: 3, retryDelay: 100 });
+      return true;
+    } catch {
+      // A mapped file can often still be renamed aside on Windows.
+      return fs.rename(graphPath, `${graphPath}.discarded-${process.pid}-${Date.now()}`).then(() => true, () => false);
+    }
+  }
+}
+
+async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  await fs.writeFile(temporary, JSON.stringify(value));
+  await fs.rename(temporary, filePath);
+}
+
 async function readPersistedState(objectDir: string): Promise<PersistedState | null> {
   try {
     const value = JSON.parse(await fs.readFile(path.join(objectDir, STATE_FILE), "utf8")) as Partial<PersistedState>;
@@ -328,12 +509,27 @@ async function readPersistedState(objectDir: string): Promise<PersistedState | n
   }
 }
 
-async function fileExists(filePath: string): Promise<boolean> {
+async function readPersistedBackoff(objectDir: string): Promise<PersistedBackoff | null> {
   try {
-    return (await fs.stat(filePath)).isFile();
+    const value = JSON.parse(await fs.readFile(path.join(objectDir, BACKOFF_FILE), "utf8")) as Partial<PersistedBackoff>;
+    if (value.version !== STATE_VERSION || typeof value.failures !== "number" || typeof value.retryAt !== "number") return null;
+    return { version: STATE_VERSION, failures: Math.max(0, Math.min(16, Math.floor(value.failures))), retryAt: value.retryAt };
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function fileStat(filePath: string): Promise<Stats | null> {
+  try {
+    const stat = await fs.stat(filePath);
+    return stat.isFile() ? stat : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  return await fileStat(filePath) !== null;
 }
 
 // A lock left by an interrupted write would block every later write.

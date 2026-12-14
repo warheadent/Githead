@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
 import { buildCommitGraphLayout } from "../renderer/commitGraph";
 import { applyHistoryPage, historyReadRequest, planHistoryRead, type HistoryRead } from "../renderer/historyPaging";
-import { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
+import { HistoryCommitGraphSidecar, withAlternateObjectDir } from "./gitHistoryCommitGraph";
 import { GitService } from "./gitService";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
@@ -214,41 +215,135 @@ describe("commit history pages with real Git", () => {
     }
   }, 30_000);
 
-  it("drops a damaged sidecar and serves the history without it", async () => {
-    const sidecarRoot = path.join(directory, "sidecars-corrupt");
-    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), minCommits: 1 });
-    const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
-    const commonDir = path.join(repo, ".git");
-    try {
+  describe("damaged sidecar graphs", () => {
+    type Damage = (graph: Buffer, chunks: Map<string, number>) => Buffer;
+    const commonDir = () => path.join(repo, ".git");
+    const chunkOffsets = (graph: Buffer) => {
+      const chunks = new Map<string, number>();
+      for (let index = 0; index <= graph[6]!; index += 1) {
+        chunks.set(graph.toString("latin1", 8 + index * 12, 12 + index * 12), Number(graph.readBigUInt64BE(12 + index * 12)));
+      }
+      return chunks;
+    };
+    // Recomputes the trailer so only Git, not the checksum, can notice the damage.
+    const resign = (graph: Buffer) => {
+      const body = graph.subarray(0, graph.length - 20);
+      return Buffer.concat([body, createHash("sha1").update(body).digest()]);
+    };
+    const zeroCommitData: Damage = (graph, chunks) => {
+      const copy = Buffer.from(graph);
+      copy.fill(0, chunks.get("CDAT")!, chunks.get("GDA2") ?? chunks.get("\0\0\0\0")!);
+      return copy;
+    };
+    const scrambleOidLookup: Damage = (graph, chunks) => {
+      const copy = Buffer.from(graph);
+      for (let offset = chunks.get("OIDL")!; offset < chunks.get("CDAT")!; offset += 97) copy[offset] = copy[offset]! ^ 0x5a;
+      return copy;
+    };
+    const invalidParents: Damage = (graph, chunks) => {
+      const copy = Buffer.from(graph);
+      for (let offset = chunks.get("CDAT")!; offset < chunks.get("CDAT")! + 50 * 36; offset += 36) copy.writeUInt32BE(0x007f_ffff, offset + 20);
+      return copy;
+    };
+
+    const setUp = async (name: string, runner: ProcessRunner = new NodeProcessRunner()) => {
+      const rootDir = path.join(directory, `sidecars-${name}`);
+      const sidecar = new HistoryCommitGraphSidecar({ rootDir, runner: new NodeProcessRunner(), minCommits: 1 });
+      const graphService = new GitService(runner, undefined, { historyCommitGraph: sidecar });
       await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
       await sidecar.whenIdle();
-      // Point every parent in the commit data chunk past the end of the graph.
-      const graphPath = path.join(sidecar.objectDir(commonDir), "info", "commit-graph");
-      const graph = Buffer.from(await fs.readFile(graphPath));
-      const chunkCount = graph[6]!;
-      let commitData = -1;
-      for (let index = 0; index < chunkCount; index += 1) {
-        if (graph.toString("latin1", 8 + index * 12, 12 + index * 12) === "CDAT") commitData = Number(graph.readBigUInt64BE(12 + index * 12));
-      }
-      expect(commitData).toBeGreaterThan(0);
-      const hashLength = 20;
-      for (let offset = commitData; offset + hashLength + 16 <= graph.length && offset < commitData + 50 * (hashLength + 16); offset += hashLength + 16) {
-        graph.writeUInt32BE(0x007f_ffff, offset + hashLength);
-      }
-      await fs.chmod(graphPath, 0o644);
-      await fs.writeFile(graphPath, graph);
-      const damaged = await sidecar.readEnv(commonDir, gitEnv);
-      expect(() => execFileSync("git", ["-C", repo, "log", "--topo-order", "--parents", "-n", "200", "--format=%H"], { env: damaged.env, stdio: "pipe" })).toThrow();
+      const graphPath = path.join(sidecar.objectDir(commonDir()), "info", "commit-graph");
+      const graph = await fs.readFile(graphPath);
+      const damageWith = async (damage: Damage) => {
+        await fs.chmod(graphPath, 0o644);
+        await fs.writeFile(graphPath, damage(graph, chunkOffsets(graph)));
+      };
+      const gitWithGraph = () => execFileSync("git", ["-C", repo, "log", "--topo-order", "--parents", "-n", "200", "--format=%H %P"], {
+        env: withAlternateObjectDir(gitEnv, sidecar.objectDir(commonDir())),
+        encoding: "utf8",
+        stdio: "pipe"
+      });
+      return { rootDir, sidecar, graphService, graphPath, damageWith, gitWithGraph };
+    };
+    const plainLog = () => execFileSync("git", ["-C", repo, "log", "--topo-order", "--parents", "-n", "200", "--format=%H %P"], { env: gitEnv, encoding: "utf8" });
 
-      const plain = await readPages(new GitService(new NodeProcessRunner()), "current");
-      await expect(readPages(graphService, "current")).resolves.toEqual(plain);
-      await sidecar.whenIdle();
-      // Dropped, and not rewritten until the failure backoff ends.
-      await expect(fs.stat(sidecar.objectDir(commonDir))).rejects.toThrow();
-    } finally {
-      await fs.rm(sidecarRoot, { recursive: true, force: true });
+    const cases: Array<[string, Damage, "wrong rows" | "ignored"]> = [
+      ["zeroed commit data", zeroCommitData, "wrong rows"],
+      ["scrambled OID lookup", scrambleOidLookup, "wrong rows"],
+      ["truncated", (graph) => graph.subarray(0, graph.length >> 1), "ignored"],
+      ["empty", () => Buffer.alloc(0), "ignored"],
+      ["garbage header", (graph) => Buffer.concat([Buffer.from("XXXX"), graph.subarray(4)]), "ignored"]
+    ];
+    for (const [name, damage, gitAlone] of cases) {
+      it(`detects ${name} by checksum and serves correct rows`, async () => {
+        const plain = await readPages(new GitService(new NodeProcessRunner()), "current");
+        const setup = await setUp(name.replace(/\W+/g, "-"));
+        try {
+          await setup.damageWith(damage);
+          // What Git alone does with this file.
+          const output = setup.gitWithGraph();
+          if (gitAlone === "wrong rows") expect(output).not.toBe(plainLog());
+          else expect(output).toBe(plainLog());
+
+          await expect(readPages(setup.graphService, "current")).resolves.toEqual(plain);
+          await expect(fs.stat(setup.graphPath)).rejects.toThrow();
+        } finally {
+          await fs.rm(setup.rootDir, { recursive: true, force: true });
+        }
+      }, 30_000);
     }
-  }, 30_000);
+
+    it("drops a graph that passes its checksum but fails Git, after reading without it", async () => {
+      const plain = await readPages(new GitService(new NodeProcessRunner()), "current");
+      const setup = await setUp("invalid-parents");
+      try {
+        await setup.damageWith((graph, chunks) => resign(invalidParents(graph, chunks)));
+        expect(() => setup.gitWithGraph()).toThrow();
+        await expect(readPages(setup.graphService, "current")).resolves.toEqual(plain);
+        await setup.sidecar.whenIdle();
+        // Dropped, and not rewritten until the failure backoff ends.
+        await expect(fs.stat(setup.graphPath)).rejects.toThrow();
+      } finally {
+        await fs.rm(setup.rootDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("drops a graph Git warns about and ignores", async () => {
+      const setup = await setUp("warned");
+      try {
+        // A chunk table pointing past the file: Git reports it and reads without the graph.
+        await setup.damageWith((graph) => {
+          const copy = Buffer.from(graph);
+          copy.writeBigUInt64BE(BigInt(graph.length * 4), 12 + 12);
+          return resign(copy);
+        });
+        expect(setup.gitWithGraph()).toBe(plainLog());
+        const page = await setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 50 });
+        expect(page.rows.map((row) => row.hash)).toEqual(plainLog().split("\n").slice(0, 50).map((line) => line.split(" ")[0]));
+        await expect(fs.stat(setup.graphPath)).rejects.toThrow();
+      } finally {
+        await fs.rm(setup.rootDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("keeps the sidecar when a read times out", async () => {
+      const base = new NodeProcessRunner();
+      let timeOut = false;
+      const runner: ProcessRunner = {
+        run: (command, args, options) => timeOut && args.includes("log") && options?.env?.GIT_ALTERNATE_OBJECT_DIRECTORIES
+          ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "", terminationReason: "timedOut" })
+          : base.run(command, args, options)
+      };
+      const setup = await setUp("timeout", runner);
+      try {
+        timeOut = true;
+        await expect(setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10, skip: 10, tipsToken: (await setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 })).tipsToken! })).rejects.toThrow();
+        await expect(fs.stat(setup.graphPath)).resolves.toBeTruthy();
+      } finally {
+        await fs.rm(setup.rootDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+  });
 
   it("refreshes only the first page and keeps the loaded tail while history is unchanged", async () => {
     const loaded = await readLikeRenderer("all");
