@@ -144,7 +144,7 @@ import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitize
 import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
-import { GIT_INDEX_REFRESH_ARGS, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
+import { GIT_INDEX_REFRESH_ARGS, GIT_INDEX_SKIP_HASH_CONFIG_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
@@ -423,11 +423,25 @@ export class GitService {
    * Writes refreshed stat data back to the index so later status reads stop
    * hashing unchanged files. Best effort: it never throws, and when another
    * process holds index.lock or changed the index meanwhile, Git skips the
-   * write. See GIT_INDEX_REFRESH_ARGS.
+   * write. Repositories whose index has no checksum are skipped. See
+   * GIT_INDEX_REFRESH_ARGS. Returns whether the refresh ran.
    */
-  async refreshIndexStat(repoPath: string): Promise<void> {
-    // The output is not needed; streaming without a listener discards it.
-    await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { streamStdout: true, timeoutMs: INDEX_REFRESH_TIMEOUT_MS }).catch(() => undefined);
+  async refreshIndexStat(repoPath: string): Promise<boolean> {
+    try {
+      const bestEffort = { bestEffort: true } as const;
+      // Resolved on every refresh, which is rare, so config edits apply at once.
+      const [config, indexPath] = await Promise.all([
+        this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_SKIP_HASH_CONFIG_ARGS], bestEffort),
+        this.runner.run("git", ["-C", repoPath, "rev-parse", "--git-path", "index"], bestEffort)
+      ]);
+      if (indexSkipHashEnabled(config) !== false || indexPath.exitCode !== 0 || !indexPath.stdout.trim()) return false;
+      if (await indexChecksumUnusable(path.resolve(repoPath, indexPath.stdout.trim()))) return false;
+      // The output is not needed; streaming without a listener discards it.
+      await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { ...bestEffort, streamStdout: true, timeoutMs: INDEX_REFRESH_TIMEOUT_MS });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async getRepoMetadata(request: RepoSectionRequest): Promise<RepoMetadataSection> {

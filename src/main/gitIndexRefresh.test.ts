@@ -1,20 +1,23 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   GitIndexRefreshScheduler,
+  indexChecksumUnusable,
+  indexSkipHashEnabled,
   observeWorkingTreeRewrites,
-  workingTreeRewriteRepoPath,
-  type GitIndexRefreshOutcome
+  workingTreeRewriteRepoPath
 } from "./gitIndexRefresh";
 import type { ProcessResult, ProcessRunner } from "./processRunner";
 
-function createScheduler(outcome: GitIndexRefreshOutcome = "refreshed") {
+function createScheduler() {
   let now = 0;
-  const refresh = vi.fn(async (_repoPath: string): Promise<GitIndexRefreshOutcome> => {
+  const refresh = vi.fn(async (_repoPath: string): Promise<void> => {
     now += 10;
-    return outcome;
   });
   const scheduler = new GitIndexRefreshScheduler({
-    refresh, now: () => now, settleMs: 1_100, slowStatusReadMs: 200, intervalMs: 30_000, maxUnhelpfulRefreshes: 3
+    refresh, now: () => now, settleMs: 1_100, slowStatusReadMs: 200, intervalMs: 30_000, baselineFactor: 1.5
   });
   const read = (repoPath: string, durationMs: number) => {
     const finish = scheduler.statusReadStarted(repoPath);
@@ -70,23 +73,45 @@ describe("GitIndexRefreshScheduler", () => {
     }
   });
 
-  it("stops after refreshes that do not help until the working tree is rewritten", async () => {
+  it("does not keep refreshing a repository that stays slow after a refresh", async () => {
     vi.useFakeTimers();
     try {
       const { scheduler, refresh, read, advance } = createScheduler();
-      for (let attempt = 0; attempt < 6; attempt++) {
-        read("/repo", 600);
+      read("/repo", 1_000);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      // Many untracked files: a refresh does not make reads faster.
+      for (let attempt = 0; attempt < 5; attempt++) {
+        read("/repo", 1_000 + attempt * 50);
         await advance(31_100);
       }
-      // Three refreshes, each followed by a read that was still slow.
-      expect(refresh).toHaveBeenCalledTimes(3);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      // A rewrite still refreshes.
       scheduler.workingTreeRewritten("/repo");
       await advance(1_100);
-      expect(refresh).toHaveBeenCalledTimes(4);
-      await advance(30_000);
-      read("/repo", 600);
+      expect(refresh).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes a slow-at-baseline repository again when reads get markedly slower", async () => {
+    vi.useFakeTimers();
+    try {
+      const { refresh, read, advance } = createScheduler();
+      read("/repo", 900);
       await advance(1_100);
-      expect(refresh).toHaveBeenCalledTimes(5);
+      read("/repo", 300);
+      // Reads at the fresh-index cost do not trigger refreshes.
+      for (let attempt = 0; attempt < 5; attempt++) {
+        read("/repo", 320);
+        await advance(31_100);
+      }
+      expect(refresh).toHaveBeenCalledTimes(1);
+      // A terminal checkout or a tool touching files makes the index stale.
+      read("/repo", 900);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
@@ -127,33 +152,19 @@ describe("GitIndexRefreshScheduler", () => {
     }
   });
 
-  it("retries while an operation holds the worktree", async () => {
-    vi.useFakeTimers();
-    try {
-      const outcomes: GitIndexRefreshOutcome[] = ["busy", "busy", "refreshed"];
-      const refresh = vi.fn(async () => outcomes.shift()!);
-      const scheduler = new GitIndexRefreshScheduler({ refresh, settleMs: 1_100 });
-      scheduler.workingTreeRewritten("/repo");
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(refresh).toHaveBeenCalledTimes(3);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("runs again when a rewrite lands while a refresh is running", async () => {
-    let finish!: (outcome: GitIndexRefreshOutcome) => void;
-    const refresh = vi.fn(() => new Promise<GitIndexRefreshOutcome>((resolve) => { finish = resolve; }));
+    let finish!: () => void;
+    const refresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
     const scheduler = new GitIndexRefreshScheduler({ refresh, settleMs: 0 });
     scheduler.workingTreeRewritten("/repo");
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
     scheduler.workingTreeRewritten("/repo");
-    finish("refreshed");
+    finish();
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
   });
 
   it("survives a failing refresh", async () => {
-    const refresh = vi.fn(async (): Promise<GitIndexRefreshOutcome> => { throw new Error("spawn failed"); });
+    const refresh = vi.fn(async (): Promise<void> => { throw new Error("spawn failed"); });
     const scheduler = new GitIndexRefreshScheduler({ refresh, settleMs: 0 });
     scheduler.workingTreeRewritten("/repo");
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
@@ -174,6 +185,33 @@ describe("GitIndexRefreshScheduler", () => {
       expect(refresh).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("index.skipHash detection", () => {
+  it.each([
+    [{ exitCode: 1, stdout: "" }, false],
+    [{ exitCode: 0, stdout: "feature.manyfiles true\n" }, true],
+    [{ exitCode: 0, stdout: "feature.manyfiles false\n" }, false],
+    [{ exitCode: 0, stdout: "feature.manyfiles true\nindex.skiphash false\n" }, false],
+    [{ exitCode: 0, stdout: "index.skiphash false\nindex.skiphash true\n" }, true],
+    [{ exitCode: 128, stdout: "" }, null]
+  ] as const)("reads %j", (result, expected) => {
+    expect(indexSkipHashEnabled(result)).toBe(expected);
+  });
+
+  it("treats an index without a checksum, or one it cannot read, as unusable", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "githead-index-trailer-"));
+    try {
+      const index = path.join(directory, "index");
+      await fs.writeFile(index, Buffer.concat([Buffer.from("DIRC"), Buffer.alloc(40, 7), Buffer.alloc(20, 0)]));
+      await expect(indexChecksumUnusable(index)).resolves.toBe(true);
+      await fs.writeFile(index, Buffer.concat([Buffer.from("DIRC"), Buffer.alloc(40, 7), Buffer.alloc(20, 9)]));
+      await expect(indexChecksumUnusable(index)).resolves.toBe(false);
+      await expect(indexChecksumUnusable(path.join(directory, "missing"))).resolves.toBe(true);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
     }
   });
 });

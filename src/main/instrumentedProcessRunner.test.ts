@@ -69,6 +69,28 @@ describe("InstrumentedProcessRunner", () => {
     expect(JSON.stringify(vi.mocked(sink.captureMessage).mock.calls)).not.toContain("private-path");
   });
 
+  it("does not report failures of best-effort commands", async () => {
+    const sink: OperationalErrorSink = {
+      addBreadcrumb: vi.fn(),
+      captureException: vi.fn(),
+      captureMessage: vi.fn(),
+      countMetric: vi.fn()
+    };
+    configureOperationalErrorReporter(sink);
+    const delegate: ProcessRunner = {
+      run: vi.fn(async (): Promise<ProcessResult> => ({ exitCode: -1, stdout: "", stderr: "", terminationReason: "timedOut" }))
+    };
+    const diagnostics = new PerformanceDiagnostics({ now: () => 1 });
+    const recordCommand = vi.spyOn(diagnostics, "recordCommand");
+    const runner = new InstrumentedProcessRunner(delegate, diagnostics);
+
+    await runner.run("git", ["-C", "private-path", "status", "--porcelain"], { bestEffort: true });
+
+    expect(sink.countMetric).not.toHaveBeenCalled();
+    expect(sink.captureMessage).not.toHaveBeenCalled();
+    expect(recordCommand).toHaveBeenCalledWith(expect.objectContaining({ commandKind: "git", outcome: "timed-out" }));
+  });
+
   it("classifies common process failures without retaining output", () => {
     expect(classifyProcessFailure("git", "CONFLICT (content): merge conflict")).toBe("conflict");
     expect(classifyProcessFailure("git", "fatal: Authentication failed for a private remote")).toBe("authentication");

@@ -199,7 +199,7 @@ import {
 } from "./repositoryOperationCoordinator";
 import { AppUpdateService } from "./updateService";
 import { createUtilityProcessHostFactory, UtilityProcessRunner } from "./utilityProcessRunner";
-import { GitIndexRefreshScheduler, type GitIndexRefreshOutcome } from "./gitIndexRefresh";
+import { GitIndexRefreshScheduler } from "./gitIndexRefresh";
 import { VcsRouter } from "./vcsRouter";
 import { MIN_WINDOW_BOUNDS, WindowStateService } from "./windowStateService";
 import { initializeSentry, setSentryTelemetryEnabled } from "./sentry";
@@ -227,7 +227,6 @@ const processLanes = new LaneProcessRunner(hostedProcessRunner, backgroundHosted
 const processRunner = new CancellableProcessRunner(
   new InstrumentedProcessRunner(processLanes, performanceDiagnostics)
 );
-const repositoryOperations = new RepositoryOperationCoordinator();
 const gitIndexRefresh = new GitIndexRefreshScheduler({ refresh: refreshRepositoryIndex });
 const gitService = new GitService(processRunner, undefined, { indexRefresh: gitIndexRefresh });
 const gitIndexLockService = new GitIndexLockService(processRunner);
@@ -235,6 +234,7 @@ const gitConfigService = new GitConfigService(processRunner);
 const gitExecutableService = new GitExecutableService(processRunner);
 const loreService = new LoreService(processRunner);
 const vcsRouter = new VcsRouter(gitService, loreService);
+const repositoryOperations = new RepositoryOperationCoordinator();
 const gitOutputBatcher = new GitOutputBatcher({
   getBroadcastTargets: () => BrowserWindow.getAllWindows().map((window) => window.webContents)
 });
@@ -1954,18 +1954,16 @@ async function withOwnedGitOutput<T extends Pick<GitOperationResult, "repoPath" 
 }
 
 /**
- * Refreshes the index in the background process lane unless a Githead
- * operation is running on this worktree. Requests can come from inside an
- * operation, so the refresh runs under its own signal: cancelling that
- * operation must not kill Git while it writes the index.
+ * Refreshes the index in the background process lane. Requests can come from
+ * inside an operation, so the refresh runs under its own signal: cancelling
+ * that operation must not kill Git while it writes the index. Git's own
+ * checks keep the refresh from overwriting a concurrent index write.
  */
-async function refreshRepositoryIndex(repoPath: string): Promise<GitIndexRefreshOutcome> {
-  if (repositoryOperations.hasExclusiveOperationOn(repoPath)) return "busy";
+async function refreshRepositoryIndex(repoPath: string): Promise<void> {
   await processRunner.runWithSignal(
     new AbortController().signal,
     () => processLanes.runInBackground(() => gitService.refreshIndexStat(repoPath))
   );
-  return "refreshed";
 }
 
 function runTrustedExclusiveGitOperation(

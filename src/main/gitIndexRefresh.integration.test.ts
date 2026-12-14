@@ -60,7 +60,7 @@ describe("index refresh with real Git", () => {
       git(["--no-optional-locks", "status", "--porcelain"]);
       expect(indexedMtimeSeconds(git, "a.txt")).not.toBe(touched);
 
-      await new GitService(new NodeProcessRunner()).refreshIndexStat(repo);
+      await expect(new GitService(new NodeProcessRunner()).refreshIndexStat(repo)).resolves.toBe(true);
 
       expect(indexedMtimeSeconds(git, "a.txt")).toBe(touched);
       expect(git(["status", "--porcelain"])).toBe("");
@@ -74,8 +74,9 @@ describe("index refresh with real Git", () => {
       await fs.writeFile(lockPath, "");
       const { runner, results } = recordingRunner();
 
-      await expect(new GitService(runner).refreshIndexStat(repo)).resolves.toBeUndefined();
+      await expect(new GitService(runner).refreshIndexStat(repo)).resolves.toBe(true);
 
+      expect(results.at(-1)?.args).toContain("status");
       expect(results.at(-1)?.result.exitCode).toBe(0);
       await expect(fs.stat(lockPath)).resolves.toBeTruthy();
       await fs.rm(lockPath);
@@ -108,13 +109,42 @@ describe("index refresh with real Git", () => {
       // A user's `git add` during the refresh succeeds...
       await fs.writeFile(path.join(repo, "b.txt"), "changed\n");
       git(["add", "b.txt"]);
-      await refresh;
+      await expect(refresh).resolves.toBe(true);
 
       // ...and the refresh does not write its older view over it.
       expect(git(["diff", "--cached", "--name-only"]).trim()).toBe("b.txt");
       expect(indexedMtimeSeconds(git, "a.txt")).not.toBe(touched);
     });
   }, 20_000);
+
+  // With index.skipHash the index has no checksum, so Git cannot detect a
+  // concurrent write before writing back; the refresh must not run at all.
+  it.each([
+    ["feature.manyFiles", ["config", "feature.manyFiles", "true"], []],
+    ["index.skipHash", ["config", "index.skipHash", "true"], []],
+    // Repository config is off, but another client writes with skipHash.
+    ["an index another client writes with skipHash", ["-c", "index.skipHash=true", "update-index", "--force-write-index"], ["-c", "index.skipHash=true"]]
+  ])("skips the refresh with %s and keeps a concurrent index write", async (_label, enable, writerOptions) => {
+    await withRepo(async (repo, git) => {
+      git(enable);
+      const touched = await makeStale(repo);
+      const statusCommands: string[][] = [];
+      const actual = new NodeProcessRunner();
+      const runner: ProcessRunner = { run: async (command, args, options) => {
+        if (args.includes("status")) statusCommands.push(args);
+        return actual.run(command, args, { ...options, env: gitEnv });
+      } };
+
+      const refresh = new GitService(runner).refreshIndexStat(repo);
+      await fs.writeFile(path.join(repo, "b.txt"), "changed\n");
+      git([...writerOptions, "add", "b.txt"]);
+
+      await expect(refresh).resolves.toBe(false);
+      expect(statusCommands).toEqual([]);
+      expect(git(["diff", "--cached", "--name-only"]).trim()).toBe("b.txt");
+      expect(indexedMtimeSeconds(git, "a.txt")).not.toBe(touched);
+    });
+  });
 
   it("reports branch switches and times repository-wide status reads", async () => {
     await withRepo(async (repo, git) => {

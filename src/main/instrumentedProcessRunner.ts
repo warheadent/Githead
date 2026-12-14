@@ -42,7 +42,7 @@ export class InstrumentedProcessRunner implements ProcessRunner {
     const commandKind = classifyPerformanceCommand(command, args);
     return this.measure(commandKind, async () => {
       const result = await this.delegate.run(command, args, options);
-      reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
+      if (!options.bestEffort) reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
       return {
         result,
         outcome: processOutcome(result),
@@ -62,7 +62,7 @@ export class InstrumentedProcessRunner implements ProcessRunner {
     const commandKind = classifyPerformanceCommand(command, args);
     return this.measure(commandKind, async () => {
       const result = await this.delegate.runBinary!(command, args, options);
-      reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
+      if (!options.bestEffort) reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
       return {
         result,
         outcome: processOutcome(result),

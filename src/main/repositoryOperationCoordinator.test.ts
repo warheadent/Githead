@@ -358,26 +358,6 @@ describe("RepositoryOperationCoordinator", () => {
     finishFirst();
     await expect(first).resolves.toEqual({ started: true, value: undefined });
   });
-
-  it("reports exclusive operations per requested worktree, not per shared scope", async () => {
-    const coordinator = new RepositoryOperationCoordinator();
-    const commonDir = path.resolve("Shared", ".git");
-    const main = path.resolve("Main");
-    const linked = path.resolve("Linked");
-    let finish!: () => void;
-    const operation = coordinator.run({ ...operationOptions("switch", linked), resolveScopePath: async () => commonDir },
-      () => new Promise<void>((resolve) => { finish = resolve; }));
-    let finishFetch!: () => void;
-    const fetch = coordinator.run({ ...operationOptions("fetch", main), access: "remote-sync" },
-      () => new Promise<void>((resolve) => { finishFetch = resolve; }));
-    await vi.waitFor(() => expect(coordinator.isRunning(commonDir)).toBe(true));
-    expect(coordinator.hasExclusiveOperationOn(linked)).toBe(true);
-    expect(coordinator.hasExclusiveOperationOn(main)).toBe(false);
-    finish();
-    finishFetch();
-    await Promise.all([operation, fetch]);
-    expect(coordinator.hasExclusiveOperationOn(linked)).toBe(false);
-  });
 });
 
 function operationOptions(operationId: string, repoPath: string, timeoutMs = 10_000, ownerId = "owner-1") {

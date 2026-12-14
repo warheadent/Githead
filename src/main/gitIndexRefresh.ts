@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import { classifyPerformanceCommand, gitSubcommandIndex } from "./instrumentedProcessRunner";
 import type { BinaryProcessResult, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { repositoryOperationKey } from "./repositoryOperationCoordinator";
@@ -14,19 +15,70 @@ import { repositoryOperationKey } from "./repositoryOperationCoordinator";
  * the lock is held only for the short final write, a concurrent writer wins,
  * and a held lock skips the write while status still exits 0. Untracked
  * files, submodules, and renames add nothing to the refresh, so they are off.
+ * Like any index write, the refresh runs a `post-index-change` hook.
+ *
+ * Git detects that concurrent write by comparing the index's trailing
+ * checksum, which is all zeros when `index.skipHash` is on (implied by
+ * `feature.manyFiles`, and set by `scalar register`). A refresh could then
+ * write its older view over another writer's index, so it is skipped for
+ * those repositories, which keep the slower status reads.
  */
 export const GIT_INDEX_REFRESH_ARGS = ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all", "--no-renames"] as const;
+
+/**
+ * Reads the settings that turn on index.skipHash, as Git resolves them
+ * (includes, `-c`). `index.skipHash` overrides `feature.manyFiles`
+ * (repo-settings.c), and the last value of each key wins.
+ */
+export const GIT_INDEX_SKIP_HASH_CONFIG_ARGS = ["config", "--type=bool", "--get-regexp", "^(index\\.skiphash|feature\\.manyfiles)$"] as const;
+
+/** Whether index.skipHash is on, or null when the config could not be read. */
+export function indexSkipHashEnabled(result: Pick<ProcessResult, "exitCode" | "stdout">): boolean | null {
+  // Exit code 1 with no output: neither key is set.
+  if (result.exitCode === 1 && !result.stdout.trim()) return false;
+  if (result.exitCode !== 0) return null;
+  let skipHash: boolean | undefined;
+  let manyFiles = false;
+  for (const line of result.stdout.split(/\r?\n/u)) {
+    const [key, value] = line.trim().split(/\s+/u);
+    if (key === "index.skiphash") skipHash = value === "true";
+    else if (key === "feature.manyfiles") manyFiles = value === "true";
+  }
+  return skipHash ?? manyFiles;
+}
+
+/**
+ * True when the index file ends in an all-zero checksum, as written with
+ * index.skipHash by any writer, or when it cannot be read. The last 20 bytes
+ * are zero for both SHA-1 and SHA-256 trailers.
+ */
+export async function indexChecksumUnusable(indexPath: string): Promise<boolean> {
+  let file: fs.FileHandle | undefined;
+  try {
+    file = await fs.open(indexPath, "r");
+    const { size } = await file.stat();
+    if (size < 32) return true;
+    const trailer = Buffer.alloc(20);
+    await file.read(trailer, 0, trailer.length, size - trailer.length);
+    return trailer.every((byte) => byte === 0);
+  } catch {
+    return true;
+  } finally {
+    await file?.close().catch(() => undefined);
+  }
+}
 
 /** A repository-wide status read slower than this suggests a stale index. */
 export const SLOW_STATUS_READ_MS = 200;
 /** Slow status reads trigger at most one refresh per repository per interval. */
 export const INDEX_REFRESH_INTERVAL_MS = 30_000;
 /**
- * After this many refreshes in a row that did not make reads fast, the
- * repository is slow for another reason, such as many untracked files or a
- * network drive. Slow reads stop triggering refreshes until a rewrite.
+ * A slow read triggers a refresh only when it is this many times slower than
+ * the fastest read since the last refresh. A repository that is slow for
+ * another reason, such as many untracked files or a network drive, is then
+ * refreshed again only when its reads get markedly slower.
  */
-export const MAX_UNHELPFUL_INDEX_REFRESHES = 3;
+export const INDEX_REFRESH_BASELINE_FACTOR = 1.5;
 /**
  * Git compares file times to the index file's time at one-second resolution
  * unless built with USE_NSEC. An index written in the same second as the
@@ -42,16 +94,13 @@ export interface GitIndexRefreshObserver {
   workingTreeRewritten(repoPath: string): void;
 }
 
-/** "busy" means a Githead operation holds the worktree; the refresh is retried later. */
-export type GitIndexRefreshOutcome = "refreshed" | "busy";
-
 export interface GitIndexRefreshSchedulerOptions {
-  refresh: (repoPath: string) => Promise<GitIndexRefreshOutcome>;
+  refresh: (repoPath: string) => Promise<void>;
   now?: () => number;
   settleMs?: number;
   slowStatusReadMs?: number;
   intervalMs?: number;
-  maxUnhelpfulRefreshes?: number;
+  baselineFactor?: number;
 }
 
 interface RepoIndexRefreshState {
@@ -63,9 +112,10 @@ interface RepoIndexRefreshState {
   rerun: boolean;
   lastStartedAt: number;
   lastFinishedAt: number;
-  /** The next status read that starts after a refresh shows whether it helped. */
-  evaluatePending: boolean;
-  unhelpfulRefreshes: number;
+  /** The next status read that starts after a refresh sets the baseline. */
+  baselinePending: boolean;
+  /** The fastest read since the last refresh; 0 until one is known. */
+  baselineMs: number;
 }
 
 /**
@@ -80,7 +130,7 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
   private readonly settleMs: number;
   private readonly slowStatusReadMs: number;
   private readonly intervalMs: number;
-  private readonly maxUnhelpfulRefreshes: number;
+  private readonly baselineFactor: number;
   private stopped = false;
 
   constructor(private readonly options: GitIndexRefreshSchedulerOptions) {
@@ -88,7 +138,7 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
     this.settleMs = options.settleMs ?? INDEX_REFRESH_SETTLE_MS;
     this.slowStatusReadMs = options.slowStatusReadMs ?? SLOW_STATUS_READ_MS;
     this.intervalMs = options.intervalMs ?? INDEX_REFRESH_INTERVAL_MS;
-    this.maxUnhelpfulRefreshes = options.maxUnhelpfulRefreshes ?? MAX_UNHELPFUL_INDEX_REFRESHES;
+    this.baselineFactor = options.baselineFactor ?? INDEX_REFRESH_BASELINE_FACTOR;
   }
 
   statusReadStarted(repoPath: string): () => void {
@@ -98,7 +148,6 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
 
   workingTreeRewritten(repoPath: string): void {
     const state = this.state(repoPath);
-    state.unhelpfulRefreshes = 0;
     if (state.phase === "running") {
       // The running refresh may have read the index before this rewrite.
       state.rerun = true;
@@ -124,14 +173,16 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
     const state = this.state(repoPath);
     // A read that overlapped a refresh says nothing about the refreshed index.
     if (state.phase !== "idle" || startedAt < state.lastFinishedAt) return;
-    const slow = finishedAt - startedAt >= this.slowStatusReadMs;
-    if (state.evaluatePending) {
-      state.evaluatePending = false;
-      state.unhelpfulRefreshes = slow ? state.unhelpfulRefreshes + 1 : 0;
-    } else if (!slow) {
-      state.unhelpfulRefreshes = 0;
+    const durationMs = finishedAt - startedAt;
+    if (state.baselinePending) {
+      // What a read costs right after a refresh.
+      state.baselinePending = false;
+      state.baselineMs = durationMs;
+      return;
     }
-    if (!slow || state.unhelpfulRefreshes >= this.maxUnhelpfulRefreshes) return;
+    const baselineMs = state.baselineMs;
+    if (baselineMs === 0 || durationMs < baselineMs) state.baselineMs = durationMs;
+    if (durationMs < this.slowStatusReadMs || durationMs < baselineMs * this.baselineFactor) return;
     if (finishedAt - state.lastStartedAt < this.intervalMs) return;
     this.settle(state);
   }
@@ -151,22 +202,15 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
   private async run(state: RepoIndexRefreshState): Promise<void> {
     state.phase = "running";
     state.rerun = false;
-    const startedAt = this.now();
-    let outcome: GitIndexRefreshOutcome | "failed";
+    state.lastStartedAt = this.now();
     try {
-      outcome = await this.options.refresh(state.repoPath);
+      await this.options.refresh(state.repoPath);
     } catch {
-      outcome = "failed";
+      // Best effort; the next trigger tries again.
     }
     state.phase = "idle";
-    if (outcome === "busy") {
-      // Retry once the operation is done; its own rewrites restart the delay.
-      this.settle(state);
-      return;
-    }
-    state.lastStartedAt = startedAt;
     state.lastFinishedAt = this.now();
-    state.evaluatePending = true;
+    state.baselinePending = true;
     if (state.rerun) this.settle(state);
   }
 
@@ -181,8 +225,8 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
         rerun: false,
         lastStartedAt: Number.NEGATIVE_INFINITY,
         lastFinishedAt: Number.NEGATIVE_INFINITY,
-        evaluatePending: false,
-        unhelpfulRefreshes: 0
+        baselinePending: false,
+        baselineMs: 0
       };
       this.states.set(key, state);
     }

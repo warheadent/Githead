@@ -32,8 +32,6 @@ export type RepositoryOperationCancelResult =
 interface ActiveOperation {
   operationId: string;
   ownerId: string;
-  /** The requested repository or worktree, before scope resolution. */
-  requestKey: string;
   scopeKey: string;
   access: NonNullable<RepositoryOperationOptions["access"]>;
   controller: AbortController;
@@ -74,7 +72,6 @@ export class RepositoryOperationCoordinator {
     const active: ActiveOperation = {
       operationId: options.operationId,
       ownerId: options.ownerId,
-      requestKey: scopeKey,
       scopeKey,
       access,
       controller,
@@ -222,19 +219,6 @@ export class RepositoryOperationCoordinator {
 
   isRunning(repoPath: string): boolean {
     return this.activeByScope.has(repositoryOperationKey(repoPath));
-  }
-
-  /**
-   * True while an exclusive operation was requested for this repository or
-   * worktree. Linked worktrees share a scope but each has its own index, so
-   * this matches the requested path rather than the resolved scope.
-   */
-  hasExclusiveOperationOn(repoPath: string): boolean {
-    const key = repositoryOperationKey(repoPath);
-    for (const active of this.activeById.values()) {
-      if (active.requestKey === key && active.access === "exclusive") return true;
-    }
-    return false;
   }
 
   private hasConflict(scopeKey: string, access: ActiveOperation["access"], self?: ActiveOperation): boolean {
