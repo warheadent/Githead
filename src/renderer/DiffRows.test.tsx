@@ -2,6 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { DiffRows, type DiffHunkAction } from "./DiffRows";
+import { processDiff, type ProcessedDiff } from "./diffProcessing";
+import * as diffProcessingClient from "./diffProcessingClient";
 
 let frameCallbacks: FrameRequestCallback[];
 let intersectionCallback: IntersectionObserverCallback | null;
@@ -143,5 +145,68 @@ describe("DiffRows", () => {
 
     expect(rows().length).toBeGreaterThan(0);
     expect(screen.queryByText("Processing diff")).toBeNull();
+  });
+
+  it("does not swap cached highlighting into plain rows during an active selection on unrelated rerenders", async () => {
+    const text = additionDiff(4);
+    const highlighted = processDiff({ filePath: "selection-guard.ts", text, truncated: false });
+    let cachedResult: ProcessedDiff | null = null;
+    let resolveWorker!: (value: ProcessedDiff | null) => void;
+    const getCachedSpy = vi.spyOn(diffProcessingClient, "getCachedProcessedDiff").mockImplementation(() => cachedResult);
+    const sessionSpy = vi.spyOn(diffProcessingClient, "createDiffProcessingSession").mockReturnValue({
+      process: () => new Promise<ProcessedDiff | null>((resolve) => {
+        resolveWorker = resolve;
+      }),
+      cancel: () => {},
+      dispose: () => {}
+    });
+
+    try {
+      const view = render(
+        <DiffRows
+          filePath="selection-guard.ts"
+          text={text}
+          truncated={false}
+          hunkAction={{ side: "unstaged", disabled: false, onApply: () => {} }}
+        />
+      );
+      const codeCell = document.querySelector<HTMLElement>(".diff-code")!;
+      expect(codeCell.querySelector(".hljs-keyword")).toBeNull();
+
+      // Select text inside the plain diff before async highlighting settles.
+      const range = document.createRange();
+      range.selectNodeContents(codeCell);
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+
+      // Worker finishes and populates the cache while the selection is still active.
+      cachedResult = highlighted;
+      await act(async () => {
+        resolveWorker(highlighted);
+        await Promise.resolve();
+      });
+
+      // An unrelated rerender must not pull the newly cached HTML around useSelectionSafeValue.
+      view.rerender(
+        <DiffRows
+          filePath="selection-guard.ts"
+          text={text}
+          truncated={false}
+          hunkAction={{ side: "unstaged", disabled: true, onApply: () => {} }}
+        />
+      );
+      expect(codeCell.querySelector(".hljs-keyword")).toBeNull();
+
+      // Clearing the selection allows the deferred highlighted rows to apply.
+      act(() => {
+        selection.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      await waitFor(() => expect(document.querySelector(".diff-code .hljs-keyword")).toBeTruthy());
+    } finally {
+      getCachedSpy.mockRestore();
+      sessionSpy.mockRestore();
+    }
   });
 });

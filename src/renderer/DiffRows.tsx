@@ -148,11 +148,15 @@ export const DiffRows = memo(function DiffRows({
   const groups = parsedGroups ?? fallbackGroups!;
   const plan = useMemo(() => planDiffRender(groups), [groups]);
 
-  const needsHighlighting = canHighlightDiff(filePath, text);
-  const cached = needsHighlighting ? getCachedProcessedDiff({ filePath, text, truncated }) : null;
-  const cachedHighlightedRows = cached && hasHighlightedCode(cached.highlightedRows)
-    ? cached.highlightedRows
-    : null;
+  const needsHighlighting = canHighlightDiff(filePath);
+  // Read the cache at most once per (filePath, text, truncated) input so an active
+  // text selection on plain rows cannot be disrupted by a later re-render observing
+  // a newly populated cache entry outside useSelectionSafeValue.
+  const initialCachedHighlightedRows = useMemo(() => {
+    if (!needsHighlighting) return null;
+    const cached = getCachedProcessedDiff({ filePath, text, truncated });
+    return cached && hasHighlightedCode(cached.highlightedRows) ? cached.highlightedRows : null;
+  }, [filePath, needsHighlighting, text, truncated]);
 
   useEffect(() => {
     const session = createDiffProcessingSession();
@@ -165,7 +169,7 @@ export const DiffRows = memo(function DiffRows({
 
   useEffect(() => {
     const session = sessionRef.current;
-    if (!session || !needsHighlighting || cachedHighlightedRows) return;
+    if (!session || !needsHighlighting || initialCachedHighlightedRows) return;
     let cancelled = false;
 
     void session.process({ filePath, text, truncated }).then((result) => {
@@ -183,9 +187,9 @@ export const DiffRows = memo(function DiffRows({
       cancelled = true;
       session.cancel();
     };
-  }, [cachedHighlightedRows, filePath, needsHighlighting, requestHighlightedValue, text, truncated]);
+  }, [filePath, initialCachedHighlightedRows, needsHighlighting, requestHighlightedValue, text, truncated]);
 
-  const highlightedRows = cachedHighlightedRows ?? (
+  const highlightedRows = initialCachedHighlightedRows ?? (
     highlightedValue?.filePath === filePath
       && highlightedValue.text === text
       && highlightedValue.truncated === truncated
