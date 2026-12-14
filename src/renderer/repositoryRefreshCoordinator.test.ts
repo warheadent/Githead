@@ -76,6 +76,31 @@ describe("RepositoryRefreshCoordinator", () => {
     expect(runs).toEqual(["active", "new"]);
   });
 
+  it("lets the winning trailing request absorb the request it replaces", async () => {
+    const runs: string[] = [];
+    const first = deferred<void>();
+    const coordinator = new RepositoryRefreshCoordinator<TestRefresh>({
+      getReasonPriority: (reason) => priorities[reason],
+      mergeRequests: (winner, replaced) => ({ ...winner, marker: `${winner.marker}+${replaced.marker}` }),
+      run: async (_repoPath, request) => {
+        runs.push(request.marker);
+        if (request.marker === "active") {
+          await first.promise;
+        }
+      }
+    });
+
+    void coordinator.enqueue("D:\\Repo", { reason: "focus", marker: "active" });
+    await nextMicrotask();
+    void coordinator.enqueue("D:\\Repo", { reason: "repository", marker: "full" });
+    void coordinator.enqueue("D:\\Repo", { reason: "user", marker: "status" });
+    const idle = coordinator.enqueue("D:\\Repo", { reason: "filesystem", marker: "weak" });
+
+    first.resolve();
+    await idle;
+    expect(runs).toEqual(["active", "status+full+weak"]);
+  });
+
   it("runs different repositories in parallel", async () => {
     const started: string[] = [];
     const finishFirst = deferred<void>();

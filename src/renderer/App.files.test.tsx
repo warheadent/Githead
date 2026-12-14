@@ -266,6 +266,107 @@ describe("App", { timeout: 10_000 }, () => {
     }));
   });
 
+  describe("refresh after index-only operations", () => {
+    const indexOnlyFiles = [
+      createStatusFile("src/staged.ts", { isStaged: true, indexStatus: "M" }),
+      createStatusFile("src/first.ts", { isUnstaged: true, worktreeStatus: "M" }),
+      createStatusFile("src/new.ts", { isUnstaged: true, worktreeStatus: "?" })
+    ];
+    const operations: Array<[string, () => unknown, () => Promise<void>]> = [
+      ["stage files", () => githead.stageFiles, async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stage src/first.ts" }));
+      }],
+      ["unstage files", () => githead.unstageFiles, async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Unstage src/staged.ts" }));
+      }],
+      ["discard file changes", () => githead.revertFileChanges, async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Discard changes in src/first.ts" }));
+        const dialog = await screen.findByRole("dialog");
+        const confirm = within(dialog).getByRole("button", { name: "Discard changes" });
+        await waitFor(() => expect(confirm.hasAttribute("disabled")).toBe(false));
+        fireEvent.click(confirm);
+      }],
+      ["delete untracked files", () => githead.deleteFiles, async () => {
+        fireEvent.contextMenu(screen.getByRole("option", { name: /src\/new\.ts/ }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: /^Delete \d+ files?$/ }));
+      }],
+      ["stage a hunk", () => githead.stageHunk, async () => {
+        fireEvent.click(screen.getByRole("option", { name: /src\/first\.ts/ }));
+        fireEvent.click(await screen.findByRole("button", { name: /^Stage hunk$/ }));
+      }],
+      ["unstage a hunk", () => githead.unstageHunk, async () => {
+        fireEvent.click(screen.getByRole("option", { name: /src\/staged\.ts/ }));
+        fireEvent.click(await screen.findByRole("button", { name: /^Unstage hunk$/ }));
+      }],
+      ["revert a hunk", () => githead.discardHunk, async () => {
+        fireEvent.click(screen.getByRole("option", { name: /src\/first\.ts/ }));
+        fireEvent.click(await screen.findByRole("button", { name: "Discard hunk" }));
+        fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Discard changes" }));
+      }]
+    ];
+
+    async function renderIndexOnlyRepository(): Promise<void> {
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: indexOnlyFiles }));
+      vi.mocked(githead.getFileDiff).mockImplementation(async ({ path, side }) => createTextDiff(path, `${side}-hunk`, side));
+      render(<App />);
+      await screen.findByRole("option", { name: /src\/first\.ts/ });
+      await flushRendererAsync();
+      vi.mocked(githead.getRepoIdentity).mockClear();
+      vi.mocked(githead.getRepoStatus).mockClear();
+      vi.mocked(githead.getRepoMetadata).mockClear();
+    }
+
+    it.each(operations)("refreshes file status alone once after a successful %s", async (_label, getOperation, run) => {
+      await renderIndexOnlyRepository();
+      await run();
+      await waitFor(() => expect(getOperation()).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(1));
+      await flushRendererAsync();
+
+      expect(githead.getRepoStatus).toHaveBeenCalledTimes(1);
+      expect(githead.getRepoStatus).toHaveBeenCalledWith(expect.objectContaining({ repoPath, statusOnly: true }));
+      expect(githead.getRepoIdentity).not.toHaveBeenCalled();
+      expect(githead.getRepoMetadata).not.toHaveBeenCalled();
+    });
+
+    it.each(operations)("refreshes every section once after a failed %s", async (_label, getOperation, run) => {
+      vi.mocked(getOperation() as typeof githead.stageFiles).mockResolvedValue(createOperationResult({ exitCode: 1, stderr: "failed partway" }));
+      await renderIndexOnlyRepository();
+      await run();
+      await waitFor(() => expect(getOperation()).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(githead.getRepoMetadata).toHaveBeenCalledTimes(1));
+      await flushRendererAsync();
+
+      expect(githead.getRepoIdentity).toHaveBeenCalledTimes(1);
+      expect(githead.getRepoStatus).toHaveBeenCalledTimes(1);
+      expect(githead.getRepoStatus).not.toHaveBeenCalledWith(expect.objectContaining({ statusOnly: true }));
+    });
+
+    it("keeps a queued full refresh when an index-only operation asks for file status", async () => {
+      await renderIndexOnlyRepository();
+      const identityGate = defer<void>();
+      const loadIdentity = vi.mocked(githead.getRepoIdentity).getMockImplementation()!;
+      vi.mocked(githead.getRepoIdentity).mockImplementationOnce(async (request) => {
+        await identityGate.promise;
+        return loadIdentity(request);
+      });
+      // The first refresh holds the queue; the second waits behind it as a full refresh.
+      emitRepoChanged({ reason: "filesystem-metadata" });
+      await waitFor(() => expect(githead.getRepoIdentity).toHaveBeenCalledTimes(1));
+      emitRepoChanged({ reason: "filesystem-metadata" });
+      fireEvent.click(screen.getByRole("button", { name: "Stage src/first.ts" }));
+      await waitFor(() => expect(githead.stageFiles).toHaveBeenCalledTimes(1));
+      await flushRendererAsync();
+
+      identityGate.resolve();
+      await waitFor(() => expect(githead.getRepoMetadata).toHaveBeenCalledTimes(2));
+      await flushRendererAsync();
+      expect(githead.getRepoIdentity).toHaveBeenCalledTimes(2);
+      expect(githead.getRepoStatus).toHaveBeenCalledTimes(2);
+      expect(githead.getRepoStatus).not.toHaveBeenCalledWith(expect.objectContaining({ statusOnly: true }));
+    });
+  });
+
   it.each(["filesystem", "filesystem-metadata", "focus"] as const)("allows discard of unchanged files after %s activity", async (reason) => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("change.ts", { isUnstaged: true, worktreeStatus: "M" })] }));
     render(<App />);

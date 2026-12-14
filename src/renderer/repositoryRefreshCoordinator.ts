@@ -8,6 +8,11 @@ export interface RepositoryRefreshCoordinatorOptions<
   Request extends RepositoryRefreshRequest
 > {
   readonly getReasonPriority: (reason: Request["reason"]) => number;
+  /**
+   * Combines the trailing request that wins coalescing with the one it
+   * replaces, so the winner can keep work only the replaced request asked for.
+   */
+  readonly mergeRequests?: (winner: Request, replaced: Request) => Request;
   readonly run: (
     repoPath: string,
     request: Request,
@@ -51,6 +56,7 @@ interface RepositoryRefreshState<Request> {
  * Requests that arrive during an active refresh become one trailing refresh.
  * The request with the highest reason priority replaces weaker trailing work.
  * A later request replaces an earlier request when their priorities are equal.
+ * `mergeRequests`, when given, lets the winner absorb the replaced request.
  */
 export class RepositoryRefreshCoordinator<
   Request extends RepositoryRefreshRequest
@@ -146,7 +152,9 @@ export class RepositoryRefreshCoordinator<
   ): PendingRefresh<Request> {
     const currentPriority = this.options.getReasonPriority(current.request.reason);
     const nextPriority = this.options.getReasonPriority(next.request.reason);
-    return nextPriority >= currentPriority ? next : current;
+    const [winner, replaced] = nextPriority >= currentPriority ? [next, current] : [current, next];
+    const merge = this.options.mergeRequests;
+    return merge ? { ...winner, request: merge(winner.request, replaced.request) } : winner;
   }
 
   private reportEnqueue(
