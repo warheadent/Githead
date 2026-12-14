@@ -758,7 +758,7 @@ export class GitService {
       | { kind: "untracked"; path: string };
 
     const tasks: CommitPlanDiffTask[] = [
-      ...chunkGitStatusPaths(trackedPaths).map((paths): CommitPlanDiffTask => ({ kind: "tracked-batch", paths })),
+      ...chunkGitStatusPaths(trackedPaths, 64).map((paths): CommitPlanDiffTask => ({ kind: "tracked-batch", paths })),
       ...untrackedPaths.map((filePath): CommitPlanDiffTask => ({ kind: "untracked", path: filePath }))
     ];
 
@@ -4359,7 +4359,7 @@ export class GitService {
     }
 
     if (result.exitCode !== 0) {
-      if (result.error || result.terminationReason) {
+      if (result.terminationReason === "aborted" || result.terminationReason === "spawnFailed") {
         return batchPaths.map((filePath) =>
           normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result)
         );
@@ -4395,7 +4395,8 @@ export class GitService {
     statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
     signal?: AbortSignal
   ): Promise<GitFileDiff[]> {
-    return mapWithConcurrency(filePaths, 4, async (filePath) => {
+    // Runs inside the outer 4-wide task map, so keep fallback sequential to avoid 4×4 process amplification.
+    return mapWithConcurrency(filePaths, 1, async (filePath) => {
       signal?.throwIfAborted();
       const result = await this.getTrackedCommitPlanDiffResult(repoPath, [filePath], side, signal);
       signal?.throwIfAborted();
@@ -5264,14 +5265,14 @@ function sanitizePaths(paths: string[]): string[] {
   return [...new Set(paths.map((path) => path.trim()).filter((path) => path.length > 0))];
 }
 
-function chunkGitStatusPaths(paths: string[]): string[][] {
+function chunkGitStatusPaths(paths: string[], maxPaths = Number.POSITIVE_INFINITY): string[][] {
   const batches: string[][] = [];
   let batch: string[] = [];
   let estimatedCharacters = 0;
 
   for (const filePath of paths) {
     const pathCharacters = (filePath.length * 2) + 3;
-    if (batch.length > 0 && estimatedCharacters + pathCharacters > GIT_STATUS_PATHSPEC_CHARACTER_BUDGET) {
+    if (batch.length > 0 && (batch.length >= maxPaths || estimatedCharacters + pathCharacters > GIT_STATUS_PATHSPEC_CHARACTER_BUDGET)) {
       batches.push(batch);
       batch = [];
       estimatedCharacters = 0;

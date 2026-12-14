@@ -145,4 +145,36 @@ describe("splitPatchSectionsByPath", () => {
     const raw = splitPatchSectionsByPath("not a git diff at all\n", ["a.ts"]);
     expect(raw.unmatched).toBe(true);
   });
+
+  it("does not split sections on bare CR, U+2028, or U+2029 inside hunk content", () => {
+    const notesPatch = [
+      "diff --git a/notes.txt b/notes.txt",
+      "index 1111111..2222222 100644",
+      "--- a/notes.txt",
+      "+++ b/notes.txt",
+      "@@ -1 +1,3 @@",
+      " keep",
+      "+old-mac line\rdiff --git a/plain.txt b/plain.txt",
+      "+unicode sep\u2028diff --git a/plain.txt b/plain.txt",
+      "+para sep\u2029diff --git a/plain.txt b/plain.txt",
+      ""
+    ].join("\n");
+    const plainPatch = [
+      "diff --git a/plain.txt b/plain.txt",
+      "index 3333333..4444444 100644",
+      "--- a/plain.txt",
+      "+++ b/plain.txt",
+      "@@ -1 +1 @@",
+      "-before",
+      "+after",
+      ""
+    ].join("\n");
+
+    const split = splitPatchSectionsByPath(`${notesPatch}${plainPatch}`, ["notes.txt", "plain.txt"]);
+    expect(split.unmatched).toBe(false);
+    expect(split.sectionsByPath.get("notes.txt")).toBe(notesPatch);
+    expect(split.sectionsByPath.get("plain.txt")).toBe(plainPatch);
+    expect(selectPatchSectionsForPath(`${notesPatch}${plainPatch}`, "notes.txt")).toBe(notesPatch);
+    expect(selectPatchSectionsForPath(`${notesPatch}${plainPatch}`, "plain.txt")).toBe(plainPatch);
+  });
 });

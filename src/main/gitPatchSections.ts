@@ -1,4 +1,6 @@
-const SECTION_START_PATTERN = /^(?:diff --git |diff --cc |diff --combined |\* Unmerged path )/gm;
+// Anchor on real LF only (not `/m`, which in JS also matches after bare CR, U+2028, and U+2029 inside file content).
+const DIFF_GIT_START_PATTERN = /(?<![^\n])diff --git /g;
+const SECTION_START_PATTERN = /(?<![^\n])(?:diff --git |diff --cc |diff --combined |\* Unmerged path )/g;
 
 export interface SplitPatchSectionsResult {
   sectionsByPath: Map<string, string>;
@@ -14,7 +16,7 @@ export interface SplitPatchSectionsResult {
  * Returns the input unchanged when it has one section or no section matches.
  */
 export function selectPatchSectionsForPath(patch: string, filePath: string): string {
-  const starts = [...patch.matchAll(/^diff --git /gm)].map((match) => match.index);
+  const starts = [...patch.matchAll(DIFF_GIT_START_PATTERN)].map((match) => match.index);
   if (starts.length <= 1) return patch;
   const sections = starts.map((start, index) => patch.slice(start, starts[index + 1] ?? patch.length));
   const matching = sections.filter((section) => patchSectionTargets(section, filePath));
