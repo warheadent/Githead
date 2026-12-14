@@ -3695,7 +3695,7 @@ describe("GitService", () => {
       repoPath: "D:\\Repo",
       hash: oid,
       paths: [
-        " "
+        ""
       ]
     });
 
@@ -4704,7 +4704,7 @@ describe("GitService", () => {
     const result = await service.revertFileChanges({
       repoPath: "D:\\Repo",
       paths: [
-        "   "
+        ""
       ],
       side: "unstaged"
     });

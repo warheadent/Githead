@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { uniqueRepoFilePaths } from "./gitReadValidation";
 import type {
   FileSystemPathListRequest,
   FileSystemPathRequest,
@@ -18,7 +19,7 @@ export function resolveRepoFilePath(request: FileSystemPathRequest):
     };
   }
 
-  if (!request.path.trim()) {
+  if (!request.path) {
     return {
       error: "Select a file."
     };
@@ -50,7 +51,7 @@ export async function deleteFiles(
   request: FileSystemPathListRequest,
   trashItem: TrashItem
 ): Promise<GitOperationResult> {
-  const paths = sanitizePathList(request.paths);
+  const paths = uniqueRepoFilePaths(request.paths);
   if (paths.length === 0) {
     return createOperationFailure(request.repoPath, "Select at least one file to delete.");
   }
@@ -119,10 +120,6 @@ export async function getStats(filePath: string): Promise<Awaited<ReturnType<typ
 
     throw error;
   }
-}
-
-function sanitizePathList(paths: string[]): string[] {
-  return [...new Set(paths.map((path) => path.trim()).filter((path) => path.length > 0))];
 }
 
 function createOperationSuccess(repoPath: string, stdout: string): GitOperationResult {

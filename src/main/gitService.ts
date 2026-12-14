@@ -141,7 +141,7 @@ import { IMAGE_PREVIEW_LIMIT, imageFallbackText, imageVersionFromBytes, isPrevie
 import { escapeLfsIncludePath, formatGitLfsPointer, localLfsObjectPath, openLocalLfsVideo, isGitLfsPointerDiff, parseGitLfsPointer, parseLocalMediaDir, resolveLocalLfsImage, type GitLfsPointer } from "./gitLfs";
 import { exportVideoFile, openVideoFile, validateVideoPath, type VideoFile } from "./videoPreview";
 import { resolvePreviewFile, validatePreviewPath, readMarkdownPreviewFile, validateMarkdownPreviewPath, validateMarkdownPreviewText } from "./filePreview";
-import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitizeSingleRepoPath } from "./gitReadValidation";
+import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitizeSingleRepoPath, uniqueRepoFilePaths } from "./gitReadValidation";
 import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
@@ -755,7 +755,7 @@ export class GitService {
       };
     }
 
-    if (!request.path.trim()) {
+    if (!request.path) {
       return {
         path: request.path,
         side: request.side,
@@ -814,7 +814,7 @@ export class GitService {
    * repository change events can check a loaded diff cheaply.
    */
   async getFileDiffFingerprint(request: GitFileDiffRequest): Promise<GitFileDiffFingerprint> {
-    if (!request.path.trim()) return { fingerprint: null };
+    if (!request.path) return { fingerprint: null };
     const statusResult = await this.runGitStatus(request.repoPath, pathStatusArgs(request.path));
     return { fingerprint: await this.readDiffFingerprint(request, statusResult) };
   }
@@ -838,7 +838,7 @@ export class GitService {
     request.signal?.throwIfAborted();
     const pathsResult = sanitizeRepoPaths(request.paths);
     if ("error" in pathsResult) {
-      return sanitizePaths(request.paths).map((filePath) => ({
+      return uniqueRepoFilePaths(request.paths).map((filePath) => ({
         path: filePath,
         side,
         kind: "error" as const,
@@ -1632,7 +1632,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     }
 
-    const requestedPaths = sanitizePaths(request.paths);
+    const requestedPaths = uniqueRepoFilePaths(request.paths);
     if (requestedPaths.length === 0) {
       return this.createOperationFailure(request.repoPath, "Select at least one file to stage.");
     }
@@ -1807,7 +1807,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     }
 
-    const paths = sanitizePaths(request.paths);
+    const paths = uniqueRepoFilePaths(request.paths);
     if (paths.length === 0) {
       return this.createOperationFailure(request.repoPath, "Select at least one file to unstage.");
     }
@@ -2330,7 +2330,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     }
 
-    const legacyPaths = sanitizePaths(request.paths ?? []);
+    const legacyPaths = uniqueRepoFilePaths(request.paths ?? []);
     const requestedChanges = request.changes ?? [];
     if (legacyPaths.length === 0 && requestedChanges.length === 0) {
       return this.createOperationFailure(request.repoPath, "Select at least one change to commit.");
@@ -5828,10 +5828,6 @@ function parseRepositoryAccessRefs(stdout: string): { branches: string[]; defaul
   };
 }
 
-function sanitizePaths(paths: string[]): string[] {
-  return [...new Set(paths.map((path) => path.trim()).filter((path) => path.length > 0))];
-}
-
 function chunkGitStatusPaths(paths: string[], maxPaths = Number.POSITIVE_INFINITY): string[][] {
   const batches: string[][] = [];
   let batch: string[] = [];
@@ -5855,7 +5851,7 @@ function dedupeQuickCommitChanges(changes: GitQuickCommitChange[]): GitQuickComm
   const keys = new Set<string>();
   const result: GitQuickCommitChange[] = [];
   for (const change of changes) {
-    const path = change.path.trim();
+    const path = change.path;
     if (!path || (change.kind !== "file" && change.kind !== "hunk") || !/^[0-9a-f]{64}$/i.test(change.fingerprint)) {
       return [];
     }
@@ -5868,7 +5864,7 @@ function dedupeQuickCommitChanges(changes: GitQuickCommitChange[]): GitQuickComm
 }
 
 function sanitizeRepoPaths(paths: string[]): { paths: string[] } | { error: string } {
-  const sanitizedPaths = sanitizePaths(paths);
+  const sanitizedPaths = uniqueRepoFilePaths(paths);
   if (sanitizedPaths.length === 0) {
     return {
       error: "Select at least one file."

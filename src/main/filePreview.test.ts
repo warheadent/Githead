@@ -19,6 +19,13 @@ async function temporaryDirectory(): Promise<string> {
 
 const png = Buffer.from("89504e470d0a1a0a", "hex");
 
+describe("validatePreviewPath", () => {
+  it("keeps whitespace at the ends of file names", () => {
+    expect(validatePreviewPath(" notes.md")).toBe(" notes.md");
+    expect(validatePreviewPath("docs/readme.md ")).toBe("docs/readme.md ");
+  });
+});
+
 describe("repository preview assets", () => {
   it("reads working, staged, and committed SVG bytes while preserving text diffs", async () => {
     const dir = await temporaryDirectory();

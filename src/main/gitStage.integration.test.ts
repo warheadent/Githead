@@ -126,6 +126,20 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
     expect(methods.join(", ")).toBe(scenario.method);
   }
 
+  it.each([false, true])("stages names with leading or trailing whitespace verbatim (bulk: %s)", async (bulk) => {
+    // Windows forbids trailing spaces in file names, so only the leading case runs there.
+    const names = [" lead.txt", "dir/ inner.txt", ...(process.platform === "win32" ? [] : ["trail.txt ", "both "])];
+    await expectSameAsGitAdd({
+      method: bulk ? "update-index" : "add",
+      bulk,
+      paths: [...names, "lead.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { "lead.txt": "namesake\n", " lead.txt": "tracked\n" });
+        for (const name of names) await write(repo, name, `${name} changed\n`);
+      }
+    });
+  });
+
   it("stages small selections with git add", async () => {
     await expectSameAsGitAdd({
       method: "add",

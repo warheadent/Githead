@@ -3,21 +3,21 @@ import path from "node:path";
 import { isMarkdownPath, MARKDOWN_PREVIEW_BYTE_LIMIT } from "../shared/filePreview";
 
 export function validateMarkdownPreviewPath(filePath: string): string {
-  const trimmedPath = validatePreviewPath(filePath);
-  if (!isMarkdownPath(trimmedPath)) throw new Error("Only Markdown files can be previewed.");
-  return trimmedPath;
+  const previewPath = validatePreviewPath(filePath);
+  if (!isMarkdownPath(previewPath)) throw new Error("Only Markdown files can be previewed.");
+  return previewPath;
 }
 
 export function validatePreviewPath(filePath: string): string {
-  const trimmedPath = filePath.trim();
-  if (!trimmedPath || /[\0\\]/.test(trimmedPath)) throw new Error("Select a valid repository file to preview.");
-  if (path.isAbsolute(trimmedPath) || /^[a-z]:/i.test(trimmedPath)) throw new Error("File path must be relative to the repository.");
+  // Used verbatim: Git file names may start or end with whitespace.
+  if (!filePath || /[\0\\]/.test(filePath)) throw new Error("Select a valid repository file to preview.");
+  if (path.isAbsolute(filePath) || /^[a-z]:/i.test(filePath)) throw new Error("File path must be relative to the repository.");
 
-  const normalizedPath = path.normalize(trimmedPath);
+  const normalizedPath = path.normalize(filePath);
   if (normalizedPath === ".." || normalizedPath.startsWith(`..${path.sep}`)) {
     throw new Error("File path must stay inside the repository.");
   }
-  return trimmedPath;
+  return filePath;
 }
 
 export function validateMarkdownPreviewText(text: string): string {
