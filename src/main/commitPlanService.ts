@@ -29,6 +29,7 @@ import {
 } from "./commitPlanChanges";
 import { resolveAiProvider, resolveReasoningEffort, type AiReasoningCapabilityResolver } from "./commitMessageService";
 import { mapWithConcurrency } from "./asyncMap";
+import { uniqueRepoFilePaths } from "./gitReadValidation";
 import type { ProcessRunner } from "./processRunner";
 import type { VcsService } from "./vcsService";
 
@@ -52,7 +53,7 @@ export class CommitPlanService {
     let inputWarning = "";
     try {
       throwIfAborted(signal);
-      const paths = [...new Set(request.paths.map((path) => path.trim()).filter(Boolean))];
+      const paths = uniqueRepoFilePaths(request.paths);
       if (paths.length === 0) return failure(request.repoPath, "Select at least one working-tree file.");
       if (paths.length > MAX_COMMIT_PLAN_PATHS) {
         return failure(request.repoPath, `Commit plans support up to ${MAX_COMMIT_PLAN_PATHS} files.`);
@@ -160,7 +161,7 @@ export class CommitPlanService {
   ): Promise<CommitPlanValidationResult> {
     try {
       throwIfAborted(signal);
-      const paths = [...new Set(request.paths.map((path) => path.trim()).filter(Boolean))];
+      const paths = uniqueRepoFilePaths(request.paths);
       if (
         paths.length > MAX_COMMIT_PLAN_PATHS ||
         request.changes.length > MAX_COMMIT_PLAN_CHANGES

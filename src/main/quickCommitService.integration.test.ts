@@ -139,14 +139,16 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["status", "--porcelain", "--", "selected.txt"])).toBe("?? selected.txt");
   });
 
-  it("never substitutes a different staged file when a path is normalized", async () => {
+  it("commits a file whose name starts with whitespace, not its trimmed namesake", async () => {
     const f = await fixture();
     await fs.writeFile(path.join(f.repoPath, " selected.txt"), "different file\n");
     await git(f.repoPath, ["add", "."]);
     const result = await f.service.generateAndCommit({ repoPath: f.repoPath, side: "staged", paths: [" selected.txt"] }, f.controller.signal);
-    expect(result.exitCode).not.toBe(0);
-    expect(f.generate).not.toHaveBeenCalled();
-    expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
+    expect(result.exitCode, result.stderr).toBe(0);
+    // The helper trims output, so keep the subject line in front of the name.
+    expect(await git(f.repoPath, ["show", "--format=%s", "--name-only", "HEAD"])).toBe("Update selected file\n\n selected.txt");
+    expect(await git(f.repoPath, ["show", "HEAD: selected.txt"])).toBe("different file");
+    expect(await git(f.repoPath, ["show", "HEAD:selected.txt"])).toBe("original");
   });
 
   it("includes both paths of a selected staged rename", async () => {

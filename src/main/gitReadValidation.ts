@@ -1,14 +1,21 @@
 import path from "node:path";
 
+/**
+ * Repository file paths are used verbatim. Git allows leading and trailing
+ * whitespace in file names, so trimming would point at a different file.
+ */
+export function uniqueRepoFilePaths(paths: readonly string[]): string[] {
+  return [...new Set(paths.filter((filePath) => filePath.length > 0))];
+}
+
 export function sanitizeSingleRepoPath(filePath: string): { path: string } | { error: string } {
-  const trimmedPath = filePath.trim();
-  if (!trimmedPath) return { error: "Select a file." };
-  if (path.isAbsolute(trimmedPath)) return { error: "File path must be relative to the repository." };
-  const normalizedPath = path.normalize(trimmedPath);
+  if (!filePath) return { error: "Select a file." };
+  if (path.isAbsolute(filePath)) return { error: "File path must be relative to the repository." };
+  const normalizedPath = path.normalize(filePath);
   if (normalizedPath === ".." || normalizedPath.startsWith(`..${path.sep}`)) {
     return { error: "File path must stay inside the repository." };
   }
-  return { path: trimmedPath };
+  return { path: filePath };
 }
 
 export function sanitizeCommitHash(hash: string): { hash: string } | { error: string } {
