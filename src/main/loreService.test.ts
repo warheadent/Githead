@@ -1156,4 +1156,42 @@ Committer : Bot <bot@example.com>
       await expect(service2.getCommitDetails({ repoPath: dir, hash })).rejects.toThrow("Selected folder is not a Lore repository.");
     });
   });
+
+  it("does not cache commit image diffs when one side fails to export", async () => {
+    await withLoreRepo(async (dir) => {
+      const hash = "0b939d06488b9a58aff2287684193f2676f708d5c04756d8bde6c2dc1ebb0033";
+      const parent = "7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4";
+      const png = Buffer.from("89504e470d0a1a0a", "hex");
+      let failParentExport = true;
+      const runner: ProcessRunner = {
+        run: vi.fn(async (_command: string, args: string[]) => {
+          if (args.includes("status")) return ok(STATUS_MIXED);
+          if (args.includes("history")) return ok(HISTORY_TWO);
+          if (args.includes("diff")) return ok("art.png\n--- art.png@1\n+++ art.png@2\n@@ -1 +1 @@\nBinary files differ\n");
+          if (args.includes("write")) {
+            if (args.includes(parent) && failParentExport) {
+              failParentExport = false;
+              return { exitCode: 1, stdout: "", stderr: "transient storage error" };
+            }
+            const output = args.indexOf("--output");
+            await fs.writeFile(args[output + 1]!, Buffer.concat([png, Buffer.from(args.includes(parent) ? "before" : "after")]));
+            return ok("written");
+          }
+          return ok("");
+        })
+      };
+      const service = new LoreService(runner);
+
+      const first = await service.getCommitFileDiff({ repoPath: dir, hash, path: "art.png" });
+      expect(first.kind).toBe("image");
+      expect(first.before?.status).toBe("absent");
+      expect(first.after?.status).toBe("available");
+
+      // Next read retries the failed parent side instead of serving the cached absent side.
+      const second = await service.getCommitFileDiff({ repoPath: dir, hash, path: "art.png" });
+      expect(second.kind).toBe("image");
+      expect(second.before?.status).toBe("available");
+      expect(second.after?.status).toBe("available");
+    });
+  });
 });

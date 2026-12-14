@@ -631,7 +631,11 @@ export class LoreService implements VcsService {
       const diff = await this.getCommitImageDiff(context, request, hash, parent, fingerprint);
       return {
         value: diff,
+        // Cache only when both historical sides exported cleanly; a transient export failure
+        // converts to `absent` and must retry on the next read rather than sticking in cache.
         cacheable: diff.kind === "image"
+          && diff.before?.status === "available"
+          && diff.after?.status === "available"
       };
     }
     return {
