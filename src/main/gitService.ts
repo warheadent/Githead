@@ -225,6 +225,27 @@ export interface GitCommitPlanDiffRequest {
   paths: string[];
   signal?: AbortSignal;
   statusFiles?: readonly GitStatusFile[];
+  /** Reads staged diffs from this index file instead of the real index. */
+  indexFile?: string;
+}
+
+/**
+ * A private copy of the index with selected working-tree files staged into
+ * it. Staging runs each file's clean filter once; the prompt diff and the
+ * commit then read blobs from this index instead of filtering again.
+ */
+export interface GitIndexSnapshot {
+  repoPath: string;
+  paths: string[];
+  /** The real index's tree when the snapshot was taken. */
+  baseTree: string;
+  /** The private index's tree: `baseTree` plus the selected files. */
+  tree: string;
+  indexFile: string;
+  directory: string;
+  realIndexFile: string;
+  /** SHA-256 of the real index when copied, or null when it did not exist. */
+  originalIndexDigest: string | null;
 }
 
 interface PullRecoverySnapshot {
@@ -907,7 +928,8 @@ export class GitService {
         task.paths,
         side,
         statusByPath,
-        request.signal
+        request.signal,
+        request.indexFile
       );
       request.signal?.throwIfAborted();
       for (const diff of batchDiffs) {
@@ -1637,18 +1659,30 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "Select at least one file to stage.");
     }
 
-    const plan = await this.planStage(request.repoPath, requestedPaths);
+    return this.stagePaths(request.repoPath, requestedPaths);
+  }
+
+  /**
+   * Stages `paths` into the index named by `env.GIT_INDEX_FILE`, or the real
+   * index. The plan reads the real index, so a private index must start as a
+   * copy of it. Staging runs every clean filter (Git LFS hashes and copies
+   * each file), which can take minutes for large assets, so it has no
+   * per-command timeout; the repository operation's signal still cancels it.
+   */
+  private async stagePaths(repoPath: string, paths: string[], env?: NodeJS.ProcessEnv): Promise<GitOperationResult> {
+    const plan = await this.planStage(repoPath, paths);
     if (plan.paths.length === 0) {
-      return this.createOperationFailure(request.repoPath, "Internal submodule changes must be staged from the submodule repository.");
+      return this.createOperationFailure(repoPath, "Internal submodule changes must be staged from the submodule repository.");
     }
+    const options = { timeoutMs: 0, ...(env ? { env } : {}) };
     if (plan.method === "update-index") {
-      const result = await this.runGitOperation(request.repoPath, [
+      const result = await this.runGitOperation(repoPath, [
         "update-index",
         "--add",
         "--remove",
         "-z",
         "--stdin"
-      ], plan.paths);
+      ], plan.paths, undefined, options);
       // update-index dies before writing the index when it cannot process a
       // path (for example a file/directory replacement), so `git add` can
       // still produce the authoritative result and message. Paths that fail
@@ -1658,12 +1692,12 @@ export class GitService {
       // `git add` reports its refusal as an error instead of a silent success.
       if ((result.exitCode === 0 && !/^Ignoring path /mu.test(result.stderr)) || isGitIndexLockError(result.stderr)) return result;
     }
-    return this.runGitOperation(request.repoPath, [
+    return this.runGitOperation(repoPath, [
       "--literal-pathspecs",
       "add",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
-    ], plan.paths);
+    ], plan.paths, undefined, options);
   }
 
   /**
@@ -2504,15 +2538,126 @@ export class GitService {
     };
   }
 
-  async getIndexTree(repoPath: string): Promise<string> {
-    const result = await this.runGit(repoPath, ["write-tree"]);
+  async getIndexTree(repoPath: string, env?: NodeJS.ProcessEnv): Promise<string> {
+    const result = await this.runGit(repoPath, ["write-tree"], undefined, undefined, env);
     if (result.exitCode !== 0) throw new Error(result.stderr || "Unable to read the staged files.");
     return result.stdout.trim();
   }
 
+  /**
+   * Stages working-tree `paths` into a private copy of the index and leaves
+   * the real index untouched. Dispose the snapshot with
+   * `disposeIndexSnapshot` once it is no longer needed.
+   */
+  async createIndexSnapshot(repoPath: string, paths: string[]): Promise<GitIndexSnapshot | GitOperationResult> {
+    const realIndexFile = await this.getIndexFilePath(repoPath);
+    // write-tree first: it stores the cache tree in the real index, and the
+    // copied bytes must match the index Git sees until the commit.
+    const baseTree = await this.getIndexTree(repoPath);
+    const directory = await fs.mkdtemp(path.join(tmpdir(), "githead-index-snapshot-"));
+    const indexFile = path.join(directory, "index");
+    const snapshot = { repoPath, paths, baseTree, tree: baseTree, indexFile, directory, realIndexFile, originalIndexDigest: null as string | null };
+    try {
+      if (await copyFileIfPresent(realIndexFile, indexFile)) snapshot.originalIndexDigest = await hashFile(indexFile);
+      const env = snapshotEnv(snapshot);
+      const staged = await this.stagePaths(repoPath, paths, env);
+      if (staged.exitCode !== 0) {
+        await this.disposeIndexSnapshot(snapshot);
+        return staged;
+      }
+      return { ...snapshot, tree: await this.getIndexTree(repoPath, env) };
+    } catch (error) {
+      await this.disposeIndexSnapshot(snapshot);
+      throw error;
+    }
+  }
+
+  private async getIndexFilePath(repoPath: string): Promise<string> {
+    const location = await this.runGit(repoPath, ["rev-parse", "--git-path", "index"]);
+    if (location.exitCode !== 0 || !location.stdout.trim()) throw new Error(location.stderr.trim() || "Unable to locate the staging area.");
+    return path.resolve(repoPath, location.stdout.trim());
+  }
+
+  async disposeIndexSnapshot(snapshot: GitIndexSnapshot): Promise<void> {
+    await fs.rm(snapshot.directory, { recursive: true, force: true, maxRetries: 3 });
+  }
+
+  /**
+   * Commits the snapshot's selected files with `message`. Fails without
+   * committing when the real index or a selected file changed after the
+   * snapshot. On success the real index adopts the snapshot, so the
+   * committed files keep their stat data and are not filtered again.
+   */
+  async commitIndexSnapshot(
+    snapshot: GitIndexSnapshot,
+    message: string,
+    onOutput?: GitOutputHandler,
+    remoteCheckLeaseDurationMs?: number
+  ): Promise<GitOperationResult> {
+    const { repoPath } = snapshot;
+    const validation = await this.validateRepo(repoPath);
+    if (!validation.isValid) return this.createOperationFailure(repoPath, validation.validationErrors.join(" "));
+    if (!message.trim()) return this.createOperationFailure(repoPath, "Enter a commit message.");
+
+    const initialIndexFailure = await this.checkQuickCommitIndex(repoPath, snapshot.baseTree);
+    if (initialIndexFailure) return initialIndexFailure;
+    let preflightStdout = "";
+    if (remoteCheckLeaseDurationMs !== undefined) {
+      const preflight = await this.checkRemoteBeforeCommit(repoPath, onOutput, false, remoteCheckLeaseDurationMs);
+      if (!preflight.ready) return { repoPath, exitCode: -1, stdout: preflight.stdout, stderr: preflight.stderr };
+      preflightStdout = preflight.stdout;
+      const currentIndexFailure = await this.checkQuickCommitIndex(repoPath, snapshot.baseTree);
+      if (currentIndexFailure) return currentIndexFailure;
+    }
+
+    // Only files whose stat data changed are filtered again here.
+    for (const batch of chunkGitStatusPaths(snapshot.paths)) {
+      const changed = await this.runGit(repoPath, [
+        "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=dirty", "--", ...batch
+      ], undefined, undefined, snapshotEnv(snapshot), 0);
+      if (changed.exitCode === 1) return this.createOperationFailure(repoPath, "The selected changes changed. Review them and try again.");
+      if (changed.exitCode !== 0) {
+        return this.createOperationFailure(repoPath, `${changed.stderr}${changed.error ?? ""}`.trim() || "Unable to check the selected files.");
+      }
+    }
+
+    const result = await this.commitSelectedIndex({ repoPath, message }, snapshot.paths, snapshot.tree, snapshot);
+    return { ...result, stdout: preflightStdout + result.stdout };
+  }
+
+  /**
+   * Replaces the real index with the snapshot index, using Git's lock file
+   * protocol, if the real index still has the bytes the snapshot copied.
+   * Returns false, leaving the real index alone, otherwise.
+   */
+  private async adoptIndexSnapshot(snapshot: GitIndexSnapshot): Promise<boolean> {
+    const lockFile = `${snapshot.realIndexFile}.lock`;
+    try {
+      await (await fs.open(lockFile, "wx")).close();
+    } catch {
+      return false;
+    }
+    try {
+      const current = await hashFile(snapshot.realIndexFile).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (current !== snapshot.originalIndexDigest) {
+        await fs.rm(lockFile, { force: true });
+        return false;
+      }
+      await fs.copyFile(snapshot.indexFile, lockFile);
+      await fs.rename(lockFile, snapshot.realIndexFile);
+      return true;
+    } catch {
+      await fs.rm(lockFile, { force: true }).catch(() => undefined);
+      return false;
+    }
+  }
+
   // Build the commit from HEAD and only the selected index entries. The real
   // index stays intact, including other staged files and partially staged edits.
-  private async commitSelectedIndex(request: GitCommitRequest, paths: string[], tree?: string): Promise<GitOperationResult> {
+  private async commitSelectedIndex(request: GitCommitRequest, paths: string[], tree?: string, snapshot?: GitIndexSnapshot): Promise<GitOperationResult> {
     const { repoPath } = request;
     let directory: string | undefined;
     try {
@@ -2520,19 +2665,34 @@ export class GitService {
       const head = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", "HEAD"]);
       if (head.exitCode !== 0 && head.exitCode !== 1) return this.createOperationFailure(repoPath, head.stderr || "Unable to read HEAD.");
       directory = await fs.mkdtemp(path.join(tmpdir(), "githead-quick-commit-"));
-      const env = { ...process.env, GIT_INDEX_FILE: path.join(directory, "index") };
-      const base = await this.runGitOperation(repoPath, ["read-tree", head.exitCode === 0 ? head.stdout.trim() : "--empty"], undefined, undefined, { env });
+      const targetEnv = { ...process.env, GIT_INDEX_FILE: path.join(directory, "target") };
+      const base = await this.runGitOperation(repoPath, ["read-tree", head.exitCode === 0 ? head.stdout.trim() : "--empty"], undefined, undefined, { env: targetEnv });
       if (base.exitCode !== 0) return base;
       const restore = await this.runGitOperation(repoPath, [
         "--literal-pathspecs", "restore", "--staged", `--source=${source}`, "--pathspec-from-file=-", "--pathspec-file-nul"
-      ], paths, undefined, { env });
+      ], paths, undefined, { env: targetEnv });
       if (restore.exitCode !== 0) return restore;
+      const target = await this.getIndexTree(repoPath, targetEnv);
+      // `git commit` refreshes its index, and refreshing an entry without stat
+      // data re-reads the file through its clean filter (Git LFS hashes and
+      // copies it). Plain read-tree leaves every entry without stat data, so
+      // start from a copy of an index that has it: one-tree `read-tree
+      // --reset` keeps the stat data of the entries that already match the
+      // target and, unlike `-m`, accepts staged entries that differ from
+      // their files.
+      const indexFile = path.join(directory, "index");
+      await copyFileIfPresent(snapshot?.indexFile ?? await this.getIndexFilePath(repoPath), indexFile);
+      const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+      const merged = await this.runGitOperation(repoPath, ["read-tree", "--reset", target], undefined, undefined, { env });
+      if (merged.exitCode !== 0) return merged;
       const result = await this.commitIndex(request, env);
       if (result.exitCode !== 0) return result;
       // A hook can re-stage formatted files in the temporary index. Once Git
       // commits, a sync failure must never trigger rollback or a second commit.
       try {
-        await this.reconcileCommittedFiles(repoPath, paths, source);
+        // Without adoption the real index still holds the snapshot's base.
+        const staged = snapshot ? (await this.adoptIndexSnapshot(snapshot) ? snapshot.tree : snapshot.baseTree) : source;
+        await this.reconcileCommittedFiles(repoPath, paths, staged);
       } catch (error) {
         const detail = error instanceof Error ? error.message : "";
         return { ...result, stderr: [result.stderr, "Commit created. Review the staging area before committing again.", detail].filter(Boolean).join("\n") };
@@ -4916,9 +5076,10 @@ export class GitService {
     batchPaths: string[],
     side: GitDiffSide,
     statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    indexFile?: string
   ): Promise<GitFileDiff[]> {
-    const result = await this.getTrackedCommitPlanDiffResult(repoPath, batchPaths, side, signal);
+    const result = await this.getTrackedCommitPlanDiffResult(repoPath, batchPaths, side, signal, indexFile);
     signal?.throwIfAborted();
 
     if (batchPaths.length === 1) {
@@ -4932,16 +5093,16 @@ export class GitService {
           normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result)
         );
       }
-      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal, indexFile);
     }
 
     if (result.stdoutTruncated) {
-      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal, indexFile);
     }
 
     const split = splitPatchSectionsByPath(result.stdout, batchPaths);
     if (split.unmatched) {
-      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal, indexFile);
     }
 
     return batchPaths.map((filePath) => {
@@ -4961,12 +5122,13 @@ export class GitService {
     filePaths: string[],
     side: GitDiffSide,
     statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    indexFile?: string
   ): Promise<GitFileDiff[]> {
     // Runs inside the outer 4-wide task map, so keep fallback sequential to avoid 4×4 process amplification.
     return mapWithConcurrency(filePaths, 1, async (filePath) => {
       signal?.throwIfAborted();
-      const result = await this.getTrackedCommitPlanDiffResult(repoPath, [filePath], side, signal);
+      const result = await this.getTrackedCommitPlanDiffResult(repoPath, [filePath], side, signal, indexFile);
       signal?.throwIfAborted();
       return normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result);
     });
@@ -5002,11 +5164,13 @@ export class GitService {
     repoPath: string,
     filePaths: string[],
     side: GitDiffSide,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    indexFile?: string
   ): Promise<ProcessResult> {
     const options: ProcessRunOptions = {
       maxOutputBytes: Number.MAX_SAFE_INTEGER,
-      ...(signal ? { signal } : {})
+      ...(signal ? { signal } : {}),
+      ...(indexFile ? { env: { ...process.env, GIT_INDEX_FILE: indexFile } } : {})
     };
     return this.runner.run("git", [
       "-C",
@@ -5741,6 +5905,32 @@ function createScriptInspectionFailure(error: string): GitScriptActionResolution
  */
 function diffViewRunOptions(options: ProcessRunOptions = {}): ProcessRunOptions {
   return { ...options, maxOutputBytes: DIFF_OUTPUT_LIMIT_BYTES, outputMode: "truncate" };
+}
+
+function snapshotEnv(snapshot: Pick<GitIndexSnapshot, "indexFile">): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_INDEX_FILE: snapshot.indexFile };
+}
+
+/** Returns false when `source` does not exist. */
+async function copyFileIfPresent(source: string, destination: string): Promise<boolean> {
+  try {
+    await fs.copyFile(source, destination);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function hashFile(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const handle = await fs.open(filePath, "r");
+  try {
+    for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer);
+  } finally {
+    await handle.close();
+  }
+  return hash.digest("hex");
 }
 
 function createRunOptions(

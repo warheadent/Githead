@@ -66,11 +66,13 @@ export class GitOperationRecoveryService {
     const layout = await this.readLayout(repoPath);
     if (!layout) return null;
 
+    // Check the operation files first: status runs clean filters (such as
+    // Git LFS) on every modified file, so skip it when nothing is in progress.
+    const operation = await detectOperation(layout);
+    if (!operation) return null;
     const status = porcelainStatus ?? await this.readStatus(repoPath);
     if (status === null) return null;
     const parsedStatus = parseOperationStatus(status);
-    const operation = await detectOperation(layout);
-    if (!operation) return null;
     if (operation.sequencerHeadOid && operation.sequencerRemaining) {
       const completed = await this.runGit(repoPath, ["rev-list", "--count", `${operation.sequencerHeadOid}..HEAD`]);
       const completedCount = completed.exitCode === 0 ? Number.parseInt(completed.stdout.trim(), 10) : Number.NaN;

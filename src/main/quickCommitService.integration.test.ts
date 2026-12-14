@@ -121,7 +121,7 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     await fs.writeFile(path.join(f.repoPath, "a.txt"), "later\n");
     if (reject) await fs.writeFile(path.join(f.repoPath, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     const result = await f.service.generateAndCommit({ ...f.request, paths: ["[ab].txt"] }, f.controller.signal);
-    expect(result.exitCode === 0).toBe(!reject);
+    expect(result.exitCode === 0, result.stderr).toBe(!reject);
     expect(f.generate.mock.calls[0]![1]).not.toContain("a/a.txt");
     expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("a.txt");
     expect(await git(f.repoPath, ["show", ":a.txt"])).toBe("staged");
@@ -268,9 +268,11 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     }
 
     const calls: string[][] = [];
+    const stageTimeouts: Array<number | undefined> = [];
     const countingRunner = {
       run(command: string, args: string[], options?: Parameters<NodeProcessRunner["run"]>[2]) {
         calls.push([...args]);
+        if (args.includes("add") || args.includes("update-index")) stageTimeouts.push(options?.timeoutMs);
         return runner.run(command, args, options);
       }
     };
@@ -296,8 +298,89 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(preGenerateStatusCalls).toBe(1);
     expect(preGenerateDiffCalls).toBe(1);
     const diffCalls = calls.filter((args) => args.includes("diff") && args.includes("--full-index"));
-    // One batched diff call before generation and one batched freshness check before commit.
-    expect(diffCalls).toHaveLength(2);
+    // One batched diff of the staged snapshot; the freshness check compares stat data instead.
+    expect(diffCalls).toHaveLength(1);
     expect(diffCalls.every((args) => args.includes("--no-optional-locks"))).toBe(true);
+    // Clean filters such as Git LFS can take minutes, so staging relies on the operation's signal.
+    expect(stageTimeouts).toEqual([0]);
+  });
+
+  // Logs each clean-filter run, standing in for Git LFS, which hashes and copies every file it cleans.
+  async function filteredAssetsFixture() {
+    const f = await fixture();
+    const log = path.join(f.repoPath, ".git", "clean.log");
+    const filter = path.join(f.repoPath, ".git", "clean.sh");
+    await fs.writeFile(filter, `#!/bin/sh\necho "$1" >> '${log}'\ncat\n`, { mode: 0o755 });
+    await git(f.repoPath, ["config", "filter.counted.clean", `'${filter}' %f`]);
+    await git(f.repoPath, ["config", "filter.counted.required", "true"]);
+    await fs.writeFile(path.join(f.repoPath, ".gitattributes"), "*.bin filter=counted\n");
+    // Old timestamps keep Git's racy-clean check from re-reading the files.
+    const write = async (name: string, text: string, secondsAgo: number) => {
+      const past = new Date(Date.now() - secondsAgo * 1000);
+      await fs.writeFile(path.join(f.repoPath, name), text);
+      await fs.utimes(path.join(f.repoPath, name), past, past);
+    };
+    // c.bin stays unchanged and must never be filtered again.
+    for (const asset of ["a.bin", "b.bin", "c.bin"]) await write(asset, `v1 ${asset}\n`, 120);
+    await git(f.repoPath, ["add", ".gitattributes", "a.bin", "b.bin", "c.bin"]);
+    await git(f.repoPath, ["commit", "-m", "Add assets"]);
+    for (const asset of ["a.bin", "b.bin"]) await write(asset, `v2 ${asset}\n`, 60);
+    await fs.rm(log);
+    const filtered = async () => (await fs.readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).sort();
+    return { ...f, filtered, assets: ["a.bin", "b.bin"] };
+  }
+
+  it("runs each selected file's clean filter once and leaves committed files clean", async () => {
+    const f = await filteredAssetsFixture();
+    let beforeGenerate: string[] = [];
+    f.generate.mockImplementation(async (_request, diff) => {
+      beforeGenerate = await f.filtered();
+      expect(diff).toContain("v2 a.bin");
+      expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
+      return { repoPath: f.repoPath, exitCode: 0, stdout: "Update assets", stderr: "" };
+    });
+
+    const result = await f.service.generateAndCommit({ ...f.request, paths: f.assets }, f.controller.signal);
+
+    expect(result.exitCode, result.stderr).toBe(0);
+    // One run per file from the initial status read and one from staging.
+    expect(beforeGenerate).toEqual(["a.bin", "a.bin", "b.bin", "b.bin"]);
+    expect(await f.filtered()).toEqual(beforeGenerate);
+    expect(await git(f.repoPath, ["show", "HEAD:b.bin"])).toBe("v2 b.bin");
+    // The real index adopted the snapshot's stat data, so status does not filter again.
+    expect(await git(f.repoPath, ["status", "--porcelain"])).toBe("M selected.txt\n?? other.txt");
+    expect(await f.filtered()).toEqual(beforeGenerate);
+  });
+
+  it("does not filter unselected files when committing a staged selection", async () => {
+    const f = await filteredAssetsFixture();
+    await git(f.repoPath, ["add", ...f.assets]);
+    const staged = await f.filtered();
+    const result = await f.service.generateAndCommit({ ...f.request, side: "staged", paths: ["a.bin"] }, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    // Only b.bin, staged but not selected, returns to its HEAD version in the commit index.
+    expect(await f.filtered()).toEqual([...staged, "b.bin"].sort());
+    expect(await git(f.repoPath, ["show", "--format=", "--name-only", "HEAD"])).toBe("a.bin");
+    expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("b.bin");
+  });
+
+  it("commits and syncs the index when the real index is rewritten during generation", async () => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.repoPath, "stable.txt"), "stable\n");
+    await git(f.repoPath, ["add", "stable.txt", "other.txt"]);
+    await git(f.repoPath, ["commit", "-m", "Track stable"]);
+    await fs.writeFile(path.join(f.repoPath, "other.txt"), "staged\n");
+    await git(f.repoPath, ["add", "other.txt"]);
+    f.generate.mockImplementation(async () => {
+      // A stat-only refresh rewrites the index without changing its tree.
+      const future = new Date(Date.now() + 60_000);
+      await fs.utimes(path.join(f.repoPath, "stable.txt"), future, future);
+      await git(f.repoPath, ["update-index", "-q", "--refresh"]);
+      return { repoPath: f.repoPath, exitCode: 0, stdout: "Update selected file", stderr: "" };
+    });
+    const result = await f.service.generateAndCommit(f.request, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(await git(f.repoPath, ["show", "--format=", "--name-only", "HEAD"])).toBe("selected.txt");
+    expect(await git(f.repoPath, ["status", "--porcelain"])).toBe("M  other.txt");
   });
 });
