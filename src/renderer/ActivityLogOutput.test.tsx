@@ -120,4 +120,92 @@ describe("ActivityLogOutput", () => {
 
     expect(screen.getByText("No command output yet.")).toBeTruthy();
   });
+
+  it("reuses a single ResizeObserver across scrolling and streamed updates", () => {
+    let creations = 0;
+    let disconnects = 0;
+    const observed = new Set<Element>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor() { creations += 1; }
+      observe(target: Element) { observed.add(target); }
+      unobserve(target: Element) { observed.delete(target); }
+      disconnect() { disconnects += 1; observed.clear(); }
+    });
+
+    let log = createActivityLogState();
+    for (let index = 0; index < 300; index++) {
+      log = appendActivityLogEvent(log, {
+        runId: "long", action: "Build", stream: index % 2 ? "stderr" : "stdout", text: `line ${index}\n`, timestamp: "2026-09-04T12:00:00Z"
+      });
+    }
+    const view = render(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
+    const output = screen.getByRole("log");
+    Object.defineProperties(output, {
+      clientHeight: { value: 400, configurable: true },
+      offsetHeight: { value: 400, configurable: true },
+      offsetWidth: { value: 600, configurable: true },
+      scrollHeight: { value: 6_040, configurable: true }
+    });
+
+    expect(creations).toBe(1);
+    expect(disconnects).toBe(0);
+
+    for (let step = 0; step < 10; step++) {
+      fireEvent.scroll(output, { target: { scrollTop: step * 500 } });
+    }
+    expect(creations).toBe(1);
+    expect(disconnects).toBe(0);
+
+    for (let chunk = 0; chunk < 10; chunk++) {
+      log = appendActivityLogEvent(log, {
+        runId: "long", action: "Build", stream: chunk % 2 ? "stderr" : "stdout", text: `tail ${chunk}\n`, timestamp: "2026-09-04T12:00:01Z"
+      });
+      view.rerender(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
+    }
+    expect(creations).toBe(1);
+    expect(disconnects).toBe(0);
+
+    view.unmount();
+    expect(disconnects).toBe(1);
+    expect(observed.size).toBe(0);
+  });
+
+  it("retains measured row heights when row content or wrapLines changes without changing pixel height", () => {
+    let observe: ResizeObserverCallback = () => {};
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { observe = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+
+    let log = appendActivityLogEvent(createActivityLogState(), {
+      runId: "progress", action: "Build", stream: "stdout", text: "progress 10%", timestamp: "2026-09-04T12:00:00Z"
+    });
+    const view = render(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
+    const rows = [...view.container.querySelectorAll<HTMLElement>("[data-log-row]")];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ height: 55 } as DOMRect);
+
+    act(() => observe(rows.map((target) => ({ target }) as unknown as ResizeObserverEntry), {} as ResizeObserver));
+    const space = view.container.querySelector<HTMLElement>(".activity-log-virtual-space");
+    expect(space?.style.height).toBe("110px");
+
+    // Appending to the same line updates block.html without changing pixel height (ResizeObserver does not re-fire).
+    log = appendActivityLogEvent(log, {
+      runId: "progress", action: "Build", stream: "stdout", text: " 20%", timestamp: "2026-09-04T12:00:01Z"
+    });
+    view.rerender(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
+    expect(space?.style.height).toBe("110px");
+
+    // Completing the run updates run.endedAt and toggling wrapLines keeps the measured 55px heights.
+    log = appendActivityLogEvent(log, {
+      runId: "progress", action: "Build", stream: "system", text: "", timestamp: "2026-09-04T12:00:02Z", exitCode: 0
+    });
+    view.rerender(<ActivityLogOutput log={log} wrapLines onCopyRun={() => {}} />);
+    expect(space?.style.height).toBe("110px");
+  });
 });
