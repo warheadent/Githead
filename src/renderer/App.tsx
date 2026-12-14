@@ -6,6 +6,7 @@ import { CloneOptions } from "./CloneOptions";
 import { emptyCloneDraft, type CloneDraft, type CloneRepositoryControls } from "./cloneRepository";
 import { inferCloneDirectoryName, isLoreSource, parseRepositorySource, resolveRepositorySourceBranch } from "../shared/repositorySource";
 import { preferredCommitFile } from "../shared/commitFileSelection";
+import { isRepositoryMetadataPath } from "../shared/repositoryMetadataPaths";
 import { loadPullRequestDraft, savePullRequestDraft, removePullRequestDraft } from "./pullRequestDraft";
 import type { GitTagCheckoutRequest, OperationCancelStatus } from "../shared/types";
 import {
@@ -623,6 +624,22 @@ const REPOSITORY_REFRESH_PRIORITIES: Record<RepositoryRefreshReason, number> = {
   user: 4
 };
 
+/**
+ * Refresh scope for an operation that changes only working-tree files. File
+ * status covers them unless one is read into the repository metadata snapshot.
+ */
+function workingTreeRefreshScope(paths: readonly string[]): "full" | "status" {
+  return paths.some(isRepositoryMetadataPath) ? "full" : "status";
+}
+
+/** A status-only refresh that wins coalescing still reads every section when it replaces a full refresh. */
+function mergeRepositoryRefreshRequests(
+  winner: AppRepositoryRefreshRequest,
+  replaced: AppRepositoryRefreshRequest
+): AppRepositoryRefreshRequest {
+  return winner.statusOnly && !replaced.statusOnly ? { ...winner, statusOnly: false } : winner;
+}
+
 type RepositoryReadKind = "summary" | "identity" | "status" | "metadata" | "history" | "commit-details" | "commit-file-diff" | "file-history" | "file-history-diff" | "file-blame" | "diff" | "diff-freshness" | "file-preview" | "commit-plan-validation";
 
 function repositoryReadRequestId(kind: RepositoryReadKind, generation: number): string {
@@ -1124,6 +1141,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   ) => Promise<void>>(async () => undefined);
   const [repositoryRefreshCoordinator] = useState(() => new RepositoryRefreshCoordinator<AppRepositoryRefreshRequest>({
     getReasonPriority: (reason) => REPOSITORY_REFRESH_PRIORITIES[reason],
+    mergeRequests: mergeRepositoryRefreshRequests,
     run: (repoPath, request, signal) => runRepoRefreshRef.current(repoPath, request, signal),
     onEnqueue: (request, measurement) => {
       window.githead.recordPerformanceRefresh({
@@ -2095,7 +2113,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const fileStatusGeneration = fileStatusGenerationRef.current;
     const showSetupOnFailure = options.showSetupOnFailure ?? stateRef.current.showSetup;
     let refreshSucceeded = false;
-    lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
+    // Records whether every section refreshed. A status-only refresh reads one
+    // section, so it leaves the last full refresh's result in place.
+    if (!options.statusOnly) lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
     repoRefreshInFlightRef.current = true;
 
     const getFollowSelection = (): FileSelection | null => {
@@ -2245,7 +2265,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     } catch (error) {
       if (signal.aborted) return;
       if (requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
-        lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
+        if (!options.statusOnly) lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
         if (options.preserveWorkspaceOnFailure && stateRef.current.summary?.isValid) {
           updateState((current) => ({
             ...current,
@@ -4031,6 +4051,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       cancellable?: boolean;
       successFeedback?: { action: "commit" | "push"; surface: OperationButtonFeedbackSurface };
       refreshAfter?: boolean;
+      /**
+       * "status" marks an operation that changes only the index or working
+       * tree, never refs, HEAD, remotes, or commits. On success it keeps
+       * history and refreshes file status alone; on failure it refreshes
+       * every section in case the operation stopped partway.
+       */
+      refreshScope?: "full" | "status";
+      /** Resolves after the follow-up refresh instead of starting it in the background. */
+      awaitRefresh?: boolean;
     } = {}
   ): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
@@ -4106,12 +4135,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       });
       appendOperationLog(label, lastOperationResult);
     } finally {
+      const succeeded = operationResult?.exitCode === 0;
+      const statusOnly = succeeded && options.refreshScope === "status";
       const completionIsCurrent = isActiveOperationCurrent(activeOperation.token) &&
         isSameRepoPath(repoPath, stateRef.current.repoPath);
       if (completionIsCurrent) finishActiveOperation(activeOperation.token, (latest) => {
         let next = latest;
 
-        if (operationResult?.exitCode === 0 && nextSelection !== undefined) {
+        if (succeeded && nextSelection !== undefined) {
           next = {
             ...next,
             selection: nextSelection,
@@ -4120,14 +4151,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           };
         }
 
-        if (operationResult?.exitCode === 0) {
+        if (succeeded && !statusOnly) {
           next = invalidateHistory(next);
         }
 
         return next;
       });
       if (completionIsCurrent && options.refreshAfter !== false) {
-        void refreshRepo({ reason: "operation" });
+        const refresh = refreshRepo(statusOnly ? { reason: "operation", statusOnly: true } : { reason: "operation" });
+        if (options.awaitRefresh) await refresh;
       }
     }
     return operationResult;
@@ -5543,7 +5575,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath: stateRef.current.repoPath,
         paths,
         operationId
-      })
+      }), { refreshScope: "status" }
     );
   }, [runRepoOperation]);
 
@@ -5553,7 +5585,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath: stateRef.current.repoPath,
         paths,
         operationId
-      })
+      }), { refreshScope: "status" }
     );
   }, [runRepoOperation]);
 
@@ -5568,10 +5600,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     hunkSelectionFollowRef.current = follow;
     let nextSelection: FileSelection | null;
     try {
+      // The operation's own refresh is awaited so the follow-up selection reads the new file groups.
+      const hunkRefresh = { refreshScope: "status", awaitRefresh: true } as const;
       const result = discard
         ? await runRepoOperation("Reverting hunk", selection, (operationId) =>
-            window.githead.discardHunk({ repoPath, path: selection.path, side: selection.side, patch, operationId })
-          )
+            window.githead.discardHunk({ repoPath, path: selection.path, side: selection.side, patch, operationId }),
+          { ...hunkRefresh, refreshScope: workingTreeRefreshScope([selection.path]) })
         : selection.side === "unstaged"
         ? await runRepoOperation("Staging hunk", selection, (operationId) =>
             window.githead.stageHunk({
@@ -5580,8 +5614,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
               side: selection.side,
               patch,
               operationId
-            })
-          )
+            }),
+          hunkRefresh)
         : await runRepoOperation("Unstaging hunk", selection, (operationId) =>
             window.githead.unstageHunk({
               repoPath,
@@ -5589,17 +5623,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
               side: selection.side,
               patch,
               operationId
-            })
-          );
+            }),
+          hunkRefresh);
 
       if (result?.exitCode !== 0 || !isSameRepoPath(repoPath, stateRef.current.repoPath)) {
         return;
       }
 
-      await refreshRepo({ reason: "operation" });
-      if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) {
-        return;
-      }
       nextSelection = resolvePostHunkSelection(stateRef.current.summary, selection);
       updateState({
         selection: nextSelection,
@@ -5613,7 +5643,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (nextSelection) {
       await loadSelectedDiff(nextSelection);
     }
-  }, [loadSelectedDiff, refreshRepo, runRepoOperation, updateState]);
+  }, [loadSelectedDiff, runRepoOperation, updateState]);
 
   const openGitIdentityPrompt = useCallback(async (repoPath: string, retryMessage: string | null): Promise<void> => {
     const current = stateRef.current;
@@ -7397,7 +7427,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           repoPath,
           paths,
           operationId
-        })
+        }), { refreshScope: workingTreeRefreshScope(paths) }
       );
       return;
     }
@@ -7409,7 +7439,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           side,
           ...(expectedSnapshot === undefined ? {} : { expectedSnapshot }),
           operationId
-        })
+        }), { refreshScope: workingTreeRefreshScope(paths) }
       );
       return;
     }

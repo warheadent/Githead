@@ -8,6 +8,8 @@ import {
   createCommitDetails,
   createStatusFile,
   createSummary,
+  defer,
+  emitRepoChanged,
   githead,
   repoPath,
   waitForRepositoryWorkspace
@@ -188,6 +190,46 @@ describe("App amend entry points", { timeout: 10_000 }, () => {
 
     expect(await screen.findByText(/The commit was amended, but Githead could not refresh every view/)).toBeTruthy();
     expect(githead.runGitAction).not.toHaveBeenCalledWith(expect.objectContaining({ action: "push" }));
+  });
+
+  it("does not report a stale view when a file-status refresh follows the post-amend refresh", async () => {
+    const user = userEvent.setup();
+    mockAmendPreview();
+    vi.mocked(githead.amendLastCommit).mockResolvedValue({
+      repoPath,
+      exitCode: 0,
+      stdout: "amended",
+      stderr: "",
+      outcome: "completed",
+      message: "The last commit was amended. No push was started.",
+      previousHeadOid: "a".repeat(40),
+      headOid: "b".repeat(40),
+      recoveryRef: "refs/githead/amend-recovery/test"
+    });
+
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "Amend last commit…" }));
+    fireEvent.change(within(await screen.findByRole("dialog", { name: "Amend last commit" })).getByLabelText("Commit message"), { target: { value: "new message" } });
+
+    // Hold the post-amend full refresh so a file-status refresh queues behind it.
+    const metadataGate = defer<void>();
+    const loadMetadata = vi.mocked(githead.getRepoMetadata).getMockImplementation()!;
+    vi.mocked(githead.getRepoMetadata).mockClear();
+    vi.mocked(githead.getRepoMetadata).mockImplementationOnce(async (request) => {
+      await metadataGate.promise;
+      return loadMetadata(request);
+    });
+    vi.mocked(githead.getRepoStatus).mockClear();
+    await user.click(screen.getByRole("button", { name: "Amend last commit" }));
+    await waitFor(() => expect(githead.getRepoMetadata).toHaveBeenCalledTimes(1));
+    emitRepoChanged({ reason: "filesystem" });
+    metadataGate.resolve();
+
+    expect(await screen.findByText("The last commit was amended. No push was started.")).toBeTruthy();
+    expect(githead.getRepoStatus).toHaveBeenCalledWith(expect.objectContaining({ statusOnly: true }));
+    expect(screen.queryByText(/could not refresh every view/)).toBeNull();
   });
 });
 
