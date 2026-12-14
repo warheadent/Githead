@@ -90,6 +90,7 @@ export function ReviewConsole({
   const [confirmMerge, setConfirmMerge] = useState(false);
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const commentDraftRef = useRef<{ itemKey: string; value: string }>({ itemKey: "", value: "" });
+  const clearCommentDraftRef = useRef<(() => void) | null>(null);
   const commentFormId = useId();
   const mutationGeneration = useRef(0);
   const mutationKindRef = useRef<MutationKind | null>(null);
@@ -217,7 +218,7 @@ export function ReviewConsole({
           {pullRequestDetail ? (
             <>
               <TabsContent value="overview" className="review-console-tab-content">
-                <PullRequestOverview detail={pullRequestDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
+                <PullRequestOverview detail={pullRequestDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
               </TabsContent>
               <TabsContent value="files" className="review-console-tab-content"><FilesTab detail={pullRequestDetail} /></TabsContent>
               <TabsContent value="checks" className="review-console-tab-content"><ChecksTab checks={pullRequestDetail.checks} onOpenExternalUrl={onOpenExternalUrl} /></TabsContent>
@@ -228,7 +229,7 @@ export function ReviewConsole({
       ) : (
         <div className="review-console-tabs">
           <GitHubDetailStatus detail={detail} />
-          {issueDetail ? <IssueOverview detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
+          {issueDetail ? <IssueOverview detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
         </div>
       )}
 
@@ -278,11 +279,12 @@ export function ReviewConsole({
   );
 }
 
-const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey, commentRef, commentDraftRef, commentBusy, onSubmitComment }: {
+const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentBusy, onSubmitComment }: {
   detail: GitHubPullRequestDetail;
   itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
   commentDraftRef: React.RefObject<{ itemKey: string; value: string }>;
+  clearCommentDraftRef: React.RefObject<(() => void) | null>;
   commentBusy: boolean;
   onSubmitComment: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
@@ -309,7 +311,7 @@ const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey,
             <div><strong>{entry.value.author.login}</strong> {formatReviewState(entry.value.state)}<span>{formatDateTime(entry.value.submittedAt)}</span>{entry.value.body ? <Markdown text={entry.value.body} /> : null}</div>
           </article>
         ))}
-        <CommentComposer key={itemKey} itemKey={itemKey} inputRef={commentRef} draftRef={commentDraftRef} busy={commentBusy} onSubmit={onSubmitComment} />
+        <CommentComposer key={itemKey} itemKey={itemKey} inputRef={commentRef} draftRef={commentDraftRef} clearDraftRef={clearCommentDraftRef} busy={commentBusy} onSubmit={onSubmitComment} />
       </main>
       <MergeReadiness detail={detail} />
     </div>
@@ -390,11 +392,12 @@ const CommitsTab = memo(function CommitsTab({ detail }: { detail: GitHubPullRequ
   return <div className="review-console-commits">{detail.commits.length ? detail.commits.map((commit) => <article key={commit.sha}><GitCommitHorizontal /><div><strong>{commit.message || "Untitled commit"}</strong><span>{commit.author} committed {formatDateTime(commit.authoredAt)}</span></div><code>{commit.shortSha}</code></article>) : <p className="review-console-empty">No commits were returned.</p>}</div>;
 });
 
-const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef, commentDraftRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
+const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
   detail: GitHubIssueDetail;
   itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
   commentDraftRef: React.RefObject<{ itemKey: string; value: string }>;
+  clearCommentDraftRef: React.RefObject<(() => void) | null>;
   commentFormId: string;
   commentBusy: boolean;
   onSubmitComment: (body: string, onSuccess: () => void) => void;
@@ -410,7 +413,7 @@ const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef,
           <span>{detail.comments.length} {detail.comments.length === 1 ? "comment" : "comments"}</span>
         </div>
         {detail.comments.map((commentEntry) => <article className="review-console-timeline-entry" key={commentEntry.id}><PersonHeader user={commentEntry.author} date={commentEntry.createdAt} /><Markdown text={commentEntry.body || "No comment body."} /></article>)}
-        <CommentComposer key={itemKey} itemKey={itemKey} formId={commentFormId} inputRef={commentRef} draftRef={commentDraftRef} busy={commentBusy} submitInFooter onSubmit={onSubmitComment} />
+        <CommentComposer key={itemKey} itemKey={itemKey} formId={commentFormId} inputRef={commentRef} draftRef={commentDraftRef} clearDraftRef={clearCommentDraftRef} busy={commentBusy} submitInFooter onSubmit={onSubmitComment} />
       </main>
       <FactsSidebar label="Issue metadata" heading="Issue details">
         <FactRow label="State"><span className={detail.state === "open" ? "capitalize is-good" : "capitalize"}>{detail.state}</span></FactRow>
@@ -448,23 +451,26 @@ function IssueLabels({ labels }: { labels: GitHubIssueDetail["labels"] }): React
 }
 
 // With submitInFooter the detail footer's Comment button submits this form through formId, so the composer has no button of its own.
-const CommentComposer = memo(function CommentComposer({ itemKey, formId, inputRef, draftRef, busy, submitInFooter = false, onSubmit }: {
+const CommentComposer = memo(function CommentComposer({ itemKey, formId, inputRef, draftRef, clearDraftRef, busy, submitInFooter = false, onSubmit }: {
   itemKey: string;
   formId?: string;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   draftRef: React.RefObject<{ itemKey: string; value: string }>;
+  clearDraftRef: React.RefObject<(() => void) | null>;
   busy: boolean;
   submitInFooter?: boolean;
   onSubmit: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
   const inputId = useId();
   const [value, setValue] = useState(() => (draftRef.current.itemKey === itemKey ? draftRef.current.value : ""));
-  const mountedRef = useRef(true);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
+    const clear = () => setValue("");
+    clearDraftRef.current = clear;
+    return () => {
+      if (clearDraftRef.current === clear) clearDraftRef.current = null;
+    };
+  }, [clearDraftRef]);
 
   const handleSubmit = (event: FormEvent): void => {
     event.preventDefault();
@@ -472,8 +478,8 @@ const CommentComposer = memo(function CommentComposer({ itemKey, formId, inputRe
     onSubmit(value, () => {
       if (draftRef.current.itemKey === itemKey) {
         draftRef.current = { itemKey, value: "" };
+        clearDraftRef.current?.();
       }
-      if (mountedRef.current) setValue("");
     });
   };
 
