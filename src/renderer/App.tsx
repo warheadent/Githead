@@ -1098,6 +1098,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     currentBranch: state.summary?.branch ?? null,
     headSha: currentHistoryHeadSha,
     commitShas: historyCommitShas,
+    publishRevision: `${state.summary?.upstream ?? ""}\0${state.summary?.ahead ?? ""}`,
     enabled: state.activeView === "history" && state.historyRoute.kind === "repository" && state.historyLoaded && Boolean(githubRepository)
   });
   const [windowState, setWindowState] = useState<AppWindowState>(initialWindowState);

@@ -39,7 +39,7 @@ import type {
   GitHubWorkflowAnalyticsRequest,
   GitHubViewer
 } from "../shared/types";
-import { GitHubHttpError, GitHubResponseBodyError, type GitHubApiClient } from "./githubClient";
+import { GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { emptyGitHubIssueTemplates, parseGitHubIssueTemplate, parseGitHubIssueTemplateConfig } from "./githubIssueTemplates";
 import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath, hasIssueSearchFilters, hasPullRequestSearchFilters } from "./githubQuery";
@@ -195,7 +195,7 @@ export class GitHubService {
     private readonly client: GitHubApiClient,
     private readonly now: () => number = Date.now
   ) {
-    this.historyInsightsCache = new GitHubHistoryInsightsCache(now);
+    this.historyInsightsCache = new GitHubHistoryInsightsCache(() => client.cacheGeneration(), now);
   }
 
   async getWorkflowRuns(request: GitHubWorkflowRunsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubPage<GitHubWorkflowRun>>> {
@@ -312,6 +312,18 @@ export class GitHubService {
   }
   async getHistoryInsights(request: GitHubHistoryInsightsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubHistoryInsights>> {
     return this.read(() => this.getHistoryInsightsData(request, signal));
+  }
+  /**
+   * Drops cached "GitHub does not know this commit" results after a push, pull, or fetch from Githead,
+   * so newly published commits gain badges on the next History refresh.
+   */
+  async forgetUnpublishedHistoryCommits(repoPath: string): Promise<void> {
+    try {
+      const repository = await this.repositoryProvider.getGitHubRepository(repoPath);
+      if (repository) this.historyInsightsCache.invalidateUnknownCommits(normalizeRepository(repository));
+    } catch {
+      // Unknown commits still expire after their short TTL.
+    }
   }
   async createPullRequest(request: CreatePullRequestRequest, signal?: AbortSignal): Promise<GitHubOperationResult<CreatePullRequestResult>> {
     return this.mutate(() => this.createPullRequestData(request, signal));
@@ -763,15 +775,17 @@ export class GitHubService {
     if (headSha && FULL_SHA_PATTERN.test(headSha) && !requestedShas.includes(headSha)) requestedShas.push(headSha);
     requestedShas.sort();
 
-    const cacheScope = this.historyInsightsCache.begin(this.client.cacheGeneration(), normalizeRepository(repository));
+    const cacheScope = this.historyInsightsCache.begin(normalizeRepository(repository));
     const resolved = new Map<string, GitHubCommitAssociation | null>();
     const missingShas: string[] = [];
-    for (const sha of requestedShas) {
+    // An explicit refresh skips cached reads but still stores what it fetches.
+    for (const sha of request.refresh === true ? [] : requestedShas) {
       // HEAD drives the current branch's pull request, so it always uses the short TTL.
       const cached = this.historyInsightsCache.get(cacheScope, sha, sha === headSha ? HISTORY_INSIGHTS_VOLATILE_TTL_MS : undefined);
       if (cached) resolved.set(sha, cached.association);
       else missingShas.push(sha);
     }
+    if (request.refresh === true) missingShas.push(...requestedShas);
 
     const batches: string[][] = [];
     for (let offset = 0; offset < missingShas.length; offset += HISTORY_INSIGHTS_BATCH_SIZE) {
@@ -791,10 +805,11 @@ export class GitHubService {
       const cacheable = !payload.errors?.length;
       for (let index = 0; index < batch.length; index += 1) {
         const sha = batch[index]!;
-        const association = parseCommitAssociation(sha, nodes?.[`commit${index}`], repository);
+        const node = nodes?.[`commit${index}`];
+        const association = parseCommitAssociation(sha, node, repository);
         resolved.set(sha, association);
         // Completed batches stay cached when a later batch fails, so a retry resumes from there.
-        if (cacheable) this.historyInsightsCache.set(cacheScope, sha, association);
+        if (cacheable) this.historyInsightsCache.set(cacheScope, sha, association, association ? parseCommittedAt(node) : null);
       }
     });
 
@@ -963,16 +978,13 @@ function getNextPage(headers: Headers, currentPage: number, rawItemCount: number
   return null;
 }
 
-function normalizeRepository(repository: GitHubRepository): string {
-  return repository.fullName.trim().toLowerCase();
-}
-
 function createHistoryInsightsQuery(repository: GitHubRepository, shas: string[]): { query: string; variables: Record<string, string> } {
   const declarations = ["$owner:String!", "$name:String!", ...shas.map((_, index) => `$sha${index}:GitObjectID!`)].join(",");
   const selections = shas.map((_, index) => `
     commit${index}: object(oid:$sha${index}) {
       ... on Commit {
         oid
+        committedDate
         statusCheckRollup {
           state
           contexts {
@@ -1005,6 +1017,12 @@ function parseCommitAssociation(sha: string, raw: unknown, repository: GitHubRep
     checkCounts: parseCheckCounts(rollup?.contexts),
     pullRequests: nodes.flatMap((node) => parsePullRequestAssociation(node, repository))
   };
+}
+
+function parseCommittedAt(raw: unknown): number | null {
+  if (!isRecord(raw) || typeof raw.committedDate !== "string") return null;
+  const timestamp = Date.parse(raw.committedDate);
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
 function parseCheckCounts(raw: unknown): GitHubCommitAssociation["checkCounts"] {

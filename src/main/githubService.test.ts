@@ -720,7 +720,7 @@ describe("GitHubService history insights cache", () => {
     expect(result.ok && result.data.commits).toHaveLength(200);
   });
 
-  it("expires volatile commits after a minute and settled commits after thirty minutes", async () => {
+  it("expires volatile commits after a minute and settled commits after ten minutes", async () => {
     let now = 1_000_000;
     const client = new GraphQlCommitClient();
     client.shape = (oid) => oid === sha(2)
@@ -740,10 +740,56 @@ describe("GitHubService history insights cache", () => {
     // HEAD, the open pull request, and the pending checks revalidate; the settled commit does not.
     expect(client.requestedShas()).toEqual([sha(1), sha(2), sha(3)]);
 
-    now += 30 * 60_000;
+    now += 8 * 60_000;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(shas, sha(1)));
+    expect(client.requestedShas()).toEqual([sha(1), sha(2), sha(3)]);
+
+    now += 2 * 60_000;
     client.calls.length = 0;
     await service.getHistoryInsights(request(shas, sha(1)));
     expect(client.requestedShas()).toEqual(shas);
+  });
+
+  it("settles old commits without pull requests using GitHub's committer date", async () => {
+    let now = Date.parse("2026-06-01T00:00:00Z");
+    const client = new GraphQlCommitClient();
+    client.shape = (oid) => ({ prState: null, checks: null, committedDate: oid === sha(2) ? "2026-05-31T00:00:00Z" : "2026-01-01T00:00:00Z" });
+    const service = new GitHubService(provider(repository), client, () => now);
+    await service.getHistoryInsights(request(range(3)));
+    expect(client.calls[0]?.request?.body).toEqual(expect.objectContaining({ query: expect.stringContaining("committedDate") }));
+    now += 2 * 60_000;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(range(3)));
+    // HEAD and the day-old commit revalidate; the old commit without CI or a PR stays cached.
+    expect(client.requestedShas()).toEqual([sha(1), sha(2)]);
+  });
+
+  it("refetches every commit on an explicit refresh and caches the result", async () => {
+    const client = new GraphQlCommitClient();
+    const service = new GitHubService(provider(repository), client);
+    await service.getHistoryInsights(request(range(30)));
+    client.shape = () => ({ prState: "MERGED", checks: "FAILURE" });
+    client.calls.length = 0;
+    const refreshed = await service.getHistoryInsights({ ...request(range(30)), refresh: true });
+    expect(client.requestedShas()).toEqual(range(30));
+    expect(refreshed.ok && refreshed.data.commits.every((commit) => commit.checkState === "failure")).toBe(true);
+    client.calls.length = 0;
+    await expect(service.getHistoryInsights(request(range(30)))).resolves.toEqual(refreshed);
+    expect(client.calls).toHaveLength(0);
+  });
+
+  it("looks up unknown commits again after Githead publishes them", async () => {
+    const client = new GraphQlCommitClient();
+    client.shape = (oid) => oid === sha(1) ? null : { prState: "MERGED", checks: "SUCCESS" };
+    const service = new GitHubService(provider(repository), client);
+    await service.getHistoryInsights(request(range(3), sha(3)));
+    client.shape = () => ({ prState: "MERGED", checks: "SUCCESS" });
+    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
+    client.calls.length = 0;
+    const result = await service.getHistoryInsights(request(range(3), sha(3)));
+    expect(client.requestedShas()).toEqual([sha(1)]);
+    expect(result).toMatchObject({ ok: true, data: { unavailableCommitShas: [] } });
   });
 
   it("refetches unavailable commits after the short TTL so pushed commits gain badges", async () => {
@@ -843,7 +889,7 @@ describe("GitHubService history insights cache", () => {
   });
 });
 
-type CommitShape = { prState: string; checks: string } | null;
+type CommitShape = { prState: string | null; checks: string | null; committedDate?: string } | null;
 
 function graphQlVariables(request: GitHubClientRequest | undefined): Record<string, string> {
   return (request?.body as { variables?: Record<string, string> } | undefined)?.variables ?? {};
@@ -883,8 +929,8 @@ class GraphQlCommitClient implements GitHubApiClient {
       const nodes = Object.fromEntries(Object.entries(graphQlVariables(request)).filter(([key]) => key.startsWith("sha")).map(([key, oid]) => {
         const shape = this.shape(oid);
         return [`commit${key.slice(3)}`, shape && {
-          oid, statusCheckRollup: { state: shape.checks },
-          associatedPullRequests: { nodes: [{ number: Number.parseInt(oid, 16) + 1, title: "PR", state: shape.prState, isDraft: false, url: "u", headRefName: "main", headRefOid: oid }] }
+          oid, committedDate: shape.committedDate ?? null, statusCheckRollup: shape.checks ? { state: shape.checks } : null,
+          associatedPullRequests: { nodes: shape.prState ? [{ number: Number.parseInt(oid, 16) + 1, title: "PR", state: shape.prState, isDraft: false, url: "u", headRefName: "main", headRefOid: oid }] : [] }
         }];
       }));
       const payload = { data: { repository: nodes }, ...(this.partialErrors ? { errors: [{ message: "partial" }] } : {}) };

@@ -1,12 +1,21 @@
 import type { GitHubCommitAssociation } from "../shared/types";
 
 /**
- * A commit whose pull requests are all merged or closed and whose checks have finished rarely
- * changes again, so it stays cached for longer. Reruns from Githead invalidate the repository.
+ * Commits whose badges rarely change again: every pull request is merged or closed, or the commit is
+ * older than {@link HISTORY_INSIGHTS_SETTLED_COMMIT_AGE_MS} without one, and checks are not pending
+ * or failing. Retry forces a refetch, and Githead mutations invalidate the repository.
  */
-export const HISTORY_INSIGHTS_SETTLED_TTL_MS = 30 * 60_000;
-/** Open pull requests, running checks, commits without pull requests, and commits GitHub does not have yet. */
+export const HISTORY_INSIGHTS_SETTLED_TTL_MS = 10 * 60_000;
+/** Open pull requests, pending or failing checks (which may be rerun), recent commits, and HEAD. */
 export const HISTORY_INSIGHTS_VOLATILE_TTL_MS = 60_000;
+/** Commits GitHub does not have yet, such as unpushed commits; a push from Githead also drops them. */
+export const HISTORY_INSIGHTS_UNKNOWN_TTL_MS = 15_000;
+/**
+ * A commit without a pull request settles once its committer date is this old. A commit committed
+ * long ago but first pushed now can show checks that have not registered yet for one settled TTL,
+ * unless it is HEAD, which always uses the volatile TTL.
+ */
+export const HISTORY_INSIGHTS_SETTLED_COMMIT_AGE_MS = 7 * 24 * 60 * 60_000;
 /** A few thousand loaded History rows across several repositories, at well under a kilobyte each. */
 export const HISTORY_INSIGHTS_CACHE_MAX_ENTRIES = 10_000;
 
@@ -28,12 +37,14 @@ export interface HistoryInsightsReadScope {
 }
 
 /**
- * Per-commit cache for GitHub History insights, keyed by repository and full SHA. GraphQL reads are
+ * Per-commit cache for GitHub History insights, keyed by repository and full SHA, with
+ * least-recently-used eviction past {@link HISTORY_INSIGHTS_CACHE_MAX_ENTRIES}. GraphQL reads are
  * POST requests, so the client's conditional (ETag) cache cannot serve them.
  *
- * Entries belong to one client cache generation, which changes on sign-in, sign-out, account switch,
- * and token rejection. Reads under a new generation drop every entry, and writes from a request
- * that started under an older generation, or before its repository was invalidated, are ignored.
+ * Entries belong to the client's cache generation, which changes on sign-in, sign-out, account
+ * switch, and token rejection. Every access checks the current generation: a change drops every
+ * entry, and writes from a read that started under an older generation, or before its repository
+ * was invalidated, are discarded.
  */
 export class GitHubHistoryInsightsCache {
   private generation: number | null = null;
@@ -42,20 +53,13 @@ export class GitHubHistoryInsightsCache {
   private readonly repositoryEpochs = new Map<string, number>();
 
   constructor(
+    private readonly currentGeneration: () => number,
     private readonly now: () => number = Date.now,
     private readonly maxEntries = HISTORY_INSIGHTS_CACHE_MAX_ENTRIES
   ) {}
 
-  /**
-   * Starts a read under the client's current generation, dropping entries cached under any other
-   * generation.
-   */
-  begin(generation: number, repository: string): HistoryInsightsReadScope {
-    if (this.generation !== generation) {
-      this.generation = generation;
-      this.entries.clear();
-    }
-    return { generation, repository, epoch: this.repositoryEpochs.get(repository) ?? 0 };
+  begin(repository: string): HistoryInsightsReadScope {
+    return { generation: this.syncGeneration(), repository, epoch: this.repositoryEpochs.get(repository) ?? 0 };
   }
 
   /** Returns a fresh entry, or `undefined` when the commit is missing or expired. */
@@ -71,11 +75,13 @@ export class GitHubHistoryInsightsCache {
     return { association: entry.association };
   }
 
-  set(scope: HistoryInsightsReadScope, sha: string, association: GitHubCommitAssociation | null): void {
+  /** `committedAt` is the commit's committer timestamp in milliseconds, when GitHub returned one. */
+  set(scope: HistoryInsightsReadScope, sha: string, association: GitHubCommitAssociation | null, committedAt: number | null = null): void {
     if (!this.isCurrent(scope) || this.maxEntries <= 0) return;
     const key = cacheKey(scope.repository, sha);
+    const storedAt = this.now();
     this.entries.delete(key);
-    this.entries.set(key, { repository: scope.repository, association, storedAt: this.now(), ttlMs: historyInsightTtlMs(association) });
+    this.entries.set(key, { repository: scope.repository, association, storedAt, ttlMs: historyInsightTtlMs(association, committedAt, storedAt) });
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value as string | undefined;
       if (oldest === undefined) break;
@@ -84,22 +90,50 @@ export class GitHubHistoryInsightsCache {
   }
 
   invalidateRepository(repository: string): void {
+    this.invalidate(repository, () => true);
+  }
+
+  /** Drops commits GitHub did not know, after a push or fetch may have published them. */
+  invalidateUnknownCommits(repository: string): void {
+    this.invalidate(repository, (entry) => entry.association === null);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  private invalidate(repository: string, matches: (entry: Entry) => boolean): void {
     this.repositoryEpochs.set(repository, (this.repositoryEpochs.get(repository) ?? 0) + 1);
     for (const [key, entry] of this.entries) {
-      if (entry.repository === repository) this.entries.delete(key);
+      if (entry.repository === repository && matches(entry)) this.entries.delete(key);
     }
   }
 
+  private syncGeneration(): number {
+    const generation = this.currentGeneration();
+    if (this.generation !== generation) {
+      this.generation = generation;
+      this.entries.clear();
+    }
+    return generation;
+  }
+
   private isCurrent(scope: HistoryInsightsReadScope): boolean {
-    return scope.generation === this.generation && scope.epoch === (this.repositoryEpochs.get(scope.repository) ?? 0);
+    return scope.generation === this.syncGeneration() && scope.epoch === (this.repositoryEpochs.get(scope.repository) ?? 0);
   }
 }
 
-export function historyInsightTtlMs(association: GitHubCommitAssociation | null): number {
-  if (!association || association.pullRequests.length === 0) return HISTORY_INSIGHTS_VOLATILE_TTL_MS;
-  const checksFinished = association.checkState === "success" || association.checkState === "failure" || association.checkState === "neutral";
-  const pullRequestsFinished = association.pullRequests.every((pullRequest) => pullRequest.state === "merged" || pullRequest.state === "closed");
-  return checksFinished && pullRequestsFinished ? HISTORY_INSIGHTS_SETTLED_TTL_MS : HISTORY_INSIGHTS_VOLATILE_TTL_MS;
+export function historyInsightTtlMs(association: GitHubCommitAssociation | null, committedAt: number | null, now: number): number {
+  if (!association) return HISTORY_INSIGHTS_UNKNOWN_TTL_MS;
+  // Pending checks finish, and failing checks are often rerun.
+  if (association.checkState === "pending" || association.checkState === "failure") return HISTORY_INSIGHTS_VOLATILE_TTL_MS;
+  if (association.pullRequests.length > 0) {
+    return association.pullRequests.every((pullRequest) => pullRequest.state === "merged" || pullRequest.state === "closed")
+      ? HISTORY_INSIGHTS_SETTLED_TTL_MS : HISTORY_INSIGHTS_VOLATILE_TTL_MS;
+  }
+  // A recent commit without a pull request may soon get one.
+  return committedAt !== null && now - committedAt >= HISTORY_INSIGHTS_SETTLED_COMMIT_AGE_MS
+    ? HISTORY_INSIGHTS_SETTLED_TTL_MS : HISTORY_INSIGHTS_VOLATILE_TTL_MS;
 }
 
 function cacheKey(repository: string, sha: string): string {

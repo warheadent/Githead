@@ -1819,6 +1819,8 @@ export interface GitHubHistoryInsightsRequest extends GitHubRepositoryRequest {
   currentBranch: string | null;
   headSha: string | null;
   commitShas: string[];
+  /** Refetches every commit instead of reading cached insights, as Retry does. */
+  refresh?: boolean;
 }
 
 export interface GitHubHistoryInsights {

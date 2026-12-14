@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { GitHubHistoryInsights, GitHubOperationResult } from "../shared/types";
 import { useGitHubHistoryInsights } from "./useGitHubHistoryInsights";
@@ -27,8 +27,8 @@ afterEach(() => {
 });
 
 describe("useGitHubHistoryInsights", () => {
-  const scope = (commitShas: string[], repoPath = "/repo") => ({
-    repoPath, githubFullName: "openai/githead", currentBranch: "main", headSha: shaA, commitShas, enabled: true
+  const scope = (commitShas: string[], repoPath = "/repo", publishRevision = "origin/main\u00001") => ({
+    repoPath, githubFullName: "openai/githead", currentBranch: "main", headSha: shaA, commitShas, publishRevision, enabled: true
   });
 
   it("keeps loaded badges while more rows load in the same scope", async () => {
@@ -57,5 +57,38 @@ describe("useGitHubHistoryInsights", () => {
     rerender(scope([shaA], "/other"));
     await waitFor(() => expect(bridge.pending).toHaveLength(2));
     expect(result.current.data.commits).toEqual([]);
+  });
+
+  it("forces a refresh only for the request Retry starts", async () => {
+    const bridge = installBridge();
+    const { result, rerender } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA]) });
+    await waitFor(() => expect(bridge.pending).toHaveLength(1));
+    bridge.pending[0]!({ ok: false, error: {
+      kind: "transient", message: "offline", retryable: true, retryAfterAt: null, outcomeUnknown: false, source: "combined", rateLimit: null
+    } });
+    await waitFor(() => expect(result.current.error).toBe("offline"));
+
+    act(() => result.current.retry());
+    await waitFor(() => expect(bridge.pending).toHaveLength(2));
+    expect(bridge.getGitHubHistoryInsights).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true }));
+    bridge.pending[1]!({ ok: true, data: insights([shaA]), rateLimit: null });
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+
+    rerender(scope([shaA, shaB]));
+    await waitFor(() => expect(bridge.pending).toHaveLength(3));
+    expect(bridge.getGitHubHistoryInsights).toHaveBeenLastCalledWith(expect.not.objectContaining({ refresh: true }));
+  });
+
+  it("asks again after a push without clearing loaded badges", async () => {
+    const bridge = installBridge();
+    const { result, rerender } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA]) });
+    await waitFor(() => expect(bridge.pending).toHaveLength(1));
+    bridge.pending[0]!({ ok: true, data: insights([shaA]), rateLimit: null });
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+
+    rerender(scope([shaA], "/repo", "origin/main\u00000"));
+    await waitFor(() => expect(bridge.pending).toHaveLength(2));
+    expect(result.current.data.commits).toHaveLength(1);
+    expect(result.current.loaded).toBe(true);
   });
 });

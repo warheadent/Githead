@@ -447,7 +447,8 @@ function validatePath(path: string): void {
   }
 }
 
-function normalizeRepository(repository: GitHubRepository): string {
+/** Case-insensitive identity of a GitHub repository, shared by every GitHub cache. */
+export function normalizeRepository(repository: GitHubRepository): string {
   return repository.fullName.trim().toLowerCase();
 }
 
