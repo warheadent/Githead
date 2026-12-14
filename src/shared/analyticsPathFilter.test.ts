@@ -39,6 +39,62 @@ describe("compileExcludedPaths", () => {
 
   it("matches nothing without patterns", () => {
     expect(compileExcludedPaths([])("anything")).toBe(false);
+    expect(compileExcludedPaths(["!only-negation/"])("only-negation/a.ts")).toBe(false);
+  });
+
+  it("handles alternating polarity runs with anchored, unanchored, and suffix globs", () => {
+    const excluded = compileExcludedPaths([
+      "!ignored-leading/",
+      "vendor/",
+      "*.generated.h",
+      "Content/*/",
+      "!Content/Myrion/",
+      "!*.keep.generated.h",
+      "Content/Myrion/Temp/",
+      "!Content/Myrion/Temp/keep.txt"
+    ]);
+    expect(excluded("src/vendor/a.ts")).toBe(true);
+    expect(excluded("Source/Hero.generated.h")).toBe(true);
+    expect(excluded("Source/Hero.keep.generated.h")).toBe(false);
+    expect(excluded("Content/Pack/Hero.uasset")).toBe(true);
+    expect(excluded("Content/Myrion/Hero.uasset")).toBe(false);
+    expect(excluded("Content/Myrion/Temp/a.uasset")).toBe(true);
+    expect(excluded("Content/Myrion/Temp/keep.txt")).toBe(false);
+    expect(excluded("Content/Myrion/Temp/keep.txt/child")).toBe(false);
+  });
+
+  it("collapses repeated double-star globs without backtracking blowup", () => {
+    const deep = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/bar";
+    const leading = compileExcludedPaths(["**/**/**/**/**/**/**/**/foo"]);
+    expect(leading(deep)).toBe(false);
+    expect(leading("foo")).toBe(true);
+    expect(leading("a/b/foo/bar")).toBe(true);
+
+    const middle = compileExcludedPaths(["a/**/**/**/**/**/**/**/foo"]);
+    expect(middle(deep)).toBe(false);
+    expect(middle("a/foo")).toBe(true);
+    expect(middle("a/x/y/foo")).toBe(true);
+    expect(middle("b/a/foo")).toBe(false);
+
+    const tripleStar = compileExcludedPaths(["a***/**/b"]);
+    expect(tripleStar("ab")).toBe(false);
+    expect(tripleStar("a/b")).toBe(true);
+    expect(tripleStar("ax/y/b")).toBe(true);
+
+    const fourStars = compileExcludedPaths(["****/b"]);
+    expect(fourStars("xb")).toBe(true);
+    expect(fourStars("x/b")).toBe(true);
+    const fiveStars = compileExcludedPaths(["*****/b"]);
+    expect(fiveStars("xb")).toBe(false);
+    expect(fiveStars("x/b")).toBe(true);
+    const sixStars = compileExcludedPaths(["******/b"]);
+    expect(sixStars("|[[$b")).toBe(true);
+
+    const internalDoubleGlobstar = compileExcludedPaths(["src/**/**.ts"]);
+    expect(internalDoubleGlobstar("src/app.ts")).toBe(true);
+    expect(internalDoubleGlobstar("src/nested/app.ts")).toBe(true);
+    expect(internalDoubleGlobstar("srcapp.ts")).toBe(false);
+    expect(internalDoubleGlobstar("src-other/app.ts")).toBe(false);
   });
 });
 

@@ -252,4 +252,50 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
     expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
   });
+
+  it("batches multi-file tracked diffs and reuses initial status during Quick Commit", async () => {
+    const f = await fixture();
+    const batchPaths = Array.from({ length: 12 }, (_, index) => `batch-${index}.txt`);
+    for (const filePath of batchPaths) {
+      await fs.writeFile(path.join(f.repoPath, filePath), `v1 ${filePath}\n`);
+    }
+    await git(f.repoPath, ["add", ...batchPaths]);
+    await git(f.repoPath, ["commit", "-m", "Add batch files"]);
+    for (const filePath of batchPaths) {
+      await fs.writeFile(path.join(f.repoPath, filePath), `v2 ${filePath}\n`);
+    }
+
+    const calls: string[][] = [];
+    const countingRunner = {
+      run(command: string, args: string[], options?: Parameters<NodeProcessRunner["run"]>[2]) {
+        calls.push([...args]);
+        return runner.run(command, args, options);
+      }
+    };
+    let preGenerateStatusCalls = 0;
+    let preGenerateDiffCalls = 0;
+    const generate = vi.fn(async (_request: { repoPath: string }, diff: string) => {
+      preGenerateStatusCalls = calls.filter((args) => args.includes("status") && !args.includes("submodule")).length;
+      preGenerateDiffCalls = calls.filter((args) => args.includes("diff") && args.includes("--full-index")).length;
+      for (const filePath of batchPaths) {
+        expect(diff).toContain(`File: ${filePath}`);
+      }
+      return { repoPath: f.repoPath, exitCode: 0, stdout: "Update batch files", stderr: "" };
+    });
+    const service = new QuickCommitService(new GitService(countingRunner), { generateCommitMessageFromDiff: generate });
+
+    const result = await service.generateAndCommit(
+      { repoPath: f.repoPath, side: "unstaged", paths: batchPaths },
+      f.controller.signal
+    );
+
+    expect(result.exitCode, result.stderr).toBe(0);
+    // Initial getRepoStatus is reused before generation, so only 1 git status and 1 batched diff run before AI.
+    expect(preGenerateStatusCalls).toBe(1);
+    expect(preGenerateDiffCalls).toBe(1);
+    const diffCalls = calls.filter((args) => args.includes("diff") && args.includes("--full-index"));
+    // One batched diff call before generation and one batched freshness check before commit.
+    expect(diffCalls).toHaveLength(2);
+    expect(diffCalls.every((args) => args.includes("--no-optional-locks"))).toBe(true);
+  });
 });
