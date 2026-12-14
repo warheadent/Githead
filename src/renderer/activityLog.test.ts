@@ -222,6 +222,28 @@ describe("activityLog", () => {
     expect(state.rawTextLength).toBeLessThanOrEqual(ACTIVITY_LOG_MAX_RAW_CHARS);
     expect(getActivityLogRawText(state)).toContain("tail\n");
   });
+
+  it("keeps state immutable while reusing unchanged runs and parser caches", () => {
+    const first = appendActivityLogEvent(createActivityLogState(), output({ text: "one\n" }));
+    const second = appendActivityLogEvent(first, output({ text: "two\n" }));
+
+    expect(first.blocks).toHaveLength(1);
+    expect(first.blocks[0]?.rawText).toBe("one\n");
+    expect(second.blocks[0]?.rawText).toBe("one\ntwo\n");
+    expect(second.runs).toBe(first.runs);
+    expect(second.parsers).toBe(first.parsers);
+
+    const third = appendActivityLogEvent(second, output({ stream: "stderr", text: "err\n" }));
+    expect(second.parsers.size).toBe(1);
+    expect(third.parsers.size).toBe(2);
+    expect(third.parsers).not.toBe(second.parsers);
+
+    const done = appendActivityLogEvent(third, output({ text: "", exitCode: 0 }));
+    expect(done.blocks).toBe(third.blocks);
+    expect(done.runs).not.toBe(third.runs);
+    expect(third.runs[0]?.exitCode).toBeNull();
+    expect(done.runs[0]?.exitCode).toBe(0);
+  });
 });
 
 it("bounds segments and preserves ANSI state across interleaved streams and trimming", () => {
