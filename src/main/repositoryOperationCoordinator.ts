@@ -43,15 +43,28 @@ type OperationSettlement<T> =
   | { status: "fulfilled"; value: T }
   | { status: "rejected"; reason: unknown };
 
+interface QueuedMaintenance {
+  scopeKeys: readonly string[];
+  start: () => void;
+}
+
 const DEFAULT_ABORT_GRACE_MS = 1_000;
+// Maintenance is short, but an exclusive operation never waits on it
+// indefinitely. Past this limit the operation runs anyway.
+const DEFAULT_MAINTENANCE_WAIT_LIMIT_MS = 30_000;
 const OPERATION_SCOPE_BUSY = Symbol("operation-scope-busy");
 
 export class RepositoryOperationCoordinator {
   private readonly activeByScope = new Map<string, Set<ActiveOperation>>();
   private readonly activeById = new Map<string, ActiveOperation>();
   private readonly activeByOwner = new Map<string, Set<ActiveOperation>>();
+  private readonly queuedMaintenance = new Set<QueuedMaintenance>();
+  private readonly runningMaintenance = new Map<string, Set<Promise<void>>>();
 
-  constructor(private readonly abortGraceMs = DEFAULT_ABORT_GRACE_MS) {}
+  constructor(
+    private readonly abortGraceMs = DEFAULT_ABORT_GRACE_MS,
+    private readonly maintenanceWaitLimitMs = DEFAULT_MAINTENANCE_WAIT_LIMIT_MS
+  ) {}
 
   async run<T>(
     options: RepositoryOperationOptions,
@@ -116,6 +129,8 @@ export class RepositoryOperationCoordinator {
             active.access = await resolveAccess(controller.signal);
             controller.signal.throwIfAborted();
             if (this.hasConflict(active.scopeKey, active.access, active)) return OPERATION_SCOPE_BUSY;
+            // A non-exclusive operation no longer holds back queued maintenance.
+            if (active.access !== "exclusive") this.startIdleMaintenance();
           }
           const resolvedScopeKey = resolveScopePath
             ? repositoryOperationKey(await resolveScopePath(controller.signal))
@@ -128,10 +143,15 @@ export class RepositoryOperationCoordinator {
             this.removeFromScope(active);
             active.scopeKey = resolvedScopeKey;
             this.addToScope(active);
+            // Leaving the request scope can unblock maintenance queued there.
+            this.startIdleMaintenance();
           }
+          await this.waitForMaintenance(active, controller.signal);
           return operation(controller.signal);
         })
-        : Promise.resolve(operation(controller.signal));
+        : this.hasRunningMaintenance(active)
+          ? this.waitForMaintenance(active, controller.signal).then(() => operation(controller.signal))
+          : Promise.resolve(operation(controller.signal));
     } catch (error) {
       operationPromise = Promise.reject(error);
     }
@@ -221,6 +241,83 @@ export class RepositoryOperationCoordinator {
     return this.activeByScope.has(repositoryOperationKey(repoPath));
   }
 
+  /**
+   * Runs low-priority background work that writes repository state Git
+   * operations also lock, such as an index stat refresh. The task starts once
+   * no exclusive operation holds any of the scopes. Exclusive operations that
+   * start while it runs wait for it, up to a limit, before their callback
+   * runs, so the task never contends with Githead's own Git commands. Task
+   * failures are swallowed: maintenance must never fail an operation.
+   */
+  runMaintenance(scopePaths: readonly string[], task: () => Promise<void>): Promise<void> {
+    const scopeKeys = [...new Set(scopePaths.map(repositoryOperationKey))];
+    return new Promise((resolve) => {
+      this.queuedMaintenance.add({
+        scopeKeys,
+        start: () => {
+          const running = Promise.resolve().then(task).catch(() => undefined);
+          for (const key of scopeKeys) {
+            const tasks = this.runningMaintenance.get(key) ?? new Set<Promise<void>>();
+            tasks.add(running);
+            this.runningMaintenance.set(key, tasks);
+          }
+          void running.then(() => {
+            for (const key of scopeKeys) {
+              const tasks = this.runningMaintenance.get(key);
+              tasks?.delete(running);
+              if (tasks?.size === 0) this.runningMaintenance.delete(key);
+            }
+            resolve();
+          });
+        }
+      });
+      this.startIdleMaintenance();
+    });
+  }
+
+  private startIdleMaintenance(): void {
+    for (const queued of this.queuedMaintenance) {
+      if (queued.scopeKeys.some((key) => this.hasExclusiveOperation(key))) continue;
+      this.queuedMaintenance.delete(queued);
+      queued.start();
+    }
+  }
+
+  private hasExclusiveOperation(scopeKey: string): boolean {
+    for (const active of this.activeByScope.get(scopeKey) ?? []) {
+      if (active.access === "exclusive") return true;
+    }
+    return false;
+  }
+
+  private hasRunningMaintenance(active: ActiveOperation): boolean {
+    return active.access === "exclusive" && this.runningMaintenance.has(active.scopeKey);
+  }
+
+  private async waitForMaintenance(active: ActiveOperation, signal: AbortSignal): Promise<void> {
+    if (!this.hasRunningMaintenance(active)) return;
+    const running = [...this.runningMaintenance.get(active.scopeKey) ?? []];
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        Promise.all(running),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.maintenanceWaitLimitMs);
+          timer.unref();
+        }),
+        new Promise<void>((resolve) => {
+          onAbort = resolve;
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+    signal.throwIfAborted();
+  }
+
   private hasConflict(scopeKey: string, access: ActiveOperation["access"], self?: ActiveOperation): boolean {
     return [...this.activeByScope.get(scopeKey) ?? []].some((active) => {
       if (active === self) return false;
@@ -255,6 +352,7 @@ export class RepositoryOperationCoordinator {
       clearTimeout(active.timeout);
     }
     this.removeFromScope(active);
+    if (this.queuedMaintenance.size > 0) this.startIdleMaintenance();
     if (this.activeById.get(active.operationId) === active) {
       this.activeById.delete(active.operationId);
     }
@@ -304,7 +402,7 @@ function validateOperationId(operationId: string): void {
   }
 }
 
-function repositoryOperationKey(repoPath: string): string {
+export function repositoryOperationKey(repoPath: string): string {
   const normalized = path.resolve(repoPath.trim() || ".");
   return process.platform === "win32" ? normalized.toLocaleLowerCase() : normalized;
 }

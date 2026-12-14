@@ -199,6 +199,7 @@ import {
 } from "./repositoryOperationCoordinator";
 import { AppUpdateService } from "./updateService";
 import { createUtilityProcessHostFactory, UtilityProcessRunner } from "./utilityProcessRunner";
+import { GitIndexRefreshScheduler } from "./gitIndexRefresh";
 import { VcsRouter } from "./vcsRouter";
 import { MIN_WINDOW_BOUNDS, WindowStateService } from "./windowStateService";
 import { initializeSentry, setSentryTelemetryEnabled } from "./sentry";
@@ -226,13 +227,14 @@ const processLanes = new LaneProcessRunner(hostedProcessRunner, backgroundHosted
 const processRunner = new CancellableProcessRunner(
   new InstrumentedProcessRunner(processLanes, performanceDiagnostics)
 );
-const gitService = new GitService(processRunner);
+const repositoryOperations = new RepositoryOperationCoordinator();
+const gitIndexRefresh = new GitIndexRefreshScheduler({ refresh: refreshRepositoryIndex });
+const gitService = new GitService(processRunner, undefined, { indexRefresh: gitIndexRefresh });
 const gitIndexLockService = new GitIndexLockService(processRunner);
 const gitConfigService = new GitConfigService(processRunner);
 const gitExecutableService = new GitExecutableService(processRunner);
 const loreService = new LoreService(processRunner);
 const vcsRouter = new VcsRouter(gitService, loreService);
-const repositoryOperations = new RepositoryOperationCoordinator();
 const gitOutputBatcher = new GitOutputBatcher({
   getBroadcastTargets: () => BrowserWindow.getAllWindows().map((window) => window.webContents)
 });
@@ -1948,6 +1950,22 @@ async function withOwnedGitOutput<T extends Pick<GitOperationResult, "repoPath" 
   operation: (onOutput: (output: GitOutputEvent) => void) => Promise<T>
 ): Promise<T> {
   return runWithRepositoryGitOutput(gitOutputBatcher.createSink(event.sender), repoPath, operation);
+}
+
+/**
+ * Refreshes the index in the background process lane once no Githead
+ * operation holds the repository or its linked worktrees. Requests can come
+ * from inside an operation, so the refresh runs under its own signal: a
+ * cancelled operation must not kill Git while it holds index.lock.
+ */
+async function refreshRepositoryIndex(repoPath: string, onStart: () => void): Promise<void> {
+  const detached = <T>(operation: () => Promise<T>) =>
+    processRunner.runWithSignal(new AbortController().signal, () => processLanes.runInBackground(operation));
+  const scopePath = await detached(() => gitService.resolveMutationScope(repoPath)).catch(() => repoPath);
+  await repositoryOperations.runMaintenance([repoPath, scopePath], () => detached(() => {
+    onStart();
+    return gitService.refreshIndexStat(repoPath);
+  }));
 }
 
 function runTrustedExclusiveGitOperation(

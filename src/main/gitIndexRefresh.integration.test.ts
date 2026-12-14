@@ -1,0 +1,90 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vite-plus/test";
+import type { GitIndexRefreshObserver } from "./gitIndexRefresh";
+import { GitService } from "./gitService";
+import { NodeProcessRunner } from "./processRunner";
+
+const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
+
+async function withRepo(run: (repo: string, git: (args: string[]) => string) => Promise<void>): Promise<void> {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), "githead-index-refresh-"));
+  const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: gitEnv });
+  try {
+    git(["init", "-q", "-b", "main"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+    await fs.writeFile(path.join(repo, "a.txt"), "a\n");
+    await fs.writeFile(path.join(repo, "b.txt"), "b\n");
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "base"]);
+    await run(repo, git);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+}
+
+/** Seconds of the index's recorded mtime for `file`. */
+function indexedMtimeSeconds(git: (args: string[]) => string, file: string): number {
+  const match = /mtime:\s*(\d+):/u.exec(git(["ls-files", "--debug", "--", file]));
+  return Number(match?.[1]);
+}
+
+async function makeStale(repo: string): Promise<number> {
+  // A content-preserving touch leaves the index stat data stale.
+  const seconds = Math.floor(Date.now() / 1000) - 3_600;
+  await fs.utimes(path.join(repo, "a.txt"), seconds, seconds);
+  return seconds;
+}
+
+describe("index refresh with real Git", () => {
+  it("writes refreshed stat data back to the index", async () => {
+    await withRepo(async (repo, git) => {
+      const touched = await makeStale(repo);
+      git(["--no-optional-locks", "status", "--porcelain"]);
+      expect(indexedMtimeSeconds(git, "a.txt")).not.toBe(touched);
+
+      await new GitService(new NodeProcessRunner()).refreshIndexStat(repo);
+
+      expect(indexedMtimeSeconds(git, "a.txt")).toBe(touched);
+      expect(git(["status", "--porcelain"])).toBe("");
+    });
+  });
+
+  it("skips silently when another process holds index.lock", async () => {
+    await withRepo(async (repo, git) => {
+      const touched = await makeStale(repo);
+      const lockPath = path.join(repo, ".git", "index.lock");
+      await fs.writeFile(lockPath, "");
+
+      await expect(new GitService(new NodeProcessRunner()).refreshIndexStat(repo)).resolves.toBeUndefined();
+
+      await expect(fs.stat(lockPath)).resolves.toBeTruthy();
+      await fs.rm(lockPath);
+      expect(indexedMtimeSeconds(git, "a.txt")).not.toBe(touched);
+    });
+  });
+
+  it("reports branch switches and times repository-wide status reads", async () => {
+    await withRepo(async (repo, git) => {
+      git(["branch", "other"]);
+      const finishRead = vi.fn();
+      const observer: GitIndexRefreshObserver = {
+        statusReadStarted: vi.fn(() => finishRead),
+        workingTreeRewritten: vi.fn()
+      };
+      const service = new GitService(new NodeProcessRunner(), undefined, { indexRefresh: observer });
+
+      const switched = await service.switchBranch({ repoPath: repo, branchName: "other" });
+      expect(switched.exitCode).toBe(0);
+      expect(observer.workingTreeRewritten).toHaveBeenCalledWith(repo);
+
+      await service.getRepoStatus({ repoPath: repo, generation: 1 });
+      expect(observer.statusReadStarted).toHaveBeenCalledWith(repo);
+      expect(finishRead).toHaveBeenCalledTimes(1);
+      expect(observer.workingTreeRewritten).toHaveBeenCalledTimes(1);
+    });
+  });
+});

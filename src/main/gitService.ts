@@ -144,6 +144,7 @@ import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitize
 import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
+import { GIT_INDEX_REFRESH_ARGS, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
@@ -265,6 +266,7 @@ const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
 // limit. The cost estimate allows room for quoting and the fixed Git args.
 const GIT_STATUS_PATHSPEC_CHARACTER_BUDGET = 12_000;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
+const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
 
 interface RepoReadContext {
@@ -280,6 +282,8 @@ export interface GitServiceOptions {
   historyPageCache?: CommitHistoryPageCache;
   /** Overrides the stat used for history-rewriting input fingerprints. */
   fingerprintStat?: StatLike;
+  /** Observes status reads and working-tree rewrites to keep the index stat data fresh. */
+  indexRefresh?: GitIndexRefreshObserver;
 }
 
 export class GitService {
@@ -292,10 +296,14 @@ export class GitService {
   private readonly immutableReads: ImmutableReadCache;
   private readonly historyPages: CommitHistoryPageCache;
   private readonly fingerprintStat: StatLike | undefined;
+  private readonly indexRefresh: GitIndexRefreshObserver | undefined;
   /** Successful read validations keyed by normalized repository path. */
   private readonly readContexts = new RepoReadContextCache<Omit<RepoReadContext, "reused">>();
 
   constructor(runner: ProcessRunner, operationRecovery?: GitOperationRecoveryService, options: GitServiceOptions = {}) {
+    const indexRefresh = options.indexRefresh;
+    this.indexRefresh = indexRefresh;
+    if (indexRefresh) runner = observeWorkingTreeRewrites(runner, (repoPath) => indexRefresh.workingTreeRewritten(repoPath));
     this.runner = trackProcessInterruptions(runner);
     this.immutableReads = options.immutableReadCache ?? new ImmutableReadCache();
     this.historyPages = options.historyPageCache ?? new CommitHistoryPageCache();
@@ -327,10 +335,12 @@ export class GitService {
   }
 
   async getRepoStatus(request: RepoSectionRequest): Promise<RepoStatusSection> {
+    const finishStatusRead = this.indexRefresh?.statusReadStarted(request.repoPath);
     const result = await this.runGitStatus(request.repoPath, ["--porcelain=v2", "-z", "--branch", "--untracked-files=all"], GIT_STATUS_OUTPUT_OPTIONS);
     if (result.exitCode !== 0 || result.exceededLimit || (result.terminationReason && result.terminationReason !== "exited")) {
       throw new Error(result.stderr.trim() || result.error || "Unable to read repository file status.");
     }
+    finishStatusRead?.();
     const truncated = Boolean(result.stdoutTruncated);
     const records = completeStatusRecords(result);
     const status = parsePorcelainStatus(records, { truncated });
@@ -398,6 +408,15 @@ export class GitService {
 
   resolveMutationScope(repoPath: string): Promise<string> {
     return this.operationRecovery.resolveMutationScope(repoPath);
+  }
+
+  /**
+   * Writes refreshed stat data back to the index so later status reads stop
+   * hashing unchanged files. Best effort: it never throws, and a held
+   * index.lock makes Git exit without changes, which is a silent skip.
+   */
+  async refreshIndexStat(repoPath: string): Promise<void> {
+    await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { timeoutMs: INDEX_REFRESH_TIMEOUT_MS }).catch(() => undefined);
   }
 
   async getRepoMetadata(request: RepoSectionRequest): Promise<RepoMetadataSection> {
