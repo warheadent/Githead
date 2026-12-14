@@ -18,7 +18,6 @@ export function createConflictCodeLines({
   baseText,
   text,
   tone,
-  syntaxHighlight = true,
   changedLines,
   highlightedLines
 }: {
@@ -26,16 +25,13 @@ export function createConflictCodeLines({
   baseText: string | null;
   text: string;
   tone: ConflictCodeTone;
-  syntaxHighlight?: boolean;
   /** Precomputed line change flags; avoids re-running O(M×N) LCS when already computed. */
   changedLines?: readonly boolean[];
   /** Precomputed syntax-highlighted lines; avoids re-running synchronous tokenization. */
   highlightedLines?: readonly HighlightedCode[];
 }): ConflictCodeLine[] {
   const textLines = splitCodeLines(text);
-  const resolvedHighlightedLines = highlightedLines ?? (syntaxHighlight
-    ? highlightCode(filePath, text)
-    : textLines.map((value): HighlightedCode => ({ kind: "plain", value })));
+  const resolvedHighlightedLines = highlightedLines ?? highlightCode(filePath, text);
   const resolvedChangedLines = changedLines ?? classifyChangedLineList(
     baseText === null ? null : splitCodeLines(baseText),
     textLines

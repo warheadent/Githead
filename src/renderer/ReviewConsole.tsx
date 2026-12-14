@@ -89,6 +89,7 @@ export function ReviewConsole({
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const [confirmMerge, setConfirmMerge] = useState(false);
   const commentRef = useRef<HTMLTextAreaElement>(null);
+  const commentDraftRef = useRef<{ itemKey: string; value: string }>({ itemKey: "", value: "" });
   const commentFormId = useId();
   const mutationGeneration = useRef(0);
   const mutationKindRef = useRef<MutationKind | null>(null);
@@ -105,6 +106,7 @@ export function ReviewConsole({
 
   useEffect(() => {
     mutationGeneration.current += 1;
+    commentDraftRef.current = { itemKey, value: "" };
     setActiveTab("overview");
     setMutation(IDLE_MUTATION);
     setConfirmMerge(false);
@@ -215,7 +217,7 @@ export function ReviewConsole({
           {pullRequestDetail ? (
             <>
               <TabsContent value="overview" className="review-console-tab-content">
-                <PullRequestOverview detail={pullRequestDetail} itemKey={itemKey} commentRef={commentRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
+                <PullRequestOverview detail={pullRequestDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
               </TabsContent>
               <TabsContent value="files" className="review-console-tab-content"><FilesTab detail={pullRequestDetail} /></TabsContent>
               <TabsContent value="checks" className="review-console-tab-content"><ChecksTab checks={pullRequestDetail.checks} onOpenExternalUrl={onOpenExternalUrl} /></TabsContent>
@@ -226,7 +228,7 @@ export function ReviewConsole({
       ) : (
         <div className="review-console-tabs">
           <GitHubDetailStatus detail={detail} />
-          {issueDetail ? <IssueOverview detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
+          {issueDetail ? <IssueOverview detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
         </div>
       )}
 
@@ -276,10 +278,11 @@ export function ReviewConsole({
   );
 }
 
-const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey, commentRef, commentBusy, onSubmitComment }: {
+const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey, commentRef, commentDraftRef, commentBusy, onSubmitComment }: {
   detail: GitHubPullRequestDetail;
   itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
+  commentDraftRef: React.RefObject<{ itemKey: string; value: string }>;
   commentBusy: boolean;
   onSubmitComment: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
@@ -306,7 +309,7 @@ const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey,
             <div><strong>{entry.value.author.login}</strong> {formatReviewState(entry.value.state)}<span>{formatDateTime(entry.value.submittedAt)}</span>{entry.value.body ? <Markdown text={entry.value.body} /> : null}</div>
           </article>
         ))}
-        <CommentComposer key={itemKey} inputRef={commentRef} busy={commentBusy} onSubmit={onSubmitComment} />
+        <CommentComposer key={itemKey} itemKey={itemKey} inputRef={commentRef} draftRef={commentDraftRef} busy={commentBusy} onSubmit={onSubmitComment} />
       </main>
       <MergeReadiness detail={detail} />
     </div>
@@ -387,10 +390,11 @@ const CommitsTab = memo(function CommitsTab({ detail }: { detail: GitHubPullRequ
   return <div className="review-console-commits">{detail.commits.length ? detail.commits.map((commit) => <article key={commit.sha}><GitCommitHorizontal /><div><strong>{commit.message || "Untitled commit"}</strong><span>{commit.author} committed {formatDateTime(commit.authoredAt)}</span></div><code>{commit.shortSha}</code></article>) : <p className="review-console-empty">No commits were returned.</p>}</div>;
 });
 
-const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
+const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef, commentDraftRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
   detail: GitHubIssueDetail;
   itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
+  commentDraftRef: React.RefObject<{ itemKey: string; value: string }>;
   commentFormId: string;
   commentBusy: boolean;
   onSubmitComment: (body: string, onSuccess: () => void) => void;
@@ -406,7 +410,7 @@ const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef,
           <span>{detail.comments.length} {detail.comments.length === 1 ? "comment" : "comments"}</span>
         </div>
         {detail.comments.map((commentEntry) => <article className="review-console-timeline-entry" key={commentEntry.id}><PersonHeader user={commentEntry.author} date={commentEntry.createdAt} /><Markdown text={commentEntry.body || "No comment body."} /></article>)}
-        <CommentComposer key={itemKey} formId={commentFormId} inputRef={commentRef} busy={commentBusy} submitInFooter onSubmit={onSubmitComment} />
+        <CommentComposer key={itemKey} itemKey={itemKey} formId={commentFormId} inputRef={commentRef} draftRef={commentDraftRef} busy={commentBusy} submitInFooter onSubmit={onSubmitComment} />
       </main>
       <FactsSidebar label="Issue metadata" heading="Issue details">
         <FactRow label="State"><span className={detail.state === "open" ? "capitalize is-good" : "capitalize"}>{detail.state}</span></FactRow>
@@ -444,15 +448,17 @@ function IssueLabels({ labels }: { labels: GitHubIssueDetail["labels"] }): React
 }
 
 // With submitInFooter the detail footer's Comment button submits this form through formId, so the composer has no button of its own.
-const CommentComposer = memo(function CommentComposer({ formId, inputRef, busy, submitInFooter = false, onSubmit }: {
+const CommentComposer = memo(function CommentComposer({ itemKey, formId, inputRef, draftRef, busy, submitInFooter = false, onSubmit }: {
+  itemKey: string;
   formId?: string;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
+  draftRef: React.RefObject<{ itemKey: string; value: string }>;
   busy: boolean;
   submitInFooter?: boolean;
   onSubmit: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
   const inputId = useId();
-  const [value, setValue] = useState("");
+  const [value, setValue] = useState(() => (draftRef.current.itemKey === itemKey ? draftRef.current.value : ""));
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -464,6 +470,9 @@ const CommentComposer = memo(function CommentComposer({ formId, inputRef, busy, 
     event.preventDefault();
     if (!value.trim() || busy) return;
     onSubmit(value, () => {
+      if (draftRef.current.itemKey === itemKey) {
+        draftRef.current = { itemKey, value: "" };
+      }
       if (mountedRef.current) setValue("");
     });
   };
@@ -471,7 +480,18 @@ const CommentComposer = memo(function CommentComposer({ formId, inputRef, busy, 
   return (
     <form id={formId} className="review-console-composer" aria-label="Add a comment" onSubmit={handleSubmit}>
       <label htmlFor={inputId} className="sr-only">Write a comment</label>
-      <textarea id={inputId} ref={inputRef} value={value} disabled={busy} placeholder="Write a comment" onChange={(event) => setValue(event.target.value)} />
+      <textarea
+        id={inputId}
+        ref={inputRef}
+        value={value}
+        disabled={busy}
+        placeholder="Write a comment"
+        onChange={(event) => {
+          const nextValue = event.target.value;
+          draftRef.current = { itemKey, value: nextValue };
+          setValue(nextValue);
+        }}
+      />
       <div><span>Markdown supported</span>{submitInFooter ? null : <Button type="submit" variant="outline" size="sm" disabled={busy || !value.trim()}>{busy ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Add comment</Button>}</div>
     </form>
   );

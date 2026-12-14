@@ -980,15 +980,7 @@ export function filterQuickSwitcherItems(
     const items = section.items.filter((item) => matchesTokens(item, tokens));
     if (!items.length) continue;
 
-    if ((section.id === "branches-remote" || section.id === "branches-local") && items.length > remoteBranchLimit) {
-      result.push({
-        ...section,
-        items: items.slice(0, remoteBranchLimit),
-        omittedCount: items.length - remoteBranchLimit
-      });
-    } else {
-      result.push(items.length === section.items.length ? section : { ...section, items });
-    }
+    result.push(items.length === section.items.length ? section : { ...section, items });
   }
 
   return result;

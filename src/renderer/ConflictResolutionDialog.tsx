@@ -352,12 +352,32 @@ const ConflictResultEditor = memo(function ConflictResultEditor({
         : { kind: "plain", value: lineText }
     ));
 
+    // Reuse deferred change flags across the whole file only when line counts match;
+    // after a line insert/delete, keep flags only for the unchanged prefix so markers
+    // below the edit do not shift off-by-one before the deferred LCS pass lands.
+    let urgentChangedLines: readonly boolean[];
+    if (deferredPresentation.textLines.length === textLines.length) {
+      urgentChangedLines = deferredPresentation.changedLines;
+    } else {
+      let unchangedPrefix = 0;
+      while (
+        unchangedPrefix < textLines.length
+        && unchangedPrefix < deferredPresentation.textLines.length
+        && textLines[unchangedPrefix] === deferredPresentation.textLines[unchangedPrefix]
+      ) {
+        unchangedPrefix += 1;
+      }
+      urgentChangedLines = textLines.map((_, index) => (
+        index < unchangedPrefix ? (deferredPresentation.changedLines[index] ?? false) : false
+      ));
+    }
+
     return createConflictCodeLines({
       filePath,
       baseText,
       text: value,
       tone: "result",
-      changedLines: deferredPresentation.changedLines,
+      changedLines: urgentChangedLines,
       highlightedLines: urgentHighlightedLines
     });
   }, [baseText, deferredPresentation, filePath, value]);

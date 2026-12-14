@@ -328,4 +328,24 @@ describe("ReviewConsole", () => {
     const diffRegion = screen.getByRole("region", { name: "Diff for src/example.ts" });
     await waitFor(() => expect(within(diffRegion).getByText(/const after = 2;/)).toBeTruthy());
   });
+
+  it("preserves an unsent pull request comment draft when switching tabs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({
+      ok: true,
+      data: createPullRequestDetail({ number: 24, title: "Review console" }),
+      rateLimit: null
+    });
+    renderConsole();
+
+    const input = await screen.findByLabelText("Write a comment");
+    await user.type(input, "half written draft");
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    expect(screen.queryByLabelText("Write a comment")).toBeNull();
+
+    await user.click(screen.getByRole("tab", { name: /Overview/ }));
+    const restored = await screen.findByLabelText<HTMLTextAreaElement>("Write a comment");
+    expect(restored.value).toBe("half written draft");
+  });
 });

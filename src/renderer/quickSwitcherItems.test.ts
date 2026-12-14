@@ -947,9 +947,10 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
       summary: createSummary({ remoteBranches })
     }));
 
-    const cappedAll = filterQuickSwitcherItems(raw, "f").find((section) => section.id === "branches-remote");
-    expect(cappedAll?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
-    expect(cappedAll?.omittedCount).toBe(36);
+    // Command-palette search stays uncapped so exact matches past REMOTE_BRANCH_ROW_LIMIT remain reachable.
+    const allMatches = filterQuickSwitcherItems(raw, "f").find((section) => section.id === "branches-remote");
+    expect(allMatches?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 36);
+    expect(allMatches?.items.some((item) => item.title === "feat/f")).toBe(true);
 
     const cappedBranch = filterBranchSwitcherSections(raw, "f", { scope: "remote" });
     expect(cappedBranch[0]?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
