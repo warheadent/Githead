@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { GitHubRepository } from "../shared/types";
 import { DefaultGitHubClient, GitHubHttpError, type GitHubApiClient, type GitHubClientRequest, type GitHubClientResponse } from "./githubClient";
-import { GitHubService } from "./githubService";
+import { forgetUnpublishedHistoryAfterPush, GitHubService } from "./githubService";
 
 const repository: GitHubRepository = {
   owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead"
@@ -675,6 +675,330 @@ describe("GitHubService", () => {
   });
 });
 
+describe("GitHubService history insights cache", () => {
+  const sha = (index: number) => index.toString(16).padStart(40, "0");
+  const range = (count: number, offset = 1) => Array.from({ length: count }, (_, index) => sha(index + offset));
+  const request = (commitShas: string[], headSha = commitShas[0]!) => ({ repoPath: "D:\\Repo", currentBranch: "main", headSha, commitShas });
+
+  it("fetches only missing commits and serves revisits from the cache", async () => {
+    const client = new GraphQlCommitClient();
+    const service = new GitHubService(provider(repository), client);
+
+    const first = await service.getHistoryInsights(request(range(40)));
+    expect(client.requestedShas()).toHaveLength(40);
+    expect(first.ok && first.data.commits).toHaveLength(40);
+
+    client.calls.length = 0;
+    const more = await service.getHistoryInsights(request(range(60)));
+    expect(client.requestedShas()).toEqual(range(20, 41));
+    expect(more.ok && more.data.commits.map((commit) => commit.commitSha)).toEqual(range(60));
+
+    client.calls.length = 0;
+    const revisit = await service.getHistoryInsights(request(range(60)));
+    expect(client.calls).toHaveLength(0);
+    expect(revisit).toEqual(more);
+
+    const withNewHead = await service.getHistoryInsights(request([sha(0), ...range(60)]));
+    expect(client.requestedShas()).toEqual([sha(0)]);
+    expect(withNewHead).toMatchObject({ ok: true, data: { currentBranchPullRequests: [{ number: 1, headSha: sha(0) }] } });
+  });
+
+  it("runs at most three batches at once", async () => {
+    const client = new GraphQlCommitClient();
+    const releases: Array<() => void> = [];
+    client.gate = () => new Promise<void>((resolve) => releases.push(resolve));
+    const pending = new GitHubService(provider(repository), client).getHistoryInsights(request(range(200)));
+    await vi.waitFor(() => expect(client.inFlight).toBe(3));
+    while (client.calls.length < 10 || releases.length) {
+      expect(client.inFlight).toBeLessThanOrEqual(3);
+      releases.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    const result = await pending;
+    expect(client.calls).toHaveLength(10);
+    expect(client.maxInFlight).toBe(3);
+    expect(result.ok && result.data.commits).toHaveLength(200);
+  });
+
+  it("expires volatile commits after a minute and settled commits after ten minutes", async () => {
+    let now = 1_000_000;
+    const client = new GraphQlCommitClient();
+    client.shape = (oid) => oid === sha(2)
+      ? { prState: "OPEN", checks: "SUCCESS" }
+      : oid === sha(3) ? { prState: "MERGED", checks: "PENDING" } : { prState: "MERGED", checks: "SUCCESS" };
+    const service = new GitHubService(provider(repository), client, () => now);
+    const shas = range(4);
+    await service.getHistoryInsights(request(shas, sha(1)));
+
+    now += 59_000;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(shas, sha(1)));
+    expect(client.calls).toHaveLength(0);
+
+    now += 2_000;
+    await service.getHistoryInsights(request(shas, sha(1)));
+    // HEAD, the open pull request, and the pending checks revalidate; the settled commit does not.
+    expect(client.requestedShas()).toEqual([sha(1), sha(2), sha(3)]);
+
+    now += 8 * 60_000;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(shas, sha(1)));
+    expect(client.requestedShas()).toEqual([sha(1), sha(2), sha(3)]);
+
+    now += 2 * 60_000;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(shas, sha(1)));
+    expect(client.requestedShas()).toEqual(shas);
+  });
+
+  it("settles old commits without pull requests using GitHub's committer date", async () => {
+    let now = Date.parse("2026-06-01T00:00:00Z");
+    const client = new GraphQlCommitClient();
+    client.shape = (oid) => ({ prState: null, checks: null, committedDate: oid === sha(2) ? "2026-05-31T00:00:00Z" : "2026-01-01T00:00:00Z" });
+    const service = new GitHubService(provider(repository), client, () => now);
+    await service.getHistoryInsights(request(range(3)));
+    expect(client.calls[0]?.request?.body).toEqual(expect.objectContaining({ query: expect.stringContaining("committedDate") }));
+    now += 2 * 60_000;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(range(3)));
+    // HEAD and the day-old commit revalidate; the old commit without CI or a PR stays cached.
+    expect(client.requestedShas()).toEqual([sha(1), sha(2)]);
+  });
+
+  it("resumes after a failed batch when Retry asks again", async () => {
+    const client = new GraphQlCommitClient();
+    // All three batches start together; the middle one is rate limited.
+    client.fail = (call) => call === 1 ? new GitHubHttpError("rate limited", 403, new Headers({ "x-ratelimit-remaining": "0" }), {}) : undefined;
+    const service = new GitHubService(provider(repository), client);
+    const shas = range(60);
+    await expect(service.getHistoryInsights(request(shas))).resolves.toMatchObject({ ok: false, error: { kind: "rateLimited" } });
+    expect(client.calls).toHaveLength(3);
+
+    client.fail = undefined;
+    client.calls.length = 0;
+    const retried = await service.getHistoryInsights(request(shas));
+    expect(client.requestedShas()).toEqual(shas.slice(20, 40));
+    expect(retried.ok && retried.data.commits).toHaveLength(60);
+  });
+
+  it("skips resolving the repository after a push when no unknown commits are cached", async () => {
+    const client = new GraphQlCommitClient();
+    const repositories = provider(repository);
+    const service = new GitHubService(repositories, client);
+    await service.getHistoryInsights(request(range(2)));
+    vi.mocked(repositories.getGitHubRepository).mockClear();
+    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
+    expect(repositories.getGitHubRepository).not.toHaveBeenCalled();
+  });
+
+  it("drops unknown results from a read that was running when the push finished", async () => {
+    const client = new GraphQlCommitClient();
+    client.shape = () => null;
+    let release!: () => void;
+    client.gate = () => new Promise<void>((resolve) => { release = resolve; });
+    const service = new GitHubService(provider(repository), client);
+    const prePush = service.getHistoryInsights(request(range(1)));
+    await vi.waitFor(() => expect(client.calls).toHaveLength(1));
+    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
+    release();
+    await prePush;
+
+    client.gate = undefined;
+    client.shape = () => ({ prState: "MERGED", checks: "SUCCESS" });
+    client.calls.length = 0;
+    const afterPush = await service.getHistoryInsights(request(range(1)));
+    expect(client.requestedShas()).toEqual(range(1));
+    expect(afterPush.ok && afterPush.data.commits[0]?.pullRequests).toHaveLength(1);
+  });
+
+  it("keeps unknown commits cached when the repository cannot be resolved after a push", async () => {
+    const client = new GraphQlCommitClient();
+    client.shape = () => null;
+    const repositories = provider(repository);
+    const service = new GitHubService(repositories, client);
+    await service.getHistoryInsights(request(range(1)));
+    vi.mocked(repositories.getGitHubRepository).mockRejectedValueOnce(new Error("git failed"));
+    await expect(service.forgetUnpublishedHistoryCommits("D:\\Repo")).resolves.toBeUndefined();
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(range(1)));
+    expect(client.calls).toHaveLength(0);
+  });
+
+  it("forgets unknown commits only after a successful push", async () => {
+    const service = { forgetUnpublishedHistoryCommits: vi.fn(async () => undefined) };
+    const failed = { exitCode: 1 };
+    await expect(forgetUnpublishedHistoryAfterPush(service, "D:\\Repo", Promise.resolve(failed))).resolves.toBe(failed);
+    expect(service.forgetUnpublishedHistoryCommits).not.toHaveBeenCalled();
+    const pushed = { exitCode: 0 };
+    await expect(forgetUnpublishedHistoryAfterPush(service, "D:\\Repo", Promise.resolve(pushed))).resolves.toBe(pushed);
+    expect(service.forgetUnpublishedHistoryCommits).toHaveBeenCalledWith("D:\\Repo");
+    await expect(forgetUnpublishedHistoryAfterPush(null, "D:\\Repo", Promise.resolve(pushed))).resolves.toBe(pushed);
+    await expect(forgetUnpublishedHistoryAfterPush(service, "D:\\Repo", Promise.reject(new Error("aborted")))).rejects.toThrow("aborted");
+    expect(service.forgetUnpublishedHistoryCommits).toHaveBeenCalledTimes(1);
+  });
+
+  it("looks up unknown commits again after Githead publishes them", async () => {
+    const client = new GraphQlCommitClient();
+    client.shape = (oid) => oid === sha(1) ? null : { prState: "MERGED", checks: "SUCCESS" };
+    const service = new GitHubService(provider(repository), client);
+    await service.getHistoryInsights(request(range(3), sha(3)));
+    client.shape = () => ({ prState: "MERGED", checks: "SUCCESS" });
+    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
+    client.calls.length = 0;
+    const result = await service.getHistoryInsights(request(range(3), sha(3)));
+    expect(client.requestedShas()).toEqual([sha(1)]);
+    expect(result).toMatchObject({ ok: true, data: { unavailableCommitShas: [] } });
+  });
+
+  it("refetches unavailable commits after the short TTL so pushed commits gain badges", async () => {
+    let now = 0;
+    const client = new GraphQlCommitClient();
+    client.shape = () => null;
+    const service = new GitHubService(provider(repository), client, () => now);
+    await expect(service.getHistoryInsights(request([sha(1)]))).resolves.toMatchObject({ ok: true, data: { unavailableCommitShas: [sha(1)] } });
+    client.shape = () => ({ prState: "MERGED", checks: "SUCCESS" });
+    await expect(service.getHistoryInsights(request([sha(1)]))).resolves.toMatchObject({ ok: true, data: { unavailableCommitShas: [sha(1)] } });
+    now += 61_000;
+    await expect(service.getHistoryInsights(request([sha(1)]))).resolves.toMatchObject({ ok: true, data: { commits: [{ commitSha: sha(1) }], unavailableCommitShas: [] } });
+    expect(client.calls).toHaveLength(2);
+  });
+
+  it("isolates repositories and drops entries when the client's credentials change", async () => {
+    const other: GitHubRepository = { owner: "other", name: "githead", fullName: "other/githead", webUrl: "https://github.com/other/githead" };
+    let current = repository;
+    const client = new GraphQlCommitClient();
+    const service = new GitHubService({ getGitHubRepository: async () => current }, client);
+    await service.getHistoryInsights(request(range(3)));
+    current = other;
+    await service.getHistoryInsights(request(range(3)));
+    expect(client.calls).toHaveLength(2);
+    expect(client.calls[1]?.repository).toBe(other);
+
+    client.generation += 1;
+    await service.getHistoryInsights(request(range(3)));
+    expect(client.calls).toHaveLength(3);
+  });
+
+  it("ignores responses that finish after the credentials changed", async () => {
+    const client = new GraphQlCommitClient();
+    let release!: () => void;
+    client.gate = () => new Promise<void>((resolve) => { release = resolve; });
+    const service = new GitHubService(provider(repository), client);
+    const stale = service.getHistoryInsights(request(range(2)));
+    await vi.waitFor(() => expect(client.inFlight).toBe(1));
+    client.generation += 1;
+    release();
+    await stale;
+    client.gate = undefined;
+    await service.getHistoryInsights(request(range(2)));
+    expect(client.calls).toHaveLength(2);
+  });
+
+  it("keeps completed batches when a later batch fails and does not cache partial GraphQL errors", async () => {
+    const client = new GraphQlCommitClient();
+    client.fail = (call) => call === 2 ? new GitHubHttpError("rate limited", 403, new Headers({ "x-ratelimit-remaining": "0" }), {}) : undefined;
+    const service = new GitHubService(provider(repository), client);
+    const shas = range(20 * 4);
+    const failed = await service.getHistoryInsights(request(shas));
+    expect(failed).toMatchObject({ ok: false, error: { kind: "rateLimited" } });
+    // The failure stops new batches; the batches that finished before it stay cached.
+
+    client.fail = undefined;
+    client.calls.length = 0;
+    client.partialErrors = true;
+    await expect(service.getHistoryInsights(request(shas))).resolves.toMatchObject({ ok: true });
+    const retried = client.requestedShas();
+    expect(retried).toEqual(expect.arrayContaining(shas.slice(40, 60)));
+    expect(retried).not.toContain(shas[0]);
+    expect(retried).not.toContain(shas[20]);
+    client.calls.length = 0;
+    client.partialErrors = false;
+    await service.getHistoryInsights(request(shas));
+    expect(client.requestedShas()).toEqual(retried);
+  });
+
+  it("does not restore commits read before a mutation invalidated the repository", async () => {
+    const client = new GraphQlCommitClient();
+    let release!: () => void;
+    client.gate = () => new Promise<void>((resolve) => { release = resolve; });
+    const service = new GitHubService(provider(repository), client);
+    const inFlight = service.getHistoryInsights(request(range(2)));
+    await vi.waitFor(() => expect(client.inFlight).toBe(1));
+    client.gate = undefined;
+    client.mutationPayload = { number: 12, title: "New PR", html_url: "pr-url", draft: false };
+    await service.createPullRequest({ repoPath: "D:\\Repo", title: "New PR", body: "", baseBranch: "main", headBranch: "feature", draft: false });
+    release();
+    await inFlight;
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(range(2)));
+    expect(client.requestedShas()).toEqual(range(2));
+  });
+
+  it("invalidates cached commits after a mutation in the repository", async () => {
+    const client = new GraphQlCommitClient();
+    const service = new GitHubService(provider(repository), client);
+    await service.getHistoryInsights(request(range(2)));
+    client.mutationPayload = { number: 12, title: "New PR", html_url: "pr-url", draft: false };
+    await service.createPullRequest({ repoPath: "D:\\Repo", title: "New PR", body: "", baseBranch: "main", headBranch: "feature", draft: false });
+    client.calls.length = 0;
+    await service.getHistoryInsights(request(range(2)));
+    expect(client.requestedShas()).toEqual(range(2));
+    expect(client.invalidated).toEqual([repository]);
+  });
+});
+
+type CommitShape = { prState: string | null; checks: string | null; committedDate?: string } | null;
+
+function graphQlVariables(request: GitHubClientRequest | undefined): Record<string, string> {
+  return (request?.body as { variables?: Record<string, string> } | undefined)?.variables ?? {};
+}
+
+/** Answers History insight queries from the requested SHAs, tracking batch concurrency. */
+class GraphQlCommitClient implements GitHubApiClient {
+  readonly calls: Array<{ repository: GitHubRepository; path: string; request?: GitHubClientRequest }> = [];
+  readonly invalidated: GitHubRepository[] = [];
+  generation = 0;
+  inFlight = 0;
+  maxInFlight = 0;
+  partialErrors = false;
+  mutationPayload: unknown;
+  gate: (() => Promise<void>) | undefined;
+  fail: ((call: number) => Error | undefined) | undefined;
+  shape: (oid: string) => CommitShape = () => ({ prState: "MERGED", checks: "SUCCESS" });
+
+  cacheGeneration(): number { return this.generation; }
+  invalidateRepository(repo: GitHubRepository): void { this.invalidated.push(repo); }
+
+  requestedShas(): string[] {
+    return this.calls.filter((call) => call.path === "/graphql").flatMap((call) => {
+      return Object.entries(graphQlVariables(call.request)).filter(([key]) => key.startsWith("sha")).map(([, value]) => value);
+    }).sort();
+  }
+
+  async requestJson<T>(repo: GitHubRepository, path: string, request?: GitHubClientRequest): Promise<GitHubClientResponse<T>> {
+    const call = this.calls.push({ repository: repo, path, ...(request ? { request } : {}) }) - 1;
+    if (path !== "/graphql") return { payload: this.mutationPayload as T, status: 201, headers: new Headers(), source: "network" };
+    this.inFlight += 1;
+    this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
+    try {
+      await this.gate?.();
+      const failure = this.fail?.(call);
+      if (failure) throw failure;
+      const nodes = Object.fromEntries(Object.entries(graphQlVariables(request)).filter(([key]) => key.startsWith("sha")).map(([key, oid]) => {
+        const shape = this.shape(oid);
+        return [`commit${key.slice(3)}`, shape && {
+          oid, committedDate: shape.committedDate ?? null, statusCheckRollup: shape.checks ? { state: shape.checks } : null,
+          associatedPullRequests: { nodes: shape.prState ? [{ number: Number.parseInt(oid, 16) + 1, title: "PR", state: shape.prState, isDraft: false, url: "u", headRefName: "main", headRefOid: oid }] : [] }
+        }];
+      }));
+      const payload = { data: { repository: nodes }, ...(this.partialErrors ? { errors: [{ message: "partial" }] } : {}) };
+      return { payload: payload as T, status: 200, headers: new Headers(), source: "network" };
+    } finally {
+      this.inFlight -= 1;
+    }
+  }
+}
+
 class FakeClient implements GitHubApiClient {
   readonly calls: Array<{ repository: GitHubRepository; path: string; request?: GitHubClientRequest }> = [];
   readonly invalidated: GitHubRepository[] = [];
@@ -687,6 +1011,8 @@ class FakeClient implements GitHubApiClient {
     return { payload: fixture.payload as T, status: fixture.status ?? 200, headers: new Headers(fixture.headers), source: "network" };
   }
   invalidateRepository(repo: GitHubRepository): void { this.invalidated.push(repo); }
+  generation = 0;
+  cacheGeneration(): number { return this.generation; }
 }
 
 function isFixture(value: unknown): value is { payload: unknown; headers: Record<string, string>; status?: number } {

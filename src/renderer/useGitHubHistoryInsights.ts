@@ -9,6 +9,11 @@ interface GitHubHistoryScope {
   currentBranch: string | null;
   headSha: string | null;
   commitShas: string[];
+  /**
+   * Changes when the branch's commits are published (upstream and ahead count), so commits that
+   * GitHub did not know before a push are looked up again.
+   */
+  publishRevision?: string;
   enabled: boolean;
 }
 
@@ -36,11 +41,14 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
 
   useEffect(() => {
     if (!scope.enabled || !scope.repoPath || !scope.githubFullName || !shasKey) return;
-    const key = `${scope.repoPath}\0${scope.githubFullName}\0${scope.currentBranch ?? ""}\0${scope.headSha ?? ""}\0${shasKey}`;
+    const scopeKey = `${scope.repoPath}\0${scope.githubFullName}\0${scope.currentBranch ?? ""}\0${scope.headSha ?? ""}\0`;
+    const key = `${scopeKey}${shasKey}`;
     const currentGeneration = ++requestGeneration.current;
     const requestId = `history-insights:${currentGeneration}:${Date.now()}`;
+    // Loading more rows keeps the badges already shown; the main process serves them from its
+    // per-commit cache and fetches only the new rows.
     setState((current) => ({
-      data: current.key === key ? current.data : EMPTY_INSIGHTS,
+      data: current.key.startsWith(scopeKey) ? current.data : EMPTY_INSIGHTS,
       loading: true, loaded: current.key === key && current.loaded, error: "", key
     }));
     if (typeof window.githead.getGitHubHistoryInsights !== "function") return;
@@ -66,7 +74,7 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
       requestGeneration.current += 1;
       running.interrupt();
     };
-  }, [generation, scope.currentBranch, scope.enabled, scope.githubFullName, scope.headSha, scope.repoPath, shasKey]);
+  }, [generation, scope.currentBranch, scope.enabled, scope.githubFullName, scope.headSha, scope.publishRevision, scope.repoPath, shasKey]);
 
   // Insights refresh only while History is open, so the last result can belong to another
   // repository or branch. Branch pull requests are exposed only for the current scope.

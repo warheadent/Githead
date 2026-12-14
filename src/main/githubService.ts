@@ -39,11 +39,13 @@ import type {
   GitHubWorkflowAnalyticsRequest,
   GitHubViewer
 } from "../shared/types";
-import { GitHubHttpError, GitHubResponseBodyError, type GitHubApiClient } from "./githubClient";
+import { GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { emptyGitHubIssueTemplates, parseGitHubIssueTemplate, parseGitHubIssueTemplateConfig } from "./githubIssueTemplates";
 import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath, hasIssueSearchFilters, hasPullRequestSearchFilters } from "./githubQuery";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
+import { mapWithConcurrency } from "./asyncMap";
+import { GitHubHistoryInsightsCache, HISTORY_INSIGHTS_VOLATILE_TTL_MS } from "./githubHistoryInsightsCache";
 import { buildWorkflowAnalytics, workflowAnalyticsWindow } from "./githubWorkflowAnalytics";
 
 const WORKFLOW_RUN_LIMIT = 30;
@@ -54,6 +56,11 @@ const ISSUE_LIMIT = 50;
 const PULL_REQUEST_LIMIT = 50;
 const OBSERVED_COUNT_MAX_AGE_MS = 30_000;
 const HISTORY_INSIGHTS_BATCH_SIZE = 20;
+/**
+ * GitHub asks integrations to limit concurrent requests to avoid secondary rate limits; a few
+ * overlapping batches cut cold History loads by about that factor without fanning out further.
+ */
+const HISTORY_INSIGHTS_MAX_CONCURRENT_BATCHES = 3;
 const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 
 interface GitHubRepositoryProvider {
@@ -181,12 +188,17 @@ interface GitHubGraphQlResponse {
 
 export class GitHubService {
   private readonly observedOpenCounts = new Map<string, Partial<Record<GitHubOpenKind, ObservedOpenCount>>>();
+  private readonly historyInsightsCache: GitHubHistoryInsightsCache;
+  /** History insight reads still running; a read started before a push may cache pre-push "unknown" results. */
+  private activeHistoryInsightReads = 0;
 
   constructor(
     private readonly repositoryProvider: GitHubRepositoryProvider,
     private readonly client: GitHubApiClient,
     private readonly now: () => number = Date.now
-  ) {}
+  ) {
+    this.historyInsightsCache = new GitHubHistoryInsightsCache(() => client.cacheGeneration(), now);
+  }
 
   async getWorkflowRuns(request: GitHubWorkflowRunsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubPage<GitHubWorkflowRun>>> {
     return this.read(() => this.getWorkflowRunsData(request, signal));
@@ -301,7 +313,27 @@ export class GitHubService {
     return this.mutate(() => this.mergePullRequestData(request, signal));
   }
   async getHistoryInsights(request: GitHubHistoryInsightsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubHistoryInsights>> {
-    return this.read(() => this.getHistoryInsightsData(request, signal));
+    this.activeHistoryInsightReads += 1;
+    try {
+      return await this.read(() => this.getHistoryInsightsData(request, signal));
+    } finally {
+      this.activeHistoryInsightReads -= 1;
+    }
+  }
+  /**
+   * Drops cached "GitHub does not know this commit" results after a successful push from Githead, so
+   * newly published commits gain badges on the next History refresh. Resolving the repository runs
+   * Git, so this returns early when nothing unknown is cached and no read is running. A running read
+   * may have asked GitHub before the push, so invalidating advances the epoch and drops its writes.
+   */
+  async forgetUnpublishedHistoryCommits(repoPath: string): Promise<void> {
+    if (!this.historyInsightsCache.hasUnknownCommits() && this.activeHistoryInsightReads === 0) return;
+    try {
+      const repository = await this.repositoryProvider.getGitHubRepository(repoPath);
+      if (repository) this.historyInsightsCache.invalidateUnknownCommits(normalizeRepository(repository));
+    } catch {
+      // Unknown commits still expire after their short TTL.
+    }
   }
   async createPullRequest(request: CreatePullRequestRequest, signal?: AbortSignal): Promise<GitHubOperationResult<CreatePullRequestResult>> {
     return this.mutate(() => this.createPullRequestData(request, signal));
@@ -412,7 +444,7 @@ export class GitHubService {
       `/repos/${encodePath(repository.owner)}/${encodePath(repository.name)}/actions/runs/${runId}/${action}`,
       { method: "POST", ...(signal ? { signal } : {}) }
     );
-    this.client.invalidateRepository(repository);
+    this.invalidateRepository(repository);
     return {
       runId,
       url: `${repository.webUrl}/actions/runs/${runId}`,
@@ -694,7 +726,7 @@ export class GitHubService {
     );
     const response = asRecord(payload);
     if (!response || response.id === undefined) throw new GitHubMutationResponseError("GitHub returned an unexpected response while approving the pull request.");
-    this.client.invalidateRepository(repository);
+    this.invalidateRepository(repository);
     return {
       number,
       url: normalizeText(stringValue(response.html_url), `${repository.webUrl}/pull/${number}`),
@@ -715,7 +747,7 @@ export class GitHubService {
     );
     const response = asRecord(payload);
     if (!response || response.id === undefined) throw new GitHubMutationResponseError("GitHub returned an unexpected response while adding the comment.");
-    this.client.invalidateRepository(repository);
+    this.invalidateRepository(repository);
     const itemPath = request.itemType === "pullRequest" ? "pull" : "issues";
     return {
       number,
@@ -736,7 +768,7 @@ export class GitHubService {
     const response = asRecord(payload);
     if (!response || typeof response.merged !== "boolean") throw new GitHubMutationResponseError("GitHub returned an unexpected response while merging the pull request.");
     if (!response.merged) throw new Error(normalizeText(stringValue(response.message), "GitHub did not merge the pull request."));
-    this.client.invalidateRepository(repository);
+    this.invalidateRepository(repository);
     this.clearObservedCount(repository, "pullRequests");
     return {
       number,
@@ -753,10 +785,22 @@ export class GitHubService {
     if (headSha && FULL_SHA_PATTERN.test(headSha) && !requestedShas.includes(headSha)) requestedShas.push(headSha);
     requestedShas.sort();
 
-    const commits: GitHubCommitAssociation[] = [];
-    const unavailableCommitShas: string[] = [];
-    for (let offset = 0; offset < requestedShas.length; offset += HISTORY_INSIGHTS_BATCH_SIZE) {
-      const batch = requestedShas.slice(offset, offset + HISTORY_INSIGHTS_BATCH_SIZE);
+    const cacheScope = this.historyInsightsCache.begin(normalizeRepository(repository));
+    const resolved = new Map<string, GitHubCommitAssociation | null>();
+    const missingShas: string[] = [];
+    for (const sha of requestedShas) {
+      // HEAD drives the current branch's pull request, so it always uses the short TTL.
+      const cached = this.historyInsightsCache.get(cacheScope, sha, sha === headSha ? HISTORY_INSIGHTS_VOLATILE_TTL_MS : undefined);
+      if (cached) resolved.set(sha, cached.association);
+      else missingShas.push(sha);
+    }
+
+    const batches: string[][] = [];
+    for (let offset = 0; offset < missingShas.length; offset += HISTORY_INSIGHTS_BATCH_SIZE) {
+      batches.push(missingShas.slice(offset, offset + HISTORY_INSIGHTS_BATCH_SIZE));
+    }
+    await mapWithConcurrency(batches, HISTORY_INSIGHTS_MAX_CONCURRENT_BATCHES, async (batch) => {
+      signal?.throwIfAborted();
       const { query, variables } = createHistoryInsightsQuery(repository, batch);
       const { payload } = await this.client.requestJson<GitHubGraphQlResponse>(repository, "/graphql", {
         method: "POST", body: { query, variables }, ...(signal ? { signal } : {})
@@ -765,17 +809,30 @@ export class GitHubService {
         throw new Error(payload.errors.map((error) => error.message).filter(Boolean).join(" ") || "GitHub GraphQL enrichment is unavailable.");
       }
       const nodes = payload.data?.repository;
+      // Partial GraphQL errors can blank individual commits, so only clean batches are cached.
+      const cacheable = !payload.errors?.length;
       for (let index = 0; index < batch.length; index += 1) {
         const sha = batch[index]!;
-        const association = parseCommitAssociation(sha, nodes?.[`commit${index}`], repository);
-        if (association) commits.push(association);
-        else unavailableCommitShas.push(sha);
+        const node = nodes?.[`commit${index}`];
+        const association = parseCommitAssociation(sha, node, repository);
+        resolved.set(sha, association);
+        // Completed batches stay cached when a later batch fails, so Retry fetches only the rest.
+        if (cacheable) this.historyInsightsCache.set(cacheScope, sha, association, association ? parseCommittedAt(node) : null);
       }
+    });
+
+    const commits: GitHubCommitAssociation[] = [];
+    const unavailableCommitShas: string[] = [];
+    for (const sha of requestedShas) {
+      const association = resolved.get(sha);
+      if (association) commits.push(association);
+      else unavailableCommitShas.push(sha);
     }
-    const headAssociation = headSha ? commits.find((commit) => commit.commitSha === headSha) : undefined;
+    const headAssociation = headSha ? resolved.get(headSha) ?? undefined : undefined;
+    const requested = new Set(request.commitShas.map((sha) => sha.toLowerCase()));
     return {
-      commits: commits.filter((commit) => request.commitShas.some((sha) => sha.toLowerCase() === commit.commitSha)),
-      unavailableCommitShas: unavailableCommitShas.filter((sha) => request.commitShas.some((requested) => requested.toLowerCase() === sha)),
+      commits: commits.filter((commit) => requested.has(commit.commitSha)),
+      unavailableCommitShas: unavailableCommitShas.filter((sha) => requested.has(sha)),
       currentBranchPullRequests: selectCurrentBranchPullRequests(headAssociation?.pullRequests ?? [], headSha, repository)
     };
   }
@@ -805,7 +862,7 @@ export class GitHubService {
       throw new GitHubMutationResponseError("GitHub returned an unexpected response while creating the pull request.");
     }
 
-    this.client.invalidateRepository(repository);
+    this.invalidateRepository(repository);
     this.clearObservedCount(repository, "pullRequests");
     return {
       number: Number(response.number),
@@ -841,7 +898,7 @@ export class GitHubService {
       throw new GitHubMutationResponseError("GitHub returned an unexpected response while creating the issue.");
     }
 
-    this.client.invalidateRepository(repository);
+    this.invalidateRepository(repository);
     this.clearObservedCount(repository, "issues");
     return {
       number: Number(response.number),
@@ -869,6 +926,12 @@ export class GitHubService {
     return Number.isFinite(response.total_count) ? Number(response.total_count) : 0;
   }
 
+  /** Drops cached reads after a mutation that can change pull requests, checks, or issues. */
+  private invalidateRepository(repository: GitHubRepository): void {
+    this.client.invalidateRepository(repository);
+    this.historyInsightsCache.invalidateRepository(normalizeRepository(repository));
+  }
+
   private observeCount(repository: GitHubRepository, kind: GitHubOpenKind, value: number): void {
     const key = normalizeRepository(repository);
     const counts = this.observedOpenCounts.get(key) ?? {};
@@ -891,6 +954,20 @@ export class GitHubService {
 
 type GitHubOpenKind = "issues" | "pullRequests";
 interface ObservedOpenCount { value: number; observedAt: number }
+
+/**
+ * Runs a push and, when it succeeds, drops cached unknown History commits before the result reaches
+ * the renderer. Failed, busy, and untrusted operations published nothing.
+ */
+export async function forgetUnpublishedHistoryAfterPush<T extends { exitCode: number }>(
+  service: Pick<GitHubService, "forgetUnpublishedHistoryCommits"> | null,
+  repoPath: string,
+  operation: Promise<T>
+): Promise<T> {
+  const result = await operation;
+  if (result.exitCode === 0) await service?.forgetUnpublishedHistoryCommits(repoPath);
+  return result;
+}
 
 function encodePath(value: string): string {
   return encodeURIComponent(value);
@@ -923,16 +1000,13 @@ function getNextPage(headers: Headers, currentPage: number, rawItemCount: number
   return null;
 }
 
-function normalizeRepository(repository: GitHubRepository): string {
-  return repository.fullName.trim().toLowerCase();
-}
-
 function createHistoryInsightsQuery(repository: GitHubRepository, shas: string[]): { query: string; variables: Record<string, string> } {
   const declarations = ["$owner:String!", "$name:String!", ...shas.map((_, index) => `$sha${index}:GitObjectID!`)].join(",");
   const selections = shas.map((_, index) => `
     commit${index}: object(oid:$sha${index}) {
       ... on Commit {
         oid
+        committedDate
         statusCheckRollup {
           state
           contexts {
@@ -965,6 +1039,12 @@ function parseCommitAssociation(sha: string, raw: unknown, repository: GitHubRep
     checkCounts: parseCheckCounts(rollup?.contexts),
     pullRequests: nodes.flatMap((node) => parsePullRequestAssociation(node, repository))
   };
+}
+
+function parseCommittedAt(raw: unknown): number | null {
+  if (!isRecord(raw) || typeof raw.committedDate !== "string") return null;
+  const timestamp = Date.parse(raw.committedDate);
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
 function parseCheckCounts(raw: unknown): GitHubCommitAssociation["checkCounts"] {

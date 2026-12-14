@@ -37,6 +37,13 @@ describe("DefaultGitHubClient", () => {
     for (const [, init] of fetchImpl.mock.calls) expect(new Headers(init?.headers).get("authorization")).toBe("Bearer new-token");
   });
 
+  it("changes the cache generation when authentication resets", () => {
+    const client = new DefaultGitHubClient(vi.fn<typeof fetch>(), undefined, { env: {} });
+    const before = client.cacheGeneration();
+    client.resetAuthentication();
+    expect(client.cacheGeneration()).not.toBe(before);
+  });
+
   it("reports anonymous connection state without making a request", async () => {
     const fetchImpl = vi.fn<typeof fetch>();
     const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {} });
