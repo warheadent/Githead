@@ -144,7 +144,7 @@ import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitize
 import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
-import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
+import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
@@ -272,12 +272,6 @@ interface RepoReadContext {
   reused: boolean;
 }
 
-interface ReadContextEntry {
-  promise: Promise<Omit<RepoReadContext, "reused"> | null>;
-  settled: boolean;
-  background: boolean;
-}
-
 export interface GitServiceOptions {
   immutableReadCache?: ImmutableReadCache;
   /** Overrides the stat used for history-rewriting input fingerprints. */
@@ -294,7 +288,7 @@ export class GitService {
   private readonly immutableReads: ImmutableReadCache;
   private readonly fingerprintStat: StatLike | undefined;
   /** Successful read validations keyed by normalized repository path. */
-  private readonly readContexts = new Map<string, ReadContextEntry>();
+  private readonly readContexts = new RepoReadContextCache<Omit<RepoReadContext, "reused">>();
 
   constructor(runner: ProcessRunner, operationRecovery?: GitOperationRecoveryService, options: GitServiceOptions = {}) {
     this.runner = trackProcessInterruptions(runner);
@@ -3719,48 +3713,22 @@ export class GitService {
         : { error: validation.validationErrors.join(" ") };
     }
 
-    const isBackground = isInBackgroundProcessLane();
-    const existing = this.readContexts.get(repoKey);
-    // A foreground read never waits on an in-flight background validation, so
-    // background host stalls cannot block interactive reads on first access.
-    const canReuseExisting = existing !== undefined && (existing.settled || isBackground || !existing.background);
-    let pending = canReuseExisting ? existing.promise : undefined;
-    const reused = pending !== undefined;
-    let ownLoad: Promise<{ context: Omit<RepoReadContext, "reused"> | null; result: ProcessResult }> | null = null;
-    if (!pending) {
-      ownLoad = this.loadReadContext(repoPath, repoKey);
-      const entry: ReadContextEntry = {
-        promise: ownLoad.then(({ context }) => context),
-        settled: false,
-        background: isBackground
-      };
-      pending = entry.promise;
-      if (!existing || (!existing.settled && !isBackground)) {
-        this.readContexts.set(repoKey, entry);
+    const { context, reused, ownLoad } = await this.readContexts.resolve(
+      repoKey,
+      isInBackgroundProcessLane(),
+      async () => {
+        const loaded = await this.loadReadContext(repoPath, repoKey);
+        return { context: loaded.context, meta: loaded.result };
       }
-      const forget = () => {
-        if (this.readContexts.get(repoKey) === entry) this.readContexts.delete(repoKey);
-      };
-      void entry.promise.then((context) => {
-        if (!context) {
-          forget();
-          return;
-        }
-        entry.settled = true;
-        if (!this.readContexts.get(repoKey)?.settled) {
-          this.readContexts.set(repoKey, entry);
-        }
-      }, forget);
-    }
-    const context = await pending;
+    );
     if (context) return { ...context, reused };
 
     // A check this request started ran under its own signal, so a normal Git
     // failure already carries the precise error; reusing it avoids a second
     // spawn for every invalid repository. Host exits and cancellations still
     // fall through to validateRepo so a replacement host can retry.
-    if (ownLoad) {
-      const { result } = await ownLoad;
+    if (ownLoad?.meta) {
+      const result = ownLoad.meta;
       if ((result.terminationReason === undefined || result.terminationReason === "exited") && !result.error) {
         return { error: repositoryValidationFromResult(repoPath, result).validationErrors.join(" ") };
       }
@@ -3827,7 +3795,7 @@ export class GitService {
   ): Promise<string | null> {
     const interrupted = result.terminationReason === "aborted" || result.terminationReason === "timedOut";
     if (!context.reused || interrupted) return null;
-    this.readContexts.delete(context.repoKey);
+    this.readContexts.forget([context.repoKey]);
     const validation = await this.validateRepo(repoPath);
     return validation.isValid ? null : validation.validationErrors.join(" ");
   }

@@ -240,6 +240,34 @@ A Content/Geometry/1M_Cube.uasset
       "Content/Geometry/1M_Cube.uasset"
     ]);
   });
+
+  it("keeps files whose name shares a non-directory prefix and drops trailing-slash and deeply nested directories", () => {
+    const revision = parseLoreRevision(`Revision  : 2
+Signature : 7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4
+Branch    : e726318b
+Date      : Fri, 19 Jun 2026 00:30:47 +0000
+    Nested paths
+Creator   : Taylor <t@example.com>
+Committer : Taylor <t@example.com>
+
+A src
+A src-other
+A src-other/index.ts
+A empty/
+A a
+A a/b
+A a/b/c
+A a/b/c/file.txt
+A a/b/other.txt
+`);
+
+    expect(revision?.files.map((file) => file.path)).toEqual([
+      "src",
+      "src-other/index.ts",
+      "a/b/c/file.txt",
+      "a/b/other.txt"
+    ]);
+  });
 });
 
 describe("parseLoreBranchList", () => {

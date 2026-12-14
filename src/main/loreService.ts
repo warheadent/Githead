@@ -100,6 +100,16 @@ import { mapRepoSyncStatuses } from "./repoSyncStatus";
 import { imageFallbackText, isPreviewableImagePath, isPreviewableRasterImagePath, readImageFile, type ImageReadResult } from "./imageDiff";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
 import { runProcessEffect } from "./processEffect";
+import {
+  ImmutableReadCache,
+  immutableRepoKey,
+  readRepoFingerprint,
+  RepoReadContextCache,
+  trackProcessInterruptions,
+  type ImmutableLoadResult,
+  type StatLike
+} from "./immutableReadCache";
+import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { exportVideoFile, openVideoFile, validateVideoPath, type VideoFile } from "./videoPreview";
 import { resolvePreviewFile, validatePreviewPath, readMarkdownPreviewFile, validateMarkdownPreviewPath } from "./filePreview";
 import type { VcsService } from "./vcsService";
@@ -117,7 +127,27 @@ const NOT_IMPLEMENTED = "This operation is not yet available for Lore repositori
 const DEFAULT_HISTORY_LIMIT = 200;
 const MAX_HISTORY_LIMIT = 0xFFFFFFFF;
 const HASH_PATTERN = /^[0-9a-f]{7,64}$/i;
+const FULL_LORE_SIGNATURE_PATTERN = /^[0-9a-f]{64}$/i;
+const ZERO_LORE_SIGNATURE = "0".repeat(64);
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
+
+export interface LoreServiceOptions {
+  immutableReadCache?: ImmutableReadCache;
+  /** Overrides the stat used for repository fingerprint checks. */
+  fingerprintStat?: StatLike;
+}
+
+interface LoreReadContext {
+  repoKey: string;
+  rootPath: string;
+  reused: boolean;
+  revisionSignature: string | null;
+}
+
+interface ParentSignatureResult {
+  parent: string | null;
+  known: boolean;
+}
 
 /**
  * Maps Githead's three sync actions onto Lore commands. Lore is centralized and
@@ -152,14 +182,24 @@ const LORE_ACTION_COMMANDS: Record<GitAction, string[]> = {
  * `runGit`: `lore --repository <path> -P <args…>` (`-P` disables the pager).
  */
 export class LoreService implements VcsService {
-  constructor(private readonly runner: ProcessRunner) {}
+  private readonly runner: ProcessRunner;
+  private readonly immutableReads: ImmutableReadCache;
+  private readonly fingerprintStat: StatLike | undefined;
+  /** Successful read validations keyed by normalized repository path. */
+  private readonly readContexts = new RepoReadContextCache<{ repoKey: string; rootPath: string }>();
+
+  constructor(runner: ProcessRunner, options: LoreServiceOptions = {}) {
+    this.runner = trackProcessInterruptions(runner);
+    this.immutableReads = options.immutableReadCache ?? new ImmutableReadCache();
+    this.fingerprintStat = options.fingerprintStat;
+  }
 
   async getRepoSummary(repoPath: string): Promise<RepoSummary> {
-    const validation = await this.validateRepo(repoPath);
-    if (!validation.isValid) {
-      return this.invalidSummary(repoPath, validation.error);
+    const root = await resolveLoreRoot(repoPath);
+    if ("error" in root) {
+      return this.invalidSummary(repoPath, root.error);
     }
-    const rootPath = validation.rootPath;
+    const rootPath = root.rootPath;
 
     const [statusResult, branchResult, actionsConfig, remoteUrl] = await runEffect(Effect.all([
       this.runLoreEffect(rootPath, [
@@ -176,7 +216,23 @@ export class LoreService implements VcsService {
       tryPromise(() => this.readRemoteUrl(rootPath))
     ], { concurrency: "unbounded" }));
 
-    const status = parseLoreStatus(statusResult.stdout);
+    let status = parseLoreStatus(statusResult.stdout);
+    if (statusResult.exitCode !== 0) {
+      const interrupted = statusResult.terminationReason === "aborted" || statusResult.terminationReason === "timedOut";
+      if (!interrupted) {
+        const validation = await this.validateRepo(repoPath);
+        if (!validation.isValid) {
+          return this.invalidSummary(repoPath, validation.error);
+        }
+        // A transient `status --scan` failure (for example lock contention or a
+        // read-only workspace) keeps the repository valid with empty files,
+        // matching the previous upfront `lore status` behavior.
+        status = { ...validation.status, files: [] };
+      }
+    } else {
+      this.rememberValidatedContext(repoPath, rootPath);
+    }
+
     const branches: GitBranch[] = parseLoreBranchList(branchResult.stdout).map((branch) => ({
       name: branch.name,
       current: branch.current,
@@ -227,10 +283,22 @@ export class LoreService implements VcsService {
   }
 
   async getRepoStatus(request: RepoSectionRequest): Promise<RepoStatusSection> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) throw new Error(validation.error);
-    const status = parseLoreStatus((await this.runLore(validation.rootPath, ["status", "--scan"])).stdout);
-    return { repoPath: validation.rootPath, generation: request.generation, ahead: null, behind: null, files: status.files, operationState: null };
+    const root = await resolveLoreRoot(request.repoPath);
+    if ("error" in root) throw new Error(root.error);
+    const statusResult = await this.runLore(root.rootPath, ["status", "--scan"]);
+    if (statusResult.exitCode !== 0) {
+      const interrupted = statusResult.terminationReason === "aborted" || statusResult.terminationReason === "timedOut";
+      if (!interrupted) {
+        const validation = await this.validateRepo(request.repoPath);
+        if (!validation.isValid) {
+          throw new Error(validation.error);
+        }
+      }
+      return { repoPath: root.rootPath, generation: request.generation, ahead: null, behind: null, files: [], operationState: null };
+    }
+    this.rememberValidatedContext(request.repoPath, root.rootPath);
+    const status = parseLoreStatus(statusResult.stdout);
+    return { repoPath: root.rootPath, generation: request.generation, ahead: null, behind: null, files: status.files, operationState: null };
   }
 
   async getRepositoryOperationState(_repoPath: string): Promise<GitRepositoryOperationState | null> {
@@ -271,37 +339,41 @@ export class LoreService implements VcsService {
   }
 
   async getRepoMetadata(request: RepoSectionRequest): Promise<RepoMetadataSection> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) throw new Error(validation.error);
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) throw new Error(context.error);
     const [branchesResult, actionsConfig, remoteUrl] = await runEffect(Effect.all([
-      this.runLoreEffect(validation.rootPath, ["branch", "list"]),
-      tryPromise(() => readActionsConfig(validation.rootPath)).pipe(
+      this.runLoreEffect(context.rootPath, ["branch", "list"]),
+      tryPromise(() => readActionsConfig(context.rootPath)).pipe(
         Effect.catch(() => Effect.succeed(createEmptyActionsConfig()))
       ),
-      tryPromise(() => this.readRemoteUrl(validation.rootPath))
+      tryPromise(() => this.readRemoteUrl(context.rootPath))
     ], { concurrency: "unbounded" }));
+    if (branchesResult.exitCode !== 0) {
+      const validationError = await this.revalidateAfterReadFailure(request.repoPath, context, branchesResult);
+      if (validationError) throw new Error(validationError);
+    }
     const branches = parseLoreBranchList(branchesResult.stdout).map((branch) => ({ name: branch.name, current: branch.current, upstream: null }));
     const remotes: GitRemote[] = remoteUrl ? [{ name: "origin", url: remoteUrl, direction: "fetch" }] : [];
-    return { repoPath: validation.rootPath, generation: request.generation, upstream: null, branches, remotes, remoteBranches: [], defaultRemoteBranch: null, commitsAheadOfDefaultBranch: null, githubRepository: null, actionsConfig };
+    return { repoPath: context.rootPath, generation: request.generation, upstream: null, branches, remotes, remoteBranches: [], defaultRemoteBranch: null, commitsAheadOfDefaultBranch: null, githubRepository: null, actionsConfig };
   }
 
   async getRepoSyncStatus(repoPath: string): Promise<RepoSyncStatus> {
-    const validation = await this.validateRepo(repoPath);
-    if (!validation.isValid) {
+    const context = await this.resolveReadContext(repoPath);
+    if ("error" in context) {
       return {
         repoPath,
         kind: "lore",
         isValid: false,
         ahead: 0,
         behind: 0,
-        error: validation.error
+        error: context.error
       };
     }
 
     // Lore is centralized; ahead/behind requires the server and is not derived
     // offline. Richer sync counts land in a later stage.
     return {
-      repoPath: validation.rootPath,
+      repoPath: context.rootPath,
       kind: "lore",
       isValid: true,
       ahead: 0,
@@ -335,17 +407,19 @@ export class LoreService implements VcsService {
   }
 
   async getCommitHistory(request: GitCommitHistoryRequest): Promise<GitCommitGraphRow[]> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) {
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) {
       return [];
     }
 
     const limit = clampHistoryLimit(request.limit);
-    const result = await this.runLore(validation.rootPath, [
+    const result = await this.runLore(context.rootPath, [
       "history",
       String(limit)
     ]);
     if (result.exitCode !== 0) {
+      const validationError = await this.revalidateAfterReadFailure(request.repoPath, context, result);
+      if (validationError) return [];
       throw new Error(result.stderr.trim() || result.error || "Unable to read commit history.");
     }
 
@@ -369,43 +443,58 @@ export class LoreService implements VcsService {
       throw new Error("Revision signature is invalid.");
     }
 
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) {
-      throw new Error(validation.error);
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) {
+      throw new Error(context.error);
     }
 
-    const [infoResult, parent] = await runEffect(Effect.all([
-      this.runLoreEffect(validation.rootPath, [
-        "revision",
-        "info",
-        hash,
-        "--delta"
-      ]),
-      tryPromise(() => this.getParentSignature(validation.rootPath, hash))
-    ], { concurrency: "unbounded" }));
+    const fingerprint = isCacheableLoreSignature(hash) ? await this.readFingerprint(context) : null;
+    return this.immutableReads.read(
+      { repoKey: context.repoKey, kind: "commit-details", hash },
+      fingerprint,
+      async () => {
+        const [infoResult, parentResult] = await runEffect(Effect.all([
+          this.runLoreEffect(context.rootPath, [
+            "revision",
+            "info",
+            hash,
+            "--delta"
+          ]),
+          tryPromise(() => this.resolveParentSignature(context, hash, fingerprint))
+        ], { concurrency: "unbounded" }));
 
-    const revision = parseLoreRevision(infoResult.stdout);
-    if (!revision) {
-      throw new Error(infoResult.stderr.trim() || "Revision not found.");
-    }
+        const revision = parseLoreRevision(infoResult.stdout);
+        if (infoResult.exitCode !== 0 || !revision) {
+          throw new Error(await this.readFailureMessage(
+            request.repoPath,
+            context,
+            infoResult,
+            infoResult.stderr.trim() || infoResult.error || "Revision not found."
+          ));
+        }
 
-    return {
-      hash: revision.signature,
-      shortHash: shortHash(revision.signature),
-      refs: [],
-      subject: revision.subject,
-      body: revision.body,
-      authorName: revision.authorName,
-      authorEmail: revision.authorEmail,
-      authorDate: revision.date,
-      committerName: revision.committerName,
-      committerEmail: revision.committerEmail,
-      committerDate: revision.date,
-      parents: parent ? [
-        parent
-      ] : [],
-      files: revision.files
-    };
+        return {
+          value: {
+            hash: revision.signature,
+            shortHash: shortHash(revision.signature),
+            refs: [],
+            subject: revision.subject,
+            body: revision.body,
+            authorName: revision.authorName,
+            authorEmail: revision.authorEmail,
+            authorDate: revision.date,
+            committerName: revision.committerName,
+            committerEmail: revision.committerEmail,
+            committerDate: revision.date,
+            parents: parentResult.parent ? [
+              parentResult.parent
+            ] : [],
+            files: revision.files
+          },
+          cacheable: parentResult.known
+        };
+      }
+    );
   }
 
   /**
@@ -417,9 +506,9 @@ export class LoreService implements VcsService {
   }
 
   async getFileDiff(request: GitFileDiffRequest): Promise<GitFileDiff> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) {
-      return this.diffError(request.path, request.side, validation.error);
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) {
+      return this.diffError(request.path, request.side, context.error);
     }
 
     if (!request.path.trim()) {
@@ -433,17 +522,21 @@ export class LoreService implements VcsService {
 
     // Lore records staging as intent without materializing an index, so the
     // working-tree diff against the synced revision serves both sides.
-    const result = await this.runLore(validation.rootPath, [
+    const result = await this.runLore(context.rootPath, [
       "diff",
       request.path
     ]);
     if (result.exitCode !== 0) {
-      return this.diffError(request.path, request.side, result.stderr.trim() || "Unable to read diff.");
+      return this.diffError(
+        request.path,
+        request.side,
+        await this.readFailureMessage(request.repoPath, context, result, result.stderr.trim() || "Unable to read diff.")
+      );
     }
 
     const text = normalizeLoreDiff(result.stdout);
     if (text && isPreviewableRasterImagePath(request.path)) {
-      return await this.getWorkingImageDiff(validation.rootPath, request);
+      return await this.getWorkingImageDiff(context, request);
     }
     return {
       path: request.path,
@@ -462,30 +555,59 @@ export class LoreService implements VcsService {
       return this.diffError(request.path, "unstaged", "Revision signature is invalid.");
     }
 
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) {
-      return this.diffError(request.path, "unstaged", validation.error);
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) {
+      return this.diffError(request.path, "unstaged", context.error);
     }
 
-    const parent = await this.getParentSignature(validation.rootPath, hash);
-    if (!parent) {
+    const fingerprint = isCacheableLoreSignature(hash) ? await this.readFingerprint(context) : null;
+    const previousPathPart = request.originalPath && request.originalPath !== request.path ? request.originalPath : "";
+    return this.immutableReads.read(
+      {
+        repoKey: context.repoKey,
+        kind: "commit-file-diff",
+        hash,
+        parts: [request.path, previousPathPart]
+      },
+      fingerprint,
+      () => this.loadCommitFileDiff(request, context, hash, fingerprint)
+    );
+  }
+
+  private async loadCommitFileDiff(
+    request: GitCommitFileDiffRequest,
+    context: LoreReadContext,
+    hash: string,
+    fingerprint: string | null
+  ): Promise<ImmutableLoadResult<GitFileDiff>> {
+    const parentResult = await this.resolveParentSignature(context, hash, fingerprint);
+    if (!parentResult.parent) {
       if (isPreviewableRasterImagePath(request.path)) {
         const currentPath = safeRelativePath(request.path);
         if (currentPath) {
-          return this.buildImageDiff(request.path, "unstaged", { kind: "missing" }, await this.readLoreRevisionImage(validation.rootPath, hash, currentPath));
+          const after = await this.readLoreRevisionImage(context, hash, currentPath, fingerprint);
+          const diff = this.buildImageDiff(request.path, "unstaged", { kind: "missing" }, after);
+          return {
+            value: diff,
+            cacheable: parentResult.known && diff.kind === "image"
+          };
         }
       }
       // A root revision has no earlier state, and Lore cannot diff against the
       // empty revision (`--source <zeros>` errors), so there is nothing to show.
       return {
-        path: request.path,
-        side: "unstaged",
-        kind: "empty",
-        text: "This is the initial revision; Lore cannot diff it against an earlier state."
+        value: {
+          path: request.path,
+          side: "unstaged",
+          kind: "empty",
+          text: "This is the initial revision; Lore cannot diff it against an earlier state."
+        },
+        cacheable: parentResult.known
       };
     }
 
-    const result = await this.runLore(validation.rootPath, [
+    const parent = parentResult.parent;
+    const result = await this.runLore(context.rootPath, [
       "diff",
       "--source",
       parent,
@@ -494,18 +616,36 @@ export class LoreService implements VcsService {
       request.path
     ]);
     if (result.exitCode !== 0) {
-      return this.diffError(request.path, "unstaged", result.stderr.trim() || "Unable to read diff.");
+      return {
+        value: this.diffError(
+          request.path,
+          "unstaged",
+          await this.readFailureMessage(request.repoPath, context, result, result.stderr.trim() || "Unable to read diff.")
+        ),
+        cacheable: false
+      };
     }
 
     const text = normalizeLoreDiff(result.stdout);
     if (text && isPreviewableRasterImagePath(request.path)) {
-      return await this.getCommitImageDiff(validation.rootPath, request, parent);
+      const diff = await this.getCommitImageDiff(context, request, hash, parent, fingerprint);
+      return {
+        value: diff,
+        // Cache only when both historical sides exported cleanly; a transient export failure
+        // converts to `absent` and must retry on the next read rather than sticking in cache.
+        cacheable: diff.kind === "image"
+          && diff.before?.status === "available"
+          && diff.after?.status === "available"
+      };
     }
     return {
-      path: request.path,
-      side: "unstaged",
-      kind: text ? "text" : "empty",
-      text
+      value: {
+        path: request.path,
+        side: "unstaged",
+        kind: text ? "text" : "empty",
+        text
+      },
+      cacheable: true
     };
   }
 
@@ -523,60 +663,73 @@ export class LoreService implements VcsService {
     if (source.kind === "commit") {
       return exportVideoFile((output) => this.writeCommitFileVersionToPath(repoPath, source.hash, filePath, output));
     }
-    const validation = await this.validateRepo(repoPath);
-    if (!validation.isValid) throw new Error(validation.error);
-    return openVideoFile(await resolvePreviewFile(validation.rootPath, filePath));
+    const context = await this.resolveReadContext(repoPath);
+    if ("error" in context) throw new Error(context.error);
+    return openVideoFile(await resolvePreviewFile(context.rootPath, filePath));
   }
 
   async getFilePreviewImage(request: GitFilePreviewRequest): Promise<GitImageVersion> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) throw new Error(validation.error);
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) throw new Error(context.error);
     const filePath = validatePreviewPath(request.path);
     if (!isPreviewableImagePath(filePath)) throw new Error("This image format is not supported.");
     let result: ImageReadResult;
     if (request.source.kind === "commit") {
       const revision = sanitizeHash(request.source.hash);
       if (!revision) throw new Error("Revision signature is invalid.");
-      result = await this.readLoreRevisionImage(validation.rootPath, revision, filePath);
+      result = await this.readLoreRevisionImage(context, revision, filePath);
     } else {
-      result = await readImageFile(await resolvePreviewFile(validation.rootPath, filePath), filePath);
+      result = await readImageFile(await resolvePreviewFile(context.rootPath, filePath), filePath);
     }
     if (result.kind !== "image") throw new Error(imageFallbackText([result]));
     return result.version;
   }
 
   async getFilePreview(request: GitFilePreviewRequest): Promise<GitFilePreview> {
-    const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) throw new Error(validation.error);
+    const context = await this.resolveReadContext(request.repoPath);
+    if ("error" in context) throw new Error(context.error);
 
     const filePath = validateMarkdownPreviewPath(request.path);
     if (request.source.kind !== "commit") {
-      return { path: request.path, text: await readMarkdownPreviewFile(validation.rootPath, filePath) };
+      return { path: request.path, text: await readMarkdownPreviewFile(context.rootPath, filePath) };
     }
 
     const revision = sanitizeHash(request.source.hash);
     if (!revision) throw new Error("Revision signature is invalid.");
 
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-markdown-"));
-    const outputName = "preview.md";
-    try {
-      const result = await this.runLore(validation.rootPath, [
-        "file",
-        "write",
-        "--path",
-        filePath,
-        "--revision",
-        revision,
-        "--output",
-        path.join(tempDir, outputName)
-      ]);
-      if (result.exitCode !== 0) {
-        throw new Error(result.stderr.trim() || result.error || "Markdown file is missing from the selected revision.");
+    const fingerprint = isCacheableLoreSignature(revision) ? await this.readFingerprint(context) : null;
+    const text = await this.immutableReads.read(
+      { repoKey: context.repoKey, kind: "preview-text", hash: revision, parts: [filePath] },
+      fingerprint,
+      async () => {
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-markdown-"));
+        const outputName = "preview.md";
+        try {
+          const result = await this.runLore(context.rootPath, [
+            "file",
+            "write",
+            "--path",
+            filePath,
+            "--revision",
+            revision,
+            "--output",
+            path.join(tempDir, outputName)
+          ]);
+          if (result.exitCode !== 0) {
+            throw new Error(await this.readFailureMessage(
+              request.repoPath,
+              context,
+              result,
+              result.stderr.trim() || result.error || "Markdown file is missing from the selected revision."
+            ));
+          }
+          return { value: await readMarkdownPreviewFile(tempDir, outputName), cacheable: true };
+        } finally {
+          await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        }
       }
-      return { path: request.path, text: await readMarkdownPreviewFile(tempDir, outputName) };
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    );
+    return { path: request.path, text };
   }
 
   async getStashes(_request: GitStashListRequest): Promise<GitStashEntry[]> {
@@ -695,11 +848,11 @@ export class LoreService implements VcsService {
     filePath: string,
     outputPath: string
   ): Promise<{ exitCode: number; stderr: string; error?: string }> {
-    const validation = await this.validateRepo(repoPath);
-    if (!validation.isValid) {
+    const context = await this.resolveReadContext(repoPath);
+    if ("error" in context) {
       return {
         exitCode: -1,
-        stderr: validation.error
+        stderr: context.error
       };
     }
 
@@ -711,7 +864,7 @@ export class LoreService implements VcsService {
       };
     }
 
-    const result = await this.runLore(validation.rootPath, [
+    const result = await this.runLore(context.rootPath, [
       "file",
       "write",
       "--path",
@@ -721,6 +874,15 @@ export class LoreService implements VcsService {
       "--output",
       outputPath
     ]);
+    if (result.exitCode !== 0) {
+      const validationError = await this.revalidateAfterReadFailure(repoPath, context, result);
+      if (validationError) {
+        return {
+          exitCode: -1,
+          stderr: validationError
+        };
+      }
+    }
     return {
       exitCode: result.exitCode,
       stderr: combineStderr(result)
@@ -1144,35 +1306,61 @@ export class LoreService implements VcsService {
     });
   }
 
-  private async getWorkingImageDiff(repoPath: string, request: GitFileDiffRequest): Promise<GitFileDiff> {
+  private async getWorkingImageDiff(context: LoreReadContext, request: GitFileDiffRequest): Promise<GitFileDiff> {
     const relativePath = safeRelativePath(request.path);
     if (!relativePath) return this.diffError(request.path, request.side, "Image preview is unavailable.");
-    const statusResult = await this.runLore(repoPath, ["status"]);
-    const revision = parseLoreStatus(statusResult.stdout).revisionSignature;
-    const before = revision ? await this.readLoreRevisionImage(repoPath, revision, relativePath) : { kind: "missing" } as ImageReadResult;
-    const after = await readImageFile(path.resolve(repoPath, relativePath), relativePath);
+    let revision = context.reused ? null : context.revisionSignature;
+    if (revision === null && context.reused) {
+      const statusResult = await this.runLore(context.rootPath, ["status"]);
+      revision = parseLoreStatus(statusResult.stdout).revisionSignature;
+    }
+    const before = revision ? await this.readLoreRevisionImage(context, revision, relativePath) : { kind: "missing" } as ImageReadResult;
+    const after = await readImageFile(path.resolve(context.rootPath, relativePath), relativePath);
     return this.buildImageDiff(request.path, request.side, before, after);
   }
 
-  private async getCommitImageDiff(repoPath: string, request: GitCommitFileDiffRequest, parent: string): Promise<GitFileDiff> {
+  private async getCommitImageDiff(
+    context: LoreReadContext,
+    request: GitCommitFileDiffRequest,
+    hash: string,
+    parent: string,
+    fingerprint: string | null
+  ): Promise<GitFileDiff> {
     const currentPath = safeRelativePath(request.path);
     const previousPath = safeRelativePath(request.originalPath ?? request.path);
     if (!currentPath || !previousPath) return this.diffError(request.path, "unstaged", "Image preview is unavailable.");
-    const before = await this.readLoreRevisionImage(repoPath, parent, previousPath);
-    const after = await this.readLoreRevisionImage(repoPath, request.hash, currentPath);
+    const [before, after] = await Promise.all([
+      this.readLoreRevisionImage(context, parent, previousPath, fingerprint),
+      this.readLoreRevisionImage(context, hash, currentPath, fingerprint)
+    ]);
     return this.buildImageDiff(request.path, "unstaged", before, after);
   }
 
-  private async readLoreRevisionImage(repoPath: string, revision: string, filePath: string): Promise<ImageReadResult> {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-image-"));
-    const outputPath = path.join(tempDir, "image");
-    try {
-      const result = await this.runLore(repoPath, ["file", "write", "--path", filePath, "--revision", revision, "--output", outputPath]);
-      if (result.exitCode !== 0) return { kind: "missing" };
-      return await readImageFile(outputPath, filePath);
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+  private async readLoreRevisionImage(
+    context: LoreReadContext,
+    revision: string,
+    filePath: string,
+    fingerprint?: string | null
+  ): Promise<ImageReadResult> {
+    const effectiveFingerprint = fingerprint !== undefined
+      ? (isCacheableLoreSignature(revision) ? fingerprint : null)
+      : (isCacheableLoreSignature(revision) ? await this.readFingerprint(context) : null);
+    return this.immutableReads.read(
+      { repoKey: context.repoKey, kind: "preview-image", hash: revision, parts: [filePath] },
+      effectiveFingerprint,
+      async () => {
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-image-"));
+        const outputPath = path.join(tempDir, "image");
+        try {
+          const result = await this.runLore(context.rootPath, ["file", "write", "--path", filePath, "--revision", revision, "--output", outputPath]);
+          if (result.exitCode !== 0) return { value: { kind: "missing" }, cacheable: false };
+          const image = await readImageFile(outputPath, filePath);
+          return { value: image, cacheable: image.kind === "image" };
+        } finally {
+          await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+    );
   }
 
   private buildImageDiff(pathValue: string, side: GitFileDiff["side"], before: ImageReadResult, after: ImageReadResult): GitFileDiff {
@@ -1215,33 +1403,190 @@ export class LoreService implements VcsService {
     };
   }
 
+  /**
+   * Validates a Lore repository for read paths. A successful check is reused by
+   * later reads, so a warm read spawns only the command it needs; a failed read
+   * revalidates (see readFailureMessage) so a repository that became invalid
+   * still reports the same user-facing error as validateRepo.
+   */
+  private async resolveReadContext(repoPath: string): Promise<LoreReadContext | { error: string }> {
+    if (!repoPath?.trim()) {
+      return { error: "Repository path is empty." };
+    }
+
+    const inputKey = immutableRepoKey(repoPath);
+    if (!inputKey) {
+      const validation = await this.validateRepo(repoPath);
+      return validation.isValid
+        ? {
+            repoKey: immutableRepoKey(validation.rootPath) ?? validation.rootPath,
+            rootPath: validation.rootPath,
+            reused: false,
+            revisionSignature: validation.status.revisionSignature
+          }
+        : { error: validation.error };
+    }
+
+    const { context, reused, ownLoad } = await this.readContexts.resolve(
+      inputKey,
+      isInBackgroundProcessLane(),
+      async () => {
+        const loaded = await this.loadReadContext(repoPath, inputKey);
+        return { context: loaded.context, meta: loaded };
+      },
+      {
+        verifyReused: (cached) => hasLoreDir(cached.rootPath),
+        onInvalidated: (cached) => this.immutableReads.clearRepo(cached.repoKey)
+      }
+    );
+    if (context) {
+      return {
+        ...context,
+        reused,
+        revisionSignature: ownLoad?.meta?.revisionSignature ?? null
+      };
+    }
+
+    // A check this request started ran under its own signal, so a missing .lore
+    // marker or normal Lore failure already carries the precise error; reusing
+    // it avoids a second spawn for every invalid repository.
+    if (ownLoad?.meta) {
+      const loaded = ownLoad.meta;
+      if (!loaded.result || ((loaded.result.terminationReason === undefined || loaded.result.terminationReason === "exited") && !loaded.result.error)) {
+        return { error: loaded.error };
+      }
+    }
+
+    // The shared check may have run under another request's cancelled signal,
+    // or the cached repository directory disappeared; validate freshly.
+    const validation = await this.validateRepo(repoPath);
+    return validation.isValid
+      ? {
+          repoKey: immutableRepoKey(validation.rootPath) ?? inputKey,
+          rootPath: validation.rootPath,
+          reused: false,
+          revisionSignature: validation.status.revisionSignature
+        }
+      : { error: validation.error };
+  }
+
+  private async loadReadContext(
+    repoPath: string,
+    inputKey: string
+  ): Promise<{
+    context: { repoKey: string; rootPath: string } | null;
+    revisionSignature: string | null;
+    error: string;
+    result: ProcessResult | null;
+  }> {
+    const root = await resolveLoreRoot(repoPath);
+    if ("error" in root) {
+      return { context: null, revisionSignature: null, error: root.error, result: null };
+    }
+
+    const result = await this.runLore(root.rootPath, ["status"]);
+    if (result.exitCode !== 0) {
+      return {
+        context: null,
+        revisionSignature: null,
+        error: result.stderr.trim() || "Unable to read Lore repository status.",
+        result
+      };
+    }
+
+    const status = parseLoreStatus(result.stdout);
+    const repoKey = immutableRepoKey(root.rootPath) ?? inputKey;
+    return {
+      context: { repoKey, rootPath: root.rootPath },
+      revisionSignature: status.revisionSignature,
+      error: "",
+      result
+    };
+  }
+
+  private rememberValidatedContext(repoPath: string, rootPath: string): void {
+    const rootKey = immutableRepoKey(rootPath);
+    const inputKey = immutableRepoKey(repoPath);
+    const repoKey = rootKey ?? inputKey;
+    if (!repoKey) return;
+    this.readContexts.remember({ repoKey, rootPath }, [inputKey]);
+  }
+
+  private forgetReadContext(repoPath: string, rootPath?: string | null): void {
+    this.readContexts.forget([immutableRepoKey(repoPath), rootPath ? immutableRepoKey(rootPath) : null]);
+  }
+
+  /**
+   * Fingerprints the `.lore` directory inode and `.lore/config.toml` so repo
+   * recreation or config changes invalidate cached revision reads.
+   *
+   * Known limitation: `lore file obliterate` (local or remote) leaves `.lore`
+   * and `config.toml` unchanged, so previously cached text diffs, previews, or
+   * images for an obliterated file can remain served until LRU eviction or
+   * restart.
+   */
+  private async readFingerprint(context: LoreReadContext): Promise<string | null> {
+    const stat = this.fingerprintStat ?? fs.stat;
+    const loreDir = path.join(context.rootPath, ".lore");
+    let loreDirIno: number;
+    try {
+      loreDirIno = (await stat(loreDir)).ino;
+    } catch {
+      this.immutableReads.clearRepo(context.repoKey);
+      return null;
+    }
+    const configFingerprint = await readRepoFingerprint(
+      [path.join(loreDir, "config.toml")],
+      stat
+    );
+    return `${loreDirIno}|${configFingerprint}`;
+  }
+
+  private async readFailureMessage(
+    repoPath: string,
+    context: LoreReadContext,
+    result: Pick<ProcessResult, "terminationReason">,
+    message: string
+  ): Promise<string> {
+    return await this.revalidateAfterReadFailure(repoPath, context, result) ?? message;
+  }
+
+  private async revalidateAfterReadFailure(
+    repoPath: string,
+    context: LoreReadContext,
+    result: Pick<ProcessResult, "terminationReason">
+  ): Promise<string | null> {
+    const interrupted = result.terminationReason === "aborted" || result.terminationReason === "timedOut";
+    if (!context.reused || interrupted) return null;
+    this.forgetReadContext(repoPath, context.rootPath);
+    const validation = await this.validateRepo(repoPath);
+    if (!validation.isValid) {
+      this.immutableReads.clearRepo(context.repoKey);
+      return validation.error;
+    }
+    return null;
+  }
+
   private async validateRepo(repoPath: string): Promise<
     | { isValid: true; error: ""; rootPath: string; status: ReturnType<typeof parseLoreStatus> }
     | { isValid: false; error: string; rootPath: null; status: null }
   > {
-    if (!repoPath?.trim()) {
+    const root = await resolveLoreRoot(repoPath);
+    if ("error" in root) {
+      this.forgetReadContext(repoPath);
       return {
         isValid: false,
-        error: "Repository path is empty.",
+        error: root.error,
         rootPath: null,
         status: null
       };
     }
 
-    const rootPath = await findLoreRoot(repoPath);
-    if (!rootPath) {
-      return {
-        isValid: false,
-        error: "Selected folder is not a Lore repository.",
-        rootPath: null,
-        status: null
-      };
-    }
-
-    const status = await this.runLore(rootPath, [
+    const status = await this.runLore(root.rootPath, [
       "status"
     ]);
     if (status.exitCode !== 0) {
+      this.forgetReadContext(repoPath, root.rootPath);
       return {
         isValid: false,
         error: status.stderr.trim() || "Unable to read Lore repository status.",
@@ -1250,10 +1595,11 @@ export class LoreService implements VcsService {
       };
     }
 
+    this.rememberValidatedContext(repoPath, root.rootPath);
     return {
       isValid: true,
       error: "",
-      rootPath,
+      rootPath: root.rootPath,
       status: parseLoreStatus(status.stdout)
     };
   }
@@ -1269,19 +1615,35 @@ export class LoreService implements VcsService {
     return match?.groups?.url?.trim() || null;
   }
 
-  private async getParentSignature(repoPath: string, hash: string): Promise<string | null> {
-    const result = await this.runLore(repoPath, [
-      "history",
-      "--revision",
-      hash,
-      "2"
-    ]);
-    if (result.exitCode !== 0) {
-      return null;
-    }
+  private async resolveParentSignature(
+    context: LoreReadContext,
+    hash: string,
+    fingerprint: string | null
+  ): Promise<ParentSignatureResult> {
+    return this.immutableReads.read(
+      { repoKey: context.repoKey, kind: "parent-signature", hash },
+      isCacheableLoreSignature(hash) ? fingerprint : null,
+      async () => {
+        const result = await this.runLore(context.rootPath, [
+          "history",
+          "--revision",
+          hash,
+          "2"
+        ]);
+        if (result.exitCode !== 0) {
+          return { value: { parent: null, known: false }, cacheable: false };
+        }
 
-    const revisions = parseLoreHistory(result.stdout);
-    return revisions[1]?.signature ?? null;
+        const revisions = parseLoreHistory(result.stdout);
+        // Only cache when Lore returned the requested revision; empty output
+        // could reflect a partial or malformed read.
+        const known = revisions.length > 0;
+        return {
+          value: { parent: revisions[1]?.signature ?? null, known },
+          cacheable: known
+        };
+      }
+    );
   }
 
   private toGraphRow(revision: LoreRevision, parent: LoreRevision | null): GitCommitGraphRow {
@@ -1372,12 +1734,34 @@ function sanitizeHash(hash: string): string | null {
   return HASH_PATTERN.test(trimmed) ? trimmed : null;
 }
 
+function isCacheableLoreSignature(hash: string): boolean {
+  return FULL_LORE_SIGNATURE_PATTERN.test(hash) && hash !== ZERO_LORE_SIGNATURE;
+}
+
 function cleanPaths(paths: string[]): string[] {
   return paths.map((value) => value.trim()).filter((value) => value.length > 0);
 }
 
 function combineStderr(result: ProcessResult): string {
   return result.error ? `${result.stderr}${result.error}` : result.stderr;
+}
+
+async function resolveLoreRoot(repoPath: string): Promise<{ rootPath: string } | { error: string }> {
+  if (!repoPath?.trim()) {
+    return { error: "Repository path is empty." };
+  }
+
+  const rootPath = await findLoreRoot(repoPath);
+  if (!rootPath) {
+    return { error: "Selected folder is not a Lore repository." };
+  }
+
+  return { rootPath };
+}
+
+async function hasLoreDir(rootPath: string): Promise<boolean> {
+  const stats = await fs.stat(path.join(rootPath, ".lore")).catch(() => null);
+  return Boolean(stats?.isDirectory());
 }
 
 async function findLoreRoot(repoPath: string): Promise<string | null> {
