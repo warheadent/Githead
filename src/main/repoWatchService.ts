@@ -1,5 +1,5 @@
 import { watch, type WatchOptions } from "node:fs";
-import { stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { IPC_CHANNELS } from "../shared/ipc";
@@ -99,6 +99,7 @@ export class RepoWatchService {
   private resolveIgnoredDirectoryCandidates: ((candidates: readonly string[]) => Promise<readonly string[]>) | null = null;
   private ignoredDirectories: ReadonlySet<string> = new Set();
   private ignoreRulesChanged = false;
+  private directoryCandidatesOverflowed = false;
   private ignoreUpdateRunning = false;
   private fullIgnoreRefreshQueued = false;
   private readonly pendingIgnoredCandidates = new Set<string>();
@@ -202,6 +203,7 @@ export class RepoWatchService {
     this.resolveIgnoredDirectoryCandidates = null;
     this.ignoredDirectories = new Set();
     this.ignoreRulesChanged = false;
+    this.directoryCandidatesOverflowed = false;
     this.ignoreUpdateRunning = false;
     this.fullIgnoreRefreshQueued = false;
     this.pendingIgnoredCandidates.clear();
@@ -311,8 +313,14 @@ export class RepoWatchService {
   }
 
   private noteDirectoryCandidate(relativePath: string): boolean {
-    if (this.directoryCandidates.size >= MAX_DIRECTORY_CANDIDATES_PER_BURST) return false;
     if (this.checkedDirectories.has(toIgnoreKey(relativePath))) return false;
+    if (this.directoryCandidates.size >= MAX_DIRECTORY_CANDIDATES_PER_BURST) {
+      if (!this.directoryCandidatesOverflowed) {
+        this.directoryCandidatesOverflowed = true;
+        return true;
+      }
+      return false;
+    }
     this.directoryCandidates.add(relativePath);
     return true;
   }
@@ -327,12 +335,14 @@ export class RepoWatchService {
   private processIgnoreTriggers(generation: number): void {
     if (!this.resolveIgnoredDirectories && !this.resolveIgnoredDirectoryCandidates) return;
     const rulesChanged = this.ignoreRulesChanged;
+    const candidatesOverflowed = this.directoryCandidatesOverflowed;
     const candidates = [...this.directoryCandidates];
     this.ignoreRulesChanged = false;
+    this.directoryCandidatesOverflowed = false;
     this.directoryCandidates.clear();
 
-    if (rulesChanged && this.resolveIgnoredDirectories) {
-      this.checkedDirectories.clear();
+    if ((rulesChanged || candidatesOverflowed) && this.resolveIgnoredDirectories) {
+      if (rulesChanged) this.checkedDirectories.clear();
       this.requestFullIgnoreRefresh(generation);
     } else if (candidates.length) {
       void this.inspectDirectoryCandidates(candidates, generation);
@@ -425,7 +435,13 @@ export class RepoWatchService {
     try {
       entries = createIgnoredDirectoryEntries(await resolver(unchecked));
     } catch {
-      return; // Keep the current ignore set.
+      // A single invalid candidate (such as a path inside a submodule or beyond a symlink)
+      // fails `git check-ignore --stdin` for the whole batch; fall back to a full ignore refresh.
+      if (generation === this.watcherGeneration && this.resolveIgnoredDirectories) {
+        this.fullIgnoreRefreshQueued = true;
+        this.pendingIgnoredCandidates.clear();
+      }
+      return;
     }
     if (generation !== this.watcherGeneration || this.fullIgnoreRefreshQueued) return;
     if (!entries.size) return;
@@ -584,7 +600,7 @@ function defaultWatchFactory(
 }
 
 async function defaultIsDirectory(absolutePath: string): Promise<boolean> {
-  return (await stat(absolutePath)).isDirectory();
+  return (await lstat(absolutePath)).isDirectory();
 }
 
 function closeWatcher(watcher: RepoWatcherLike): void {

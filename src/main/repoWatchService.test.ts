@@ -673,10 +673,11 @@ describe("RepoWatchService", () => {
     expect(first.isIgnored("dist/app.js")).toBe(false);
   });
 
-  it("keeps the live watcher intact when candidate ignore check fails", async () => {
-    const resolveIgnoredDirectories = vi.fn(async () => ["dist"]);
+  it("falls back to a full ignore refresh when candidate ignore check fails", async () => {
+    let fullIgnored = ["dist"];
+    const resolveIgnoredDirectories = vi.fn(async () => fullIgnored);
     const resolveIgnoredDirectoryCandidates = vi.fn(async () => {
-      throw new Error("check-ignore failed");
+      throw new Error("fatal: Pathspec 'mod/newdir' is in submodule 'mod'");
     });
     const fixture = createWatchFixture();
     fixture.isDirectory.mockResolvedValue(true);
@@ -687,13 +688,44 @@ describe("RepoWatchService", () => {
     await settle();
     const first = fixture.content();
 
+    fullIgnored = ["dist", "build"];
+    fixture.emitChange("mod/newdir", "rename");
     fixture.emitChange("build", "rename");
     await vi.advanceTimersByTimeAsync(750);
 
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
     expect(first.close).not.toHaveBeenCalled();
-    expect(first.prune).not.toHaveBeenCalled();
+    expect(first.prune).toHaveBeenCalledWith("build");
     expect(first.isIgnored("dist/a.js")).toBe(true);
-    expect(first.isIgnored("build/a.js")).toBe(false);
+    expect(first.isIgnored("build/a.js")).toBe(true);
+  });
+
+  it("falls back to a full ignore refresh when a burst exceeds the per-burst candidate cap", async () => {
+    let fullIgnored: string[] = [];
+    const resolveIgnoredDirectories = vi.fn(async () => fullIgnored);
+    const resolveIgnoredDirectoryCandidates = vi.fn(async () => []);
+    const fixture = createWatchFixture();
+    fixture.isDirectory.mockResolvedValue(true);
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    fullIgnored = ["dist"];
+    for (let index = 0; index < 32; index += 1) {
+      fixture.emitChange(`dir-${index}`, "rename");
+    }
+    // 33rd candidate overflows MAX_DIRECTORY_CANDIDATES_PER_BURST.
+    fixture.emitChange("dist", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(resolveIgnoredDirectoryCandidates).not.toHaveBeenCalled();
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(first.prune).toHaveBeenCalledWith("dist");
+    expect(first.isIgnored("dist/bundle.js")).toBe(true);
   });
 
   it("checks a new non-ignored directory only once", async () => {

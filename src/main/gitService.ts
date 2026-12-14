@@ -4137,7 +4137,11 @@ export class GitService {
     for (const directory of directories) {
       if (directory.includes("\0")) continue;
       const normalized = directory.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
-      if (!normalized || normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) continue;
+      if (
+        !normalized ||
+        normalized.startsWith(":") ||
+        normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
+      ) continue;
       if (seen.has(normalized)) continue;
       seen.add(normalized);
       candidates.push(normalized);
@@ -4188,6 +4192,7 @@ export class GitService {
 
     for (const batch of chunkGitStatusPaths(matched)) {
       let pending = "";
+      let streamed = false;
       const lsResult = await this.runner.run("git", [
         "-C",
         repoPath,
@@ -4202,6 +4207,7 @@ export class GitService {
         timeoutMs,
         onOutput: ({ stream, text }) => {
           if (stream !== "stdout") return;
+          streamed = true;
           const tokens = (pending + text).split("\0");
           pending = tokens.pop() ?? "";
           for (const token of tokens) recordTracked(token);
@@ -4211,7 +4217,7 @@ export class GitService {
         throw new Error(lsResult.error || lsResult.stderr.trim() || "Unable to inspect tracked files in ignored directories.");
       }
       if (pending) recordTracked(pending);
-      if (lsResult.stdout) {
+      if (!streamed && lsResult.stdout) {
         for (const token of lsResult.stdout.split("\0")) recordTracked(token);
       }
     }
