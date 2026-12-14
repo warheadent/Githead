@@ -340,7 +340,8 @@ import {
 import { isGitHubView, isGuestView, type GuestView } from "./workspaceViews";
 import { applyHistoryPage, fullHistoryRead, historyReadRequest, planHistoryRead, type HistoryRead } from "./historyPaging";
 import { buildCommitGraphLayout, COMMIT_GRAPH_COLOR_COUNT, COMMIT_GRAPH_ROW_HEIGHT, type CommitGraphLayout } from "./commitGraph";
-import { countDiffLineChanges, type DiffLineChangeCounts } from "./diffParser";
+import { countDiffGroupLineChanges, type DiffLineChangeCounts } from "./diffParser";
+import { parseDiffGroups } from "./diffProcessingPlain";
 import { DiffRows, type DiffHunkAction } from "./DiffRows";
 import { areFileDiffsEqual } from "./diffFreshness";
 import { getCommitFileStatusVisuals, getFileStatusVisuals, type FileStatusVisuals } from "./fileStatusVisuals";
@@ -11390,9 +11391,17 @@ function DiffPanel({
 }): ReactNode {
   const [showPreview, setShowPreview] = useState(false);
   const fileHeader = variant !== "default";
-  const diffText = fileHeader && diff?.kind === "text" && !diff.truncated ? diff.text : null;
+  const textDiffBody = diff?.kind === "text" ? diff.text : null;
+  const textDiffTruncated = diff?.kind === "text" ? Boolean(diff.truncated) : false;
+  const parsedDiffGroups = useMemo(
+    () => textDiffBody === null ? undefined : parseDiffGroups({ filePath, text: textDiffBody, truncated: textDiffTruncated }),
+    [filePath, textDiffBody, textDiffTruncated]
+  );
   // A truncated diff would undercount, so the header shows no stats for it.
-  const lineChanges = useMemo(() => diffText === null ? null : countDiffLineChanges(diffText), [diffText]);
+  const lineChanges = useMemo(
+    () => fileHeader && parsedDiffGroups && !textDiffTruncated ? countDiffGroupLineChanges(parsedDiffGroups) : null,
+    [fileHeader, parsedDiffGroups, textDiffTruncated]
+  );
   const previewKey = previewSource
     ? `${repoPath}\0${filePath}\0${previewSource.kind}\0${previewSource.kind === "commit" ? previewSource.hash : ""}`
     : "";
@@ -11437,7 +11446,7 @@ function DiffPanel({
         : (
           <OptionalFeatureBoundary name="Markdown preview">
             <MarkdownDocument key={previewKey} text={preview.text ?? ""} repoPath={repoPath} path={filePath} source={previewSource} readingPosition={readingPosition} revision={preview.revision} refreshing={preview.loading} error={preview.error}
-              diff={diff?.kind === "text" ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} /> : undefined} />
+              diff={diff?.kind === "text" ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} groups={parsedDiffGroups} /> : undefined} />
           </OptionalFeatureBoundary>
         );
   } else if (loading && !diff) {
@@ -11445,7 +11454,7 @@ function DiffPanel({
   } else if (diff) {
     outputClass = `diff-output ${diff.kind}${diff.kind === "text" && wrapLines ? " is-wrapped" : ""}`;
     content = diff.kind === "text"
-      ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} />
+      ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} groups={parsedDiffGroups} />
       : diff.kind === "image"
         ? <ImageDiffView filePath={filePath} before={diff.before} after={diff.after} {...(onDownloadImage ? { onDownload: onDownloadImage } : {})} downloading={previewDownloadLoading} />
         : diff.text;
