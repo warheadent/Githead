@@ -3,7 +3,11 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { GitBranch } from "lucide-react";
-import { REFERENCE_PICKER_ROW_LIMIT, ReferencePicker, filterReferenceOptions } from "./ReferencePicker";
+import { ReferencePicker, filterReferenceOptions, type ReferencePickerOption } from "./ReferencePicker";
+
+const scrollTops = new WeakMap<Element, number>();
+const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+const originalScrollTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class {
@@ -11,12 +15,30 @@ beforeEach(() => {
     unobserve() {}
     disconnect() {}
   });
+  // jsdom has no layout: give the virtual list a 240px viewport and a scroll position it can move.
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 240 });
+  Object.defineProperty(Element.prototype, "scrollTop", {
+    configurable: true,
+    get(this: Element) { return scrollTops.get(this) ?? 0; },
+    set(this: Element, value: number) { scrollTops.set(this, Math.max(0, value)); }
+  });
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  if (originalClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", originalClientHeight);
+  if (originalScrollTop) Object.defineProperty(Element.prototype, "scrollTop", originalScrollTop);
 });
+
+function manyOptions(count: number, prefix = "ref"): ReferencePickerOption[] {
+  return Array.from({ length: count }, (_, index) => ({ value: `${prefix}-${index}`, label: `${prefix}-${index}` }));
+}
+
+function activeOption(search: HTMLElement): HTMLElement | null {
+  const id = search.getAttribute("aria-activedescendant");
+  return id ? document.getElementById(id) : null;
+}
 
 describe("ReferencePicker", () => {
   it("filters options and selects with the keyboard", async () => {
@@ -90,38 +112,6 @@ describe("ReferencePicker", () => {
     expect(featureOption.classList.contains("is-active")).toBe(false);
   });
 
-  it("renders a bounded list, ranks exact matches before the cap and keeps groups together", async () => {
-    const user = userEvent.setup();
-    const onValueChange = vi.fn();
-    const options = [
-      ...Array.from({ length: REFERENCE_PICKER_ROW_LIMIT + 20 }, (_, index) => ({
-        value: `v1.${index}`,
-        label: `v1.${index}`,
-        group: index % 2 ? "Remote" : "Local"
-      })),
-      { value: "v1", label: "v1", group: "Remote" }
-    ];
-    render(<ReferencePicker value="" options={options} ariaLabel="Select tag" searchPlaceholder="Search tags" onValueChange={onValueChange} />);
-
-    await user.click(screen.getByRole("button", { name: "Select tag" }));
-    expect(screen.getAllByRole("option")).toHaveLength(REFERENCE_PICKER_ROW_LIMIT);
-    expect(screen.getByText("21 more. Type to search.")).toBeTruthy();
-
-    const search = screen.getByRole("combobox", { name: "Search tags" });
-    fireEvent.change(search, { target: { value: "v1" } });
-    expect(screen.getAllByRole("option")).toHaveLength(REFERENCE_PICKER_ROW_LIMIT);
-    expect(screen.getByText("21 more matches. Refine your search.")).toBeTruthy();
-    // Groups keep their order, so the exact match leads the Remote group.
-    expect(screen.getAllByText("Local")).toHaveLength(1);
-    expect(screen.getAllByText("Remote")).toHaveLength(1);
-    const remoteRows = screen.getAllByRole("option").filter((row) => !/^v1\.\d*[02468]$/.test(row.textContent ?? ""));
-    expect(remoteRows[0]?.textContent).toBe("v1");
-
-    fireEvent.change(search, { target: { value: "v1.119" } });
-    fireEvent.keyDown(search, { key: "Enter" });
-    expect(onValueChange).toHaveBeenCalledWith("v1.119");
-  });
-
   it("moves the hover highlight without dropping keyboard navigation", async () => {
     const user = userEvent.setup();
     const onValueChange = vi.fn();
@@ -150,9 +140,114 @@ describe("ReferencePicker", () => {
     expect(onValueChange).toHaveBeenCalledWith("c");
   });
 
-  it("keeps input order when the query matches without ranking differences", () => {
-    const options = [{ value: "x/feature-b", label: "x/feature-b" }, { value: "x/feature-a", label: "x/feature-a" }];
-    expect(filterReferenceOptions(options, "feature").visible.map((option) => option.value)).toEqual(["x/feature-b", "x/feature-a"]);
-    expect(filterReferenceOptions(options, "").visible).toBe(options);
+  it("opens on a selected value far down a long list and keeps it reachable", async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    render(<ReferencePicker value="ref-140" options={manyOptions(150)} ariaLabel="Select ref" searchPlaceholder="Search" onValueChange={onValueChange} />);
+
+    await user.click(screen.getByRole("button", { name: "Select ref" }));
+    const search = screen.getByRole("combobox", { name: "Search" });
+    // Only a window of rows is mounted, and it includes the revealed selection.
+    expect(screen.getAllByRole("option").length).toBeLessThan(40);
+    expect(activeOption(search)?.textContent).toBe("ref-140");
+    expect(activeOption(search)?.getAttribute("aria-selected")).toBe("true");
+    expect(activeOption(search)?.getAttribute("aria-posinset")).toBe("141");
+    expect(activeOption(search)?.getAttribute("aria-setsize")).toBe("150");
+
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(activeOption(search)?.textContent).toBe("ref-141");
+    expect(activeOption(search)?.classList.contains("is-active")).toBe(true);
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onValueChange).toHaveBeenCalledWith("ref-141");
+  });
+
+  it("reaches a trailing pseudo-row past a long option list with the keyboard", async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    render(
+      <ReferencePicker
+        value=""
+        options={[...manyOptions(150, "branch"), { value: "__new__", label: "New branch…" }]}
+        ariaLabel="Select destination branch"
+        searchPlaceholder="Search"
+        onValueChange={onValueChange}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Select destination branch" }));
+    const search = screen.getByRole("combobox", { name: "Search" });
+    expect(activeOption(search)?.textContent).toBe("branch-0");
+    // ArrowUp wraps to the last row, which the list scrolls into view and mounts.
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(activeOption(search)?.textContent).toBe("New branch…");
+    expect(screen.getByRole("listbox", { name: "Select destination branch" }).scrollTop).toBeGreaterThan(0);
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onValueChange).toHaveBeenCalledWith("__new__");
+  });
+
+  it("keeps detail-only matches reachable after the name matches", async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    render(
+      <ReferencePicker
+        value=""
+        options={[
+          { value: "v2.0.0", label: "v2.0.0", detail: "hotfix rollup" },
+          ...manyOptions(150, "hotfix")
+        ]}
+        ariaLabel="Select tag"
+        searchPlaceholder="Search"
+        onValueChange={onValueChange}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Select tag" }));
+    const search = screen.getByRole("combobox", { name: "Search" });
+    fireEvent.change(search, { target: { value: "hotfix" } });
+    expect(activeOption(search)?.textContent).toBe("hotfix-0");
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(activeOption(search)?.textContent).toBe("v2.0.0hotfix rollup");
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onValueChange).toHaveBeenCalledWith("v2.0.0");
+  });
+
+  it("clamps the active option when the options shrink while the picker is open", async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    const { rerender } = render(
+      <ReferencePicker value="" options={manyOptions(5)} ariaLabel="Select ref" searchPlaceholder="Search" onValueChange={onValueChange} />
+    );
+
+    await user.click(screen.getByRole("button", { name: "Select ref" }));
+    const search = screen.getByRole("combobox", { name: "Search" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(activeOption(search)?.textContent).toBe("ref-3");
+
+    rerender(<ReferencePicker value="" options={manyOptions(2)} ariaLabel="Select ref" searchPlaceholder="Search" onValueChange={onValueChange} />);
+    expect(activeOption(search)?.textContent).toBe("ref-1");
+    expect(activeOption(search)?.classList.contains("is-active")).toBe(true);
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(activeOption(search)?.textContent).toBe("ref-0");
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onValueChange).toHaveBeenCalledWith("ref-0");
+  });
+
+  it("ranks matches within their group, full names before leaves, and keeps input order among ties", () => {
+    const options: ReferencePickerOption[] = [
+      { value: "feature/main-fix", label: "feature/main-fix", group: "Local" },
+      { value: "domain", label: "domain", group: "Local" },
+      { value: "zz/main", label: "zz/main", group: "Local" },
+      { value: "main", label: "main", group: "Local" },
+      { value: "origin/main", label: "origin/main", group: "Remote" },
+      { value: "origin/x", label: "origin/x", detail: "main mirror", group: "Remote" }
+    ];
+    expect(filterReferenceOptions(options, "main").map((option) => option.value)).toEqual([
+      "main", "zz/main", "feature/main-fix", "domain", "origin/main", "origin/x"
+    ]);
+    const ties = [{ value: "x/feature-b", label: "x/feature-b" }, { value: "x/feature-a", label: "x/feature-a" }];
+    expect(filterReferenceOptions(ties, "feature").map((option) => option.value)).toEqual(["x/feature-b", "x/feature-a"]);
+    expect(filterReferenceOptions(ties, "")).toBe(ties);
   });
 });

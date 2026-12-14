@@ -4,10 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { scoreReferenceMatch } from "./referenceMatch";
+import { areVirtualRowPropsEqual, FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
+import { rankMatches, scoreReferenceMatch } from "./referenceMatch";
 
-/** Option rows rendered at once. Longer lists show a count and ask the user to type or refine the search. */
-export const REFERENCE_PICKER_ROW_LIMIT = 100;
+/** Height of every list row, option or group heading. It matches the .reference-picker-row CSS. */
+export const REFERENCE_PICKER_ROW_HEIGHT = 34;
 
 export interface ReferencePickerOption {
   value: string;
@@ -22,6 +23,11 @@ export interface ReferencePickerAction {
   icon?: ReactNode;
   onSelect: () => void;
 }
+
+/** A virtual list row: a group heading or an option with its index among the options. */
+type ReferencePickerRowItem =
+  | { kind: "group"; key: string; label: string }
+  | { kind: "option"; key: string; option: ReferencePickerOption; optionIndex: number };
 
 export function ReferencePicker({
   id,
@@ -59,23 +65,24 @@ export function ReferencePicker({
   const generatedId = useId();
   const listId = `${generatedId}-list`;
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [actionsHovered, setActionsHovered] = useState(false);
   const selected = options.find((option) => option.value === value) ?? null;
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const { visible: filteredOptions, omittedCount } = useMemo(
-    () => filterReferenceOptions(options, normalizedQuery),
-    [normalizedQuery, options]
-  );
+  const filteredOptions = useMemo(() => filterReferenceOptions(options, normalizedQuery), [normalizedQuery, options]);
+  const rows = useMemo(() => buildRows(filteredOptions), [filteredOptions]);
   const trimmedQuery = query.trim();
   const showCustomValue = Boolean(
     customValueLabel &&
     trimmedQuery &&
     !options.some((option) => option.value.toLocaleLowerCase() === trimmedQuery.toLocaleLowerCase())
   );
+  // Options can shrink while the picker is open, so the stored index is clamped to the current list.
   const resolvedActiveIndex = Math.min(activeIndex, Math.max(0, filteredOptions.length - 1));
+  const activeOption = filteredOptions[resolvedActiveIndex] ?? null;
 
   const close = useCallback((): void => {
     setOpen(false);
@@ -100,14 +107,14 @@ export function ReferencePicker({
       event.preventDefault();
       if (filteredOptions.length === 0) return;
       const delta = event.key === "ArrowDown" ? 1 : -1;
-      setActiveIndex((current) => (current + delta + filteredOptions.length) % filteredOptions.length);
+      setActionsHovered(false);
+      setActiveIndex((resolvedActiveIndex + delta + filteredOptions.length) % filteredOptions.length);
       return;
     }
     if (event.key === "Enter") {
-      const option = filteredOptions[resolvedActiveIndex];
-      if (option) {
+      if (activeOption) {
         event.preventDefault();
-        choose(option);
+        choose(activeOption);
       } else if (showCustomValue) {
         event.preventDefault();
         onValueChange(trimmedQuery);
@@ -116,16 +123,31 @@ export function ReferencePicker({
     }
   };
 
-  let previousGroup: string | undefined;
+  const renderRow = (row: ReferencePickerRowItem, _index: number, rowProps: VirtualRowProps): ReactNode => (
+    row.kind === "group" ? (
+      <p className="reference-picker-row reference-picker-group" role="presentation" style={rowProps.style}>{row.label}</p>
+    ) : (
+      <ReferencePickerRow
+        id={`${listId}-${row.optionIndex}`}
+        option={row.option}
+        index={row.optionIndex}
+        setSize={filteredOptions.length}
+        selected={row.option.value === value}
+        active={!actionsHovered && row.optionIndex === resolvedActiveIndex}
+        rowProps={rowProps}
+        onHover={hover}
+        onChoose={choose}
+      />
+    )
+  );
 
   return (
     <Popover open={open} onOpenChange={(nextOpen) => {
       setOpen(nextOpen);
-      if (!nextOpen) {
-        setQuery("");
-        setActiveIndex(0);
-        setActionsHovered(false);
-      }
+      setQuery("");
+      setActionsHovered(false);
+      // Open on the selected option so a value far down a long list is revealed and highlighted.
+      setActiveIndex(nextOpen ? Math.max(0, options.findIndex((option) => option.value === value)) : 0);
     }}>
       <PopoverTrigger asChild>
         <Button
@@ -160,48 +182,39 @@ export function ReferencePicker({
             aria-label={searchPlaceholder}
             aria-controls={listId}
             aria-expanded={open}
-            aria-activedescendant={filteredOptions.length ? `${listId}-${resolvedActiveIndex}` : undefined}
+            aria-activedescendant={activeOption ? `${listId}-${resolvedActiveIndex}` : undefined}
             autoComplete="off"
             placeholder={searchPlaceholder}
             value={query}
             onChange={(event) => {
               setQuery(event.currentTarget.value);
               setActiveIndex(0);
+              if (listRef.current) listRef.current.scrollTop = 0;
             }}
             onKeyDown={handleSearchKeyDown}
           />
         </div>
-        <div id={listId} className="reference-picker-list" role="listbox" aria-label={ariaLabel}>
-          {filteredOptions.length ? filteredOptions.map((option, index) => {
-            const showGroup = Boolean(option.group && option.group !== previousGroup);
-            previousGroup = option.group;
-            return (
-              <ReferencePickerRow
-                key={option.value}
-                id={`${listId}-${index}`}
-                option={option}
-                index={index}
-                showGroup={showGroup}
-                selected={option.value === value}
-                active={!actionsHovered && index === resolvedActiveIndex}
-                onHover={hover}
-                onChoose={choose}
-              />
-            );
-          }) : !showCustomValue ? <p className="reference-picker-empty">{emptyMessage}</p> : null}
-          {omittedCount ? (
-            <p className="reference-picker-more" role="none">
-              {normalizedQuery
-                ? `${omittedCount} more ${omittedCount === 1 ? "match" : "matches"}. Refine your search.`
-                : `${omittedCount} more. Type to search.`}
-            </p>
-          ) : null}
-          {showCustomValue ? (
+        <FixedSizeVirtualList
+          id={listId}
+          className={cn("reference-picker-list", rows.length === 0 && "is-empty")}
+          listRef={listRef}
+          items={rows}
+          itemKey={getRowKey}
+          rowHeight={REFERENCE_PICKER_ROW_HEIGHT}
+          overscan={6}
+          ariaLabel={ariaLabel}
+          multiSelectable={false}
+          selectedKey={activeOption ? getOptionRowKey(activeOption) : null}
+          renderItem={renderRow}
+        />
+        {filteredOptions.length === 0 && !showCustomValue ? <p className="reference-picker-empty">{emptyMessage}</p> : null}
+        {showCustomValue ? (
+          <div className="reference-picker-custom">
             <button type="button" className={cn("reference-picker-option", filteredOptions.length === 0 && "is-active")} onClick={() => { onValueChange(trimmedQuery); close(); }}>
               <span className="reference-picker-option-label">{customValueLabel?.(trimmedQuery)}</span>
             </button>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
         {actions.length ? (
           <div
             className="reference-picker-actions"
@@ -225,11 +238,24 @@ interface ReferencePickerRowProps {
   id: string;
   option: ReferencePickerOption;
   index: number;
-  showGroup: boolean;
+  setSize: number;
   selected: boolean;
   active: boolean;
+  rowProps: VirtualRowProps;
   onHover: (index: number) => void;
   onChoose: (option: ReferencePickerOption) => void;
+}
+
+function areRowPropsEqual(previous: ReferencePickerRowProps, next: ReferencePickerRowProps): boolean {
+  return previous.id === next.id
+    && previous.option === next.option
+    && previous.index === next.index
+    && previous.setSize === next.setSize
+    && previous.selected === next.selected
+    && previous.active === next.active
+    && previous.onHover === next.onHover
+    && previous.onChoose === next.onChoose
+    && areVirtualRowPropsEqual(previous.rowProps, next.rowProps);
 }
 
 /** Memoized so moving the highlight re-renders only the rows that gain or lose it. */
@@ -237,62 +263,84 @@ const ReferencePickerRow = memo(function ReferencePickerRow({
   id,
   option,
   index,
-  showGroup,
+  setSize,
   selected,
   active,
+  rowProps,
   onHover,
   onChoose
 }: ReferencePickerRowProps): ReactNode {
   return (
-    <div>
-      {showGroup ? <p className="reference-picker-group">{option.group}</p> : null}
-      <button
-        id={id}
-        type="button"
-        role="option"
-        aria-selected={selected}
-        className={cn("reference-picker-option", active && "is-active")}
-        onMouseMove={() => {
-          if (!active) onHover(index);
-        }}
-        onClick={() => onChoose(option)}
-      >
-        <span className="reference-picker-option-icon">{option.icon}</span>
-        <span className="reference-picker-option-label">{option.label}</span>
-        {option.detail ? <span className="reference-picker-option-detail">{option.detail}</span> : null}
-        {selected ? <Check className="reference-picker-option-check" /> : null}
-      </button>
-    </div>
+    <button
+      id={id}
+      type="button"
+      role="option"
+      aria-selected={selected}
+      // Group headings share the virtual list, so position and size count options only.
+      aria-posinset={index + 1}
+      aria-setsize={setSize}
+      tabIndex={-1}
+      style={rowProps.style}
+      className={cn("reference-picker-row reference-picker-option", active && "is-active")}
+      onMouseMove={() => {
+        if (!active) onHover(index);
+      }}
+      onClick={() => onChoose(option)}
+    >
+      <span className="reference-picker-option-icon">{option.icon}</span>
+      <span className="reference-picker-option-label">{option.label}</span>
+      {option.detail ? <span className="reference-picker-option-detail">{option.detail}</span> : null}
+      {selected ? <Check className="reference-picker-option-check" /> : null}
+    </button>
   );
-});
+}, areRowPropsEqual);
+
+function getOptionRowKey(option: ReferencePickerOption): string {
+  return `option:${option.value}`;
+}
+
+function getRowKey(row: ReferencePickerRowItem): string {
+  return row.key;
+}
+
+/** Adds a heading row wherever the group changes. */
+function buildRows(options: readonly ReferencePickerOption[]): ReferencePickerRowItem[] {
+  const rows: ReferencePickerRowItem[] = [];
+  let previousGroup: string | undefined;
+  options.forEach((option, optionIndex) => {
+    if (option.group && option.group !== previousGroup) {
+      rows.push({ kind: "group", key: `group:${rows.length}:${option.group}`, label: option.group });
+    }
+    previousGroup = option.group;
+    rows.push({ kind: "option", key: getOptionRowKey(option), option, optionIndex });
+  });
+  return rows;
+}
 
 /**
- * Keeps the options whose label, detail or group contains the lowercase query, then caps them at
- * REFERENCE_PICKER_ROW_LIMIT. While searching, matches are ranked by name within their group (groups keep their first
- * appearance order and ties keep their input order), so exact and prefix matches survive the cap.
+ * Keeps the options whose label, detail or group contains the lowercase query. While searching, matches are ranked by
+ * name within their group (groups keep their first-appearance order and equal scores keep their input order), so
+ * exact and prefix matches lead. Options that match only by detail or group score 0 and follow them. Nothing is
+ * dropped: the list is virtualized, so every match stays reachable.
  */
 export function filterReferenceOptions(
   options: readonly ReferencePickerOption[],
-  normalizedQuery: string,
-  limit = REFERENCE_PICKER_ROW_LIMIT
-): { visible: readonly ReferencePickerOption[]; omittedCount: number } {
-  let matches: readonly ReferencePickerOption[] = options;
-  if (normalizedQuery) {
-    const groupOrder = new Map<string | undefined, number>();
-    const scored: Array<{ option: ReferencePickerOption; group: number; score: number }> = [];
-    for (const option of options) {
-      if (!`${option.label}\n${option.detail ?? ""}\n${option.group ?? ""}`.toLocaleLowerCase().includes(normalizedQuery)) continue;
-      let group = groupOrder.get(option.group);
-      if (group === undefined) {
-        group = groupOrder.size;
-        groupOrder.set(option.group, group);
-      }
-      scored.push({ option, group, score: scoreReferenceMatch(option.label, [normalizedQuery], normalizedQuery) });
-    }
-    // Array.prototype.sort is stable, so equal scores keep their input order.
-    scored.sort((left, right) => left.group - right.group || right.score - left.score);
-    matches = scored.map((entry) => entry.option);
+  normalizedQuery: string
+): readonly ReferencePickerOption[] {
+  if (!normalizedQuery) return options;
+  const groupOrder = new Map<string | undefined, number>();
+  for (const option of options) {
+    if (!groupOrder.has(option.group)) groupOrder.set(option.group, groupOrder.size);
   }
-  if (matches.length <= limit) return { visible: matches, omittedCount: 0 };
-  return { visible: matches.slice(0, limit), omittedCount: matches.length - limit };
+  const tokens = [normalizedQuery];
+  // An earlier group always outranks a later one: its weight exceeds any single-token match score.
+  return rankMatches(
+    options,
+    (option) => `${option.label}\n${option.detail ?? ""}\n${option.group ?? ""}`.toLocaleLowerCase().includes(normalizedQuery),
+    (option) => (groupOrder.size - groupOrder.get(option.group)!) * GROUP_RANK_WEIGHT
+      + scoreReferenceMatch(option.label, tokens, normalizedQuery)
+  );
 }
+
+/** Larger than the best single-token scoreReferenceMatch result (110 + 20). */
+const GROUP_RANK_WEIGHT = 1_000;

@@ -201,6 +201,23 @@ describe("FixedSizeVirtualList", () => {
     expect(screen.getByText("file-50")).toBeTruthy();
   });
 
+  it("measures its offset in layout pixels while a CSS transform scales the list", () => {
+    renderList();
+    const list = screen.getByRole("listbox", { name: "Files" });
+    const spacer = list.querySelector<HTMLElement>(".virtual-list-spacer")!;
+    Object.defineProperty(list, "scrollTop", { configurable: true, writable: true, value: 1_000 });
+    // A zoom-in animation at 95%: client rects shrink, but scrollTop and offsetHeight stay in layout pixels.
+    const scale = 0.95;
+    Object.defineProperty(list, "offsetHeight", { configurable: true, value: 100 });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 50, height: 100 * scale, width: 200 } as DOMRect);
+    vi.spyOn(spacer, "getBoundingClientRect").mockImplementation(() => ({ top: 50 - list.scrollTop * scale, height: 2_000 * scale, width: 200 } as DOMRect));
+    act(() => resizeCallback?.([], {} as ResizeObserver));
+    const options = screen.getAllByRole("option");
+    // Rows 50-54 are in view; without the scale correction the window lands about 50px (2.5 rows) off.
+    expect(options[0]?.textContent).toBe("file-48");
+    expect(options.at(-1)?.textContent).toBe("file-56");
+  });
+
   it("clamps scroll position when the item set shrinks", () => {
     const items = Array.from({ length: 100 }, (_, index) => `file-${index}`);
     const view = renderList(items);

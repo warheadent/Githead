@@ -33,6 +33,8 @@ export function areVirtualRowPropsEqual(previous: VirtualRowProps, next: Virtual
 }
 
 interface FixedSizeVirtualListProps<T> {
+  /** The list element's id, such as the target of a combobox's aria-controls. */
+  id?: string | undefined;
   items: readonly T[];
   itemKey: (item: T) => string;
   rowHeight: number;
@@ -124,12 +126,17 @@ function computeVisibleRange(
 
 /**
  * Measures the spacer rather than the list root, so the root's padding is not counted as rows.
- * A container without a layout box, such as a hidden tab, keeps the last known offset.
+ * A container without a layout box, such as a hidden tab, keeps the last known offset. Client rects include CSS
+ * transforms, such as a popover's zoom-in animation, so the distance is divided by the container's vertical scale;
+ * otherwise a scaled list deep in its scroll range would compute an offset of thousands of pixels and render the
+ * wrong rows.
  */
 function getSpacerOffset(container: HTMLElement, spacer: HTMLElement, lastOffset: number): number {
   const containerRect = container.getBoundingClientRect();
   if (containerRect.width === 0 && containerRect.height === 0) return lastOffset;
-  return spacer.getBoundingClientRect().top - containerRect.top - container.clientTop + container.scrollTop;
+  const layoutHeight = container.offsetHeight;
+  const scale = layoutHeight > 0 && containerRect.height > 0 ? containerRect.height / layoutHeight : 1;
+  return (spacer.getBoundingClientRect().top - containerRect.top) / scale - container.clientTop + container.scrollTop;
 }
 
 function getScrollPaddingTop(container: HTMLElement): number {
@@ -149,6 +156,7 @@ function revealRow(frame: Readonly<ScrollFrame>, index: number, rowHeight: numbe
 }
 
 export function FixedSizeVirtualList<T>({
+  id,
   items,
   itemKey,
   rowHeight,
@@ -460,6 +468,7 @@ export function FixedSizeVirtualList<T>({
   return (
     <div
       ref={setScrollerRef}
+      id={id}
       className={embedded ? (className ? `${className} is-embedded` : "is-embedded") : className}
       style={style}
       role={role}
