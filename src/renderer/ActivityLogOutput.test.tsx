@@ -169,4 +169,43 @@ describe("ActivityLogOutput", () => {
     expect(disconnects).toBe(1);
     expect(observed.size).toBe(0);
   });
+
+  it("retains measured row heights when row content or wrapLines changes without changing pixel height", () => {
+    let observe: ResizeObserverCallback = () => {};
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { observe = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+
+    let log = appendActivityLogEvent(createActivityLogState(), {
+      runId: "progress", action: "Build", stream: "stdout", text: "progress 10%", timestamp: "2026-09-04T12:00:00Z"
+    });
+    const view = render(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
+    const rows = [...view.container.querySelectorAll<HTMLElement>("[data-log-row]")];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ height: 55 } as DOMRect);
+
+    act(() => observe(rows.map((target) => ({ target }) as unknown as ResizeObserverEntry), {} as ResizeObserver));
+    const space = view.container.querySelector<HTMLElement>(".activity-log-virtual-space");
+    expect(space?.style.height).toBe("110px");
+
+    // Appending to the same line updates block.html without changing pixel height (ResizeObserver does not re-fire).
+    log = appendActivityLogEvent(log, {
+      runId: "progress", action: "Build", stream: "stdout", text: " 20%", timestamp: "2026-09-04T12:00:01Z"
+    });
+    view.rerender(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
+    expect(space?.style.height).toBe("110px");
+
+    // Completing the run updates run.endedAt and toggling wrapLines keeps the measured 55px heights.
+    log = appendActivityLogEvent(log, {
+      runId: "progress", action: "Build", stream: "system", text: "", timestamp: "2026-09-04T12:00:02Z", exitCode: 0
+    });
+    view.rerender(<ActivityLogOutput log={log} wrapLines onCopyRun={() => {}} />);
+    expect(space?.style.height).toBe("110px");
+  });
 });

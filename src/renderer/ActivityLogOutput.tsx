@@ -170,6 +170,32 @@ export function ActivityLogOutput({ log, wrapLines, onCopyRun, runId = null }: {
   }, []);
 
   useLayoutEffect(() => {
+    const output = outputRef.current;
+    if (!output) return;
+    const width = output.offsetWidth;
+    setMeasurements((current) => {
+      let next = current;
+      for (const node of mountedRowsRef.current) {
+        const key = node.dataset.logRow;
+        if (!key) continue;
+        const row = rowByKey.get(key);
+        if (!row) continue;
+        const content = row.block?.html ?? row.run?.endedAt;
+        const previous = current.get(key);
+        if (previous && previous.width === width && previous.wrapped === wrapLines && previous.content === content) {
+          continue;
+        }
+        const height = node.getBoundingClientRect().height;
+        if (height > 0 && (previous?.height !== height || previous.width !== width || previous.wrapped !== wrapLines || previous.content !== content)) {
+          if (next === current) next = new Map(current);
+          next.set(key, { height, width, wrapped: wrapLines, content });
+        }
+      }
+      return next;
+    });
+  }, [rowByKey, wrapLines, viewport.width]);
+
+  useLayoutEffect(() => {
     setMeasurements((current) => {
       if (current.size === 0) return current;
       let pruned: Map<string, RowMeasurement> | null = null;

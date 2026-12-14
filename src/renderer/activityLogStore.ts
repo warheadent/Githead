@@ -180,9 +180,18 @@ export class ActivityLogStore {
       return;
     }
 
-    const blocksEvicted = next.blocks.length < prevState.blocks.length
-      || (prevState.blocks.length > 0 && next.blocks[0] !== prevState.blocks[0])
-      || next.trimmed !== prevState.trimmed;
+    const prevBlocks = prevState.blocks;
+    const nextBlocks = next.blocks;
+    let blocksEvicted = nextBlocks.length < prevBlocks.length || next.trimmed !== prevState.trimmed;
+    if (!blocksEvicted && prevBlocks.length > 0 && nextBlocks !== prevBlocks) {
+      if (nextBlocks[0]?.id !== prevBlocks[0]!.id) {
+        blocksEvicted = true;
+      } else if (prevBlocks[0]!.kind === "notice" && prevBlocks.length > 1 && nextBlocks[1]?.id !== prevBlocks[1]!.id) {
+        blocksEvicted = true;
+      } else if (nextBlocks[prevBlocks.length - 1]?.id !== prevBlocks[prevBlocks.length - 1]!.id) {
+        blocksEvicted = true;
+      }
+    }
     const prevRun = findRunByIdFromEnd(prevState.runs, event.runId);
     const repoChanged = Boolean(prevRun && run && prevRun.repoPath !== run.repoPath);
 
