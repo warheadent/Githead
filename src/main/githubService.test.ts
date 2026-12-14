@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { GitHubRepository } from "../shared/types";
 import { DefaultGitHubClient, GitHubHttpError, type GitHubApiClient, type GitHubClientRequest, type GitHubClientResponse } from "./githubClient";
-import { GitHubService } from "./githubService";
+import { forgetUnpublishedHistoryAfterPush, GitHubService } from "./githubService";
 
 const repository: GitHubRepository = {
   owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead"
@@ -765,18 +765,56 @@ describe("GitHubService history insights cache", () => {
     expect(client.requestedShas()).toEqual([sha(1), sha(2)]);
   });
 
-  it("refetches every commit on an explicit refresh and caches the result", async () => {
+  it("resumes after a failed batch when Retry asks again", async () => {
     const client = new GraphQlCommitClient();
+    // All three batches start together; the middle one is rate limited.
+    client.fail = (call) => call === 1 ? new GitHubHttpError("rate limited", 403, new Headers({ "x-ratelimit-remaining": "0" }), {}) : undefined;
     const service = new GitHubService(provider(repository), client);
-    await service.getHistoryInsights(request(range(30)));
-    client.shape = () => ({ prState: "MERGED", checks: "FAILURE" });
+    const shas = range(60);
+    await expect(service.getHistoryInsights(request(shas))).resolves.toMatchObject({ ok: false, error: { kind: "rateLimited" } });
+    expect(client.calls).toHaveLength(3);
+
+    client.fail = undefined;
     client.calls.length = 0;
-    const refreshed = await service.getHistoryInsights({ ...request(range(30)), refresh: true });
-    expect(client.requestedShas()).toEqual(range(30));
-    expect(refreshed.ok && refreshed.data.commits.every((commit) => commit.checkState === "failure")).toBe(true);
+    const retried = await service.getHistoryInsights(request(shas));
+    expect(client.requestedShas()).toEqual(shas.slice(20, 40));
+    expect(retried.ok && retried.data.commits).toHaveLength(60);
+  });
+
+  it("skips resolving the repository after a push when no unknown commits are cached", async () => {
+    const client = new GraphQlCommitClient();
+    const repositories = provider(repository);
+    const service = new GitHubService(repositories, client);
+    await service.getHistoryInsights(request(range(2)));
+    vi.mocked(repositories.getGitHubRepository).mockClear();
+    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
+    expect(repositories.getGitHubRepository).not.toHaveBeenCalled();
+  });
+
+  it("keeps unknown commits cached when the repository cannot be resolved after a push", async () => {
+    const client = new GraphQlCommitClient();
+    client.shape = () => null;
+    const repositories = provider(repository);
+    const service = new GitHubService(repositories, client);
+    await service.getHistoryInsights(request(range(1)));
+    vi.mocked(repositories.getGitHubRepository).mockRejectedValueOnce(new Error("git failed"));
+    await expect(service.forgetUnpublishedHistoryCommits("D:\\Repo")).resolves.toBeUndefined();
     client.calls.length = 0;
-    await expect(service.getHistoryInsights(request(range(30)))).resolves.toEqual(refreshed);
+    await service.getHistoryInsights(request(range(1)));
     expect(client.calls).toHaveLength(0);
+  });
+
+  it("forgets unknown commits only after a successful push", async () => {
+    const service = { forgetUnpublishedHistoryCommits: vi.fn(async () => undefined) };
+    const failed = { exitCode: 1 };
+    await expect(forgetUnpublishedHistoryAfterPush(service, "D:\\Repo", Promise.resolve(failed))).resolves.toBe(failed);
+    expect(service.forgetUnpublishedHistoryCommits).not.toHaveBeenCalled();
+    const pushed = { exitCode: 0 };
+    await expect(forgetUnpublishedHistoryAfterPush(service, "D:\\Repo", Promise.resolve(pushed))).resolves.toBe(pushed);
+    expect(service.forgetUnpublishedHistoryCommits).toHaveBeenCalledWith("D:\\Repo");
+    await expect(forgetUnpublishedHistoryAfterPush(null, "D:\\Repo", Promise.resolve(pushed))).resolves.toBe(pushed);
+    await expect(forgetUnpublishedHistoryAfterPush(service, "D:\\Repo", Promise.reject(new Error("aborted")))).rejects.toThrow("aborted");
+    expect(service.forgetUnpublishedHistoryCommits).toHaveBeenCalledTimes(1);
   });
 
   it("looks up unknown commits again after Githead publishes them", async () => {

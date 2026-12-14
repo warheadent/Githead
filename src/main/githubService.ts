@@ -314,10 +314,12 @@ export class GitHubService {
     return this.read(() => this.getHistoryInsightsData(request, signal));
   }
   /**
-   * Drops cached "GitHub does not know this commit" results after a push, pull, or fetch from Githead,
-   * so newly published commits gain badges on the next History refresh.
+   * Drops cached "GitHub does not know this commit" results after a successful push from Githead, so
+   * newly published commits gain badges on the next History refresh. Resolving the repository runs
+   * Git, so this returns early when nothing unknown is cached.
    */
   async forgetUnpublishedHistoryCommits(repoPath: string): Promise<void> {
+    if (!this.historyInsightsCache.hasUnknownCommits()) return;
     try {
       const repository = await this.repositoryProvider.getGitHubRepository(repoPath);
       if (repository) this.historyInsightsCache.invalidateUnknownCommits(normalizeRepository(repository));
@@ -778,14 +780,12 @@ export class GitHubService {
     const cacheScope = this.historyInsightsCache.begin(normalizeRepository(repository));
     const resolved = new Map<string, GitHubCommitAssociation | null>();
     const missingShas: string[] = [];
-    // An explicit refresh skips cached reads but still stores what it fetches.
-    for (const sha of request.refresh === true ? [] : requestedShas) {
+    for (const sha of requestedShas) {
       // HEAD drives the current branch's pull request, so it always uses the short TTL.
       const cached = this.historyInsightsCache.get(cacheScope, sha, sha === headSha ? HISTORY_INSIGHTS_VOLATILE_TTL_MS : undefined);
       if (cached) resolved.set(sha, cached.association);
       else missingShas.push(sha);
     }
-    if (request.refresh === true) missingShas.push(...requestedShas);
 
     const batches: string[][] = [];
     for (let offset = 0; offset < missingShas.length; offset += HISTORY_INSIGHTS_BATCH_SIZE) {
@@ -808,7 +808,7 @@ export class GitHubService {
         const node = nodes?.[`commit${index}`];
         const association = parseCommitAssociation(sha, node, repository);
         resolved.set(sha, association);
-        // Completed batches stay cached when a later batch fails, so a retry resumes from there.
+        // Completed batches stay cached when a later batch fails, so Retry fetches only the rest.
         if (cacheable) this.historyInsightsCache.set(cacheScope, sha, association, association ? parseCommittedAt(node) : null);
       }
     });
@@ -946,6 +946,20 @@ export class GitHubService {
 
 type GitHubOpenKind = "issues" | "pullRequests";
 interface ObservedOpenCount { value: number; observedAt: number }
+
+/**
+ * Runs a push and, when it succeeds, drops cached unknown History commits before the result reaches
+ * the renderer. Failed, busy, and untrusted operations published nothing.
+ */
+export async function forgetUnpublishedHistoryAfterPush<T extends { exitCode: number }>(
+  service: Pick<GitHubService, "forgetUnpublishedHistoryCommits"> | null,
+  repoPath: string,
+  operation: Promise<T>
+): Promise<T> {
+  const result = await operation;
+  if (result.exitCode === 0) await service?.forgetUnpublishedHistoryCommits(repoPath);
+  return result;
+}
 
 function encodePath(value: string): string {
   return encodeURIComponent(value);

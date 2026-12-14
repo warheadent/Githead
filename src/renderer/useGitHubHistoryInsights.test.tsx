@@ -59,24 +59,22 @@ describe("useGitHubHistoryInsights", () => {
     expect(result.current.data.commits).toEqual([]);
   });
 
-  it("forces a refresh only for the request Retry starts", async () => {
+  it("asks again on Retry after a partial failure without bypassing the main-process cache", async () => {
     const bridge = installBridge();
-    const { result, rerender } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA]) });
+    const { result } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA, shaB]) });
     await waitFor(() => expect(bridge.pending).toHaveLength(1));
     bridge.pending[0]!({ ok: false, error: {
-      kind: "transient", message: "offline", retryable: true, retryAfterAt: null, outcomeUnknown: false, source: "combined", rateLimit: null
+      kind: "rateLimited", message: "rate limited", retryable: true, retryAfterAt: null, outcomeUnknown: false, source: "combined", rateLimit: null
     } });
-    await waitFor(() => expect(result.current.error).toBe("offline"));
+    await waitFor(() => expect(result.current.error).toBe("rate limited"));
 
     act(() => result.current.retry());
     await waitFor(() => expect(bridge.pending).toHaveLength(2));
-    expect(bridge.getGitHubHistoryInsights).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true }));
-    bridge.pending[1]!({ ok: true, data: insights([shaA]), rateLimit: null });
+    const [retryRequest] = bridge.getGitHubHistoryInsights.mock.calls[1] as unknown as [Record<string, unknown>];
+    expect(Object.keys(retryRequest).sort()).toEqual(["commitShas", "currentBranch", "headSha", "repoPath", "requestId"]);
+    bridge.pending[1]!({ ok: true, data: insights([shaA, shaB]), rateLimit: null });
     await waitFor(() => expect(result.current.loaded).toBe(true));
-
-    rerender(scope([shaA, shaB]));
-    await waitFor(() => expect(bridge.pending).toHaveLength(3));
-    expect(bridge.getGitHubHistoryInsights).toHaveBeenLastCalledWith(expect.not.objectContaining({ refresh: true }));
+    expect(result.current.error).toBe("");
   });
 
   it("asks again after a push without clearing loaded badges", async () => {

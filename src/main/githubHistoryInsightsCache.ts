@@ -3,12 +3,12 @@ import type { GitHubCommitAssociation } from "../shared/types";
 /**
  * Commits whose badges rarely change again: every pull request is merged or closed, or the commit is
  * older than {@link HISTORY_INSIGHTS_SETTLED_COMMIT_AGE_MS} without one, and checks are not pending
- * or failing. Retry forces a refetch, and Githead mutations invalidate the repository.
+ * or failing. Githead mutations invalidate the repository.
  */
 export const HISTORY_INSIGHTS_SETTLED_TTL_MS = 10 * 60_000;
 /** Open pull requests, pending or failing checks (which may be rerun), recent commits, and HEAD. */
 export const HISTORY_INSIGHTS_VOLATILE_TTL_MS = 60_000;
-/** Commits GitHub does not have yet, such as unpushed commits; a push from Githead also drops them. */
+/** Commits GitHub does not have yet, such as unpushed commits; a successful push from Githead also drops them. */
 export const HISTORY_INSIGHTS_UNKNOWN_TTL_MS = 15_000;
 /**
  * A commit without a pull request settles once its committer date is this old. A commit committed
@@ -51,6 +51,8 @@ export class GitHubHistoryInsightsCache {
   private readonly entries = new Map<string, Entry>();
   /** Bumped by every repository invalidation so in-flight reads cannot restore older data. */
   private readonly repositoryEpochs = new Map<string, number>();
+  /** Entries recording commits GitHub did not know, so a push can skip invalidation when there are none. */
+  private unknownEntries = 0;
 
   constructor(
     private readonly currentGeneration: () => number,
@@ -80,12 +82,13 @@ export class GitHubHistoryInsightsCache {
     if (!this.isCurrent(scope) || this.maxEntries <= 0) return;
     const key = cacheKey(scope.repository, sha);
     const storedAt = this.now();
-    this.entries.delete(key);
+    this.remove(key);
     this.entries.set(key, { repository: scope.repository, association, storedAt, ttlMs: historyInsightTtlMs(association, committedAt, storedAt) });
+    if (association === null) this.unknownEntries += 1;
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value as string | undefined;
       if (oldest === undefined) break;
-      this.entries.delete(oldest);
+      this.remove(oldest);
     }
   }
 
@@ -102,11 +105,23 @@ export class GitHubHistoryInsightsCache {
     return this.entries.size;
   }
 
+  /** True when any repository has a cached (possibly expired) "GitHub does not know this commit" entry. */
+  hasUnknownCommits(): boolean {
+    return this.unknownEntries > 0;
+  }
+
   private invalidate(repository: string, matches: (entry: Entry) => boolean): void {
     this.repositoryEpochs.set(repository, (this.repositoryEpochs.get(repository) ?? 0) + 1);
     for (const [key, entry] of this.entries) {
-      if (entry.repository === repository && matches(entry)) this.entries.delete(key);
+      if (entry.repository === repository && matches(entry)) this.remove(key);
     }
+  }
+
+  private remove(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    if (entry.association === null) this.unknownEntries -= 1;
   }
 
   private syncGeneration(): number {
@@ -114,6 +129,7 @@ export class GitHubHistoryInsightsCache {
     if (this.generation !== generation) {
       this.generation = generation;
       this.entries.clear();
+      this.unknownEntries = 0;
     }
     return generation;
   }

@@ -37,8 +37,6 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
     data: EMPTY_INSIGHTS, loading: false, loaded: false, error: "", key: ""
   });
   const requestGeneration = useRef(0);
-  /** The last Retry generation whose forced refresh finished; later requests may use the cache again. */
-  const refreshedGeneration = useRef(0);
   const retry = useCallback(() => setGeneration((value) => value + 1), []);
 
   useEffect(() => {
@@ -54,10 +52,9 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
       loading: true, loaded: current.key === key && current.loaded, error: "", key
     }));
     if (typeof window.githead.getGitHubHistoryInsights !== "function") return;
-    const refresh = generation !== refreshedGeneration.current;
     const program = tryPromise(() => window.githead.getGitHubHistoryInsights({
       repoPath: scope.repoPath, requestId, currentBranch: scope.currentBranch,
-      headSha: scope.headSha, commitShas: shasKey.split(","), ...(refresh ? { refresh: true } : {})
+      headSha: scope.headSha, commitShas: shasKey.split(",")
     })).pipe(Effect.onInterrupt(() =>
       typeof window.githead.cancelGitHubRequest === "function"
         ? Effect.promise(() => window.githead.cancelGitHubRequest({ requestId }).catch(() => undefined))
@@ -66,10 +63,8 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
     const running = forkEffect(program);
     void running.promise.then((result) => {
       if (requestGeneration.current !== currentGeneration) return;
-      if (!result.ok && result.error.kind === "cancelled") return;
-      refreshedGeneration.current = generation;
       if (result.ok) setState({ data: result.data, loading: false, loaded: true, error: "", key });
-      else setState({ data: EMPTY_INSIGHTS, loading: false, loaded: false, error: result.error.message, key });
+      else if (result.error.kind !== "cancelled") setState({ data: EMPTY_INSIGHTS, loading: false, loaded: false, error: result.error.message, key });
     }).catch((error: unknown) => {
       if (requestGeneration.current === currentGeneration) {
         setState({ data: EMPTY_INSIGHTS, loading: false, loaded: false, error: error instanceof Error ? error.message : "GitHub history enrichment is unavailable.", key });

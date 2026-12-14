@@ -98,4 +98,30 @@ describe("GitHubHistoryInsightsCache", () => {
     expect(cache.get(next, sha(3))).toBeUndefined();
     expect(cache.get(other, sha(2))).toEqual({ association: null });
   });
+
+  it("counts unknown commits so a push can skip invalidation", () => {
+    const { cache, clock } = createCache(2);
+    const scope = cache.begin(REPO);
+    expect(cache.hasUnknownCommits()).toBe(false);
+    cache.set(scope, sha(1), null);
+    expect(cache.hasUnknownCommits()).toBe(true);
+    cache.set(scope, sha(1), association(["merged"]));
+    expect(cache.hasUnknownCommits()).toBe(false);
+
+    cache.set(scope, sha(2), null);
+    cache.set(scope, sha(3), association(["merged"]));
+    cache.set(scope, sha(4), association(["merged"]));
+    expect(cache.hasUnknownCommits()).toBe(false);
+
+    const next = cache.begin(REPO);
+    cache.set(next, sha(5), null);
+    cache.invalidateUnknownCommits(REPO);
+    expect(cache.hasUnknownCommits()).toBe(false);
+
+    const afterPush = cache.begin(REPO);
+    cache.set(afterPush, sha(6), null);
+    clock.generation += 1;
+    cache.begin(REPO);
+    expect(cache.hasUnknownCommits()).toBe(false);
+  });
 });

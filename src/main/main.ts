@@ -161,7 +161,7 @@ import { snapshotGitPushExecutionOptions } from "./gitPushBehavior";
 import { GitService } from "./gitService";
 import { DefaultGitHubClient, type GitHubClient } from "./githubClient";
 import { GitHubAuthService } from "./githubAuthService";
-import { GitHubService } from "./githubService";
+import { forgetUnpublishedHistoryAfterPush, GitHubService } from "./githubService";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { RequestRegistry } from "./requestRegistry";
 import { MissingLfsVideo, type GitLfsPointer } from "./gitLfs";
@@ -1047,7 +1047,8 @@ ipcMain.handle(IPC_CHANNELS.commitWithRemoteCheck, async (event, request: Coordi
 });
 
 ipcMain.handle(IPC_CHANNELS.commitAndPush, async (event, request: CoordinatedRequest<GitCommitRequest>) => {
-  return forgetUnpublishedGitHubHistoryAfter(request.repoPath, runTrustedExclusiveRepositoryOperation(
+  // Only an already-created GitHub service can hold cached History insights.
+  return forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, runTrustedExclusiveRepositoryOperation(
     async (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       const settings = await getAppSettingsService().getSettings();
       const pushOptions = await snapshotGitPushExecutionOptions(
@@ -1182,7 +1183,7 @@ ipcMain.handle(IPC_CHANNELS.runIntegration, async (event, request: CoordinatedRe
 });
 
 ipcMain.handle(IPC_CHANNELS.pushWithForceLease, async (event, request: CoordinatedRequest<GitForceWithLeaseRequest>) => {
-  return forgetUnpublishedGitHubHistoryAfter(request.repoPath, runTrustedExclusiveGitOperation(
+  return forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, runTrustedExclusiveGitOperation(
     async () => withOwnedGitOutput(event, request.repoPath, (onOutput) => gitService.pushWithForceLease(request, onOutput)),
     repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS)
   ));
@@ -1674,7 +1675,7 @@ ipcMain.handle(IPC_CHANNELS.checkRepositoryAccess, async (event, request: Coordi
 });
 
 ipcMain.handle(IPC_CHANNELS.runGitAction, async (event, request: CoordinatedRequest<GitRunRequest>) => {
-  return forgetUnpublishedGitHubHistoryAfter(request.repoPath, runTrustedExclusiveRepositoryOperation(
+  const operation = runTrustedExclusiveRepositoryOperation(
     async (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       const service = await vcsRouter.serviceForRepo(request.repoPath);
       if (request.action !== "push") {
@@ -1699,7 +1700,9 @@ ipcMain.handle(IPC_CHANNELS.runGitAction, async (event, request: CoordinatedRequ
       request.repoPath,
       "Another git command is already running for this repository."
     )
-  ));
+  );
+  // Fetch and pull do not publish local commits.
+  return request.action === "push" ? forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, operation) : operation;
 });
 
 ipcMain.handle(IPC_CHANNELS.generateCommitPlan, async (event, request: CoordinatedRequest<GenerateCommitPlanRequest>) => {
@@ -2353,18 +2356,6 @@ function getPrDescriptionService(): PrDescriptionService {
     getAiReasoningCapabilityService()
   );
   return prDescriptionService;
-}
-
-/**
- * Runs after a push, pull, or fetch, before the renderer refreshes, so commits GitHub did not know
- * are looked up again. Only an already-created GitHub service can hold cached insights.
- */
-async function forgetUnpublishedGitHubHistoryAfter<T>(repoPath: string, operation: Promise<T>): Promise<T> {
-  try {
-    return await operation;
-  } finally {
-    await githubService?.forgetUnpublishedHistoryCommits(repoPath);
-  }
 }
 
 function getGitHubService(): GitHubService {
