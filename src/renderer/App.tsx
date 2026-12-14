@@ -6,6 +6,7 @@ import { CloneOptions } from "./CloneOptions";
 import { emptyCloneDraft, type CloneDraft, type CloneRepositoryControls } from "./cloneRepository";
 import { inferCloneDirectoryName, isLoreSource, parseRepositorySource, resolveRepositorySourceBranch } from "../shared/repositorySource";
 import { preferredCommitFile } from "../shared/commitFileSelection";
+import { isRepositoryMetadataPath } from "../shared/repositoryMetadataPaths";
 import { loadPullRequestDraft, savePullRequestDraft, removePullRequestDraft } from "./pullRequestDraft";
 import type { GitTagCheckoutRequest, OperationCancelStatus } from "../shared/types";
 import {
@@ -622,6 +623,14 @@ const REPOSITORY_REFRESH_PRIORITIES: Record<RepositoryRefreshReason, number> = {
   operation: 3,
   user: 4
 };
+
+/**
+ * Refresh scope for an operation that changes only working-tree files. File
+ * status covers them unless one is read into the repository metadata snapshot.
+ */
+function workingTreeRefreshScope(paths: readonly string[]): "full" | "status" {
+  return paths.some(isRepositoryMetadataPath) ? "full" : "status";
+}
 
 /** A status-only refresh that wins coalescing still reads every section when it replaces a full refresh. */
 function mergeRepositoryRefreshRequests(
@@ -2104,7 +2113,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const fileStatusGeneration = fileStatusGenerationRef.current;
     const showSetupOnFailure = options.showSetupOnFailure ?? stateRef.current.showSetup;
     let refreshSucceeded = false;
-    lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
+    // Records whether every section refreshed. A status-only refresh reads one
+    // section, so it leaves the last full refresh's result in place.
+    if (!options.statusOnly) lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
     repoRefreshInFlightRef.current = true;
 
     const getFollowSelection = (): FileSelection | null => {
@@ -2254,7 +2265,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     } catch (error) {
       if (signal.aborted) return;
       if (requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
-        lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
+        if (!options.statusOnly) lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
         if (options.preserveWorkspaceOnFailure && stateRef.current.summary?.isValid) {
           updateState((current) => ({
             ...current,
@@ -5589,12 +5600,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     hunkSelectionFollowRef.current = follow;
     let nextSelection: FileSelection | null;
     try {
-      // The operation's own status refresh is awaited so the follow-up selection reads the new file groups.
+      // The operation's own refresh is awaited so the follow-up selection reads the new file groups.
       const hunkRefresh = { refreshScope: "status", awaitRefresh: true } as const;
       const result = discard
         ? await runRepoOperation("Reverting hunk", selection, (operationId) =>
             window.githead.discardHunk({ repoPath, path: selection.path, side: selection.side, patch, operationId }),
-          hunkRefresh)
+          { ...hunkRefresh, refreshScope: workingTreeRefreshScope([selection.path]) })
         : selection.side === "unstaged"
         ? await runRepoOperation("Staging hunk", selection, (operationId) =>
             window.githead.stageHunk({
@@ -7416,7 +7427,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           repoPath,
           paths,
           operationId
-        }), { refreshScope: "status" }
+        }), { refreshScope: workingTreeRefreshScope(paths) }
       );
       return;
     }
@@ -7428,7 +7439,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           side,
           ...(expectedSnapshot === undefined ? {} : { expectedSnapshot }),
           operationId
-        }), { refreshScope: "status" }
+        }), { refreshScope: workingTreeRefreshScope(paths) }
       );
       return;
     }

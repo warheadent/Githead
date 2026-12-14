@@ -342,6 +342,65 @@ describe("App", { timeout: 10_000 }, () => {
       expect(githead.getRepoStatus).not.toHaveBeenCalledWith(expect.objectContaining({ statusOnly: true }));
     });
 
+    it("keeps loaded history after a successful index-only operation", async () => {
+      const user = userEvent.setup();
+      const runHistoryPreload = installHistoryPreloadProbe();
+      vi.mocked(githead.getCommitHistory).mockResolvedValue([createCommit({ hash: "a".repeat(40), shortHash: "aaaaaaa", subject: "Loaded history" })]);
+      await renderIndexOnlyRepository();
+      await user.click(await screen.findByRole("tab", { name: /^History$/ }));
+      expect(await screen.findByText("Loaded history")).toBeTruthy();
+      expect(githead.getCommitHistory).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("tab", { name: /^Changes/ }));
+
+      fireEvent.click(await screen.findByRole("button", { name: "Stage src/first.ts" }));
+      await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledWith(expect.objectContaining({ statusOnly: true })));
+      await flushRendererAsync();
+
+      // Invalidated history would reload when the idle preload runs.
+      runHistoryPreload();
+      await flushRendererAsync();
+      expect(githead.getCommitHistory).toHaveBeenCalledTimes(1);
+    });
+
+    const actionsConfigPath = ".githead/actions.toml";
+    const workingTreeOperations: Array<[string, () => unknown, () => Promise<void>]> = [
+      ["discard file changes", () => githead.revertFileChanges, async () => {
+        fireEvent.click(screen.getByRole("button", { name: `Discard changes in ${actionsConfigPath}` }));
+        const dialog = await screen.findByRole("dialog");
+        const confirm = within(dialog).getByRole("button", { name: "Discard changes" });
+        await waitFor(() => expect(confirm.hasAttribute("disabled")).toBe(false));
+        fireEvent.click(confirm);
+      }],
+      ["delete files", () => githead.deleteFiles, async () => {
+        fireEvent.contextMenu(screen.getByRole("option", { name: /actions\.toml/ }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: /^Delete \d+ files?$/ }));
+      }],
+      ["revert a hunk", () => githead.discardHunk, async () => {
+        fireEvent.click(screen.getByRole("option", { name: /actions\.toml/ }));
+        fireEvent.click(await screen.findByRole("button", { name: "Discard hunk" }));
+        fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Discard changes" }));
+      }]
+    ];
+
+    it.each(workingTreeOperations)("refreshes repository actions after %s on a repository action file", async (_label, getOperation, run) => {
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile(actionsConfigPath, { isUnstaged: true, worktreeStatus: "M" })] }));
+      vi.mocked(githead.getFileDiff).mockImplementation(async ({ path, side }) => createTextDiff(path, `${side}-hunk`, side));
+      render(<App />);
+      await screen.findByRole("option", { name: /actions\.toml/ });
+      await flushRendererAsync();
+      vi.mocked(githead.getRepoIdentity).mockClear();
+      vi.mocked(githead.getRepoStatus).mockClear();
+      vi.mocked(githead.getRepoMetadata).mockClear();
+
+      await run();
+      await waitFor(() => expect(getOperation()).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(githead.getRepoMetadata).toHaveBeenCalledTimes(1));
+      await flushRendererAsync();
+      expect(githead.getRepoIdentity).toHaveBeenCalledTimes(1);
+      expect(githead.getRepoStatus).toHaveBeenCalledTimes(1);
+      expect(githead.getRepoStatus).not.toHaveBeenCalledWith(expect.objectContaining({ statusOnly: true }));
+    });
+
     it("keeps a queued full refresh when an index-only operation asks for file status", async () => {
       await renderIndexOnlyRepository();
       const identityGate = defer<void>();

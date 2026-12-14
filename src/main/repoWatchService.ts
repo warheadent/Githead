@@ -3,6 +3,7 @@ import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { IPC_CHANNELS } from "../shared/ipc";
+import { isRepositoryMetadataPath } from "../shared/repositoryMetadataPaths";
 import type { RepoChangedEvent, RepoChangedReason } from "../shared/types";
 import { AsyncRecursiveWatcher } from "./asyncRecursiveWatcher";
 
@@ -706,19 +707,8 @@ function areSetsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): bo
 
 function classifyWatchReason(normalizedPath: string | null): RepoChangedReason {
   if (normalizedPath === null) return "filesystem-unknown";
-  const normalized = normalizedPath.toLocaleLowerCase();
-  if (
-    normalized === ".mailmap" ||
-    normalized === ".githead/actions.toml" ||
-    normalized === ".githead/actions.local.toml" ||
-    normalized.endsWith("/.githead/actions.toml") ||
-    normalized.endsWith("/.githead/actions.local.toml")
-  ) {
-    // Mailmap edits affect Analytics author totals. Repository actions are
-    // displayed from the metadata snapshot, but are
-    // resolved again when they run. Force a full snapshot refresh so the
-    // command the user sees is always the command the main process resolves.
-    return "filesystem-metadata";
-  }
-  return "filesystem";
+  // Repository actions are displayed from the metadata snapshot, but are
+  // resolved again when they run. Force a full snapshot refresh so the
+  // command the user sees is always the command the main process resolves.
+  return isRepositoryMetadataPath(normalizedPath) ? "filesystem-metadata" : "filesystem";
 }
