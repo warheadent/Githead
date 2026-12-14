@@ -4120,6 +4120,105 @@ export class GitService {
       .map((directory) => directory.slice(prefix.length));
   }
 
+  /**
+   * Filters candidate directories (relative to `repoPath`) to those matched by
+   * ignore rules that contain no tracked files in the index. Uses
+   * `git check-ignore -z --stdin` followed by `git ls-files -z` on matched
+   * candidates only, matching `getIgnoredDirectories` (`--ignored=matching`)
+   * without scanning the working tree.
+   */
+  async filterIgnoredDirectories(
+    repoPath: string,
+    directories: readonly string[],
+    options: { timeoutMs?: number } = {}
+  ): Promise<string[]> {
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const directory of directories) {
+      if (directory.includes("\0")) continue;
+      const normalized = directory.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+      if (!normalized || normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) continue;
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      candidates.push(normalized);
+    }
+    if (!candidates.length) return [];
+
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const checkResult = await this.runner.run("git", [
+      "-C",
+      repoPath,
+      "--no-optional-locks",
+      "check-ignore",
+      "-z",
+      "--stdin"
+    ], {
+      stdin: `${candidates.join("\0")}\0`,
+      timeoutMs
+    });
+    if (checkResult.error || (checkResult.exitCode !== 0 && checkResult.exitCode !== 1)) {
+      throw new Error(checkResult.error || checkResult.stderr.trim() || "Unable to check ignored directories.");
+    }
+    if (checkResult.exitCode === 1) return [];
+
+    const matched: string[] = [];
+    const matchedSeen = new Set<string>();
+    for (const token of checkResult.stdout.split("\0")) {
+      if (!token) continue;
+      const normalized = token.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+      if (!normalized || matchedSeen.has(normalized)) continue;
+      matchedSeen.add(normalized);
+      matched.push(normalized);
+    }
+    if (!matched.length) return [];
+
+    const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+    const toKey = (value: string): string => caseInsensitive ? value.toLocaleLowerCase() : value;
+    const matchedKeys = new Set(matched.map(toKey));
+    const trackedKeys = new Set<string>();
+    const recordTracked = (token: string): void => {
+      if (!token) return;
+      const key = toKey(token.replaceAll("\\", "/").replace(/\/+$/, ""));
+      if (matchedKeys.has(key)) trackedKeys.add(key);
+      for (let index = key.indexOf("/"); index !== -1; index = key.indexOf("/", index + 1)) {
+        const prefix = key.slice(0, index);
+        if (matchedKeys.has(prefix)) trackedKeys.add(prefix);
+      }
+    };
+
+    for (const batch of chunkGitStatusPaths(matched)) {
+      let pending = "";
+      const lsResult = await this.runner.run("git", [
+        "-C",
+        repoPath,
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--",
+        ...batch
+      ], {
+        streamStdout: true,
+        timeoutMs,
+        onOutput: ({ stream, text }) => {
+          if (stream !== "stdout") return;
+          const tokens = (pending + text).split("\0");
+          pending = tokens.pop() ?? "";
+          for (const token of tokens) recordTracked(token);
+        }
+      });
+      if (lsResult.error || lsResult.exitCode !== 0) {
+        throw new Error(lsResult.error || lsResult.stderr.trim() || "Unable to inspect tracked files in ignored directories.");
+      }
+      if (pending) recordTracked(pending);
+      if (lsResult.stdout) {
+        for (const token of lsResult.stdout.split("\0")) recordTracked(token);
+      }
+    }
+
+    return matched.filter((directory) => !trackedKeys.has(toKey(directory)));
+  }
+
   async createWorktree(request: GitWorktreeCreateRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));

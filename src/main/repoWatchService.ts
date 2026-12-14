@@ -11,6 +11,11 @@ export interface RepoWatcherLike {
   on(eventName: "error", listener: (error: Error) => void): this;
   /** Resolves when a watcher that walks the tree in the background has finished its first walk. */
   readonly ready?: Promise<void>;
+  /**
+   * Stops watching `relativePath` and any watched subdirectories beneath it.
+   * Implemented by watchers that maintain per-directory OS watches (Linux).
+   */
+  prune?(relativePath: string): void;
 }
 
 export type RepoWatchFactory = (
@@ -30,9 +35,17 @@ export interface RepoWatchOptions {
    * Lists directories, relative to the content target, that match an ignore
    * rule and contain no tracked files. The content watcher neither walks nor
    * reports them. It is called before the content watcher starts and again
-   * when ignore rules change or a new directory appears.
+   * when ignore rules change (or when a new directory appears if
+   * `resolveIgnoredDirectoryCandidates` is not provided).
    */
   resolveIgnoredDirectories?: () => Promise<readonly string[]>;
+  /**
+   * Checks specific newly created candidate directories, relative to the
+   * content target, and returns the subset that match an ignore rule and
+   * contain no tracked files. Avoids a full working-tree ignore scan when
+   * ignore rules did not change.
+   */
+  resolveIgnoredDirectoryCandidates?: (candidates: readonly string[]) => Promise<readonly string[]>;
 }
 
 export interface RepoWatchServiceOptions {
@@ -79,13 +92,16 @@ export class RepoWatchService {
   private burstFlushed = false;
   private metadataWatchers: RepoWatcherLike[] = [];
   private contentWatcher: RepoWatcherLike | null = null;
+  private contentIgnoredState: { current: ReadonlySet<string> } | null = null;
   private contentTarget: RepoWatchTarget | null = null;
   private contentStartPending = false;
   private resolveIgnoredDirectories: (() => Promise<readonly string[]>) | null = null;
+  private resolveIgnoredDirectoryCandidates: ((candidates: readonly string[]) => Promise<readonly string[]>) | null = null;
   private ignoredDirectories: ReadonlySet<string> = new Set();
   private ignoreRulesChanged = false;
-  private ignoreRefreshRunning = false;
-  private ignoreRefreshQueued = false;
+  private ignoreUpdateRunning = false;
+  private fullIgnoreRefreshQueued = false;
+  private readonly pendingIgnoredCandidates = new Set<string>();
   private ignoreCheckTimer: NodeJS.Timeout | null = null;
   private readonly directoryCandidates = new Set<string>();
   private readonly checkedDirectories = new Set<string>();
@@ -130,6 +146,7 @@ export class RepoWatchService {
     const generation = ++this.watcherGeneration;
     this.watchedRepoPath = nextRepoPath;
     this.resolveIgnoredDirectories = options.resolveIgnoredDirectories ?? null;
+    this.resolveIgnoredDirectoryCandidates = options.resolveIgnoredDirectoryCandidates ?? null;
 
     const watchTargets = targets?.length ? targets : [{ path: nextRepoPath, recursive: true, kind: "content" as const }];
     for (const target of dedupeWatchTargets(watchTargets)) {
@@ -178,13 +195,16 @@ export class RepoWatchService {
     const watchers = this.contentWatcher ? [...this.metadataWatchers, this.contentWatcher] : this.metadataWatchers;
     this.metadataWatchers = [];
     this.contentWatcher = null;
+    this.contentIgnoredState = null;
     this.contentTarget = null;
     this.contentStartPending = false;
     this.resolveIgnoredDirectories = null;
+    this.resolveIgnoredDirectoryCandidates = null;
     this.ignoredDirectories = new Set();
     this.ignoreRulesChanged = false;
-    this.ignoreRefreshRunning = false;
-    this.ignoreRefreshQueued = false;
+    this.ignoreUpdateRunning = false;
+    this.fullIgnoreRefreshQueued = false;
+    this.pendingIgnoredCandidates.clear();
     this.directoryCandidates.clear();
     this.checkedDirectories.clear();
     this.watchedRepoPath = null;
@@ -239,13 +259,13 @@ export class RepoWatchService {
     const target = this.contentTarget;
     if (!target) return null;
 
-    const ignoredDirectories = this.ignoredDirectories;
-    const isIgnored = (filename: string): boolean => isIgnoredContentPath(normalizeWatchPath(filename), ignoredDirectories);
+    const ignoredState = { current: this.ignoredDirectories };
+    const isIgnored = (filename: string): boolean => isIgnoredContentPath(normalizeWatchPath(filename), ignoredState.current);
     let watcher: RepoWatcherLike | undefined;
     try {
       watcher = this.watchFactory(target.path, { recursive: target.recursive, ignore: isIgnored }, (eventType, filename) => {
         if (generation !== this.watcherGeneration || !watcher || this.contentWatcher !== watcher) return;
-        this.handleContentEvent(eventType, filename, ignoredDirectories, generation);
+        this.handleContentEvent(eventType, filename, ignoredState.current, generation);
       });
     } catch {
       return null;
@@ -253,10 +273,12 @@ export class RepoWatchService {
 
     const created = watcher;
     this.contentWatcher = created;
+    this.contentIgnoredState = ignoredState;
     created.on("error", () => {
       if (generation !== this.watcherGeneration || this.contentWatcher !== created) return;
       // Do not recreate it: an inotify limit (ENOSPC) would fail again.
       this.contentWatcher = null;
+      this.contentIgnoredState = null;
       this.emitChange("watcher-error");
       closeWatcher(created);
     });
@@ -274,10 +296,12 @@ export class RepoWatchService {
       // Native watchers apply `ignore` to events too; this keeps behavior
       // identical on every platform and for already-queued events.
       if (isIgnoredContentPath(relativePath, ignoredDirectories)) return;
-      if (this.resolveIgnoredDirectories) {
+      if (this.resolveIgnoredDirectories || this.resolveIgnoredDirectoryCandidates) {
         if (isIgnoreRulesPath(relativePath)) {
-          this.ignoreRulesChanged = true;
-          this.scheduleIgnoreCheck(generation);
+          if (this.resolveIgnoredDirectories) {
+            this.ignoreRulesChanged = true;
+            this.scheduleIgnoreCheck(generation);
+          }
         } else if (eventType === "rename" && this.noteDirectoryCandidate(relativePath)) {
           this.scheduleIgnoreCheck(generation);
         }
@@ -301,15 +325,15 @@ export class RepoWatchService {
   }
 
   private processIgnoreTriggers(generation: number): void {
-    if (!this.resolveIgnoredDirectories) return;
+    if (!this.resolveIgnoredDirectories && !this.resolveIgnoredDirectoryCandidates) return;
     const rulesChanged = this.ignoreRulesChanged;
     const candidates = [...this.directoryCandidates];
     this.ignoreRulesChanged = false;
     this.directoryCandidates.clear();
 
-    if (rulesChanged) {
+    if (rulesChanged && this.resolveIgnoredDirectories) {
       this.checkedDirectories.clear();
-      this.requestIgnoreRefresh(generation);
+      this.requestFullIgnoreRefresh(generation);
     } else if (candidates.length) {
       void this.inspectDirectoryCandidates(candidates, generation);
     }
@@ -325,39 +349,128 @@ export class RepoWatchService {
     if (!directories.length) return;
     if (this.checkedDirectories.size + directories.length > MAX_REMEMBERED_DIRECTORIES) this.checkedDirectories.clear();
     for (const directory of directories) this.checkedDirectories.add(toIgnoreKey(directory));
-    this.requestIgnoreRefresh(generation);
+
+    if (this.resolveIgnoredDirectoryCandidates) {
+      this.requestCandidateIgnoreCheck(directories, generation);
+    } else if (this.resolveIgnoredDirectories) {
+      this.requestFullIgnoreRefresh(generation);
+    }
   }
 
-  private requestIgnoreRefresh(generation: number): void {
-    if (this.ignoreRefreshRunning) {
-      this.ignoreRefreshQueued = true;
+  private requestFullIgnoreRefresh(generation: number): void {
+    this.fullIgnoreRefreshQueued = true;
+    this.pendingIgnoredCandidates.clear();
+    this.pumpIgnoreUpdates(generation);
+  }
+
+  private requestCandidateIgnoreCheck(directories: readonly string[], generation: number): void {
+    if (this.fullIgnoreRefreshQueued) return;
+    for (const directory of directories) {
+      if (!isIgnoredContentPath(directory, this.ignoredDirectories)) {
+        this.pendingIgnoredCandidates.add(directory);
+      }
+    }
+    if (!this.pendingIgnoredCandidates.size) return;
+    this.pumpIgnoreUpdates(generation);
+  }
+
+  private pumpIgnoreUpdates(generation: number): void {
+    if (this.ignoreUpdateRunning) return;
+    this.ignoreUpdateRunning = true;
+    void this.runIgnoreUpdates(generation);
+  }
+
+  private async runIgnoreUpdates(generation: number): Promise<void> {
+    try {
+      while (generation === this.watcherGeneration) {
+        if (this.fullIgnoreRefreshQueued) {
+          this.fullIgnoreRefreshQueued = false;
+          this.pendingIgnoredCandidates.clear();
+          await this.runFullIgnoreRefresh(generation);
+          continue;
+        }
+        if (this.pendingIgnoredCandidates.size) {
+          const candidates = [...this.pendingIgnoredCandidates];
+          this.pendingIgnoredCandidates.clear();
+          await this.runCandidateIgnoreCheck(candidates, generation);
+          continue;
+        }
+        break;
+      }
+    } finally {
+      if (generation === this.watcherGeneration) this.ignoreUpdateRunning = false;
+    }
+  }
+
+  private async runFullIgnoreRefresh(generation: number): Promise<void> {
+    const resolver = this.resolveIgnoredDirectories;
+    if (!resolver) return;
+    let entries: ReadonlyMap<string, string>;
+    try {
+      entries = createIgnoredDirectoryEntries(await resolver());
+    } catch {
+      return; // Keep the current ignore set.
+    }
+    if (generation !== this.watcherGeneration) return;
+    const next = new Set(entries.keys());
+    this.applyIgnoredDirectories(next, entries, generation);
+  }
+
+  private async runCandidateIgnoreCheck(candidates: string[], generation: number): Promise<void> {
+    const resolver = this.resolveIgnoredDirectoryCandidates;
+    if (!resolver) return;
+    const unchecked = candidates.filter((candidate) => !isIgnoredContentPath(candidate, this.ignoredDirectories));
+    if (!unchecked.length) return;
+    let entries: ReadonlyMap<string, string>;
+    try {
+      entries = createIgnoredDirectoryEntries(await resolver(unchecked));
+    } catch {
+      return; // Keep the current ignore set.
+    }
+    if (generation !== this.watcherGeneration || this.fullIgnoreRefreshQueued) return;
+    if (!entries.size) return;
+
+    const added = new Map<string, string>();
+    for (const [key, normalized] of entries) {
+      if (!isKeyIgnoredBySet(key, this.ignoredDirectories)) added.set(key, normalized);
+    }
+    if (!added.size) return;
+
+    const next = new Set(this.ignoredDirectories);
+    for (const key of added.keys()) next.add(key);
+    for (const key of next) {
+      if (hasIgnoredAncestor(key, next)) next.delete(key);
+    }
+    this.applyIgnoredDirectories(next, added, generation);
+  }
+
+  private applyIgnoredDirectories(
+    next: ReadonlySet<string>,
+    pathsByKey: ReadonlyMap<string, string>,
+    generation: number
+  ): void {
+    const previous = this.ignoredDirectories;
+    if (areSetsEqual(next, previous)) return;
+
+    if (isEveryKeyCovered(previous, next)) {
+      // Monotonic growth: update the live ignore predicate first so concurrent
+      // watcher events/scans immediately ignore the new directories, then prune
+      // any per-directory OS watches without restarting the watcher.
+      this.ignoredDirectories = next;
+      if (this.contentIgnoredState) this.contentIgnoredState.current = next;
+      const watcher = this.contentWatcher;
+      if (watcher?.prune) {
+        for (const [key, normalized] of pathsByKey) {
+          if (!isKeyIgnoredBySet(key, previous) && !hasIgnoredAncestor(key, next)) {
+            watcher.prune(normalized);
+          }
+        }
+      }
       return;
     }
-    this.ignoreRefreshRunning = true;
-    void this.runIgnoreRefresh(generation);
-  }
 
-  private async runIgnoreRefresh(generation: number): Promise<void> {
-    try {
-      do {
-        this.ignoreRefreshQueued = false;
-        const resolver = this.resolveIgnoredDirectories;
-        if (!resolver) return;
-        let next: ReadonlySet<string>;
-        try {
-          next = createIgnoredDirectorySet(await resolver());
-        } catch {
-          return; // Keep the current ignore set.
-        }
-        if (generation !== this.watcherGeneration) return;
-        if (!areSetsEqual(next, this.ignoredDirectories)) {
-          this.ignoredDirectories = next;
-          this.restartContentWatcher(generation);
-        }
-      } while (this.ignoreRefreshQueued && generation === this.watcherGeneration);
-    } finally {
-      if (generation === this.watcherGeneration) this.ignoreRefreshRunning = false;
-    }
+    this.ignoredDirectories = next;
+    this.restartContentWatcher(generation);
   }
 
   private restartContentWatcher(generation: number): void {
@@ -366,6 +479,7 @@ export class RepoWatchService {
     if (!previous) return;
     // Close first so the old and new watchers never hold watches together.
     this.contentWatcher = null;
+    this.contentIgnoredState = null;
     closeWatcher(previous);
     const created = this.createContentWatcher(generation);
     if (!created) {
@@ -522,11 +636,28 @@ function isInternalVcsPath(normalizedPath: string): boolean {
 function isIgnoredContentPath(normalizedPath: string, ignoredDirectories: ReadonlySet<string>): boolean {
   if (isInternalVcsPath(normalizedPath)) return true;
   if (!ignoredDirectories.size) return false;
-  const key = toIgnoreKey(normalizedPath);
+  return isKeyIgnoredBySet(toIgnoreKey(normalizedPath), ignoredDirectories);
+}
+
+function isKeyIgnoredBySet(key: string, ignoredDirectories: ReadonlySet<string>): boolean {
   for (let index = key.indexOf("/"); index !== -1; index = key.indexOf("/", index + 1)) {
     if (ignoredDirectories.has(key.slice(0, index))) return true;
   }
   return ignoredDirectories.has(key);
+}
+
+function hasIgnoredAncestor(key: string, ignoredDirectories: ReadonlySet<string>): boolean {
+  for (let index = key.indexOf("/"); index !== -1; index = key.indexOf("/", index + 1)) {
+    if (ignoredDirectories.has(key.slice(0, index))) return true;
+  }
+  return false;
+}
+
+function isEveryKeyCovered(previous: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
+  for (const key of previous) {
+    if (!isKeyIgnoredBySet(key, next)) return false;
+  }
+  return true;
 }
 
 function isIgnoreRulesPath(normalizedPath: string): boolean {
@@ -534,16 +665,21 @@ function isIgnoreRulesPath(normalizedPath: string): boolean {
   return lower === ".gitignore" || lower.endsWith("/.gitignore");
 }
 
-function createIgnoredDirectorySet(directories: readonly string[]): ReadonlySet<string> {
-  const keys = new Set<string>();
+function createIgnoredDirectoryEntries(directories: readonly string[]): Map<string, string> {
+  const entries = new Map<string, string>();
   for (const directory of directories) {
     const normalized = normalizeWatchPath(directory).replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
     if (!normalized || normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) continue;
     // Repository actions are read from `.githead` even when it is ignored.
     if (normalized.toLocaleLowerCase().split("/").at(-1) === ".githead") continue;
-    keys.add(toIgnoreKey(normalized));
+    const key = toIgnoreKey(normalized);
+    if (!entries.has(key)) entries.set(key, normalized);
   }
-  return keys;
+  return entries;
+}
+
+function createIgnoredDirectorySet(directories: readonly string[]): ReadonlySet<string> {
+  return new Set(createIgnoredDirectoryEntries(directories).keys());
 }
 
 function areSetsEqual(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {

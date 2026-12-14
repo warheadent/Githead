@@ -66,4 +66,125 @@ describe("ignored directories with real Git", () => {
       await fs.rm(repo, { recursive: true, force: true });
     }
   });
+
+  it("filters candidate directories with check-ignore and ls-files without running git status", async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), "githead-ignored-candidates-"));
+    const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" }
+    });
+    const write = async (relativePath: string, content = "x\n") => {
+      await fs.mkdir(path.dirname(path.join(repo, relativePath)), { recursive: true });
+      await fs.writeFile(path.join(repo, relativePath), content);
+    };
+    try {
+      git(["init", "-q"]);
+      await write(".gitignore", "node_modules/\ndist/\n*.log\nforced/\nfoo\\[1\\]/\n-dashdir/\nmy build dir/\n");
+      await write("src/index.ts");
+      await write("node_modules/pkg/index.js");
+      await write("packages/a/node_modules/dep/index.js");
+      await write("packages/b/debug.log");
+      await write("forced/tracked.txt");
+      await fs.mkdir(path.join(repo, "forced/sub"), { recursive: true });
+      await fs.mkdir(path.join(repo, "dist"), { recursive: true });
+      await fs.mkdir(path.join(repo, "foo[1]"), { recursive: true });
+      await fs.mkdir(path.join(repo, "-dashdir"), { recursive: true });
+      await fs.mkdir(path.join(repo, "my build dir"), { recursive: true });
+      git(["add", ".gitignore", "src/index.ts"]);
+      git(["add", "-f", "forced/tracked.txt"]);
+
+      const calls: Array<{ args: string[]; options: ProcessRunOptions | undefined }> = [];
+      const actual = new NodeProcessRunner();
+      const runner: ProcessRunner = {
+        run: async (command, args, options) => {
+          calls.push({ args, options });
+          return actual.run(command, args, options);
+        }
+      };
+      const service = new GitService(runner);
+
+      const ignored = await service.filterIgnoredDirectories(repo, [
+        "src",
+        "node_modules",
+        "packages",
+        "packages/a/node_modules/",
+        "packages/b",
+        "forced",
+        "forced/sub",
+        "./dist",
+        "foo[1]",
+        "-dashdir",
+        "my build dir",
+        "../outside",
+        ""
+      ]);
+
+      expect(ignored.sort()).toEqual([
+        "-dashdir",
+        "dist",
+        "foo[1]",
+        "forced/sub",
+        "my build dir",
+        "node_modules",
+        "packages/a/node_modules"
+      ]);
+      expect(calls.some((call) => call.args.includes("status"))).toBe(false);
+      const checkIgnoreCall = calls.find((call) => call.args.includes("check-ignore"));
+      expect(checkIgnoreCall?.args).toContain("--no-optional-locks");
+      expect(checkIgnoreCall?.args).toContain("-z");
+      expect(checkIgnoreCall?.args).toContain("--stdin");
+      const lsFilesCall = calls.find((call) => call.args.includes("ls-files"));
+      expect(lsFilesCall?.args).toContain("--no-optional-locks");
+      expect(lsFilesCall?.args).toContain("--literal-pathspecs");
+      expect(lsFilesCall?.options?.streamStdout).toBe(true);
+
+      // Subdirectory repoPath keeps candidates relative to the watched directory.
+      await expect(
+        service.filterIgnoredDirectories(path.join(repo, "packages"), ["a/node_modules", "b"])
+      ).resolves.toEqual(["a/node_modules"]);
+
+      // Non-ignored candidates skip ls-files entirely.
+      calls.length = 0;
+      await expect(service.filterIgnoredDirectories(repo, ["src", "packages/b"])).resolves.toEqual([]);
+      expect(calls.map((call) => call.args.find((arg) => arg === "check-ignore" || arg === "ls-files" || arg === "status"))).toEqual([
+        "check-ignore"
+      ]);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("never ignores a matched candidate directory that contains tracked files", async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), "githead-ignored-tracked-guard-"));
+    const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" }
+    });
+    try {
+      git(["init", "-q"]);
+      await fs.writeFile(path.join(repo, ".gitignore"), "forced/\ndist/\n");
+      await fs.mkdir(path.join(repo, "forced/nested"), { recursive: true });
+      await fs.writeFile(path.join(repo, "forced/nested/tracked.txt"), "keep\n");
+      await fs.mkdir(path.join(repo, "dist"), { recursive: true });
+      git(["add", ".gitignore"]);
+      git(["add", "-f", "forced/nested/tracked.txt"]);
+
+      // Force check-ignore to report `forced` and `forced/nested` alongside `dist`
+      // so the real `git ls-files` safety verification is exercised directly.
+      const actual = new NodeProcessRunner();
+      const runner: ProcessRunner = {
+        run: async (command, args, options) => {
+          if (args.includes("check-ignore")) {
+            return { exitCode: 0, stdout: "forced\0forced/nested\0dist\0", stderr: "" };
+          }
+          return actual.run(command, args, options);
+        }
+      };
+
+      const ignored = await new GitService(runner).filterIgnoredDirectories(repo, ["forced", "forced/nested", "dist"]);
+      expect(ignored).toEqual(["dist"]);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
 });
