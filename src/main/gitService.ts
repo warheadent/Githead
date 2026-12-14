@@ -308,6 +308,11 @@ export interface GitServiceOptions {
   indexRefresh?: GitIndexRefreshObserver;
 }
 
+function isGitAttributesPath(filePath: string): boolean {
+  const name = filePath.slice(filePath.lastIndexOf("/") + 1);
+  return name.toLowerCase() === ".gitattributes";
+}
+
 export class GitService {
   private readonly remoteCheckLeases = new Map<string, RemoteCheckLease>();
   private readonly submoduleCheckoutSnapshots = new Map<string, { configText: string; statuses: SubmoduleCheckoutStatuses }>();
@@ -1715,8 +1720,12 @@ export class GitService {
     // `git add` refuses paths outside the sparse-checkout definition, tracked
     // or not, whatever their skip-worktree bit says. With core.ignoreStat,
     // `git add` marks every selected entry assume-unchanged, while
-    // update-index marks only the entries it rewrites.
+    // update-index marks only the entries it rewrites. Staging an attributes
+    // file can change the filters for the other selected paths, and when the
+    // file is deleted Git falls back to the index copy, so update-index's
+    // in-order processing can apply rules `git add` would not.
     if (!listing || !config || config.sparseCheckout || config.ignoreStat || stagePaths.length === 0) return add;
+    if (stagePaths.some(isGitAttributesPath)) return add;
 
     for (const filePath of stagePaths) {
       const entry = entries.get(filePath);

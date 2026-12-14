@@ -219,7 +219,7 @@ describe("stageFiles with real Git", () => {
   it("applies clean filters and end-of-line normalization like git add", async () => {
     await expectSameAsGitAdd({
       method: "update-index",
-      paths: ["upper.up", "crlf.txt", "bin.dat", ".gitattributes"],
+      paths: ["upper.up", "crlf.txt", "bin.dat"],
       setup: async (repo) => {
         await initRepo(repo, { "crlf.txt": "one\n", ".gitattributes": "*.up filter=upper\n" });
         git(repo, ["config", "filter.upper.clean", "tr a-z A-Z"]);
@@ -240,6 +240,23 @@ describe("stageFiles with real Git", () => {
         git(repo, ["config", "core.safecrlf", "true"]);
         git(repo, ["config", "core.autocrlf", "input"]);
         await write(repo, "mixed.txt", "one\r\ntwo\n");
+      }
+    });
+  });
+
+  it("stages selections that include an attributes file through git add", async () => {
+    // A deleted .gitattributes falls back to its index copy, so update-index
+    // would still apply the filter to the files listed before it.
+    const files = Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`f${index}.up`, "original\n"]));
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: [...Object.keys(files), ".gitattributes"],
+      setup: async (repo) => {
+        await initRepo(repo, { ...files, ".gitattributes": "*.up filter=upper\n" });
+        git(repo, ["config", "filter.upper.clean", "tr a-z A-Z"]);
+        git(repo, ["config", "filter.upper.smudge", "cat"]);
+        await fs.rm(path.join(repo, ".gitattributes"));
+        for (const name of Object.keys(files)) await write(repo, name, "changed\n");
       }
     });
   });
