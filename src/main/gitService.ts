@@ -1673,6 +1673,10 @@ export class GitService {
    * matching. Everything else goes through `git add`, including unmerged
    * paths, whose modes `git add` takes from the stage-2 entry.
    *
+   * One accepted difference: for tracked files under an ignored directory,
+   * `git add` stages the change but still exits 1 with "The following paths
+   * are ignored", while update-index exits 0. The index is the same.
+   *
    * The plan reflects the worktree when it was read. If a selected tracked
    * file becomes a non-empty directory before update-index runs, the
    * deletion is staged without the new contents, which stay untracked and
@@ -1709,8 +1713,10 @@ export class GitService {
     }
     const add = { method: "add" as const, paths: stagePaths };
     // `git add` refuses paths outside the sparse-checkout definition, tracked
-    // or not, whatever their skip-worktree bit says.
-    if (!listing || !config || config.sparseCheckout || stagePaths.length === 0) return add;
+    // or not, whatever their skip-worktree bit says. With core.ignoreStat,
+    // `git add` marks every selected entry assume-unchanged, while
+    // update-index marks only the entries it rewrites.
+    if (!listing || !config || config.sparseCheckout || config.ignoreStat || stagePaths.length === 0) return add;
 
     for (const filePath of stagePaths) {
       const entry = entries.get(filePath);
@@ -1726,10 +1732,10 @@ export class GitService {
   }
 
   /** Reads the config that limits update-index staging. Null when it cannot be read. */
-  private async readStageConfig(repoPath: string): Promise<{ sparseCheckout: boolean; ignoreCase: boolean } | null> {
-    const result = await this.runGit(repoPath, ["config", "-z", "--bool", "--get-regexp", "^core\\.(sparsecheckout|ignorecase)$"]);
-    // Exit 1 means neither key is set; both default to false.
-    if (result.exitCode === 1 && !result.stdout) return { sparseCheckout: false, ignoreCase: false };
+  private async readStageConfig(repoPath: string): Promise<{ sparseCheckout: boolean; ignoreCase: boolean; ignoreStat: boolean } | null> {
+    const result = await this.runGit(repoPath, ["config", "-z", "--bool", "--get-regexp", "^core\\.(sparsecheckout|ignorecase|ignorestat)$"]);
+    // Exit 1 means no key is set; all default to false.
+    if (result.exitCode === 1 && !result.stdout) return { sparseCheckout: false, ignoreCase: false, ignoreStat: false };
     if (result.exitCode !== 0 || result.error) return null;
     const values = new Map<string, string>();
     for (const record of result.stdout.split("\0")) {
@@ -1743,7 +1749,8 @@ export class GitService {
     };
     const sparseCheckout = flag("core.sparsecheckout");
     const ignoreCase = flag("core.ignorecase");
-    return sparseCheckout === null || ignoreCase === null ? null : { sparseCheckout, ignoreCase };
+    const ignoreStat = flag("core.ignorestat");
+    return sparseCheckout === null || ignoreCase === null || ignoreStat === null ? null : { sparseCheckout, ignoreCase, ignoreStat };
   }
 
   /**

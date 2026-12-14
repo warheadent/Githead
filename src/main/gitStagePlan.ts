@@ -118,12 +118,21 @@ export function createStageWorktreeParser(requested: ReadonlySet<string>): {
 const HFS_IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
 /**
  * `.git` and its NTFS aliases (`git~1`, trailing dots or spaces, an alternate
- * data stream), plus `.gitmodules` and its NTFS short names. Git rejects the
- * `.gitmodules` family only for symlinks; matching every file type is a
- * deliberate superset.
+ * data stream), plus `.gitmodules` and its NTFS short names (Git's
+ * `is_ntfs_dotgit` and `is_ntfs_dot_generic` in path.c). The short names are
+ * `gitmod~N`, or the 8.3 fall-back: a prefix of `gi7eba`, then `~`, a digit
+ * from 1 to 9, and more digits, 8 characters in all (`gi7eb~10`,
+ * `~1234567`). Git rejects the `.gitmodules` family only for symlinks;
+ * matching every file type is a deliberate superset.
  */
-const GIT_RESERVED_SEGMENT = /^(?:\.git|git~\d|\.gitmodules|gitmod~\d|gi7eba~\d)[. ]*(?::|$)/u;
-const WIN32_RESERVED_NAME = /^(?:aux|con|conin\$|conout\$|nul|prn|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:[.:]|$)/iu;
+const GIT_RESERVED_SEGMENT = new RegExp(`^(?:\\.git|git~\\d|\\.gitmodules|gitmod~\\d|${
+  Array.from({ length: 7 }, (_value, length) => `${"gi7eba".slice(0, length)}~[1-9]\\d{${6 - length}}`).join("|")
+})[. ]*(?::|$)`, "u");
+/**
+ * Git for Windows' `is_valid_win32_path` reserves COM1-COM9 and LPT0-LPT9.
+ * Superscript digits, which Windows also reserves, are a deliberate superset.
+ */
+const WIN32_RESERVED_NAME = /^(?:aux|con|conin\$|conout\$|nul|prn|com[1-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]) *(?:[.:]|$)/iu;
 
 /**
  * True for a normalized repository-relative path that Git's `verify_path`

@@ -61,6 +61,12 @@ interface Scenario {
    * used (default). Without it, small selections always use git add.
    */
   bulk?: boolean;
+  /**
+   * Tracked files under an ignored directory: `git add` stages them but also
+   * exits 1 with "The following paths are ignored", while update-index exits
+   * 0 quietly. The index must still match.
+   */
+  acceptIgnoredDirectoryWarning?: boolean;
 }
 
 const bulkPadding = Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => `zz-bulk/new-${index}.txt`);
@@ -101,12 +107,18 @@ describe("stageFiles with real Git", () => {
     const reference = tryGit(referenceRepo, ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], `${referencePaths.join("\0")}\0`);
 
     expect(snapshot(actualRepo)).toBe(snapshot(referenceRepo));
-    expect(result.exitCode === 0, result.stderr).toBe(reference.exitCode === 0);
+    if (scenario.acceptIgnoredDirectoryWarning) {
+      expect(reference.exitCode).toBe(1);
+      expect(reference.stderr).toContain("The following paths are ignored");
+      expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    } else {
+      expect(result.exitCode === 0, result.stderr).toBe(reference.exitCode === 0);
+      expect(result.stderr).toBe(reference.stderr);
+    }
     const methods = commands
       .map((args) => args.includes("update-index") ? "update-index" : args.includes("add") ? "add" : null)
       .filter(Boolean);
     expect(methods.join(", ")).toBe(scenario.method);
-    expect(result.stderr).toBe(reference.stderr);
   }
 
   it("stages small selections with git add", async () => {
@@ -228,6 +240,33 @@ describe("stageFiles with real Git", () => {
         git(repo, ["config", "core.safecrlf", "true"]);
         git(repo, ["config", "core.autocrlf", "input"]);
         await write(repo, "mixed.txt", "one\r\ntwo\n");
+      }
+    });
+  });
+
+  it("marks every selected entry assume-unchanged with core.ignoreStat through git add", async () => {
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: ["changed.txt", "unchanged.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { "changed.txt": "a\n", "unchanged.txt": "b\n" });
+        git(repo, ["config", "core.ignoreStat", "true"]);
+        await write(repo, "changed.txt", "changed\n");
+      }
+    });
+  });
+
+  it("stages tracked files under an ignored directory through update-index without git add's warning", async () => {
+    await expectSameAsGitAdd({
+      method: "update-index",
+      acceptIgnoredDirectoryWarning: true,
+      bulk: false,
+      paths: Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => `src/f${index}.txt`),
+      setup: async (repo) => {
+        const files = Object.fromEntries(Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => [`src/f${index}.txt`, `${index}\n`]));
+        await initRepo(repo, files);
+        await write(repo, ".gitignore", "src/\n");
+        for (const filePath of Object.keys(files)) await write(repo, filePath, "changed\n");
       }
     });
   });

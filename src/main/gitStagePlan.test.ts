@@ -60,20 +60,25 @@ describe("stage plan parsers", () => {
     const reserved = [
       ".git", ".GIT", "dir/.git/config", ".git.", ".git ", ".git::$INDEX_ALLOCATION", "git~1", "GIT~1/x",
       ".gitmodules", ".GitModules .", "gitmod~2", "gi7eba~1", "\u200c.g\u200dit", "sub/\ufeff.gitmodules",
+      // NTFS 8.3 fall-back short names for .gitmodules, checked against Git.
+      "gi7eb~10", "gi~12345", "~1234567", "GI7EB~10", "g~123456:stream", "gi7e~123 .",
       // protectNTFS treats a backslash as a separator for these checks.
       "a\\.git", "x\\git~1/y"
     ];
     for (const filePath of reserved) expect(isPlainStagePath(filePath, "linux"), filePath).toBe(false);
-    for (const filePath of [".gitignore", ".gitattributes", ".github/x", "git~", "git~x", ".gitx", "x.git", "con", "ab:c", "a.", "a\\b", "C:file"]) {
+    for (const filePath of [".gitignore", ".gitattributes", ".github/x", "git~", "git~x", ".gitx", "x.git", "con", "ab:c", "a.", "a\\b", "C:file",
+      // Not 8 characters, or a digit 0 after the tilde: Git accepts these.
+      "gi7eba~10", "gi7eb~1", "gi7eb~01", "~12345678", "gx~12345"
+    ]) {
       expect(isPlainStagePath(filePath, "linux"), filePath).toBe(true);
     }
   });
 
   it("applies Windows file name rules on Windows", () => {
-    for (const filePath of ["con", "dir/AUX.txt", "nul .txt", "com1", "lpt\u00b9", "ab:c", "a<b", "a.", "a ", "tab\tname", "a\\b", "C:file"]) {
+    for (const filePath of ["con", "dir/AUX.txt", "nul .txt", "com1", "com9", "lpt0", "LPT9.txt", "lpt\u00b9", "ab:c", "a<b", "a.", "a ", "tab\tname", "a\\b", "C:file"]) {
       expect(isPlainStagePath(filePath, "win32"), filePath).toBe(false);
     }
-    for (const filePath of ["console.txt", "com", "com10", "auxiliary", "a.b", "nulled"]) {
+    for (const filePath of ["console.txt", "com", "com0", "com10", "lpt", "lpt10", "auxiliary", "a.b", "nulled"]) {
       expect(isPlainStagePath(filePath, "win32"), filePath).toBe(true);
     }
   });

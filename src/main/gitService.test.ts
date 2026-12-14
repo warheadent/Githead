@@ -3248,7 +3248,7 @@ describe("GitService", () => {
   const indexEntry = (filePath: string, mode = "100644", tag = "H", stage = 0): string => `${tag} ${mode} ${oid} ${stage}\t${filePath}\0`;
   const indexArgs = ["-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z", "--stage", "-v"];
   const worktreeArgs = ["-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-z", "-t", "--others", "--killed", "--exclude-standard"];
-  const stageConfigArgs = ["-C", "D:\\Repo", "config", "-z", "--bool", "--get-regexp", "^core\\.(sparsecheckout|ignorecase)$"];
+  const stageConfigArgs = ["-C", "D:\\Repo", "config", "-z", "--bool", "--get-regexp", "^core\\.(sparsecheckout|ignorecase|ignorestat)$"];
   const updateIndexArgs = ["-C", "D:\\Repo", "update-index", "--add", "--remove", "-z", "--stdin"];
   const gitAddArgs = ["-C", "D:\\Repo", "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"];
   /** A bulk selection spread over two directories, all tracked. */
@@ -3310,6 +3310,7 @@ describe("GitService", () => {
     ["a tracked file replaced by a directory", ["dir"], indexEntry("dir"), "? dir/new.ts\0K dir/new.ts\0", ""],
     ["a tracked file replaced by a nested repository", ["nested"], indexEntry("nested"), "K nested/\0", ""],
     ["a new file with core.ignorecase", ["new.ts"], "", "? new.ts\0", "core.ignorecase\ntrue\0"],
+    ["tracked files with core.ignoreStat", [], "", "", "core.ignorestat\ntrue\0"],
     ["a tracked file in a sparse checkout", ["outside/b.ts"], indexEntry("outside/b.ts"), "", "core.sparsecheckout\ntrue\0core.ignorecase\nfalse\0"],
     ["any selection when the config cannot be read", [], "", "", "core.ignorecase\nmaybe\0"]
   ])("stages a bulk selection containing %s with git add", async (_name, extraPaths, indexOutput, worktreeOutput, configOutput) => {
