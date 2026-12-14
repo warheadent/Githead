@@ -52,8 +52,10 @@ describe("stage plan parsers", () => {
   });
 
   it("accepts only normalized repository-relative paths", () => {
-    expect(["a.txt", "dir/file name.txt", ":(top)x", "-dash", "ünï/[x]*?"].every((filePath) => isPlainStagePath(filePath))).toBe(true);
-    expect(["", "dir/", "/abs", "./a", "a/../b", "a//b", "."].some((filePath) => isPlainStagePath(filePath))).toBe(false);
+    expect(["a.txt", "dir/file name.txt", ":(top)x", "-dash", "ünï/[x]*?"].every((filePath) => isPlainStagePath(filePath, "linux"))).toBe(true);
+    for (const platform of ["linux", "win32"] as const) {
+      expect(["", "dir/", "/abs", "./a", "a/../b", "a//b", "."].some((filePath) => isPlainStagePath(filePath, platform))).toBe(false);
+    }
   });
 
   it("rejects segments that Git's path verification refuses", () => {
