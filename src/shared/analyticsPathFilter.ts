@@ -126,24 +126,27 @@ function compileRule(pattern: string): CompiledRule {
   return { negate, anchored, folderOnly, source: globToRegex(body) };
 }
 
+const OPTIONAL_DIR_GLOB_PATTERN = "(?:.*/)?";
+const SINGLE_SEGMENT_GLOB_PATTERN = "[^/]*";
+
 function globToRegex(glob: string): string {
   let out = "";
   for (let index = 0; index < glob.length; index += 1) {
     const char = glob[index] ?? "";
     if (char === "*" && glob[index + 1] === "*") {
       if (glob[index + 2] === "/") {
-        if (!out.endsWith(".*") && !out.endsWith("(?:.*/)?") && !out.endsWith(".*/")) {
-          out += "(?:.*/)?";
+        if (!out.endsWith(".*") && !out.endsWith(OPTIONAL_DIR_GLOB_PATTERN) && !out.endsWith(".*/")) {
+          out += OPTIONAL_DIR_GLOB_PATTERN;
         }
         index += 2;
       } else {
-        if (out.endsWith("(?:.*/)?")) out = `${out.slice(0, -9)}.*`;
-        else if (out.endsWith("[^/]*")) out = `${out.slice(0, -5)}.*`;
+        if (out.endsWith(OPTIONAL_DIR_GLOB_PATTERN)) out = `${out.slice(0, -OPTIONAL_DIR_GLOB_PATTERN.length)}.*`;
+        else if (out.endsWith(SINGLE_SEGMENT_GLOB_PATTERN)) out = `${out.slice(0, -SINGLE_SEGMENT_GLOB_PATTERN.length)}.*`;
         else if (!out.endsWith(".*")) out += ".*";
         index += 1;
       }
     } else if (char === "*") {
-      if (!out.endsWith(".*") && !out.endsWith("[^/]*")) out += "[^/]*";
+      if (!out.endsWith(".*") && !out.endsWith(SINGLE_SEGMENT_GLOB_PATTERN)) out += SINGLE_SEGMENT_GLOB_PATTERN;
     } else if (char === "?") {
       out += "[^/]";
     } else {

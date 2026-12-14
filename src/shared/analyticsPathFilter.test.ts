@@ -89,6 +89,12 @@ describe("compileExcludedPaths", () => {
     expect(fiveStars("x/b")).toBe(true);
     const sixStars = compileExcludedPaths(["******/b"]);
     expect(sixStars("|[[$b")).toBe(true);
+
+    const internalDoubleGlobstar = compileExcludedPaths(["src/**/**.ts"]);
+    expect(internalDoubleGlobstar("src/app.ts")).toBe(true);
+    expect(internalDoubleGlobstar("src/nested/app.ts")).toBe(true);
+    expect(internalDoubleGlobstar("srcapp.ts")).toBe(false);
+    expect(internalDoubleGlobstar("src-other/app.ts")).toBe(false);
   });
 });
 
