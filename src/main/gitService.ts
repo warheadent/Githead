@@ -144,10 +144,10 @@ import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitize
 import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
-import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
+import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
-import { selectPatchSectionsForPath } from "./gitPatchSections";
+import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
 import { runProcessEffect } from "./processEffect";
@@ -219,6 +219,7 @@ export interface GitCommitPlanDiffRequest {
   repoPath: string;
   paths: string[];
   signal?: AbortSignal;
+  statusFiles?: readonly GitStatusFile[];
 }
 
 interface PullRecoverySnapshot {
@@ -272,12 +273,6 @@ interface RepoReadContext {
   reused: boolean;
 }
 
-interface ReadContextEntry {
-  promise: Promise<Omit<RepoReadContext, "reused"> | null>;
-  settled: boolean;
-  background: boolean;
-}
-
 export interface GitServiceOptions {
   immutableReadCache?: ImmutableReadCache;
   historyPageCache?: CommitHistoryPageCache;
@@ -296,7 +291,7 @@ export class GitService {
   private readonly historyPages: CommitHistoryPageCache;
   private readonly fingerprintStat: StatLike | undefined;
   /** Successful read validations keyed by normalized repository path. */
-  private readonly readContexts = new Map<string, ReadContextEntry>();
+  private readonly readContexts = new RepoReadContextCache<Omit<RepoReadContext, "reused">>();
 
   constructor(runner: ProcessRunner, operationRecovery?: GitOperationRecoveryService, options: GitServiceOptions = {}) {
     this.runner = trackProcessInterruptions(runner);
@@ -734,30 +729,68 @@ export class GitService {
       }));
     }
 
-    const statuses = side === "staged" ? [] : await this.getStatusFiles(request.repoPath, pathsResult.paths, request.signal);
+    const statuses = await this.resolveCommitPlanStatuses(
+      request.repoPath,
+      pathsResult.paths,
+      side,
+      request.statusFiles,
+      request.signal
+    );
     request.signal?.throwIfAborted();
-    return mapWithConcurrency(pathsResult.paths, 4, async (filePath, index) => {
-      request.signal?.throwIfAborted();
+
+    const statusByPath = new Map<string, GitStatusFile | undefined>();
+    const trackedPaths: string[] = [];
+    const untrackedPaths: string[] = [];
+    pathsResult.paths.forEach((filePath, index) => {
       const status = statuses[index];
-      const result = await this.getCommitPlanDiffResult(request.repoPath, filePath, status, side, request.signal);
+      statusByPath.set(filePath, status);
+      if (status?.indexStatus === "?") {
+        untrackedPaths.push(filePath);
+      } else {
+        trackedPaths.push(filePath);
+      }
+    });
+
+    type CommitPlanDiffTask =
+      | { kind: "tracked-batch"; paths: string[] }
+      | { kind: "untracked"; path: string };
+
+    const tasks: CommitPlanDiffTask[] = [
+      ...chunkGitStatusPaths(trackedPaths, 64).map((paths): CommitPlanDiffTask => ({ kind: "tracked-batch", paths })),
+      ...untrackedPaths.map((filePath): CommitPlanDiffTask => ({ kind: "untracked", path: filePath }))
+    ];
+
+    const diffsByPath = new Map<string, GitFileDiff>();
+    await mapWithConcurrency(tasks, 4, async (task) => {
       request.signal?.throwIfAborted();
-      const normalized = normalizeDiffResult({
-        repoPath: request.repoPath,
-        path: filePath,
-        side
-      }, result, Number.MAX_SAFE_INTEGER);
-      if (normalized.kind === "empty" && status?.submodule && (status.submodule.trackedChanges || status.submodule.untrackedChanges)) {
-        return {
-          path: filePath,
-          side,
-          kind: "text" as const,
-          text: "This submodule contains internal working-tree changes. Open the submodule repository to inspect, stage, or commit them."
-        };
+      if (task.kind === "untracked") {
+        const result = await this.getUntrackedCommitPlanDiffResult(request.repoPath, task.path, request.signal);
+        request.signal?.throwIfAborted();
+        diffsByPath.set(
+          task.path,
+          normalizeCommitPlanDiff(request.repoPath, task.path, side, statusByPath.get(task.path), result)
+        );
+        return;
       }
-      if (normalized.kind === "binary" && result.stdout.trim()) {
-        return { ...normalized, text: result.stdout };
+
+      const batchDiffs = await this.getTrackedCommitPlanDiffBatch(
+        request.repoPath,
+        task.paths,
+        side,
+        statusByPath,
+        request.signal
+      );
+      request.signal?.throwIfAborted();
+      for (const diff of batchDiffs) {
+        diffsByPath.set(diff.path, diff);
       }
-      return normalized;
+    });
+
+    return pathsResult.paths.map((filePath) => diffsByPath.get(filePath) ?? {
+      path: filePath,
+      side,
+      kind: "empty",
+      text: "No diff is available for this file."
     });
   }
 
@@ -982,7 +1015,7 @@ export class GitService {
     if (fpBeforeResult.kind === "repoChanged") {
       // The requested path disappeared or a symlink was retargeted to a different checkout:
       // drop cached context and history entries for this key and revalidate freshly.
-      this.readContexts.delete(context.repoKey);
+      this.readContexts.forget([context.repoKey]);
       this.historyPages.invalidateRepo(context.repoKey);
       this.immutableReads.clearRepo(context.repoKey);
       contextResult = await this.resolveReadContext(request.repoPath);
@@ -3860,48 +3893,22 @@ export class GitService {
         : { error: validation.validationErrors.join(" ") };
     }
 
-    const isBackground = isInBackgroundProcessLane();
-    const existing = this.readContexts.get(repoKey);
-    // A foreground read never waits on an in-flight background validation, so
-    // background host stalls cannot block interactive reads on first access.
-    const canReuseExisting = existing !== undefined && (existing.settled || isBackground || !existing.background);
-    let pending = canReuseExisting ? existing.promise : undefined;
-    const reused = pending !== undefined;
-    let ownLoad: Promise<{ context: Omit<RepoReadContext, "reused"> | null; result: ProcessResult }> | null = null;
-    if (!pending) {
-      ownLoad = this.loadReadContext(repoPath, repoKey);
-      const entry: ReadContextEntry = {
-        promise: ownLoad.then(({ context }) => context),
-        settled: false,
-        background: isBackground
-      };
-      pending = entry.promise;
-      if (!existing || (!existing.settled && !isBackground)) {
-        this.readContexts.set(repoKey, entry);
+    const { context, reused, ownLoad } = await this.readContexts.resolve(
+      repoKey,
+      isInBackgroundProcessLane(),
+      async () => {
+        const loaded = await this.loadReadContext(repoPath, repoKey);
+        return { context: loaded.context, meta: loaded.result };
       }
-      const forget = () => {
-        if (this.readContexts.get(repoKey) === entry) this.readContexts.delete(repoKey);
-      };
-      void entry.promise.then((context) => {
-        if (!context) {
-          forget();
-          return;
-        }
-        entry.settled = true;
-        if (!this.readContexts.get(repoKey)?.settled) {
-          this.readContexts.set(repoKey, entry);
-        }
-      }, forget);
-    }
-    const context = await pending;
+    );
     if (context) return { ...context, reused };
 
     // A check this request started ran under its own signal, so a normal Git
     // failure already carries the precise error; reusing it avoids a second
     // spawn for every invalid repository. Host exits and cancellations still
     // fall through to validateRepo so a replacement host can retry.
-    if (ownLoad) {
-      const { result } = await ownLoad;
+    if (ownLoad?.meta) {
+      const result = ownLoad.meta;
       if ((result.terminationReason === undefined || result.terminationReason === "exited") && !result.error) {
         return { error: repositoryValidationFromResult(repoPath, result).validationErrors.join(" ") };
       }
@@ -3968,7 +3975,7 @@ export class GitService {
   ): Promise<string | null> {
     const interrupted = result.terminationReason === "aborted" || result.terminationReason === "timedOut";
     if (!context.reused || interrupted) return null;
-    this.readContexts.delete(context.repoKey);
+    this.readContexts.forget([context.repoKey]);
     this.historyPages.invalidateRepo(context.repoKey);
     const validation = await this.validateRepo(repoPath);
     return validation.isValid ? null : validation.validationErrors.join(" ");
@@ -4301,6 +4308,111 @@ export class GitService {
       .map((directory) => directory.slice(prefix.length));
   }
 
+  /**
+   * Filters candidate directories (relative to `repoPath`) to those matched by
+   * ignore rules that contain no tracked files in the index. Uses
+   * `git check-ignore -z --stdin` followed by `git ls-files -z` on matched
+   * candidates only, matching `getIgnoredDirectories` (`--ignored=matching`)
+   * without scanning the working tree.
+   */
+  async filterIgnoredDirectories(
+    repoPath: string,
+    directories: readonly string[],
+    options: { timeoutMs?: number } = {}
+  ): Promise<string[]> {
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const directory of directories) {
+      if (directory.includes("\0")) continue;
+      const normalized = directory.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+      if (
+        !normalized ||
+        normalized.startsWith(":") ||
+        normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
+      ) continue;
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      candidates.push(normalized);
+    }
+    if (!candidates.length) return [];
+
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const checkResult = await this.runner.run("git", [
+      "-C",
+      repoPath,
+      "--no-optional-locks",
+      "check-ignore",
+      "-z",
+      "--stdin"
+    ], {
+      stdin: `${candidates.join("\0")}\0`,
+      timeoutMs
+    });
+    if (checkResult.error || (checkResult.exitCode !== 0 && checkResult.exitCode !== 1)) {
+      throw new Error(checkResult.error || checkResult.stderr.trim() || "Unable to check ignored directories.");
+    }
+    if (checkResult.exitCode === 1) return [];
+
+    const matched: string[] = [];
+    const matchedSeen = new Set<string>();
+    for (const token of checkResult.stdout.split("\0")) {
+      if (!token) continue;
+      const normalized = token.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+      if (!normalized || matchedSeen.has(normalized)) continue;
+      matchedSeen.add(normalized);
+      matched.push(normalized);
+    }
+    if (!matched.length) return [];
+
+    const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+    const toKey = (value: string): string => caseInsensitive ? value.toLocaleLowerCase() : value;
+    const matchedKeys = new Set(matched.map(toKey));
+    const trackedKeys = new Set<string>();
+    const recordTracked = (token: string): void => {
+      if (!token) return;
+      const key = toKey(token.replaceAll("\\", "/").replace(/\/+$/, ""));
+      if (matchedKeys.has(key)) trackedKeys.add(key);
+      for (let index = key.indexOf("/"); index !== -1; index = key.indexOf("/", index + 1)) {
+        const prefix = key.slice(0, index);
+        if (matchedKeys.has(prefix)) trackedKeys.add(prefix);
+      }
+    };
+
+    for (const batch of chunkGitStatusPaths(matched)) {
+      let pending = "";
+      let streamed = false;
+      const lsResult = await this.runner.run("git", [
+        "-C",
+        repoPath,
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--",
+        ...batch
+      ], {
+        streamStdout: true,
+        timeoutMs,
+        onOutput: ({ stream, text }) => {
+          if (stream !== "stdout") return;
+          streamed = true;
+          const tokens = (pending + text).split("\0");
+          pending = tokens.pop() ?? "";
+          for (const token of tokens) recordTracked(token);
+        }
+      });
+      if (lsResult.error || lsResult.exitCode !== 0) {
+        throw new Error(lsResult.error || lsResult.stderr.trim() || "Unable to inspect tracked files in ignored directories.");
+      }
+      if (pending) recordTracked(pending);
+      if (!streamed && lsResult.stdout) {
+        for (const token of lsResult.stdout.split("\0")) recordTracked(token);
+      }
+    }
+
+    return matched.filter((directory) => !trackedKeys.has(toKey(directory)));
+  }
+
   async createWorktree(request: GitWorktreeCreateRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
@@ -4468,10 +4580,113 @@ export class GitService {
     ]);
   }
 
-  private getCommitPlanDiffResult(
+  private async resolveCommitPlanStatuses(
+    repoPath: string,
+    filePaths: string[],
+    side: GitDiffSide,
+    statusFiles: readonly GitStatusFile[] | undefined,
+    signal?: AbortSignal
+  ): Promise<Array<GitStatusFile | undefined>> {
+    if (side === "staged") return [];
+    if (statusFiles && statusFiles.length > 0) {
+      const providedByPath = new Map(statusFiles.map((file) => [file.path, file] as const));
+      if (filePaths.every((filePath) => providedByPath.has(filePath))) {
+        return filePaths.map((filePath) => providedByPath.get(filePath));
+      }
+    }
+    return this.getStatusFiles(repoPath, filePaths, signal);
+  }
+
+  private async getTrackedCommitPlanDiffBatch(
+    repoPath: string,
+    batchPaths: string[],
+    side: GitDiffSide,
+    statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
+    signal?: AbortSignal
+  ): Promise<GitFileDiff[]> {
+    const result = await this.getTrackedCommitPlanDiffResult(repoPath, batchPaths, side, signal);
+    signal?.throwIfAborted();
+
+    if (batchPaths.length === 1) {
+      const filePath = batchPaths[0]!;
+      return [normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result)];
+    }
+
+    if (result.exitCode !== 0) {
+      if (result.terminationReason === "aborted" || result.terminationReason === "spawnFailed") {
+        return batchPaths.map((filePath) =>
+          normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result)
+        );
+      }
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+    }
+
+    if (result.stdoutTruncated) {
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+    }
+
+    const split = splitPatchSectionsByPath(result.stdout, batchPaths);
+    if (split.unmatched) {
+      return this.getTrackedCommitPlanDiffsIndividually(repoPath, batchPaths, side, statusByPath, signal);
+    }
+
+    return batchPaths.map((filePath) => {
+      const section = split.sectionsByPath.get(filePath) ?? "";
+      return normalizeCommitPlanDiff(
+        repoPath,
+        filePath,
+        side,
+        statusByPath.get(filePath),
+        { ...result, stdout: section }
+      );
+    });
+  }
+
+  private getTrackedCommitPlanDiffsIndividually(
+    repoPath: string,
+    filePaths: string[],
+    side: GitDiffSide,
+    statusByPath: ReadonlyMap<string, GitStatusFile | undefined>,
+    signal?: AbortSignal
+  ): Promise<GitFileDiff[]> {
+    // Runs inside the outer 4-wide task map, so keep fallback sequential to avoid 4×4 process amplification.
+    return mapWithConcurrency(filePaths, 1, async (filePath) => {
+      signal?.throwIfAborted();
+      const result = await this.getTrackedCommitPlanDiffResult(repoPath, [filePath], side, signal);
+      signal?.throwIfAborted();
+      return normalizeCommitPlanDiff(repoPath, filePath, side, statusByPath.get(filePath), result);
+    });
+  }
+
+  private getUntrackedCommitPlanDiffResult(
     repoPath: string,
     filePath: string,
-    status: GitStatusFile | undefined,
+    signal?: AbortSignal
+  ): Promise<ProcessResult> {
+    const options: ProcessRunOptions = {
+      maxOutputBytes: Number.MAX_SAFE_INTEGER,
+      cwd: repoPath,
+      ...(signal ? { signal } : {})
+    };
+    return this.runner.run("git", [
+      "diff",
+      "--no-index",
+      "--no-color",
+      "--full-index",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--",
+      "/dev/null",
+      filePath
+    ], options).then((result) => ({
+      ...result,
+      exitCode: result.exitCode === 1 ? 0 : result.exitCode
+    }));
+  }
+
+  private getTrackedCommitPlanDiffResult(
+    repoPath: string,
+    filePaths: string[],
     side: GitDiffSide,
     signal?: AbortSignal
   ): Promise<ProcessResult> {
@@ -4479,36 +4694,21 @@ export class GitService {
       maxOutputBytes: Number.MAX_SAFE_INTEGER,
       ...(signal ? { signal } : {})
     };
-    if (status?.indexStatus === "?") {
-      return this.runner.run("git", [
-        "diff",
-        "--no-index",
-        "--no-color",
-        "--full-index",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--",
-        "/dev/null",
-        filePath
-      ], { ...options, cwd: repoPath }).then((result) => ({
-        ...result,
-        exitCode: result.exitCode === 1 ? 0 : result.exitCode
-      }));
-    }
-
     return this.runner.run("git", [
       "-C",
       repoPath,
+      "--no-optional-locks",
       "--literal-pathspecs",
       "diff",
       ...(side === "staged" ? ["--cached"] : []),
+      "--no-renames",
       "--submodule=short",
       "--no-color",
       "--full-index",
       "--no-ext-diff",
       "--no-textconv",
       "--",
-      filePath
+      ...filePaths
     ], options);
   }
 
@@ -5319,14 +5519,14 @@ function sanitizePaths(paths: string[]): string[] {
   return [...new Set(paths.map((path) => path.trim()).filter((path) => path.length > 0))];
 }
 
-function chunkGitStatusPaths(paths: string[]): string[][] {
+function chunkGitStatusPaths(paths: string[], maxPaths = Number.POSITIVE_INFINITY): string[][] {
   const batches: string[][] = [];
   let batch: string[] = [];
   let estimatedCharacters = 0;
 
   for (const filePath of paths) {
     const pathCharacters = (filePath.length * 2) + 3;
-    if (batch.length > 0 && estimatedCharacters + pathCharacters > GIT_STATUS_PATHSPEC_CHARACTER_BUDGET) {
+    if (batch.length > 0 && (batch.length >= maxPaths || estimatedCharacters + pathCharacters > GIT_STATUS_PATHSPEC_CHARACTER_BUDGET)) {
       batches.push(batch);
       batch = [];
       estimatedCharacters = 0;
@@ -6241,6 +6441,32 @@ function parseGitlinkCommits(text: string): Map<string, string> {
     if (match?.[1] && match[2]) commits.set(match[2], match[1]);
   }
   return commits;
+}
+
+function normalizeCommitPlanDiff(
+  repoPath: string,
+  filePath: string,
+  side: GitDiffSide,
+  status: GitStatusFile | undefined,
+  result: ProcessResult
+): GitFileDiff {
+  const normalized = normalizeDiffResult({
+    repoPath,
+    path: filePath,
+    side
+  }, result, Number.MAX_SAFE_INTEGER);
+  if (normalized.kind === "empty" && status?.submodule && (status.submodule.trackedChanges || status.submodule.untrackedChanges)) {
+    return {
+      path: filePath,
+      side,
+      kind: "text" as const,
+      text: "This submodule contains internal working-tree changes. Open the submodule repository to inspect, stage, or commit them."
+    };
+  }
+  if (normalized.kind === "binary" && result.stdout.trim()) {
+    return { ...normalized, text: result.stdout };
+  }
+  return normalized;
 }
 
 function normalizeDiffResult(request: GitFileDiffRequest, result: ProcessResult, textLimit = DIFF_TEXT_LIMIT): GitFileDiff {

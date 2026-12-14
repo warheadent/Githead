@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import type {
   GitCherryPickPreview,
-  GitCommitChangedFile,
+  GitForceWithLeaseOffer,
   GitIntegrationCommit,
   GitIntegrationExecuteRequest,
   GitIntegrationFile,
+  GitIntegrationKind,
   GitIntegrationPreview,
   GitIntegrationPreviewRequest,
   GitIntegrationPreviewResult,
@@ -14,10 +15,12 @@ import type {
   GitRebasePreview,
   GitRepositoryOperationState
 } from "../shared/types";
-import type { ProcessOutput, ProcessResult, ProcessRunner } from "./processRunner";
+import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
 
 const OID_PATTERN = /^[0-9a-fA-F]{7,64}$/;
+const BATCHED_COMMIT_LOG_RECORD_MARKER = "\x1e";
+const BATCHED_COMMIT_LOG_FORMAT = "tformat:%x1e%x00%H%x00%h%x00%s%x00%an%x00%ae%x00%aI%x00%P";
 
 interface RepositorySnapshot {
   branch: string | null;
@@ -31,6 +34,38 @@ interface ResolvedRef {
   fullName: string;
   oid: string;
 }
+
+interface ExecutionContextBase {
+  kind: GitIntegrationKind;
+  snapshotId: string;
+  currentBranch: string | null;
+  headOid: string | null;
+  blockingReasons: string[];
+}
+
+interface MergeExecutionContext extends ExecutionContextBase {
+  kind: "merge";
+  source: GitIntegrationRef;
+  sourceOid: string;
+  alreadyUpToDate: boolean;
+}
+
+interface RebaseExecutionContext extends ExecutionContextBase {
+  kind: "rebase";
+  newBase: GitIntegrationRef;
+  newBaseOid: string;
+  upstream: string | null;
+  upstreamOid: string | null;
+}
+
+interface CherryPickExecutionContext extends ExecutionContextBase {
+  kind: "cherry-pick";
+  commitOids: string[];
+}
+
+type ExecutionContext = MergeExecutionContext | RebaseExecutionContext | CherryPickExecutionContext;
+
+type GitRunOptions = Pick<ProcessRunOptions, "onOutput" | "stdin" | "streamStdout">;
 
 export class GitIntegrationService {
   constructor(
@@ -60,24 +95,30 @@ export class GitIntegrationService {
     request: GitIntegrationExecuteRequest,
     onOutput?: (output: ProcessOutput) => void
   ): Promise<GitIntegrationResult> {
-    const previewResult = await this.preview(request);
-    const preview = previewResult.preview;
-    if (!preview) return failure(request, previewResult.message);
-    if (preview.snapshotId !== request.expectedSnapshotId) {
+    let context: ExecutionContext;
+    try {
+      context = await this.prepareExecution(request);
+    } catch (error) {
+      return failure(
+        request,
+        error instanceof Error ? error.message : "Unable to inspect the requested Git operation."
+      );
+    }
+    if (context.snapshotId !== request.expectedSnapshotId) {
       return failure(
         request,
         "The branch, HEAD, selected ref, or working tree changed after this confirmation opened. Review the refreshed preview and try again.",
         "stale",
-        preview.headOid
+        context.headOid
       );
     }
-    if (preview.blockingReasons.length > 0) {
-      return failure(request, preview.blockingReasons.join(" "), "failed", preview.headOid);
+    if (context.blockingReasons.length > 0) {
+      return failure(request, context.blockingReasons.join(" "), "failed", context.headOid);
     }
 
-    const command = commandFor(request, preview);
+    const command = commandFor(request, context);
     onOutput?.({ stream: "stdout", text: `> git ${displayCommand(command)}\n` });
-    const result = await this.runGit(request.repoPath, command, onOutput);
+    const result = await this.runGit(request.repoPath, command, onOutput ? { onOutput } : undefined);
     const [fresh, operation] = await Promise.all([
       this.readSnapshot(request.repoPath),
       this.recovery.detect(request.repoPath)
@@ -85,7 +126,7 @@ export class GitIntegrationService {
     const stderr = appendIndexLockGuidance(result.error ? `${result.stderr}${result.error}` : result.stderr);
 
     if (operation) {
-      const progress = await this.readProgress(request, preview, fresh.headOid);
+      const progress = await this.readProgress(request, context, fresh.headOid);
       return {
         repoPath: request.repoPath,
         kind: request.kind,
@@ -96,7 +137,7 @@ export class GitIntegrationService {
         message: operation.hasConflicts
           ? `${operation.summary} The operation was preserved for recovery.`
           : `${operation.summary} Use the recovery controls to continue or abort.`,
-        previousHeadOid: preview.headOid,
+        previousHeadOid: context.headOid,
         headOid: fresh.headOid,
         completedCommitOids: progress.completed,
         stoppedCommitOid: progress.stopped,
@@ -114,7 +155,7 @@ export class GitIntegrationService {
       };
     }
 
-    const verification = await this.verifyCompletion(request, preview, fresh);
+    const verification = await this.verifyCompletion(request, context, fresh);
     return {
       repoPath: request.repoPath,
       kind: request.kind,
@@ -123,32 +164,168 @@ export class GitIntegrationService {
       stderr: verification.ok ? stderr : verification.message,
       outcome: verification.outcome,
       message: verification.message,
-      previousHeadOid: preview.headOid,
+      previousHeadOid: context.headOid,
       headOid: fresh.headOid,
       completedCommitOids: request.kind === "cherry-pick" ? request.commitOids : [],
       stoppedCommitOid: null,
       operationState: null,
-      forceWithLease: createForceWithLeaseOffer(request, preview, fresh.headOid, verification.outcome)
+      forceWithLease: createForceWithLeaseOffer(request, context, fresh.headOid, verification.outcome)
+    };
+  }
+
+  private async prepareExecution(request: GitIntegrationExecuteRequest): Promise<ExecutionContext> {
+    if (request.kind === "merge") {
+      const base = await this.inspectMergeBase(request.repoPath, request.source);
+      let alreadyUpToDate = false;
+      if (
+        base.snapshotId === request.expectedSnapshotId
+        && base.blockingReasons.length === 0
+        && request.mode !== "squash"
+        && base.snapshot.headOid
+      ) {
+        const ancestor = await this.runGit(request.repoPath, ["merge-base", "--is-ancestor", base.resolved.oid, base.snapshot.headOid]);
+        if (ancestor.exitCode !== 0 && ancestor.exitCode !== 1) {
+          throw new Error(processMessage(ancestor, "Git could not build the operation preview."));
+        }
+        alreadyUpToDate = ancestor.exitCode === 0;
+      }
+      return {
+        kind: "merge",
+        snapshotId: base.snapshotId,
+        currentBranch: base.snapshot.branch,
+        headOid: base.snapshot.headOid,
+        blockingReasons: base.blockingReasons,
+        source: request.source,
+        sourceOid: base.resolved.oid,
+        alreadyUpToDate
+      };
+    }
+    if (request.kind === "rebase") {
+      const base = await this.inspectRebaseBase(request.repoPath, request.newBase);
+      const { upstream, upstreamOid } = base.snapshotId === request.expectedSnapshotId && base.blockingReasons.length === 0
+        ? await this.readUpstreamInfo(request.repoPath, base.snapshot.branch)
+        : { upstream: null, upstreamOid: null };
+      return {
+        kind: "rebase",
+        snapshotId: base.snapshotId,
+        currentBranch: base.snapshot.branch,
+        headOid: base.snapshot.headOid,
+        blockingReasons: base.blockingReasons,
+        newBase: request.newBase,
+        newBaseOid: base.resolved.oid,
+        upstream,
+        upstreamOid
+      };
+    }
+    const allowAlreadyContained = request.allowAlreadyContained === true;
+    const base = await this.inspectCherryPickBase(request.repoPath, request.commitOids, allowAlreadyContained);
+    if (base.snapshotId !== request.expectedSnapshotId) {
+      return {
+        kind: "cherry-pick",
+        snapshotId: base.snapshotId,
+        currentBranch: base.snapshot.branch,
+        headOid: base.snapshot.headOid,
+        blockingReasons: [],
+        commitOids: base.commitOids
+      };
+    }
+    const [mergeCommitOids, alreadyContainedCommitOids] = await Promise.all([
+      this.readMergeCommitOids(request.repoPath, base.commitOids),
+      !allowAlreadyContained && base.snapshot.headOid
+        ? this.readContainedCommitOids(request.repoPath, base.snapshot.headOid, base.commitOids)
+        : Promise.resolve([])
+    ]);
+    return {
+      kind: "cherry-pick",
+      snapshotId: base.snapshotId,
+      currentBranch: base.snapshot.branch,
+      headOid: base.snapshot.headOid,
+      blockingReasons: cherryPickBlockingReasons(
+        base.snapshot,
+        mergeCommitOids,
+        alreadyContainedCommitOids,
+        allowAlreadyContained
+      ),
+      commitOids: base.commitOids
+    };
+  }
+
+  private async inspectMergeBase(repoPath: string, source: GitIntegrationRef): Promise<{
+    snapshot: RepositorySnapshot;
+    resolved: ResolvedRef;
+    blockingReasons: string[];
+    snapshotId: string;
+  }> {
+    const [snapshot, resolved] = await Promise.all([this.readSnapshot(repoPath), this.resolveRef(repoPath, source)]);
+    return {
+      snapshot,
+      resolved,
+      blockingReasons: commonBlockingReasons(snapshot, true),
+      snapshotId: snapshotId("merge", snapshot, { source, sourceOid: resolved.oid })
+    };
+  }
+
+  private async inspectRebaseBase(repoPath: string, newBase: GitIntegrationRef): Promise<{
+    snapshot: RepositorySnapshot;
+    resolved: ResolvedRef;
+    blockingReasons: string[];
+    snapshotId: string;
+  }> {
+    const [snapshot, resolved] = await Promise.all([this.readSnapshot(repoPath), this.resolveRef(repoPath, newBase)]);
+    return {
+      snapshot,
+      resolved,
+      blockingReasons: commonBlockingReasons(snapshot, true),
+      snapshotId: snapshotId("rebase", snapshot, { newBase, newBaseOid: resolved.oid })
+    };
+  }
+
+  private async inspectCherryPickBase(
+    repoPath: string,
+    requestedOids: string[],
+    allowAlreadyContained: boolean
+  ): Promise<{
+    snapshot: RepositorySnapshot;
+    commitOids: string[];
+    snapshotId: string;
+  }> {
+    if (requestedOids.length === 0) throw new Error("Select at least one commit to cherry-pick.");
+    if (requestedOids.length > 100) throw new Error("Cherry-pick at most 100 commits at a time.");
+    const normalizedOids = requestedOids.map((requested) => {
+      const value = requested.trim();
+      if (!OID_PATTERN.test(value)) throw new Error("A selected commit hash is invalid.");
+      return value;
+    });
+    const [snapshot, commitOids] = await Promise.all([
+      this.readSnapshot(repoPath),
+      this.resolveCommits(repoPath, normalizedOids)
+    ]);
+    if (new Set(commitOids).size !== commitOids.length) {
+      throw new Error("The cherry-pick selection contains the same commit more than once.");
+    }
+    return {
+      snapshot,
+      commitOids,
+      snapshotId: snapshotId("cherry-pick", snapshot, { commitOids, allowAlreadyContained })
     };
   }
 
   private async previewMerge(repoPath: string, source: GitIntegrationRef): Promise<GitIntegrationPreviewResult> {
-    const [snapshot, resolved] = await Promise.all([this.readSnapshot(repoPath), this.resolveRef(repoPath, source)]);
-    const blockingReasons = commonBlockingReasons(snapshot, true);
-    const warnings = await this.worktreeWarnings(repoPath, resolved);
-    const [counts, commitOids, files] = snapshot.headOid
+    const { snapshot, resolved, blockingReasons, snapshotId: id } = await this.inspectMergeBase(repoPath, source);
+    const [warnings, counts, commitOids, files] = snapshot.headOid
       ? await Promise.all([
+          this.worktreeWarnings(repoPath, resolved),
           this.runRequired(repoPath, ["rev-list", "--left-right", "--count", `${snapshot.headOid}...${resolved.oid}`]),
           this.readCommitOids(repoPath, ["rev-list", "--reverse", "--topo-order", `${snapshot.headOid}..${resolved.oid}`]),
           this.readChangedFiles(repoPath, ["diff", "--name-status", "-z", "-M", snapshot.headOid, resolved.oid])
         ])
-      : [{ stdout: "0\t0" } as ProcessResult, [resolved.oid], []];
+      : [await this.worktreeWarnings(repoPath, resolved), { stdout: "0\t0" } as ProcessResult, [resolved.oid], []];
     const [ahead = 0, behind = 0] = counts.stdout.trim().split(/\s+/).map((value) => Number.parseInt(value, 10) || 0);
     const commits = await this.readCommits(repoPath, commitOids);
     const preview: GitMergePreview = {
       kind: "merge",
       repoPath,
-      snapshotId: snapshotId("merge", snapshot, { source, sourceOid: resolved.oid }),
+      snapshotId: id,
       currentBranch: snapshot.branch,
       headOid: snapshot.headOid,
       clean: isClean(snapshot.statusText),
@@ -167,30 +344,26 @@ export class GitIntegrationService {
   }
 
   private async previewRebase(repoPath: string, newBase: GitIntegrationRef): Promise<GitIntegrationPreviewResult> {
-    const [snapshot, resolved] = await Promise.all([this.readSnapshot(repoPath), this.resolveRef(repoPath, newBase)]);
-    const blockingReasons = commonBlockingReasons(snapshot, true);
-    const warnings = await this.worktreeWarnings(repoPath, resolved);
-    const upstreamResult = snapshot.branch
-      ? await this.runGit(repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
-      : null;
-    const upstream = upstreamResult?.exitCode === 0 ? upstreamResult.stdout.trim() || null : null;
-    const upstreamOidResult = upstream
-      ? await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${upstream}^{commit}`])
-      : null;
-    const upstreamOid = upstreamOidResult?.exitCode === 0 ? upstreamOidResult.stdout.trim() || null : null;
-    if (upstream) warnings.push(`This branch tracks ${upstream}. Rebasing rewrites commits and may require a separate force-with-lease push.`);
-    const commitOids = snapshot.headOid
-      ? await this.readCommitOids(repoPath, ["rev-list", "--reverse", "--topo-order", "--cherry-pick", "--right-only", `${resolved.oid}...${snapshot.headOid}`])
-      : [];
-    const [commits, files, ancestor] = await Promise.all([
-      this.readCommits(repoPath, commitOids),
-      snapshot.headOid ? this.readChangedFiles(repoPath, ["diff", "--name-status", "-z", "-M", resolved.oid, snapshot.headOid]) : Promise.resolve([]),
-      snapshot.headOid ? this.runGit(repoPath, ["merge-base", "--is-ancestor", resolved.oid, snapshot.headOid]) : Promise.resolve(null)
+    const { snapshot, resolved, blockingReasons, snapshotId: id } = await this.inspectRebaseBase(repoPath, newBase);
+    const [warnings, { upstream, upstreamOid }, commitOids, files, ancestor] = await Promise.all([
+      this.worktreeWarnings(repoPath, resolved),
+      this.readUpstreamInfo(repoPath, snapshot.branch),
+      snapshot.headOid
+        ? this.readCommitOids(repoPath, ["rev-list", "--reverse", "--topo-order", "--cherry-pick", "--right-only", `${resolved.oid}...${snapshot.headOid}`])
+        : Promise.resolve([]),
+      snapshot.headOid
+        ? this.readChangedFiles(repoPath, ["diff", "--name-status", "-z", "-M", resolved.oid, snapshot.headOid])
+        : Promise.resolve([]),
+      snapshot.headOid
+        ? this.runGit(repoPath, ["merge-base", "--is-ancestor", resolved.oid, snapshot.headOid])
+        : Promise.resolve(null)
     ]);
+    if (upstream) warnings.push(`This branch tracks ${upstream}. Rebasing rewrites commits and may require a separate force-with-lease push.`);
+    const commits = await this.readCommits(repoPath, commitOids);
     const preview: GitRebasePreview = {
       kind: "rebase",
       repoPath,
-      snapshotId: snapshotId("rebase", snapshot, { newBase, newBaseOid: resolved.oid }),
+      snapshotId: id,
       currentBranch: snapshot.branch,
       headOid: snapshot.headOid,
       clean: isClean(snapshot.statusText),
@@ -214,24 +387,24 @@ export class GitIntegrationService {
     requestedOids: string[],
     allowAlreadyContained: boolean
   ): Promise<GitIntegrationPreviewResult> {
-    if (requestedOids.length === 0) throw new Error("Select at least one commit to cherry-pick.");
-    if (requestedOids.length > 100) throw new Error("Cherry-pick at most 100 commits at a time.");
-    const snapshot = await this.readSnapshot(repoPath);
-    const commitOids: string[] = [];
-    for (const requested of requestedOids) commitOids.push(await this.resolveCommit(repoPath, requested));
-    if (new Set(commitOids).size !== commitOids.length) throw new Error("The cherry-pick selection contains the same commit more than once.");
+    const { snapshot, commitOids, snapshotId: id } = await this.inspectCherryPickBase(
+      repoPath,
+      requestedOids,
+      allowAlreadyContained
+    );
     const [commits, alreadyContainedCommitOids] = await Promise.all([
       this.readCommits(repoPath, commitOids),
       snapshot.headOid
         ? this.readContainedCommitOids(repoPath, snapshot.headOid, commitOids)
         : Promise.resolve([])
     ]);
-    const mergeCommitOids = commits.filter((commit) => commit.files.length >= 0 && commitParentCount(commit) > 1).map((commit) => commit.oid);
-    const blockingReasons = commonBlockingReasons(snapshot, false);
-    if (mergeCommitOids.length > 0) blockingReasons.push("Merge commits require an explicit mainline parent and are not supported in this version.");
-    if (alreadyContainedCommitOids.length > 0 && !allowAlreadyContained) {
-      blockingReasons.push(formatContainedCommitMessage(alreadyContainedCommitOids));
-    }
+    const mergeCommitOids = commits.filter((commit) => commitParentCount(commit) > 1).map((commit) => commit.oid);
+    const blockingReasons = cherryPickBlockingReasons(
+      snapshot,
+      mergeCommitOids,
+      alreadyContainedCommitOids,
+      allowAlreadyContained
+    );
     const warnings = alreadyContainedCommitOids.length > 0 && allowAlreadyContained
       ? [`${formatContainedCommitMessage(alreadyContainedCommitOids)} Git may stop if the selected changes already exist.`]
       : [];
@@ -243,7 +416,7 @@ export class GitIntegrationService {
     const preview: GitCherryPickPreview = {
       kind: "cherry-pick",
       repoPath,
-      snapshotId: snapshotId("cherry-pick", snapshot, { commitOids, allowAlreadyContained }),
+      snapshotId: id,
       currentBranch: snapshot.branch,
       headOid: snapshot.headOid,
       clean: isClean(snapshot.statusText),
@@ -256,6 +429,33 @@ export class GitIntegrationService {
       alreadyContainedCommitOids
     };
     return previewResult(preview);
+  }
+
+  private async readUpstreamInfo(repoPath: string, branch: string | null): Promise<{ upstream: string | null; upstreamOid: string | null }> {
+    if (!branch) return { upstream: null, upstreamOid: null };
+    const upstreamResult = await this.runGit(repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+    const upstream = upstreamResult.exitCode === 0 ? upstreamResult.stdout.trim() || null : null;
+    if (!upstream) return { upstream: null, upstreamOid: null };
+    const upstreamOidResult = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${upstream}^{commit}`]);
+    const upstreamOid = upstreamOidResult.exitCode === 0 ? upstreamOidResult.stdout.trim() || null : null;
+    return { upstream, upstreamOid };
+  }
+
+  private async readMergeCommitOids(repoPath: string, commitOids: string[]): Promise<string[]> {
+    if (commitOids.length === 0) return [];
+    const result = await this.runRequired(
+      repoPath,
+      ["rev-list", "--no-walk=unsorted", "--parents", "--stdin"],
+      { stdin: `${commitOids.join("\n")}\n` }
+    );
+    const mergeCommitOids: string[] = [];
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length > 2 && parts[0]) mergeCommitOids.push(parts[0]);
+    }
+    return mergeCommitOids;
   }
 
   private async readContainedCommitOids(repoPath: string, headOid: string, commitOids: string[]): Promise<string[]> {
@@ -307,34 +507,68 @@ export class GitIntegrationService {
     return { ref: { kind: ref.kind, name }, fullName, oid: oid.stdout.trim() };
   }
 
-  private async resolveCommit(repoPath: string, requested: string): Promise<string> {
-    const value = requested.trim();
-    if (!OID_PATTERN.test(value)) throw new Error("A selected commit hash is invalid.");
-    const result = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${value}^{commit}`]);
-    if (result.exitCode !== 0 || !result.stdout.trim()) throw new Error(`Commit ${value} no longer exists.`);
-    return result.stdout.trim();
+  private async resolveCommits(repoPath: string, normalizedOids: string[]): Promise<string[]> {
+    if (normalizedOids.length === 0) return [];
+    const stdin = `${normalizedOids.map((value) => `${value}^{commit}`).join("\n")}\n`;
+    const result = await this.runGit(repoPath, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], { stdin });
+    if (result.exitCode !== 0) {
+      throw new Error(processMessage(result, "Unable to verify selected commits."));
+    }
+    const lines = result.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
+    const resolved: string[] = [];
+    for (let index = 0; index < normalizedOids.length; index += 1) {
+      const value = normalizedOids[index]!;
+      const line = lines[index] ?? "";
+      const space = line.indexOf(" ");
+      const oid = space === -1 ? "" : line.slice(0, space);
+      const type = space === -1 ? "" : line.slice(space + 1);
+      if (type !== "commit" || !OID_PATTERN.test(oid)) {
+        throw new Error(`Commit ${value} no longer exists.`);
+      }
+      resolved.push(oid);
+    }
+    return resolved;
   }
 
   private async readCommits(repoPath: string, oids: string[]): Promise<GitIntegrationCommit[]> {
-    const commits: GitIntegrationCommit[] = [];
-    for (const oid of oids) {
-      const [metadata, files] = await Promise.all([
-        this.runRequired(repoPath, ["show", "--no-patch", "--format=%H%x00%h%x00%s%x00%an%x00%ae%x00%aI%x00%P", oid]),
-        this.readChangedFiles(repoPath, ["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "-M", oid])
-      ]);
-      const [fullOid = oid, shortOid = oid.slice(0, 7), subject = "", authorName = "", authorEmail = "", authorDate = "", parents = ""] = metadata.stdout.replace(/\r?\n$/, "").split("\0");
-      commits.push({
-        oid: fullOid,
-        shortOid,
-        parentOids: parents.trim() ? parents.trim().split(/\s+/) : [],
-        subject,
-        authorName,
-        authorEmail,
-        authorDate,
-        files: files.map((file): GitCommitChangedFile => ({ ...file, additions: 0, deletions: 0 }))
-      });
+    if (oids.length === 0) return [];
+    const parser = new BatchedCommitLogParser();
+    let sawStdoutChunk = false;
+    const result = await this.runRequired(
+      repoPath,
+      [
+        "log",
+        "--no-show-signature",
+        "--no-walk=unsorted",
+        "--stdin",
+        "--root",
+        "--name-status",
+        "-z",
+        "-M",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        `--format=${BATCHED_COMMIT_LOG_FORMAT}`
+      ],
+      {
+        stdin: `${oids.join("\n")}\n`,
+        streamStdout: true,
+        onOutput: ({ stream, text }) => {
+          if (stream === "stdout") {
+            sawStdoutChunk = true;
+            parser.push(text);
+          }
+        }
+      }
+    );
+    if (!sawStdoutChunk && result.stdout) parser.push(result.stdout);
+    const commits = parser.finish();
+    if (commits.length === oids.length) return commits;
+    const byOid = new Map(commits.map((commit) => [commit.oid, commit]));
+    if (oids.every((oid) => byOid.has(oid))) {
+      return oids.map((oid) => byOid.get(oid)!);
     }
-    return commits;
+    throw new Error("Unable to read commit details for the requested commits.");
   }
 
   private async readCommitOids(repoPath: string, args: string[]): Promise<string[]> {
@@ -364,45 +598,45 @@ export class GitIntegrationService {
 
   private async verifyCompletion(
     request: GitIntegrationExecuteRequest,
-    preview: GitIntegrationPreview,
+    context: ExecutionContext,
     fresh: RepositorySnapshot
   ): Promise<{ ok: boolean; outcome: GitIntegrationResult["outcome"]; message: string }> {
     if (request.kind === "merge") {
-      const merge = preview as GitMergePreview;
-      if (fresh.branch !== preview.currentBranch) return invalid("Git finished, but the current branch changed unexpectedly.");
+      const merge = context as MergeExecutionContext;
+      if (fresh.branch !== context.currentBranch) return invalid("Git finished, but the current branch changed unexpectedly.");
       if (request.mode === "squash") {
-        if (fresh.headOid !== preview.headOid) return invalid("Git finished the squash, but HEAD moved unexpectedly.");
+        if (fresh.headOid !== context.headOid) return invalid("Git finished the squash, but HEAD moved unexpectedly.");
         return isClean(fresh.statusText)
           ? { ok: true, outcome: "no-op", message: "Already up to date; there were no changes to stage." }
           : { ok: true, outcome: "staged", message: "Squash changes are staged. Review them in Changes, then create the commit in the commit composer." };
       }
-      if (merge.alreadyUpToDate && fresh.headOid === preview.headOid) return { ok: true, outcome: "no-op", message: "Already up to date." };
-      if (!fresh.headOid || fresh.headOid === preview.headOid) return invalid("Git reported success, but a fresh HEAD read did not confirm the merge.");
-      return { ok: true, outcome: "completed", message: `Merged ${merge.source.name} into ${preview.currentBranch}.` };
+      if (merge.alreadyUpToDate && fresh.headOid === context.headOid) return { ok: true, outcome: "no-op", message: "Already up to date." };
+      if (!fresh.headOid || fresh.headOid === context.headOid) return invalid("Git reported success, but a fresh HEAD read did not confirm the merge.");
+      return { ok: true, outcome: "completed", message: `Merged ${merge.source.name} into ${context.currentBranch}.` };
     }
     if (request.kind === "cherry-pick") {
       if (request.noCommit) {
-        if (fresh.headOid !== preview.headOid) return invalid("Git applied the commits without committing, but HEAD moved unexpectedly.");
+        if (fresh.headOid !== context.headOid) return invalid("Git applied the commits without committing, but HEAD moved unexpectedly.");
         return isClean(fresh.statusText)
           ? { ok: true, outcome: "no-op", message: "The selected commits produced no working-tree changes." }
           : { ok: true, outcome: "staged", message: "The selected commits are applied without new commits. Review and commit the staged changes when ready." };
       }
-      if (!fresh.headOid || fresh.headOid === preview.headOid) return invalid("Git reported success, but a fresh HEAD read did not confirm new commits.");
+      if (!fresh.headOid || fresh.headOid === context.headOid) return invalid("Git reported success, but a fresh HEAD read did not confirm new commits.");
       return { ok: true, outcome: "completed", message: `Cherry-picked ${request.commitOids.length} ${request.commitOids.length === 1 ? "commit" : "commits"}.` };
     }
-    if (fresh.branch !== preview.currentBranch) return invalid("Git finished, but the rebased branch is no longer checked out.");
+    if (fresh.branch !== context.currentBranch) return invalid("Git finished, but the rebased branch is no longer checked out.");
     if (!fresh.headOid) return invalid("Git reported success, but Githead could not read the rebased HEAD.");
-    const base = preview as GitRebasePreview;
+    const base = context as RebaseExecutionContext;
     const ancestor = await this.runGit(request.repoPath, ["merge-base", "--is-ancestor", base.newBaseOid, fresh.headOid]);
     if (ancestor.exitCode !== 0) return invalid("Git reported success, but the selected new base is not an ancestor of the fresh HEAD.");
-    return fresh.headOid === preview.headOid
+    return fresh.headOid === context.headOid
       ? { ok: true, outcome: "no-op", message: "Already up to date; no commits needed replaying." }
-      : { ok: true, outcome: "completed", message: `Rebased ${preview.currentBranch} onto ${base.newBase.name}. No push was performed.` };
+      : { ok: true, outcome: "completed", message: `Rebased ${context.currentBranch} onto ${base.newBase.name}. No push was performed.` };
   }
 
   private async readProgress(
     request: GitIntegrationExecuteRequest,
-    preview: GitIntegrationPreview,
+    context: ExecutionContext,
     freshHead: string | null
   ): Promise<{ completed: string[]; stopped: string | null }> {
     if (request.kind !== "cherry-pick") {
@@ -410,8 +644,8 @@ export class GitIntegrationService {
       return { completed: [], stopped: stopped?.exitCode === 0 ? stopped.stdout.trim() || null : null };
     }
     let completedCount = 0;
-    if (preview.headOid && freshHead && preview.headOid !== freshHead) {
-      const result = await this.runGit(request.repoPath, ["rev-list", "--count", `${preview.headOid}..${freshHead}`]);
+    if (context.headOid && freshHead && context.headOid !== freshHead) {
+      const result = await this.runGit(request.repoPath, ["rev-list", "--count", `${context.headOid}..${freshHead}`]);
       if (result.exitCode === 0) completedCount = Math.min(request.commitOids.length, Number.parseInt(result.stdout.trim(), 10) || 0);
     }
     const stoppedResult = await this.runGit(request.repoPath, ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"]);
@@ -423,15 +657,17 @@ export class GitIntegrationService {
     };
   }
 
-  private async runRequired(repoPath: string, args: string[]): Promise<ProcessResult> {
-    const result = await this.runGit(repoPath, args);
+  private async runRequired(repoPath: string, args: string[], options?: GitRunOptions): Promise<ProcessResult> {
+    const result = await this.runGit(repoPath, args, options);
     if (result.exitCode !== 0) throw new Error(processMessage(result, "Git could not build the operation preview."));
     return result;
   }
 
-  private runGit(repoPath: string, args: string[], onOutput?: (output: ProcessOutput) => void): Promise<ProcessResult> {
+  private runGit(repoPath: string, args: string[], options?: GitRunOptions): Promise<ProcessResult> {
     return this.runner.run("git", ["-C", repoPath, ...args], {
-      ...(onOutput ? { onOutput } : {}),
+      ...(options?.onOutput ? { onOutput: options.onOutput } : {}),
+      ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(options?.streamStdout ? { streamStdout: true } : {}),
       env: {
         ...process.env,
         GIT_EDITOR: "true",
@@ -448,6 +684,22 @@ function commonBlockingReasons(snapshot: RepositorySnapshot, requireBranch: bool
   if (!snapshot.headOid) reasons.push("The repository does not have a commit at HEAD yet.");
   if (snapshot.operation) reasons.push(`Finish or abort the active ${snapshot.operation.kind} before starting another integration operation.`);
   if (!isClean(snapshot.statusText)) reasons.push("Commit or stash staged and unstaged changes before continuing. Githead will not stash them automatically.");
+  return reasons;
+}
+
+function cherryPickBlockingReasons(
+  snapshot: RepositorySnapshot,
+  mergeCommitOids: string[],
+  alreadyContainedCommitOids: string[],
+  allowAlreadyContained: boolean
+): string[] {
+  const reasons = commonBlockingReasons(snapshot, false);
+  if (mergeCommitOids.length > 0) {
+    reasons.push("Merge commits require an explicit mainline parent and are not supported in this version.");
+  }
+  if (alreadyContainedCommitOids.length > 0 && !allowAlreadyContained) {
+    reasons.push(formatContainedCommitMessage(alreadyContainedCommitOids));
+  }
   return reasons;
 }
 
@@ -482,9 +734,9 @@ function formatContainedCommitMessage(commitOids: string[]): string {
   return `${commitOids.length} selected commits are already contained in the current branch.`;
 }
 
-function commandFor(request: GitIntegrationExecuteRequest, preview: GitIntegrationPreview): string[] {
+function commandFor(request: GitIntegrationExecuteRequest, context: ExecutionContext): string[] {
   if (request.kind === "merge") {
-    const source = preview as GitMergePreview;
+    const source = context as MergeExecutionContext;
     const mode = request.mode === "ff-only" ? ["--ff-only"]
       : request.mode === "no-ff" ? ["--no-ff"]
         : request.mode === "squash" ? ["--squash"] : [];
@@ -493,7 +745,7 @@ function commandFor(request: GitIntegrationExecuteRequest, preview: GitIntegrati
   if (request.kind === "cherry-pick") {
     return ["cherry-pick", ...(request.noCommit ? ["--no-commit"] : []), ...request.commitOids];
   }
-  const rebase = preview as GitRebasePreview;
+  const rebase = context as RebaseExecutionContext;
   return ["rebase", ...(request.preserveMerges ? ["--rebase-merges"] : []), rebase.newBaseOid];
 }
 
@@ -526,18 +778,18 @@ function failure(
 
 function createForceWithLeaseOffer(
   request: GitIntegrationExecuteRequest,
-  preview: GitIntegrationPreview,
+  context: ExecutionContext,
   freshHeadOid: string | null,
   outcome: GitIntegrationResult["outcome"]
-): import("../shared/types").GitForceWithLeaseOffer | null {
-  if (request.kind !== "rebase" || preview.kind !== "rebase" || outcome !== "completed" || !freshHeadOid || !preview.currentBranch || !preview.upstream || !preview.upstreamOid) return null;
-  const separator = preview.upstream.indexOf("/");
-  if (separator <= 0 || separator === preview.upstream.length - 1) return null;
+): GitForceWithLeaseOffer | null {
+  if (request.kind !== "rebase" || context.kind !== "rebase" || outcome !== "completed" || !freshHeadOid || !context.currentBranch || !context.upstream || !context.upstreamOid) return null;
+  const separator = context.upstream.indexOf("/");
+  if (separator <= 0 || separator === context.upstream.length - 1) return null;
   return {
-    branchName: preview.currentBranch,
-    remoteName: preview.upstream.slice(0, separator),
-    remoteBranchName: preview.upstream.slice(separator + 1),
-    expectedRemoteOid: preview.upstreamOid,
+    branchName: context.currentBranch,
+    remoteName: context.upstream.slice(0, separator),
+    remoteBranchName: context.upstream.slice(separator + 1),
+    expectedRemoteOid: context.upstreamOid,
     expectedHeadOid: freshHeadOid
   };
 }
@@ -554,6 +806,134 @@ function appendIndexLockGuidance(stderr: string): string {
   return /(?:index\.lock|another git process)/i.test(stderr)
     ? `${stderr.trimEnd()}\nGithead did not remove any lock file. Close the other Git process, verify it stopped, and retry.`
     : stderr;
+}
+
+export class BatchedCommitLogParser {
+  private readonly commits: GitIntegrationCommit[] = [];
+  private readonly pending: string[] = [];
+  private mode: "expectRecord" | "header" | "fileStatus" | "fileFirstPath" | "fileSecondPath" = "expectRecord";
+  private headerFields: string[] = [];
+  private currentCommit: GitIntegrationCommit | null = null;
+  private firstFileOfCommit = false;
+  private pendingStatus = "";
+  private pendingFirstPath = "";
+
+  push(text: string): void {
+    let start = 0;
+    while (start < text.length) {
+      const nul = text.indexOf("\0", start);
+      if (nul === -1) {
+        this.pending.push(text.slice(start));
+        return;
+      }
+      const token = this.pending.length > 0
+        ? `${this.pending.join("")}${text.slice(start, nul)}`
+        : text.slice(start, nul);
+      this.pending.length = 0;
+      this.handleToken(token);
+      start = nul + 1;
+    }
+  }
+
+  finish(): GitIntegrationCommit[] {
+    if (this.pending.length > 0) {
+      this.handleToken(this.pending.join(""));
+      this.pending.length = 0;
+    }
+    this.flushCommit();
+    return this.commits;
+  }
+
+  private flushCommit(): void {
+    if (!this.currentCommit) return;
+    this.commits.push(this.currentCommit);
+    this.currentCommit = null;
+  }
+
+  private handleToken(token: string): void {
+    if (this.mode === "expectRecord") {
+      if (token === BATCHED_COMMIT_LOG_RECORD_MARKER) {
+        this.headerFields = [];
+        this.mode = "header";
+      }
+      return;
+    }
+    if (this.mode === "header") {
+      this.headerFields.push(token);
+      if (this.headerFields.length === 7) {
+        const [
+          fullOid = "",
+          shortOid = "",
+          subject = "",
+          authorName = "",
+          authorEmail = "",
+          authorDate = "",
+          parents = ""
+        ] = this.headerFields;
+        this.currentCommit = {
+          oid: fullOid,
+          shortOid: shortOid || fullOid.slice(0, 7),
+          parentOids: parents.trim() ? parents.trim().split(/\s+/) : [],
+          subject,
+          authorName,
+          authorEmail,
+          authorDate,
+          files: []
+        };
+        this.headerFields = [];
+        this.firstFileOfCommit = true;
+        this.mode = "fileStatus";
+      }
+      return;
+    }
+    if (this.mode === "fileStatus") {
+      if (token === BATCHED_COMMIT_LOG_RECORD_MARKER) {
+        this.flushCommit();
+        this.headerFields = [];
+        this.mode = "header";
+        return;
+      }
+      const status = this.firstFileOfCommit ? token.replace(/^\r?\n/, "") : token;
+      this.firstFileOfCommit = false;
+      if (!status) return;
+      this.pendingStatus = status;
+      this.mode = "fileFirstPath";
+      return;
+    }
+    if (this.mode === "fileFirstPath") {
+      this.pendingFirstPath = token;
+      if (this.pendingStatus.startsWith("R") || this.pendingStatus.startsWith("C")) {
+        this.mode = "fileSecondPath";
+      } else {
+        if (this.currentCommit && this.pendingFirstPath) {
+          this.currentCommit.files.push({
+            path: this.pendingFirstPath,
+            status: this.pendingStatus,
+            additions: 0,
+            deletions: 0
+          });
+        }
+        this.mode = "fileStatus";
+      }
+      return;
+    }
+    if (this.currentCommit && this.pendingFirstPath && token) {
+      this.currentCommit.files.push({
+        path: token,
+        originalPath: this.pendingFirstPath,
+        status: this.pendingStatus,
+        additions: 0,
+        deletions: 0
+      });
+    }
+    this.mode = "fileStatus";
+  }
+}
+
+export function parseBatchedCommitLog(text: string): GitIntegrationCommit[] {
+  const parser = new BatchedCommitLogParser();
+  parser.push(text);
+  return parser.finish();
 }
 
 export function parseNameStatusZ(text: string): GitIntegrationFile[] {

@@ -283,15 +283,20 @@ function parseRevisionBlock(block: string): LoreRevision | null {
  * file-only name-status output.
  */
 function dropDirectoryEntries(files: GitCommitChangedFile[]): GitCommitChangedFile[] {
-  const paths = files.map((file) => file.path);
-  return files.filter((file) => {
-    if (file.path.endsWith("/")) {
-      return false;
+  const directories = new Set<string>();
+  for (const file of files) {
+    let slash = file.path.lastIndexOf("/");
+    while (slash >= 0) {
+      const prefix = file.path.slice(0, slash);
+      if (directories.has(prefix)) {
+        break;
+      }
+      directories.add(prefix);
+      slash = slash > 0 ? file.path.lastIndexOf("/", slash - 1) : -1;
     }
+  }
 
-    const prefix = `${file.path}/`;
-    return !paths.some((other) => other !== file.path && other.startsWith(prefix));
-  });
+  return files.filter((file) => !file.path.endsWith("/") && !directories.has(file.path));
 }
 
 function emptyStatusFile(path: string): GitStatusFile {

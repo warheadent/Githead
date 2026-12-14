@@ -202,6 +202,27 @@ describe("highlightDiffRows", () => {
     expect(result[1]?.value).not.toContain("<script>");
     expect(result[1]?.value).not.toContain("</script>");
   });
+
+  it("highlights an addition-only hunk in a single Highlight.js pass", () => {
+    const rows = parseUnifiedDiff([
+      "@@ -1,2 +1,4 @@",
+      " const kept = 1;",
+      "+const addedOne = true;",
+      "+const addedTwo = false;",
+      " export { kept };"
+    ].join("\n"));
+    const highlightSpy = vi.spyOn(hljs, "highlight");
+
+    try {
+      const result = highlightDiffRows("src/example.ts", rows);
+
+      expect(highlightSpy).toHaveBeenCalledTimes(1);
+      expect(result[2]?.kind).toBe("highlighted");
+      expect(result[2]?.value).toContain("hljs-keyword");
+    } finally {
+      highlightSpy.mockRestore();
+    }
+  });
 });
 
 describe("highlightCode", () => {

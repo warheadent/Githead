@@ -61,6 +61,22 @@ export class AsyncRecursiveWatcher extends EventEmitter {
     this.emit("close");
   }
 
+  /** Number of directories currently holding an OS watch. */
+  get watchedDirectoryCount(): number {
+    return this.watchers.size;
+  }
+
+  /**
+   * Stops watching `relativePath` and any watched subdirectories beneath it,
+   * and drops any queued scans under that path.
+   */
+  prune(relativePath: string): void {
+    if (this.closed) return;
+    const normalized = normalizeRelativeWatchPath(relativePath);
+    if (!normalized) return;
+    this.forget(normalized);
+  }
+
   private watchDirectory(relativePath: string): void {
     const absolutePath = relativePath ? path.join(this.root, relativePath) : this.root;
     const watcher = watch(absolutePath, { persistent: this.options.persistent ?? true }, (eventType, filename) => {
@@ -113,6 +129,10 @@ export class AsyncRecursiveWatcher extends EventEmitter {
       isDirectory = null;
     }
     if (this.closed) return;
+    if (this.options.ignore?.(relativePath)) {
+      if (this.watchers.has(relativePath)) this.forget(relativePath);
+      return;
+    }
     const watched = this.watchers.has(relativePath);
     if (!isDirectory) {
       if (watched) this.forget(relativePath);
@@ -140,6 +160,11 @@ export class AsyncRecursiveWatcher extends EventEmitter {
   }
 
   private async scan(directory: string, initial: boolean): Promise<void> {
+    if (this.closed || !this.watchers.has(directory)) return;
+    if (directory && this.options.ignore?.(directory)) {
+      this.forget(directory);
+      return;
+    }
     let entries;
     try {
       entries = await readdir(directory ? path.join(this.root, directory) : this.root, { withFileTypes: true });
@@ -178,6 +203,17 @@ export class AsyncRecursiveWatcher extends EventEmitter {
         this.watchers.delete(key);
       }
     }
+    if (this.pending.length) {
+      let write = 0;
+      for (let read = 0; read < this.pending.length; read++) {
+        const job = this.pending[read]!;
+        if (job.relativePath !== relativePath && !job.relativePath.startsWith(prefix)) {
+          this.pending[write++] = job;
+        }
+      }
+      this.pending.length = write;
+    }
+    if (!this.active && !this.pending.length) this.settleReady();
   }
 
   private settleReady(): void {
@@ -189,6 +225,14 @@ export class AsyncRecursiveWatcher extends EventEmitter {
 
 function joinRelative(directory: string, name: string): string {
   return directory ? directory + path.sep + name : name;
+}
+
+function normalizeRelativeWatchPath(relativePath: string): string {
+  const normalized = relativePath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+  if (!normalized || normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return "";
+  }
+  return path.sep === "/" ? normalized : normalized.replaceAll("/", path.sep);
 }
 
 function isMissingPathError(error: NodeJS.ErrnoException | undefined): boolean {

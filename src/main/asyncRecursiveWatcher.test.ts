@@ -98,6 +98,60 @@ describeLinux("AsyncRecursiveWatcher", () => {
     expect(() => new AsyncRecursiveWatcher(path.join(root, "missing"), {}, () => undefined)).toThrow(/ENOENT/);
   });
 
+  it("prunes watches under a newly ignored subtree in-place while keeping sibling watches active", async () => {
+    await mkdir(path.join(root, "a/b/c"), { recursive: true });
+    await mkdir(path.join(root, "kept"), { recursive: true });
+    const ignored = new Set<string>();
+    const isIgnored = (relativePath: string) =>
+      [...ignored].some((dir) => relativePath === dir || relativePath.startsWith(`${dir}/`));
+
+    const created = start(isIgnored);
+    await created.ready;
+    expect(created.watchedDirectoryCount).toBe(5);
+
+    await writeFile(path.join(root, "a/b/c/file.txt"), "before");
+    await waitForEvent((filename) => filename === "a/b/c/file.txt");
+    events = [];
+
+    ignored.add("a");
+    created.prune("a");
+    expect(created.watchedDirectoryCount).toBe(2);
+
+    await writeFile(path.join(root, "a/b/c/file.txt"), "after");
+    await mkdir(path.join(root, "a/b/newdir"), { recursive: true });
+    await writeFile(path.join(root, "a/b/newdir/nested.txt"), "ignored");
+    await writeFile(path.join(root, "kept/file.txt"), "still-watched");
+    await waitForEvent((filename) => filename === "kept/file.txt");
+    await settle();
+
+    expect(events.some(([, filename]) => filename === "a" || filename?.startsWith("a/"))).toBe(false);
+    expect(created.watchedDirectoryCount).toBe(2);
+  });
+
+  it("drops in-flight reconcile when a newly created directory is ignored and pruned", async () => {
+    const ignored = new Set<string>();
+    const isIgnored = (relativePath: string) =>
+      [...ignored].some((dir) => relativePath === dir || relativePath.startsWith(`${dir}/`));
+
+    const created = start(isIgnored);
+    await created.ready;
+    expect(created.watchedDirectoryCount).toBe(1);
+
+    await mkdir(path.join(root, "late/sub"), { recursive: true });
+    ignored.add("late");
+    created.prune("late");
+    await settle();
+
+    events = [];
+    await writeFile(path.join(root, "late/sub/file.txt"), "ignored");
+    await writeFile(path.join(root, "root.txt"), "watched");
+    await waitForEvent((filename) => filename === "root.txt");
+    await settle();
+
+    expect(events.some(([, filename]) => filename?.startsWith("late/"))).toBe(false);
+    expect(created.watchedDirectoryCount).toBe(1);
+  });
+
   it("stops reporting and settles ready when closed", async () => {
     await mkdir(path.join(root, "a"), { recursive: true });
     const created = start();

@@ -156,11 +156,16 @@ describe("FixedSizeVirtualList", () => {
   });
 
   it("supports a single-selection listbox contract", () => {
+    const listRef = { current: null as HTMLDivElement | null };
     render(
       <FixedSizeVirtualList items={["line"]} itemKey={(item) => item} rowHeight={20} ariaLabel="Blame" multiSelectable={false}
+        listRef={listRef} style={{ maxHeight: 160 }}
         renderItem={(item, index, props) => <div role="option" aria-selected="false" data-virtual-index={index} {...props}>{item}</div>} />
     );
-    expect(screen.getByRole("listbox", { name: "Blame" }).getAttribute("aria-multiselectable")).toBe("false");
+    const list = screen.getByRole("listbox", { name: "Blame" });
+    expect(list.getAttribute("aria-multiselectable")).toBe("false");
+    expect(listRef.current).toBe(list);
+    expect(list.style.maxHeight).toBe("160px");
   });
 
   it("supports a virtual tree contract", () => {
@@ -356,5 +361,66 @@ describe("FixedSizeVirtualList", () => {
       expect(removeListener).toHaveBeenCalledWith("scroll", scrollListener);
       expect(disconnect).toHaveBeenCalledOnce();
     });
+  });
+
+  it("accounts for standalone scroller padding when revealing and clamping rows", () => {
+    const items = Array.from({ length: 20 }, (_, index) => `file-${index}`);
+    const onNavigate = vi.fn();
+    let scrollTop = 0;
+
+    const view = render(
+      <FixedSizeVirtualList
+        items={items}
+        itemKey={(item) => item}
+        rowHeight={20}
+        overscan={2}
+        ariaLabel="Padded Files"
+        selectedKey="file-0"
+        onNavigate={onNavigate}
+        renderItem={(item, index, props) => (
+          <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>
+        )}
+      />
+    );
+
+    const list = screen.getByRole("listbox", { name: "Padded Files" });
+    const spacer = list.querySelector<HTMLElement>(".virtual-list-spacer")!;
+    Object.defineProperty(list, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = Math.max(0, value); }
+    });
+    const getBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === list) return { top: 40, width: 300, height: 100 } as DOMRect;
+      if (this === spacer) return { top: 40 + 8 - scrollTop, width: 284, height: items.length * 20 } as DOMRect;
+      return getBoundingClientRect.call(this);
+    });
+    const getComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudoElement) => (
+      element === list ? { paddingBottom: "8px" } as CSSStyleDeclaration : getComputedStyle(element, pseudoElement)
+    ));
+
+    fireEvent.keyDown(screen.getByRole("option", { name: "file-0" }), { key: "End" });
+    // Last row occupies [8 + 19*20, 8 + 20*20) = [388, 408), so scrollTop must reach 308 for a 100px viewport.
+    expect(scrollTop).toBe(308);
+    expect(onNavigate).toHaveBeenCalledWith("file-19", expect.anything());
+
+    // Shrinking the list clamps using top offset + rows + bottom padding: 8 + 10*20 + 8 - 100 = 116.
+    view.rerender(
+      <FixedSizeVirtualList
+        items={items.slice(0, 10)}
+        itemKey={(item) => item}
+        rowHeight={20}
+        overscan={2}
+        ariaLabel="Padded Files"
+        selectedKey="file-0"
+        onNavigate={onNavigate}
+        renderItem={(item, index, props) => (
+          <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>
+        )}
+      />
+    );
+    expect(scrollTop).toBe(116);
   });
 });

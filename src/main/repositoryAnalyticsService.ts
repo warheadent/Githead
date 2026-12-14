@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { gunzip, gzip } from "node:zlib";
+import { constants as zlibConstants, gunzip, gzip } from "node:zlib";
 import type {
   AnalyticsBranch,
   AnalyticsBranches,
@@ -21,6 +21,7 @@ import {
   type ReadHistoryOptions,
   type HistoryCommit
 } from "./gitAnalyticsHistory";
+import { LFS_POINTER_MAX_BYTES, LFS_POINTER_MIN_BYTES } from "./gitLfs";
 import type { ProcessRunner } from "./processRunner";
 import { getRepoPathKey } from "./repoPath";
 import { buildRepositoryAnalytics, type TreeSummary } from "./repositoryAnalytics";
@@ -31,7 +32,12 @@ const gunzipAsync = promisify(gunzip);
 
 export const DEFAULT_ANALYTICS_MAX_COMMITS = 50_000;
 export const DEFAULT_ANALYTICS_MAX_FILE_CHANGES = 1_500_000;
-const CACHE_FORMAT_VERSION = 2;
+const CACHE_FORMAT_VERSION = 3;
+const CACHE_MAGIC = 0x43414847; // "GHAC" (little-endian)
+const CACHE_HEADER_BYTES = 40;
+const CACHE_FILE_EXTENSION = ".bin.gz";
+const LEGACY_CACHE_FILE_EXTENSION = ".json.gz";
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const MEMORY_CACHE_ENTRIES = 3;
 const DISK_CACHE_ENTRIES = 20;
 const BRANCH_LIMIT = 200;
@@ -40,7 +46,6 @@ const FALLBACK_DRIFT_LIMIT = 50;
 const FILE_TYPE_LIMIT = 9;
 const LARGE_FILE_BYTES = 1_000_000;
 const LARGE_FILE_LIMIT = 8;
-const LFS_POINTER_MAX_BYTES = 1024;
 
 /** Extensions of formats that Git cannot diff or merge meaningfully. */
 const BINARY_EXTENSIONS = new Set([
@@ -86,6 +91,8 @@ export class RepositoryAnalyticsService {
   private readonly histories = new Map<string, AnalyticsHistory>();
   private readonly trees = new Map<string, { head: string; summary: TreeSummary }>();
   private readonly results = new Map<string, CachedAnalytics>();
+  private readonly pendingWrites = new Map<string, Promise<void>>();
+  private writeSequence = 0;
   private readonly now: () => number;
   private readonly maxCommits: number;
   private readonly maxFileChanges: number;
@@ -102,58 +109,64 @@ export class RepositoryAnalyticsService {
     const { repoPath } = query;
     await this.assertRepository(repoPath);
     const [head, branch] = await Promise.all([this.readHead(repoPath), this.readCurrentBranch(repoPath)]);
-    const history = head ? await this.loadHistory(repoPath, head, onProgress) : null;
-    const [packedBytes, refs, base, identities] = await Promise.all([
-      this.readPackedBytes(repoPath),
-      this.readRefs(repoPath),
-      this.resolveDriftBase(repoPath, branch),
-      this.mapIdentities(repoPath, history?.identities ?? [])
-    ]);
-    const now = Math.floor(this.now() / 1000);
-    const historyKey = inputKey([head, identities, query.excludePaths, query.excludedPathPatterns, startOfLocalDay(now)]);
-    const branchesKey = inputKey([branch, base, refs.branches]);
-    const tagsKey = inputKey(refs.tags);
-    const repoKey = getRepoPathKey(repoPath);
-    const key = inputKey([repoKey, historyKey, branchesKey, tagsKey, packedBytes]);
-    if (query.knownInputKey === key) return null;
+    const loaded = head ? await this.loadHistory(repoPath, head, onProgress) : null;
+    const history = loaded?.history ?? null;
+    const pendingWrite = loaded?.pendingWrite ?? null;
+    try {
+      const [packedBytes, refs, base, identities] = await Promise.all([
+        this.readPackedBytes(repoPath),
+        this.readRefs(repoPath),
+        this.resolveDriftBase(repoPath, branch),
+        this.mapIdentities(repoPath, history?.identities ?? [])
+      ]);
+      const now = Math.floor(this.now() / 1000);
+      const historyKey = inputKey([head, identities, query.excludePaths, query.excludedPathPatterns, startOfLocalDay(now)]);
+      const branchesKey = inputKey([branch, base, refs.branches]);
+      const tagsKey = inputKey(refs.tags);
+      const repoKey = getRepoPathKey(repoPath);
+      const key = inputKey([repoKey, historyKey, branchesKey, tagsKey, packedBytes]);
+      if (query.knownInputKey === key) return null;
 
-    const cached = this.results.get(repoKey);
-    if (cached?.data.inputKey === key) return cached.data;
-    const report = (phase: "assets" | "branches") => onProgress?.({ phase, processedCommits: history?.commits.length ?? 0, totalCommits: history?.commits.length ?? 0 });
-    const rebuildHistory = cached?.historyKey !== historyKey;
-    if (rebuildHistory) report("assets");
-    const tree = rebuildHistory ? (head ? await this.loadTree(repoPath, head) : emptyTree()) : null;
-    if (cached?.branchesKey !== branchesKey) report("branches");
-    const [tags, branches] = await Promise.all([
-      cached?.tagsKey === tagsKey ? cached.data.tags : this.readTags(repoPath),
-      cached?.branchesKey === branchesKey ? cached.data.branches
-        : head ? this.readBranches(repoPath, branch, base) : { base: null, branches: [], truncated: false }
-    ]);
-    const data = tree ? buildRepositoryAnalytics({
-      inputKey: key,
-      repoPath,
-      headHash: head,
-      branch,
-      now,
-      history: history ? { ...history, identities } : null,
-      excludePaths: query.excludePaths,
-      excludedPathPatterns: query.excludedPathPatterns,
-      tree,
-      packedBytes,
-      branches,
-      tags
-    }) : {
-      ...cached!.data,
-      inputKey: key,
-      branch,
-      tags,
-      branches,
-      assets: { ...cached!.data.assets, packedBytes }
-    };
-    this.results.delete(repoKey);
-    this.results.set(repoKey, { historyKey, branchesKey, tagsKey, data });
-    while (this.results.size > MEMORY_CACHE_ENTRIES) this.results.delete(this.results.keys().next().value!);
-    return data;
+      const cached = this.results.get(repoKey);
+      if (cached?.data.inputKey === key) return cached.data;
+      const report = (phase: "assets" | "branches") => onProgress?.({ phase, processedCommits: history?.commits.length ?? 0, totalCommits: history?.commits.length ?? 0 });
+      const rebuildHistory = cached?.historyKey !== historyKey;
+      if (rebuildHistory) report("assets");
+      const tree = rebuildHistory ? (head ? await this.loadTree(repoPath, head) : emptyTree()) : null;
+      if (cached?.branchesKey !== branchesKey) report("branches");
+      const [tags, branches] = await Promise.all([
+        cached?.tagsKey === tagsKey ? cached.data.tags : this.readTags(repoPath),
+        cached?.branchesKey === branchesKey ? cached.data.branches
+          : head ? this.readBranches(repoPath, branch, base) : { base: null, branches: [], truncated: false }
+      ]);
+      const data = tree ? buildRepositoryAnalytics({
+        inputKey: key,
+        repoPath,
+        headHash: head,
+        branch,
+        now,
+        history: history ? { ...history, identities } : null,
+        excludePaths: query.excludePaths,
+        excludedPathPatterns: query.excludedPathPatterns,
+        tree,
+        packedBytes,
+        branches,
+        tags
+      }) : {
+        ...cached!.data,
+        inputKey: key,
+        branch,
+        tags,
+        branches,
+        assets: { ...cached!.data.assets, packedBytes }
+      };
+      this.results.delete(repoKey);
+      this.results.set(repoKey, { historyKey, branchesKey, tagsKey, data });
+      while (this.results.size > MEMORY_CACHE_ENTRIES) this.results.delete(this.results.keys().next().value!);
+      return data;
+    } finally {
+      if (pendingWrite) await pendingWrite;
+    }
   }
 
   private async readRefs(repoPath: string): Promise<{ branches: string[]; tags: string[] }> {
@@ -180,12 +193,16 @@ export class RepositoryAnalyticsService {
     });
   }
 
-  private async loadHistory(repoPath: string, head: string, onProgress?: AnalyticsProgressReporter): Promise<AnalyticsHistory> {
+  private async loadHistory(
+    repoPath: string,
+    head: string,
+    onProgress?: AnalyticsProgressReporter
+  ): Promise<{ history: AnalyticsHistory; pendingWrite: Promise<void> | null }> {
     const key = getRepoPathKey(repoPath);
     const cached = this.histories.get(key) ?? await this.readDiskCache(key);
     if (cached?.head === head) {
       this.remember(key, cached);
-      return cached;
+      return { history: cached, pendingWrite: null };
     }
     let history: AnalyticsHistory | null = null;
     if (cached) {
@@ -196,8 +213,10 @@ export class RepositoryAnalyticsService {
     }
     history ??= await this.readFullHistory(repoPath, head, onProgress);
     this.remember(key, history);
-    await this.writeDiskCache(key, history);
-    return history;
+    // Start disk persistence immediately so compression and I/O overlap with
+    // tree/ref/analytics work instead of blocking the next phase.
+    const pendingWrite = this.scheduleDiskCacheWrite(key, history);
+    return { history, pendingWrite };
   }
 
   private async readFullHistory(repoPath: string, head: string, onProgress?: AnalyticsProgressReporter): Promise<AnalyticsHistory> {
@@ -323,12 +342,21 @@ export class RepositoryAnalyticsService {
     const consume = (entry: string) => {
       const tab = entry.indexOf("\t");
       if (tab === -1) return;
-      const [, type = "", oid = "", size = ""] = entry.slice(0, tab).split(/\s+/);
-      if (type !== "blob") return;
+      const space1 = entry.indexOf(" ");
+      if (space1 === -1 || space1 >= tab) return;
+      const space2 = entry.indexOf(" ", space1 + 1);
+      if (space2 !== space1 + 5 || !entry.startsWith("blob", space1 + 1)) return;
+      const sizeStart = entry.lastIndexOf(" ", tab - 1);
+      if (sizeStart <= space2) return;
+      const bytes = Number(entry.slice(sizeStart + 1, tab)) || 0;
       const filePath = entry.slice(tab + 1);
-      const bytes = Number(size) || 0;
-      if (bytes <= LFS_POINTER_MAX_BYTES) small.push({ path: filePath, oid, size: bytes });
-      else record(filePath, bytes, null);
+      if (bytes >= LFS_POINTER_MIN_BYTES && bytes <= LFS_POINTER_MAX_BYTES) {
+        const oidEnd = entry.indexOf(" ", space2 + 1);
+        const oid = entry.slice(space2 + 1, oidEnd === -1 || oidEnd > sizeStart ? sizeStart : oidEnd);
+        small.push({ path: filePath, oid, size: bytes });
+      } else {
+        record(filePath, bytes, null);
+      }
     };
     const result = await this.runner.run("git", ["-C", repoPath, "-c", "core.quotePath=false", "ls-tree", "-r", "-l", "-z", "--full-tree", head], {
       env: analyticsGitEnv(),
@@ -344,8 +372,10 @@ export class RepositoryAnalyticsService {
     });
     if (result.exitCode !== 0) throw new Error(result.error || result.stderr.trim() || "Unable to read the repository tree.");
     if (buffer) consume(buffer);
-    const pointers = await readLfsPointerSizes(this.runner, repoPath, small.map((entry) => entry.oid), { knownSmall: true });
-    for (const entry of small) record(entry.path, entry.size, pointers.get(entry.oid) ?? null);
+    if (small.length > 0) {
+      const pointers = await readLfsPointerSizes(this.runner, repoPath, small.map((entry) => entry.oid), { knownSmall: true });
+      for (const entry of small) record(entry.path, entry.size, pointers.get(entry.oid) ?? null);
+    }
 
     const sortedTypes = [...types.values()].sort((a, b) => (b.gitBytes + b.lfsBytes) - (a.gitBytes + a.lfsBytes) || b.files - a.files);
     const rest = sortedTypes.slice(FILE_TYPE_LIMIT);
@@ -493,15 +523,25 @@ export class RepositoryAnalyticsService {
 
   private cacheFile(key: string): string | null {
     if (!this.options.cacheDirectory) return null;
-    return path.join(this.options.cacheDirectory, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}.json.gz`);
+    return path.join(this.options.cacheDirectory, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}${CACHE_FILE_EXTENSION}`);
+  }
+
+  private scheduleDiskCacheWrite(key: string, history: AnalyticsHistory): Promise<void> | null {
+    if (!this.options.cacheDirectory) return null;
+    const previous = this.pendingWrites.get(key) ?? Promise.resolve();
+    const write = previous.then(() => this.writeDiskCache(key, history));
+    const tracked = write.finally(() => {
+      if (this.pendingWrites.get(key) === tracked) this.pendingWrites.delete(key);
+    });
+    this.pendingWrites.set(key, tracked);
+    return tracked;
   }
 
   private async readDiskCache(key: string): Promise<AnalyticsHistory | null> {
     const file = this.cacheFile(key);
     if (!file) return null;
     try {
-      const stored = JSON.parse((await gunzipAsync(await fs.readFile(file))).toString("utf8")) as StoredHistory;
-      return stored.version === CACHE_FORMAT_VERSION && stored.key === key ? fromStoredHistory(stored) : null;
+      return decodeStoredHistory(await gunzipAsync(await fs.readFile(file)), key);
     } catch {
       return null;
     }
@@ -511,73 +551,241 @@ export class RepositoryAnalyticsService {
   private async writeDiskCache(key: string, history: AnalyticsHistory): Promise<void> {
     const file = this.cacheFile(key);
     if (!file || !this.options.cacheDirectory) return;
+    const temporary = `${file}.${process.pid}.${this.writeSequence += 1}.tmp`;
     try {
       await fs.mkdir(this.options.cacheDirectory, { recursive: true });
-      const temporary = `${file}.${process.pid}.tmp`;
-      await fs.writeFile(temporary, await gzipAsync(JSON.stringify(toStoredHistory(key, history))));
+      const compressed = await gzipAsync(encodeStoredHistory(key, history), { level: zlibConstants.Z_BEST_SPEED });
+      await fs.writeFile(temporary, compressed);
       await fs.rename(temporary, file);
       await this.pruneDiskCache();
     } catch {
+      await fs.rm(temporary, { force: true }).catch(() => undefined);
       // Persistence is an optimization.
     }
   }
 
   private async pruneDiskCache(): Promise<void> {
     const directory = this.options.cacheDirectory!;
-    const entries = await Promise.all((await fs.readdir(directory)).filter((name) => name.endsWith(".json.gz")).map(async (name) => ({
-      file: path.join(directory, name),
-      modified: (await fs.stat(path.join(directory, name))).mtimeMs
-    })));
+    const names = await fs.readdir(directory);
+    const legacy = names.filter((name) => name.endsWith(LEGACY_CACHE_FILE_EXTENSION));
+    const current = names.filter((name) => name.endsWith(CACHE_FILE_EXTENSION));
+    const entries = (await Promise.all(current.map(async (name) => {
+      const file = path.join(directory, name);
+      try {
+        return { file, modified: (await fs.stat(file)).mtimeMs };
+      } catch {
+        return null;
+      }
+    }))).filter((entry): entry is { file: string; modified: number } => entry !== null);
     entries.sort((a, b) => b.modified - a.modified);
-    await Promise.all(entries.slice(DISK_CACHE_ENTRIES).map((entry) => fs.rm(entry.file, { force: true })));
+    await Promise.all([
+      ...legacy.map((name) => fs.rm(path.join(directory, name), { force: true })),
+      ...entries.slice(DISK_CACHE_ENTRIES).map((entry) => fs.rm(entry.file, { force: true }))
+    ]);
   }
 }
 
-interface StoredHistory {
-  version: number;
-  key: string;
-  head: string;
-  truncated: boolean;
-  paths: string[];
-  identities: Array<[name: string, email: string]>;
-  commits: Array<[hash: string, time: number, tzOffsetMinutes: number, identity: number, merge: 0 | 1, changes: number[], lfsSizes: number[] | null]>;
-}
+const COMMIT_FLAG_MERGE = 1;
+const COMMIT_FLAG_LFS = 2;
 
-function toStoredHistory(key: string, history: AnalyticsHistory): StoredHistory {
-  return {
-    version: CACHE_FORMAT_VERSION,
+/**
+ * Encodes an analytics history into a compact little-endian binary payload so
+ * typed arrays (`Int32Array`, `Float64Array`) are copied directly without
+ * boxing millions of numbers through JSON.
+ */
+export function encodeStoredHistory(key: string, history: AnalyticsHistory): Buffer {
+  const commits = history.commits;
+  const commitCount = commits.length;
+  let totalChangeInts = 0;
+  let totalLfsFloats = 0;
+  const hashes: string[] = [];
+  for (let i = 0; i < commitCount; i += 1) {
+    const commit = commits[i]!;
+    hashes.push(commit.hash);
+    totalChangeInts += commit.changes.length;
+    if (commit.lfsSizes && commit.lfsSizes.length > 0) totalLfsFloats += commit.lfsSizes.length;
+  }
+
+  const metaJson = JSON.stringify([
     key,
-    head: history.head,
-    truncated: history.truncated,
-    paths: history.paths,
-    identities: history.identities.map(({ name, email }) => [name, email]),
-    commits: history.commits.map((commit) => [
-      commit.hash,
-      commit.time,
-      commit.tzOffsetMinutes,
-      commit.identity,
-      commit.merge ? 1 : 0,
-      Array.from(commit.changes),
-      commit.lfsSizes ? Array.from(commit.lfsSizes) : null
-    ])
-  };
+    history.head,
+    history.paths,
+    history.identities.map(({ name, email }) => [name, email])
+  ]);
+  const metaBytes = Buffer.from(metaJson, "utf8");
+  const hashesBytes = commitCount > 0 ? Buffer.from(hashes.join("\n"), "utf8") : Buffer.alloc(0);
+
+  const timesOffset = CACHE_HEADER_BYTES;
+  const lfsOffset = timesOffset + commitCount * 8;
+  const tzOffset = lfsOffset + totalLfsFloats * 8;
+  const identityOffset = tzOffset + commitCount * 4;
+  const changeCountOffset = identityOffset + commitCount * 4;
+  const changesOffset = changeCountOffset + commitCount * 4;
+  const flagsOffset = changesOffset + totalChangeInts * 4;
+  const hashesOffset = flagsOffset + commitCount;
+  const metaOffset = hashesOffset + hashesBytes.byteLength;
+  const totalBytes = metaOffset + metaBytes.byteLength;
+
+  const out = Buffer.allocUnsafe(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(0, CACHE_MAGIC, true);
+  view.setUint32(4, CACHE_FORMAT_VERSION, true);
+  view.setUint32(8, history.truncated ? 1 : 0, true);
+  view.setUint32(12, commitCount, true);
+  view.setUint32(16, totalChangeInts, true);
+  view.setUint32(20, totalLfsFloats, true);
+  view.setUint32(24, metaBytes.byteLength, true);
+  view.setUint32(28, hashesBytes.byteLength, true);
+  view.setUint32(32, 0, true);
+  view.setUint32(36, 0, true);
+
+  let changeCursor = changesOffset;
+  let lfsCursor = lfsOffset;
+  for (let i = 0; i < commitCount; i += 1) {
+    const commit = commits[i]!;
+    view.setFloat64(timesOffset + i * 8, commit.time, true);
+    view.setInt32(tzOffset + i * 4, commit.tzOffsetMinutes, true);
+    view.setInt32(identityOffset + i * 4, commit.identity, true);
+    view.setUint32(changeCountOffset + i * 4, commit.changes.length, true);
+    const hasLfsSizes = Boolean(commit.lfsSizes && commit.lfsSizes.length > 0);
+    out[flagsOffset + i] = (commit.merge ? COMMIT_FLAG_MERGE : 0) | (hasLfsSizes ? COMMIT_FLAG_LFS : 0);
+
+    const changeBytes = commit.changes.byteLength;
+    if (changeBytes > 0) {
+      if (IS_LITTLE_ENDIAN) {
+        out.set(new Uint8Array(commit.changes.buffer, commit.changes.byteOffset, changeBytes), changeCursor);
+      } else {
+        for (let j = 0; j < commit.changes.length; j += 1) {
+          view.setInt32(changeCursor + j * 4, commit.changes[j]!, true);
+        }
+      }
+      changeCursor += changeBytes;
+    }
+
+    if (hasLfsSizes && commit.lfsSizes) {
+      if (commit.lfsSizes.length !== commit.changes.length / CHANGE_STRIDE) {
+        throw new Error("Analytics commit LFS sizes must match change count.");
+      }
+      const lfsBytes = commit.lfsSizes.byteLength;
+      if (IS_LITTLE_ENDIAN) {
+        out.set(new Uint8Array(commit.lfsSizes.buffer, commit.lfsSizes.byteOffset, lfsBytes), lfsCursor);
+      } else {
+        for (let j = 0; j < commit.lfsSizes.length; j += 1) {
+          view.setFloat64(lfsCursor + j * 8, commit.lfsSizes[j]!, true);
+        }
+      }
+      lfsCursor += lfsBytes;
+    }
+  }
+
+  if (hashesBytes.byteLength > 0) out.set(hashesBytes, hashesOffset);
+  out.set(metaBytes, metaOffset);
+  return out;
 }
 
-function fromStoredHistory(stored: StoredHistory): AnalyticsHistory {
-  const commits: HistoryCommit[] = stored.commits.map(([hash, time, tzOffsetMinutes, identity, merge, changes, lfsSizes]) => ({
-    hash,
-    time,
-    tzOffsetMinutes,
-    identity,
-    merge: merge === 1,
-    changes: Int32Array.from(changes),
-    ...(lfsSizes ? { lfsSizes: Float64Array.from(lfsSizes) } : {})
-  }));
+/** Decodes a binary analytics history payload, returning null on format, key, or bounds mismatch. */
+export function decodeStoredHistory(buffer: Uint8Array, expectedKey: string): AnalyticsHistory | null {
+  if (buffer.byteLength < CACHE_HEADER_BYTES) return null;
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  if (view.getUint32(0, true) !== CACHE_MAGIC || view.getUint32(4, true) !== CACHE_FORMAT_VERSION) return null;
+
+  const flags = view.getUint32(8, true);
+  const commitCount = view.getUint32(12, true);
+  const totalChangeInts = view.getUint32(16, true);
+  const totalLfsFloats = view.getUint32(20, true);
+  const metaByteLength = view.getUint32(24, true);
+  const hashesByteLength = view.getUint32(28, true);
+
+  const timesOffset = CACHE_HEADER_BYTES;
+  const lfsOffset = timesOffset + commitCount * 8;
+  const tzOffset = lfsOffset + totalLfsFloats * 8;
+  const identityOffset = tzOffset + commitCount * 4;
+  const changeCountOffset = identityOffset + commitCount * 4;
+  const changesOffset = changeCountOffset + commitCount * 4;
+  const flagsOffset = changesOffset + totalChangeInts * 4;
+  const hashesOffset = flagsOffset + commitCount;
+  const metaOffset = hashesOffset + hashesByteLength;
+  const expectedBytes = metaOffset + metaByteLength;
+  if (expectedBytes !== buffer.byteLength) return null;
+
+  const metaRaw = Buffer.from(buffer.buffer, buffer.byteOffset + metaOffset, metaByteLength).toString("utf8");
+  let meta: unknown;
+  try {
+    meta = JSON.parse(metaRaw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(meta) || meta.length !== 4 || meta[0] !== expectedKey || typeof meta[1] !== "string" || !Array.isArray(meta[2]) || !Array.isArray(meta[3])) {
+    return null;
+  }
+  const head = meta[1];
+  const paths = meta[2] as string[];
+  const rawIdentities = meta[3] as Array<[string, string]>;
+  const identities = rawIdentities.map(([name, email]) => ({ name, email }));
+
+  const hashes = commitCount > 0
+    ? Buffer.from(buffer.buffer, buffer.byteOffset + hashesOffset, hashesByteLength).toString("utf8").split("\n")
+    : [];
+  if (hashes.length !== commitCount) return null;
+
+  // Copy bulk typed-array payloads into dedicated tightly-sized backing buffers
+  // so per-commit views are zero-copy subarrays and the decompressed buffer can be GC'd.
+  const allChanges = new Int32Array(totalChangeInts);
+  if (totalChangeInts > 0) {
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(allChanges.buffer).set(buffer.subarray(changesOffset, changesOffset + totalChangeInts * 4));
+    } else {
+      for (let i = 0; i < totalChangeInts; i += 1) {
+        allChanges[i] = view.getInt32(changesOffset + i * 4, true);
+      }
+    }
+  }
+
+  const allLfsSizes = totalLfsFloats > 0 ? new Float64Array(totalLfsFloats) : null;
+  if (allLfsSizes) {
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(allLfsSizes.buffer).set(buffer.subarray(lfsOffset, lfsOffset + totalLfsFloats * 8));
+    } else {
+      for (let i = 0; i < totalLfsFloats; i += 1) {
+        allLfsSizes[i] = view.getFloat64(lfsOffset + i * 8, true);
+      }
+    }
+  }
+
+  const commits: HistoryCommit[] = [];
+  let changeCursor = 0;
+  let lfsCursor = 0;
+  for (let i = 0; i < commitCount; i += 1) {
+    const changeLength = view.getUint32(changeCountOffset + i * 4, true);
+    if (changeLength % CHANGE_STRIDE !== 0 || changeCursor + changeLength > totalChangeInts) return null;
+    const changes = allChanges.subarray(changeCursor, changeCursor + changeLength);
+    changeCursor += changeLength;
+
+    const commitFlag = buffer[flagsOffset + i]!;
+    const commit: HistoryCommit = {
+      hash: hashes[i]!,
+      time: view.getFloat64(timesOffset + i * 8, true),
+      tzOffsetMinutes: view.getInt32(tzOffset + i * 4, true),
+      identity: view.getInt32(identityOffset + i * 4, true),
+      merge: (commitFlag & COMMIT_FLAG_MERGE) !== 0,
+      changes
+    };
+    if (commitFlag & COMMIT_FLAG_LFS) {
+      const lfsLength = changeLength / CHANGE_STRIDE;
+      if (!allLfsSizes || lfsCursor + lfsLength > totalLfsFloats) return null;
+      commit.lfsSizes = allLfsSizes.subarray(lfsCursor, lfsCursor + lfsLength);
+      lfsCursor += lfsLength;
+    }
+    commits.push(commit);
+  }
+
+  if (changeCursor !== totalChangeInts || lfsCursor !== totalLfsFloats) return null;
+
   return {
-    head: stored.head,
-    truncated: stored.truncated,
-    paths: stored.paths,
-    identities: stored.identities.map(([name, email]) => ({ name, email })),
+    head,
+    truncated: (flags & 1) !== 0,
+    paths,
+    identities,
     commits
   };
 }
