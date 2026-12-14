@@ -132,6 +132,7 @@ import { resolveScriptAction } from "./scriptParameters";
 import { buildScriptInputArguments, formatInvocation, serializeConfiguredActionForComparison } from "../shared/scriptActions";
 import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import { mapWithConcurrency } from "./asyncMap";
+import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { mapRepoSyncStatuses } from "./repoSyncStatus";
@@ -275,6 +276,15 @@ const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
 // Keep status pathspec arguments well below CreateProcessW's command-line
 // limit. The cost estimate allows room for quoting and the fixed Git args.
 const GIT_STATUS_PATHSPEC_CHARACTER_BUDGET = 12_000;
+/** Most pathspecs staging passes to `ls-files`; larger selections read the whole index or coarser directories. */
+const STAGE_PATHSPEC_READ_LIMIT = 32;
+/**
+ * Below this many paths `git add` costs about the same as reading the
+ * worktree and config to prove update-index equivalent (within a few ms on a
+ * 32k-file index), so small stages keep the simpler path. From here on
+ * update-index wins: 100 paths 46 vs 62 ms, 500 paths 52 vs 170 ms.
+ */
+export const STAGE_UPDATE_INDEX_MIN_PATHS = 100;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
 const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
@@ -296,6 +306,11 @@ export interface GitServiceOptions {
   fingerprintStat?: StatLike;
   /** Observes status reads and working-tree rewrites to keep the index stat data fresh. */
   indexRefresh?: GitIndexRefreshObserver;
+}
+
+function isGitAttributesPath(filePath: string): boolean {
+  const name = filePath.slice(filePath.lastIndexOf("/") + 1);
+  return name.toLowerCase() === ".gitattributes";
 }
 
 export class GitService {
@@ -1617,22 +1632,173 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     }
 
-    let paths = sanitizePaths(request.paths);
-    if (paths.length === 0) {
+    const requestedPaths = sanitizePaths(request.paths);
+    if (requestedPaths.length === 0) {
       return this.createOperationFailure(request.repoPath, "Select at least one file to stage.");
     }
 
-    const statuses = await this.getStatusFiles(request.repoPath, paths);
-    paths = paths.filter((_path, index) => statuses[index]?.submodule?.canStage !== false);
-    if (paths.length === 0) {
+    const plan = await this.planStage(request.repoPath, requestedPaths);
+    if (plan.paths.length === 0) {
       return this.createOperationFailure(request.repoPath, "Internal submodule changes must be staged from the submodule repository.");
+    }
+    if (plan.method === "update-index") {
+      const result = await this.runGitOperation(request.repoPath, [
+        "update-index",
+        "--add",
+        "--remove",
+        "-z",
+        "--stdin"
+      ], plan.paths);
+      // update-index dies before writing the index when it cannot process a
+      // path (for example a file/directory replacement), so `git add` can
+      // still produce the authoritative result and message. Paths that fail
+      // Git's path verification are skipped with "Ignoring path" instead, and
+      // the index is written. The planner routes those names to `git add`.
+      // If one slips through, the other paths stay staged, and rerunning
+      // `git add` reports its refusal as an error instead of a silent success.
+      if ((result.exitCode === 0 && !/^Ignoring path /mu.test(result.stderr)) || isGitIndexLockError(result.stderr)) return result;
     }
     return this.runGitOperation(request.repoPath, [
       "--literal-pathspecs",
       "add",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
-    ], paths);
+    ], plan.paths);
+  }
+
+  /**
+   * Chooses how to stage `paths`. Submodules whose only changes are inside
+   * the submodule are dropped, as before. Small selections always use `git
+   * add`, which is cheapest when there are few pathspecs to match. Bulk
+   * selections use `update-index` only when it is equivalent to
+   * `git --literal-pathspecs add` for every path: merged tracked files
+   * (including deletions) without skip-worktree or assume-unchanged flags or
+   * untracked content beneath them, and untracked files that Git lists as
+   * addable, outside a sparse checkout and with case-sensitive path
+   * matching. Everything else goes through `git add`, including unmerged
+   * paths, whose modes `git add` takes from the stage-2 entry.
+   *
+   * One accepted difference: for tracked files under an ignored directory,
+   * `git add` stages the change but still exits 1 with "The following paths
+   * are ignored", while update-index exits 0. The index is the same.
+   *
+   * The plan reflects the worktree when it was read. If a selected tracked
+   * file becomes a non-empty directory before update-index runs, the
+   * deletion is staged without the new contents, which stay untracked and
+   * appear on the next refresh. Nothing is lost, and the selection itself
+   * already came from an older status snapshot; the previous status-then-add
+   * sequence had the same kind of window.
+   */
+  private async planStage(repoPath: string, paths: string[]): Promise<{ method: "update-index" | "add"; paths: string[] }> {
+    const allPlain = paths.every((filePath) => isPlainStagePath(filePath));
+    const plainPaths = allPlain ? paths : paths.filter((filePath) => isPlainStagePath(filePath));
+    const bulk = allPlain && paths.length >= STAGE_UPDATE_INDEX_MIN_PATHS;
+    const [entries, listing, config] = await Promise.all([
+      this.readStageListing(repoPath, plainPaths.length <= STAGE_PATHSPEC_READ_LIMIT ? plainPaths : [], plainPaths, ["--stage", "-v"], createStageIndexParser),
+      bulk
+        ? this.readStageListing(repoPath, stageWalkPathspecs(plainPaths, STAGE_PATHSPEC_READ_LIMIT), plainPaths, ["-t", "--others", "--killed", "--exclude-standard"], createStageWorktreeParser)
+        : null,
+      bulk ? this.readStageConfig(repoPath) : null
+    ]);
+    if (!entries) {
+      // Index flags are unavailable; keep the original repository-wide check.
+      const statuses = await this.getStatusFiles(repoPath, paths);
+      return { method: "add", paths: paths.filter((_path, index) => statuses[index]?.submodule?.canStage !== false) };
+    }
+
+    let stagePaths = paths;
+    // Only plain paths can name an index entry: the index stores normalized
+    // paths that pass verify_path, so other paths are never gitlinks, and the
+    // old exact-path status lookup never filtered them either.
+    const gitlinks = plainPaths.filter((filePath) => entries.get(filePath)?.gitlink);
+    if (gitlinks.length > 0) {
+      const statuses = await this.getStatusFiles(repoPath, gitlinks);
+      const internalOnly = new Set(gitlinks.filter((_path, index) => statuses[index]?.submodule?.canStage === false));
+      stagePaths = paths.filter((filePath) => !internalOnly.has(filePath));
+    }
+    const add = { method: "add" as const, paths: stagePaths };
+    // `git add` refuses paths outside the sparse-checkout definition, tracked
+    // or not, whatever their skip-worktree bit says. With core.ignoreStat,
+    // `git add` marks every selected entry assume-unchanged, while
+    // update-index marks only the entries it rewrites. Staging an attributes
+    // file can change the filters for the other selected paths, and when the
+    // file is deleted Git falls back to the index copy, so update-index's
+    // in-order processing can apply rules `git add` would not.
+    if (!listing || !config || config.sparseCheckout || config.ignoreStat || stagePaths.length === 0) return add;
+    if (stagePaths.some(isGitAttributesPath)) return add;
+
+    for (const filePath of stagePaths) {
+      const entry = entries.get(filePath);
+      if (listing.shadowed.has(filePath)) return add;
+      if (entry ? entry.gitlink || !entry.plain : !listing.addable.has(filePath) || config.ignoreCase) {
+        // Flagged or gitlink entries; ignored, missing, or nested-repository
+        // untracked paths. With core.ignorecase, `git add` folds new paths to
+        // the case of existing index entries, which update-index does not.
+        return add;
+      }
+    }
+    return { method: "update-index", paths: stagePaths };
+  }
+
+  /** Reads the config that limits update-index staging. Null when it cannot be read. */
+  private async readStageConfig(repoPath: string): Promise<{ sparseCheckout: boolean; ignoreCase: boolean; ignoreStat: boolean } | null> {
+    const result = await this.runGit(repoPath, ["config", "-z", "--bool", "--get-regexp", "^core\\.(sparsecheckout|ignorecase|ignorestat)$"]);
+    // Exit 1 means no key is set; all default to false.
+    if (result.exitCode === 1 && !result.stdout) return { sparseCheckout: false, ignoreCase: false, ignoreStat: false };
+    if (result.exitCode !== 0 || result.error) return null;
+    const values = new Map<string, string>();
+    for (const record of result.stdout.split("\0")) {
+      const newline = record.indexOf("\n");
+      // The last value wins, as in Git.
+      if (newline > 0) values.set(record.slice(0, newline).toLowerCase(), record.slice(newline + 1));
+    }
+    const flag = (key: string): boolean | null => {
+      const value = values.get(key);
+      return value === undefined || value === "false" ? false : value === "true" ? true : null;
+    };
+    const sparseCheckout = flag("core.sparsecheckout");
+    const ignoreCase = flag("core.ignorecase");
+    const ignoreStat = flag("core.ignorestat");
+    return sparseCheckout === null || ignoreCase === null || ignoreStat === null ? null : { sparseCheckout, ignoreCase, ignoreStat };
+  }
+
+  /**
+   * Streams an `ls-files` listing filtered to `requested`. `pathspecs` limits
+   * what Git reads; an empty list reads the whole repository once, which is
+   * cheaper than matching every entry against thousands of pathspecs.
+   * Returns null on failure.
+   */
+  private async readStageListing<T>(
+    repoPath: string,
+    pathspecs: string[],
+    requested: string[],
+    args: string[],
+    createParser: (requested: ReadonlySet<string>) => { push(text: string): void; finish(): T }
+  ): Promise<T | null> {
+    const parser = createParser(new Set(requested));
+    if (requested.length === 0) return parser.finish();
+    const batches = chunkGitStatusPaths(pathspecs);
+    let streamed = false;
+    const result = await this.runner.run("git", [
+      "-C",
+      repoPath,
+      "--no-optional-locks",
+      "--literal-pathspecs",
+      "ls-files",
+      "-z",
+      ...args,
+      ...(batches.length === 1 ? ["--", ...batches[0]!] : [])
+    ], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => {
+        if (stream !== "stdout") return;
+        streamed = true;
+        parser.push(text);
+      }
+    });
+    if (result.error || result.exitCode !== 0 || (result.terminationReason ?? "exited") !== "exited") return null;
+    if (!streamed && result.stdout) parser.push(result.stdout);
+    return parser.finish();
   }
 
   async unstageFiles(request: GitPathRequest): Promise<GitOperationResult> {
