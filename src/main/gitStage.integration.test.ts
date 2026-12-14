@@ -75,7 +75,8 @@ interface Scenario {
 
 const bulkPadding = Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => `zz-bulk/new-${index}.txt`);
 
-describe("stageFiles with real Git", () => {
+// Each scenario builds twin repositories with 100+ files; Windows process spawns are slow.
+describe("stageFiles with real Git", { timeout: 60_000 }, () => {
   let directory = "";
   let counter = 0;
   const service = (commands: string[][]) => {
