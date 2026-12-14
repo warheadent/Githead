@@ -199,6 +199,7 @@ import {
 } from "./repositoryOperationCoordinator";
 import { AppUpdateService } from "./updateService";
 import { createUtilityProcessHostFactory, UtilityProcessRunner } from "./utilityProcessRunner";
+import { GitIndexRefreshScheduler } from "./gitIndexRefresh";
 import { VcsRouter } from "./vcsRouter";
 import { MIN_WINDOW_BOUNDS, WindowStateService } from "./windowStateService";
 import { initializeSentry, setSentryTelemetryEnabled } from "./sentry";
@@ -226,7 +227,8 @@ const processLanes = new LaneProcessRunner(hostedProcessRunner, backgroundHosted
 const processRunner = new CancellableProcessRunner(
   new InstrumentedProcessRunner(processLanes, performanceDiagnostics)
 );
-const gitService = new GitService(processRunner);
+const gitIndexRefresh = new GitIndexRefreshScheduler({ refresh: refreshRepositoryIndex });
+const gitService = new GitService(processRunner, undefined, { indexRefresh: gitIndexRefresh });
 const gitIndexLockService = new GitIndexLockService(processRunner);
 const gitConfigService = new GitConfigService(processRunner);
 const gitExecutableService = new GitExecutableService(processRunner);
@@ -436,6 +438,7 @@ app.on("will-quit", (event) => {
 });
 
 app.on("before-quit", () => {
+  gitIndexRefresh.stop();
   gitOutputBatcher.flushAll();
   performanceDiagnosticsSessions.stopAll();
   appUpdateService?.stop();
@@ -1948,6 +1951,19 @@ async function withOwnedGitOutput<T extends Pick<GitOperationResult, "repoPath" 
   operation: (onOutput: (output: GitOutputEvent) => void) => Promise<T>
 ): Promise<T> {
   return runWithRepositoryGitOutput(gitOutputBatcher.createSink(event.sender), repoPath, operation);
+}
+
+/**
+ * Refreshes the index in the background process lane. Requests can come from
+ * inside an operation, so the refresh runs under its own signal: cancelling
+ * that operation must not kill Git while it writes the index. Git's own
+ * checks keep the refresh from overwriting a concurrent index write.
+ */
+async function refreshRepositoryIndex(repoPath: string): Promise<void> {
+  await processRunner.runWithSignal(
+    new AbortController().signal,
+    () => processLanes.runInBackground(() => gitService.refreshIndexStat(repoPath))
+  );
 }
 
 function runTrustedExclusiveGitOperation(

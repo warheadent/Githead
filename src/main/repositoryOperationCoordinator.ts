@@ -304,7 +304,7 @@ function validateOperationId(operationId: string): void {
   }
 }
 
-function repositoryOperationKey(repoPath: string): string {
+export function repositoryOperationKey(repoPath: string): string {
   const normalized = path.resolve(repoPath.trim() || ".");
   return process.platform === "win32" ? normalized.toLocaleLowerCase() : normalized;
 }

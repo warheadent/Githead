@@ -36,6 +36,8 @@ export interface ProcessRunOptions {
    */
   streamStdout?: boolean;
   maxOutputBytes?: number;
+  /** A best-effort command whose failure is expected and harmless; it is not reported as an operational failure. */
+  bestEffort?: boolean;
   outputMode?: ProcessOutputMode;
   truncatedMarker?: string;
 }

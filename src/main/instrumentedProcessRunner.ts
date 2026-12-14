@@ -42,7 +42,7 @@ export class InstrumentedProcessRunner implements ProcessRunner {
     const commandKind = classifyPerformanceCommand(command, args);
     return this.measure(commandKind, async () => {
       const result = await this.delegate.run(command, args, options);
-      reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
+      if (!options.bestEffort) reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
       return {
         result,
         outcome: processOutcome(result),
@@ -62,7 +62,7 @@ export class InstrumentedProcessRunner implements ProcessRunner {
     const commandKind = classifyPerformanceCommand(command, args);
     return this.measure(commandKind, async () => {
       const result = await this.delegate.runBinary!(command, args, options);
-      reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
+      if (!options.bestEffort) reportProcessResult(commandKind, result, classifyGitCommand(commandKind, args));
       return {
         result,
         outcome: processOutcome(result),
@@ -199,6 +199,13 @@ const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", 
 /** Names the Git subcommand from a fixed list, so a timeout can be traced to a command without reporting arguments. */
 export function classifyGitCommand(commandKind: PerformanceCommandKind, args: readonly string[]): string | undefined {
   if (commandKind !== "git") return undefined;
+  const index = gitSubcommandIndex(args);
+  if (index < 0) return undefined;
+  return GIT_COMMANDS.has(args[index]!) ? args[index] : "other";
+}
+
+/** Index of the Git subcommand in `args`, skipping global options, or -1 when there is none. */
+export function gitSubcommandIndex(args: readonly string[]): number {
   for (let index = 0; index < args.length; index++) {
     const argument = args[index]!;
     if (GIT_OPTIONS_WITH_VALUE.has(argument)) {
@@ -206,9 +213,9 @@ export function classifyGitCommand(commandKind: PerformanceCommandKind, args: re
       continue;
     }
     if (argument.startsWith("-")) continue;
-    return GIT_COMMANDS.has(argument) ? argument : "other";
+    return index;
   }
-  return undefined;
+  return -1;
 }
 
 export function classifyProcessFailure(
