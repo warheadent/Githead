@@ -508,6 +508,41 @@ describe("GitIntegrationService with real Git repositories", { timeout: 30_000 }
       expect(spy.subcommands("diff-tree")).toHaveLength(0);
     });
   });
+
+  it("ignores log.showSignature=true when reading signed commits in batched previews", async () => {
+    await withRepo(async (repo) => {
+      await repo.run(["config", "log.showSignature", "true"]);
+      const parentOid = await repo.oid("HEAD");
+      const treeOid = (await repo.run(["rev-parse", "HEAD^{tree}"])).stdout.trim();
+      const signedCommitPayload = [
+        `tree ${treeOid}`,
+        `parent ${parentOid}`,
+        "author Githead Test <githead@example.test> 1700000000 +0000",
+        "committer Githead Test <githead@example.test> 1700000000 +0000",
+        "gpgsig -----BEGIN PGP SIGNATURE-----",
+        " ",
+        " iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        " -----END PGP SIGNATURE-----",
+        "",
+        "signed commit",
+        ""
+      ].join("\n");
+      const hashResult = await new NodeProcessRunner().run("git", ["-C", repo.path, "hash-object", "-t", "commit", "-w", "--stdin"], {
+        stdin: signedCommitPayload
+      });
+      expect(hashResult.exitCode).toBe(0);
+      const signedOid = hashResult.stdout.trim();
+      await repo.run(["branch", "signed-branch", signedOid]);
+
+      const preview = await ready(repo, {
+        kind: "merge",
+        repoPath: repo.path,
+        source: { kind: "local", name: "signed-branch" }
+      });
+      expect(preview.commits).toHaveLength(1);
+      expect(preview.commits[0]).toMatchObject({ oid: signedOid, subject: "signed commit" });
+    });
+  });
 });
 
 class RecordingProcessRunner implements ProcessRunner {

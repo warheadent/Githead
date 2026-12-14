@@ -537,8 +537,8 @@ export class GitIntegrationService {
     const result = await this.runRequired(
       repoPath,
       [
-        "-c", "core.quotePath=false",
         "log",
+        "--no-show-signature",
         "--no-walk=unsorted",
         "--stdin",
         "--root",
@@ -568,7 +568,7 @@ export class GitIntegrationService {
     if (oids.every((oid) => byOid.has(oid))) {
       return oids.map((oid) => byOid.get(oid)!);
     }
-    return commits;
+    throw new Error("Unable to read commit details for the requested commits.");
   }
 
   private async readCommitOids(repoPath: string, args: string[]): Promise<string[]> {

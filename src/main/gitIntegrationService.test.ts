@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { BatchedCommitLogParser, parseBatchedCommitLog, parseNameStatusZ } from "./gitIntegrationService";
+import { BatchedCommitLogParser, GitIntegrationService, parseBatchedCommitLog, parseNameStatusZ } from "./gitIntegrationService";
+import { GitOperationRecoveryService } from "./gitOperationRecovery";
+import type { ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 
 describe("Git integration plumbing parsers", () => {
   it("parses NUL-delimited paths without splitting spaces or Unicode", () => {
@@ -87,6 +89,45 @@ describe("Git integration plumbing parsers", () => {
       streaming.push(raw.slice(index, index + 3));
     }
     expect(streaming.finish()).toEqual(expected);
+  });
+
+  it("passes --no-show-signature and fails instead of returning partial commit previews", async () => {
+    const firstOid = "1111111111111111111111111111111111111111";
+    const secondOid = "2222222222222222222222222222222222222222";
+    const logCalls: string[][] = [];
+    const runner: ProcessRunner = {
+      async run(_command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
+        if (args.includes("symbolic-ref")) return { exitCode: 0, stdout: "main\n", stderr: "" };
+        if (args.includes("--git-dir")) return { exitCode: 1, stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { exitCode: 0, stdout: `${firstOid}\n`, stderr: "" };
+        if (args.includes("status")) return { exitCode: 0, stdout: "", stderr: "" };
+        if (args.includes("cat-file")) {
+          return { exitCode: 0, stdout: `${firstOid} commit\n${secondOid} commit\n`, stderr: "" };
+        }
+        if (args.includes("merge-base")) return { exitCode: 1, stdout: "", stderr: "" };
+        if (args.includes("log")) {
+          logCalls.push(args);
+          const partial = ["\x1e", firstOid, "1111111", "only one", "Ada", "ada@example.test", "2026-01-01T00:00:00Z", "", ""].join("\0");
+          options?.onOutput?.({ stream: "stdout", text: partial });
+          return { exitCode: 0, stdout: options?.streamStdout ? "" : partial, stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+    };
+    const service = new GitIntegrationService(runner, new GitOperationRecoveryService(runner));
+    const result = await service.preview({
+      kind: "cherry-pick",
+      repoPath: "/repo",
+      commitOids: [firstOid, secondOid],
+      allowAlreadyContained: true
+    });
+    expect(logCalls).toHaveLength(1);
+    expect(logCalls[0]).toContain("--no-show-signature");
+    expect(result).toMatchObject({
+      outcome: "failed",
+      preview: null,
+      message: "Unable to read commit details for the requested commits."
+    });
   });
 });
 
