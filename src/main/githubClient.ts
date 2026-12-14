@@ -25,6 +25,11 @@ export interface GitHubClientResponse<T> {
 export interface GitHubApiClient {
   requestJson<T>(repository: GitHubRepository, path: string, request?: GitHubClientRequest): Promise<GitHubClientResponse<T>>;
   invalidateRepository(repository: GitHubRepository): void;
+  /**
+   * Changes whenever the active credentials change (sign-in, sign-out, account switch, or a rejected
+   * token). Caches built from responses must not outlive the generation they were read under.
+   */
+  cacheGeneration(): number;
 }
 
 export interface GitHubClient extends GitHubApiClient {
@@ -148,6 +153,10 @@ export class DefaultGitHubClient implements GitHubClient {
     for (const [key, entry] of this.responseCache) {
       if (entry.repository === normalized) this.responseCache.delete(key);
     }
+  }
+
+  cacheGeneration(): number {
+    return this.authGeneration;
   }
 
   resetAuthentication(): void {
