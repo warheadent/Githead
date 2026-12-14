@@ -41,7 +41,7 @@ export interface HistoryCommitGraphSidecarOptions {
   maxRepos?: number;
 }
 
-type EnsureOutcome = "fresh" | "written" | "notNeeded" | "small" | "failed" | "aborted";
+export type EnsureOutcome = "fresh" | "written" | "notNeeded" | "small" | "failed" | "aborted";
 type GraphCheck = "ok" | "corrupt" | "changed";
 
 interface GraphVerification {
@@ -63,6 +63,19 @@ interface RepoGraphState {
   /** Set when a sidecar broke a read and could not be removed; unused until rewritten. */
   quarantined: boolean;
   verification?: GraphVerification | undefined;
+  lastCheck?: SidecarCheckReport | undefined;
+}
+
+export interface SidecarCheckFailure {
+  /** The Git command or step that failed. */
+  step: string;
+  exitCode: number | null;
+  stderr: string;
+}
+
+export interface SidecarCheckReport {
+  outcome: EnsureOutcome;
+  failure?: SidecarCheckFailure;
 }
 
 interface PersistedState {
@@ -99,6 +112,9 @@ class AbortedError extends Error {}
  */
 export class HistoryCommitGraphSidecar {
   private readonly states = new Map<string, RepoGraphState>();
+  private readonly canonicalPaths = new Map<string, string>();
+  /** The failing step of the check in progress; checks run one at a time. */
+  private checkFailure: SidecarCheckFailure | undefined;
   private running: Promise<void> | null = null;
   private readonly now: () => number;
   private readonly minCommits: number;
@@ -112,15 +128,26 @@ export class HistoryCommitGraphSidecar {
     this.maxRepos = options.maxRepos ?? HISTORY_COMMIT_GRAPH_MAX_REPOS;
   }
 
-  /** The sidecar object directory for a repository's common Git directory. */
-  objectDir(commonDir: string): string {
-    return path.join(this.options.rootDir, repoKeyHash(commonDir));
+  /**
+   * The sidecar object directory for a repository's common Git directory.
+   * Keyed by the canonical path, so every spelling of one repository shares
+   * a sidecar: Git for Windows reports long paths (it resolves the working
+   * directory with GetFinalPathNameByHandleW) while the same folder can also
+   * be reached through an 8.3 short name, a junction, or different case.
+   */
+  async objectDir(commonDir: string): Promise<string> {
+    return path.join(this.options.rootDir, repoKeyHash(await this.canonicalPath(commonDir)));
+  }
+
+  /** The last background check's outcome and the Git step that failed, if any. For diagnostics and tests. */
+  lastCheck(commonDir: string): SidecarCheckReport | undefined {
+    return this.states.get(stateKey(commonDir))?.lastCheck;
   }
 
   /** Returns the environment for a history read, with the sidecar graph when it exists and its checksum holds. */
   async readEnv(commonDir: string, env: NodeJS.ProcessEnv | undefined): Promise<{ env: NodeJS.ProcessEnv | undefined; usesGraph: boolean }> {
     const without = { env, usesGraph: false };
-    const objectDir = this.objectDir(commonDir);
+    const objectDir = await this.objectDir(commonDir);
     const graphPath = path.join(objectDir, "info", "commit-graph");
     const stat = await fileStat(graphPath);
     if (!stat) return without;
@@ -159,7 +186,7 @@ export class HistoryCommitGraphSidecar {
     const state = this.state(commonDir);
     state.settledToken = undefined;
     state.verification = undefined;
-    const objectDir = this.objectDir(commonDir);
+    const objectDir = await this.objectDir(commonDir);
     // Continue an earlier session's failure count instead of restarting it.
     await this.loadBackoff(state, objectDir);
     state.quarantined = !await removeSidecarGraph(objectDir);
@@ -177,8 +204,9 @@ export class HistoryCommitGraphSidecar {
     if (state.retryAt !== undefined && this.now() < state.retryAt) return;
     if (this.running) return;
 
-    const objectDir = this.objectDir(commonDir);
     const check = async () => {
+      this.checkFailure = undefined;
+      const objectDir = await this.objectDir(commonDir);
       // An earlier session's attempts kept failing; keep waiting.
       await this.loadBackoff(state, objectDir);
       if (state.retryAt !== undefined && this.now() < state.retryAt) return;
@@ -187,7 +215,9 @@ export class HistoryCommitGraphSidecar {
         outcome = await this.ensure(repoPath, commonDir, state);
       } catch (error) {
         outcome = error instanceof AbortedError ? "aborted" : "failed";
+        if (outcome === "failed") this.checkFailure ??= { step: "check", exitCode: null, stderr: error instanceof Error ? error.message : String(error) };
       }
+      state.lastCheck = { outcome, ...(this.checkFailure ? { failure: this.checkFailure } : {}) };
       switch (outcome) {
         case "aborted":
           // Interrupted, not refused: the next read checks again.
@@ -220,7 +250,7 @@ export class HistoryCommitGraphSidecar {
   private async ensure(repoPath: string, commonDir: string, state: RepoGraphState): Promise<EnsureOutcome> {
     if (!await this.graphUsable(repoPath, commonDir)) return "notNeeded";
 
-    const objectDir = this.objectDir(commonDir);
+    const objectDir = await this.objectDir(commonDir);
     const graphPath = path.join(objectDir, "info", "commit-graph");
     const [persisted, stat] = await Promise.all([readPersistedState(objectDir), fileStat(graphPath)]);
     let graphCheck: GraphCheck | null = null;
@@ -280,7 +310,7 @@ export class HistoryCommitGraphSidecar {
     const tips = tipsResult.stdout.split(/\r?\n/).filter((line) => /^[0-9a-f]{40,64}$/.test(line));
     if (tips.length === 0) return false;
 
-    const objectDir = this.objectDir(commonDir);
+    const objectDir = await this.objectDir(commonDir);
     const infoDir = path.join(objectDir, "info");
     const graphPath = path.join(infoDir, "commit-graph");
     if (!keepOldGraph) {
@@ -303,9 +333,15 @@ export class HistoryCommitGraphSidecar {
     if (result.exitCode !== 0) return false;
     // Git exits cleanly without writing when graphs are unsupported for the repository.
     const stat = await fileStat(graphPath);
-    if (!stat) return false;
+    if (!stat) {
+      this.checkFailure = { step: "commit-graph write: no graph written", exitCode: 0, stderr: result.stderr };
+      return false;
+    }
     // Check the new file now, in the background, so the next read need not.
-    if (await this.verify(state, graphPath, stat).result !== "ok") return false;
+    if (await this.verify(state, graphPath, stat).result !== "ok") {
+      this.checkFailure = { step: "commit-graph write: checksum mismatch", exitCode: 0, stderr: result.stderr };
+      return false;
+    }
     await writeJsonAtomic(path.join(objectDir, STATE_FILE), { version: STATE_VERSION, tips } satisfies PersistedState);
     state.quarantined = false;
     await removeDiscardedGraphs(infoDir);
@@ -327,7 +363,33 @@ export class HistoryCommitGraphSidecar {
     });
     if (result.terminationReason === "aborted") throw new AbortedError();
     const complete = (result.terminationReason ?? "exited") === "exited" && !result.exceededLimit;
+    if (!complete || result.exitCode !== 0) {
+      this.checkFailure = {
+        step: args.filter((arg) => !arg.startsWith("-") && arg !== "core.commitGraph=true").slice(0, 2).join(" "),
+        exitCode: result.exitCode,
+        stderr: (result.stderr || result.error || result.terminationReason || "").trim().slice(0, 2000)
+      };
+    }
     return complete ? result : { ...result, exitCode: result.exitCode || 1 };
+  }
+
+  private async canonicalPath(commonDir: string): Promise<string> {
+    const key = stateKey(commonDir);
+    const cached = this.canonicalPaths.get(key);
+    if (cached !== undefined) return cached;
+    try {
+      const resolved = path.resolve(await fs.realpath(commonDir));
+      this.canonicalPaths.set(key, resolved);
+      while (this.canonicalPaths.size > MAX_TRACKED_REPOS) {
+        const oldest = this.canonicalPaths.keys().next().value;
+        if (oldest === undefined) break;
+        this.canonicalPaths.delete(oldest);
+      }
+      return resolved;
+    } catch {
+      // Unresolvable for now (for example, removed); do not remember it.
+      return path.resolve(commonDir);
+    }
   }
 
   /** Checksums a graph file once per file identity. */

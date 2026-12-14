@@ -84,7 +84,7 @@ describe("HistoryCommitGraphSidecar", () => {
     ...options
   });
   const writes = () => calls.filter((call) => call.args.includes("commit-graph"));
-  const graphPathOf = (sidecar: HistoryCommitGraphSidecar, dir = commonDir) => path.join(sidecar.objectDir(dir), "info", "commit-graph");
+  const graphPathOf = async (sidecar: HistoryCommitGraphSidecar, dir = commonDir) => path.join(await sidecar.objectDir(dir), "info", "commit-graph");
   const damage = async (graphPath: string, offset: number) => {
     const bytes = await fs.readFile(graphPath);
     bytes[offset] = bytes[offset]! ^ 0xff;
@@ -123,7 +123,7 @@ describe("HistoryCommitGraphSidecar", () => {
     await expect(sidecar.readEnv(commonDir, base)).resolves.toEqual({ env: base, usesGraph: false });
 
     await note(sidecar, "t1");
-    const objectDir = sidecar.objectDir(commonDir);
+    const objectDir = await sidecar.objectDir(commonDir);
     expect(objectDir.startsWith(rootDir)).toBe(true);
     await expect(sidecar.readEnv(commonDir, base)).resolves.toEqual({
       env: { PATH: "/bin", GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
@@ -149,7 +149,7 @@ describe("HistoryCommitGraphSidecar", () => {
     expect(backgroundRuns).toBe(1);
     expect(writes()).toHaveLength(1);
     const { args, options } = writes()[0]!;
-    const objectDir = sidecar.objectDir(commonDir);
+    const objectDir = await sidecar.objectDir(commonDir);
     expect(args).toEqual(["-C", "/repo", "-c", "core.commitGraph=true", "commit-graph", "write", "--stdin-commits", "--no-progress", "--object-dir", objectDir]);
     expect(options?.stdin).toBe(`${TIP_A}\n${TIP_B}\n`);
     expect(options?.env).toMatchObject({ GIT_ALTERNATE_OBJECT_DIRECTORIES: expect.stringContaining(objectDir), GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" });
@@ -194,7 +194,7 @@ describe("HistoryCommitGraphSidecar", () => {
     expect(staleness.args).toEqual(["-C", "/repo", "rev-list", "--count", `--max-count=${HISTORY_COMMIT_GRAPH_STALE_COMMITS}`, "--all", "--ignore-missing", "--stdin"]);
     expect(staleness.options?.stdin).toBe(`^${TIP_A}\n^${TIP_B}\n`);
     // The count runs with the graph, so refs at old commits stay cheap to count.
-    expect(staleness.options?.env?.GIT_ALTERNATE_OBJECT_DIRECTORIES).toContain(sidecar.objectDir(commonDir));
+    expect(staleness.options?.env?.GIT_ALTERNATE_OBJECT_DIRECTORIES).toContain(await sidecar.objectDir(commonDir));
 
     uncoveredCommits = HISTORY_COMMIT_GRAPH_STALE_COMMITS;
     await note(sidecar, "t3");
@@ -240,7 +240,7 @@ describe("HistoryCommitGraphSidecar", () => {
 
   it("backs off after failed writes and removes stale locks", async () => {
     const sidecar = createSidecar();
-    const lockPath = path.join(sidecar.objectDir(commonDir), "info", "commit-graph.lock");
+    const lockPath = path.join(await sidecar.objectDir(commonDir), "info", "commit-graph.lock");
     await fs.mkdir(path.dirname(lockPath), { recursive: true });
     await fs.writeFile(lockPath, "");
     writeResult = { exitCode: 128, stderr: "fatal: Unable to create lock" };
@@ -304,7 +304,7 @@ describe("HistoryCommitGraphSidecar", () => {
     now += 1_000;
     await note(sidecar, "t", third);
     await expect(fs.readdir(rootDir).then((names) => names.sort())).resolves.toEqual(
-      [path.basename(sidecar.objectDir(first)), path.basename(sidecar.objectDir(third)), "stray-file"].sort()
+      [path.basename(await sidecar.objectDir(first)), path.basename(await sidecar.objectDir(third)), "stray-file"].sort()
     );
   });
 
@@ -313,9 +313,9 @@ describe("HistoryCommitGraphSidecar", () => {
     await note(sidecar, "t1");
     await sidecar.discard(commonDir);
     // Only the saved backoff remains.
-    await expect(fs.readdir(path.dirname(graphPathOf(sidecar)))).resolves.toEqual([]);
-    await expect(fs.stat(path.join(sidecar.objectDir(commonDir), "githead-commit-graph.json"))).rejects.toThrow();
-    await expect(fs.stat(path.join(sidecar.objectDir(commonDir), "githead-backoff.json"))).resolves.toBeTruthy();
+    await expect(fs.readdir(path.dirname(await graphPathOf(sidecar)))).resolves.toEqual([]);
+    await expect(fs.stat(path.join(await sidecar.objectDir(commonDir), "githead-commit-graph.json"))).rejects.toThrow();
+    await expect(fs.stat(path.join(await sidecar.objectDir(commonDir), "githead-backoff.json"))).resolves.toBeTruthy();
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
     // A broken graph is written again only after the failure backoff.
     await note(sidecar, "t1");
@@ -349,28 +349,28 @@ describe("HistoryCommitGraphSidecar", () => {
   it("drops a damaged graph instead of handing it to a read, and rewrites it at once", async () => {
     const sidecar = createSidecar();
     await note(sidecar, "t1");
-    await damage(graphPathOf(sidecar), 30);
+    await damage(await graphPathOf(sidecar), 30);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toEqual({ env: {}, usesGraph: false });
-    await expect(fs.stat(graphPathOf(sidecar))).rejects.toThrow();
+    await expect(fs.stat(await graphPathOf(sidecar))).rejects.toThrow();
 
     // Damage on disk is not a failure: the same tips are checked again without waiting.
     await note(sidecar, "t1");
     expect(writes()).toHaveLength(2);
     expect(graphExistedAtWrite).toEqual([false, false]);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
-    await expect(fs.stat(path.join(sidecar.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
+    await expect(fs.stat(path.join(await sidecar.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
   });
 
   it("continues an earlier session's failure count when Git rejects a graph", async () => {
-    const backoffPath = () => path.join(createSidecar().objectDir(commonDir), "githead-backoff.json");
+    const backoffPath = async () => path.join(await createSidecar().objectDir(commonDir), "githead-backoff.json");
     const first = createSidecar();
     await note(first, "t1");
     await first.discard(commonDir);
-    await expect(fs.readFile(backoffPath(), "utf8").then(JSON.parse)).resolves.toMatchObject({ failures: 1 });
+    await expect(fs.readFile(await backoffPath(), "utf8").then(JSON.parse)).resolves.toMatchObject({ failures: 1 });
 
     now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS / 2;
     await createSidecar().discard(commonDir);
-    await expect(fs.readFile(backoffPath(), "utf8").then(JSON.parse)).resolves.toMatchObject({
+    await expect(fs.readFile(await backoffPath(), "utf8").then(JSON.parse)).resolves.toMatchObject({
       failures: 2,
       retryAt: now + HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS * 2
     });
@@ -378,7 +378,7 @@ describe("HistoryCommitGraphSidecar", () => {
 
   it("caps a saved backoff that lies too far ahead", async () => {
     const sidecar = createSidecar();
-    const objectDir = sidecar.objectDir(commonDir);
+    const objectDir = await sidecar.objectDir(commonDir);
     await fs.mkdir(objectDir, { recursive: true });
     await fs.writeFile(path.join(objectDir, "githead-backoff.json"), JSON.stringify({ version: 1, failures: 3, retryAt: now + 365 * 24 * 60 * 60_000 }));
     await note(sidecar, "t1");
@@ -390,7 +390,7 @@ describe("HistoryCommitGraphSidecar", () => {
 
   it("removes graphs renamed aside earlier on the next successful write", async () => {
     const sidecar = createSidecar();
-    const infoDir = path.dirname(graphPathOf(sidecar));
+    const infoDir = path.dirname(await graphPathOf(sidecar));
     await fs.mkdir(infoDir, { recursive: true });
     await fs.writeFile(path.join(infoDir, "commit-graph.discarded-123-456"), "old");
     await note(sidecar, "t1");
@@ -400,7 +400,7 @@ describe("HistoryCommitGraphSidecar", () => {
   it("rewrites a damaged graph found by a background check without letting Git read it", async () => {
     await note(createSidecar(), "t1");
     const sidecar = createSidecar();
-    await damage(graphPathOf(sidecar), 30);
+    await damage(await graphPathOf(sidecar), 30);
     await note(sidecar, "t2");
     expect(writes()).toHaveLength(2);
     // The damaged file is gone before Git runs, so Git cannot read it while writing.
@@ -423,23 +423,55 @@ describe("HistoryCommitGraphSidecar", () => {
     await note(nextSession, "t2");
     expect(writes()).toHaveLength(2);
     // Success clears the saved backoff.
-    await expect(fs.stat(path.join(nextSession.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
+    await expect(fs.stat(path.join(await nextSession.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
   });
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("stops using a damaged sidecar it cannot remove", async () => {
     const sidecar = createSidecar();
     await note(sidecar, "t1");
-    const infoDir = path.dirname(graphPathOf(sidecar));
+    const infoDir = path.dirname(await graphPathOf(sidecar));
     await fs.chmod(rootDir, 0o555);
     await fs.chmod(infoDir, 0o555);
     try {
       await sidecar.discard(commonDir);
-      await expect(fs.stat(graphPathOf(sidecar))).resolves.toBeTruthy();
+      await expect(fs.stat(await graphPathOf(sidecar))).resolves.toBeTruthy();
       await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
     } finally {
       await fs.chmod(infoDir, 0o755);
       await fs.chmod(rootDir, 0o755);
     }
+  });
+
+  it("reports the outcome and the failing Git step of the last check", async () => {
+    const sidecar = createSidecar();
+    writeCreatesGraph = false;
+    await note(sidecar, "t1");
+    expect(sidecar.lastCheck(commonDir)).toMatchObject({ outcome: "failed", failure: { step: "commit-graph write: no graph written", exitCode: 0 } });
+
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
+    writeCreatesGraph = true;
+    writeResult = { exitCode: 128, stderr: "fatal: could not find object directory matching C:/x\n" };
+    await note(sidecar, "t1");
+    expect(sidecar.lastCheck(commonDir)).toEqual({
+      outcome: "failed",
+      failure: { step: "commit-graph write", exitCode: 128, stderr: "fatal: could not find object directory matching C:/x" }
+    });
+
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS * 2;
+    writeResult = {};
+    await note(sidecar, "t1");
+    expect(sidecar.lastCheck(commonDir)).toEqual({ outcome: "written" });
+  });
+
+  it.skipIf(process.platform === "win32")("shares one sidecar between spellings of the same repository", async () => {
+    const alias = path.join(directory, "alias");
+    await fs.symlink(path.dirname(commonDir), alias);
+    const sidecar = createSidecar();
+    await expect(sidecar.objectDir(path.join(alias, ".git"))).resolves.toBe(await sidecar.objectDir(commonDir));
+    await expect(sidecar.objectDir(`${commonDir}${path.sep}`)).resolves.toBe(await sidecar.objectDir(commonDir));
+
+    await note(sidecar, "t1");
+    await expect(sidecar.readEnv(path.join(alias, ".git"), {})).resolves.toMatchObject({ usesGraph: true });
   });
 
   it("never throws from noteHistory when Git cannot run", async () => {

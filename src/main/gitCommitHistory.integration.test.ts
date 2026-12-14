@@ -125,6 +125,15 @@ describe("commit history pages with real Git", () => {
     }, 30_000);
   }
 
+  // The common directory exactly as the service sees it. Git for Windows
+  // reports the long path even when the repository was opened through an
+  // 8.3 short name such as the runner's C:\Users\RUNNER~1\AppData\Local\Temp.
+  const serviceCommonDir = () => git("rev-parse", "--path-format=absolute", "--git-common-dir");
+  // Fails with the background check's outcome and the failing Git step, exit code, and stderr.
+  const expectGraphWritten = (sidecar: HistoryCommitGraphSidecar) => {
+    expect(sidecar.lastCheck(serviceCommonDir())).toMatchObject({ outcome: "written" });
+  };
+
   // Reads every page in small steps, as load-more does.
   const readPages = async (pagedService: GitService, scope: CommitHistoryScope) => {
     const first = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37 });
@@ -156,12 +165,16 @@ describe("commit history pages with real Git", () => {
     const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), minCommits: 1 });
     const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
     const before = await snapshotGitDir();
-    const commonDir = path.join(repo, ".git");
+    const commonDir = serviceCommonDir();
 
     await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
     await sidecar.whenIdle();
+    expectGraphWritten(sidecar);
+    // Any spelling of the repository reaches the same sidecar.
+    await expect(sidecar.objectDir(path.join(repo, ".git"))).resolves.toBe(await sidecar.objectDir(commonDir));
     const graphEnv = await sidecar.readEnv(commonDir, gitEnv);
     expect(graphEnv.usesGraph).toBe(true);
+    await expect(sidecar.readEnv(path.join(repo, ".git"), gitEnv)).resolves.toMatchObject({ usesGraph: true });
 
     // Git reads generation numbers from the alternate: only the incremental
     // topological walk reports these statistics.
@@ -209,7 +222,8 @@ describe("commit history pages with real Git", () => {
       await readRunner.runWithSignal(controller.signal, () => cancellableService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 }));
       controller.abort();
       await sidecar.whenIdle();
-      await expect(sidecar.readEnv(path.join(repo, ".git"), gitEnv)).resolves.toMatchObject({ usesGraph: true });
+      expectGraphWritten(sidecar);
+      await expect(sidecar.readEnv(serviceCommonDir(), gitEnv)).resolves.toMatchObject({ usesGraph: true });
     } finally {
       await fs.rm(sidecarRoot, { recursive: true, force: true });
     }
@@ -217,7 +231,7 @@ describe("commit history pages with real Git", () => {
 
   describe("damaged sidecar graphs", () => {
     type Damage = (graph: Buffer, chunks: Map<string, number>) => Buffer;
-    const commonDir = () => path.join(repo, ".git");
+    const commonDir = serviceCommonDir;
     const chunkOffsets = (graph: Buffer) => {
       const chunks = new Map<string, number>();
       for (let index = 0; index <= graph[6]!; index += 1) {
@@ -252,14 +266,16 @@ describe("commit history pages with real Git", () => {
       const graphService = new GitService(runner, undefined, { historyCommitGraph: sidecar });
       await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
       await sidecar.whenIdle();
-      const graphPath = path.join(sidecar.objectDir(commonDir()), "info", "commit-graph");
+      expectGraphWritten(sidecar);
+      const objectDir = await sidecar.objectDir(commonDir());
+      const graphPath = path.join(objectDir, "info", "commit-graph");
       const graph = await fs.readFile(graphPath);
       const damageWith = async (damage: Damage) => {
         await fs.chmod(graphPath, 0o644);
         await fs.writeFile(graphPath, damage(graph, chunkOffsets(graph)));
       };
       const gitWithGraph = () => execFileSync("git", ["-C", repo, "log", "--topo-order", "--parents", "-n", "200", "--format=%H %P"], {
-        env: withAlternateObjectDir(gitEnv, sidecar.objectDir(commonDir())),
+        env: withAlternateObjectDir(gitEnv, objectDir),
         encoding: "utf8",
         stdio: "pipe"
       });
