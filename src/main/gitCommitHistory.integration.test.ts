@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
 import { buildCommitGraphLayout } from "../renderer/commitGraph";
 import { applyHistoryPage, historyReadRequest, planHistoryRead, type HistoryRead } from "../renderer/historyPaging";
+import { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { GitService } from "./gitService";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
@@ -121,6 +122,76 @@ describe("commit history pages with real Git", () => {
       expect(rows).toEqual(single);
     }, 30_000);
   }
+
+  it("serves identical pages from an app-owned commit-graph without touching the repository", async () => {
+    const snapshotGitDir = async () => {
+      const entries: string[] = [];
+      const walk = async (dir: string): Promise<void> => {
+        for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          const stat = await fs.stat(full);
+          entries.push(`${path.relative(repo, full)} ${stat.size} ${stat.mtimeMs}`);
+          if (entry.isDirectory()) await walk(full);
+        }
+      };
+      await walk(path.join(repo, ".git"));
+      return entries.sort();
+    };
+    const readPages = async (pagedService: GitService, scope: CommitHistoryScope) => {
+      const first = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37 });
+      const rows = [...first.rows];
+      for (;;) {
+        const page = await pagedService.getCommitHistoryPage({ repoPath: repo, scope, limit: 37, skip: rows.length, tipsToken: first.tipsToken! });
+        expect(page.tipsChanged).toBe(false);
+        if (page.rows.length === 0) return rows;
+        rows.push(...page.rows);
+      }
+    };
+
+    const sidecarRoot = path.join(directory, "sidecars");
+    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), slowReadMs: 0 });
+    const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
+    const before = await snapshotGitDir();
+    const commonDir = path.join(repo, ".git");
+
+    await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
+    await sidecar.whenIdle();
+    const graphEnv = await sidecar.readEnv(commonDir, gitEnv);
+    expect(graphEnv.usesGraph).toBe(true);
+
+    // Git reads generation numbers from the alternate: only the incremental
+    // topological walk reports these statistics.
+    const tracePath = path.join(directory, "trace2.txt");
+    execFileSync("git", ["-C", repo, "log", "--topo-order", "-n", "3", "--oneline"], { env: { ...graphEnv.env, GIT_TRACE2_PERF: tracePath } });
+    await expect(fs.readFile(tracePath, "utf8")).resolves.toContain("count_topo_walked");
+    await fs.rm(tracePath);
+
+    for (const scope of ["current", "all"] as const) {
+      const plain = await readPages(new GitService(new NodeProcessRunner()), scope);
+      const withGraph = await readPages(graphService, scope);
+      expect(withGraph).toEqual(plain);
+      expect(buildCommitGraphLayout(withGraph)).toEqual(buildCommitGraphLayout(plain));
+    }
+    expect(await snapshotGitDir()).toEqual(before);
+
+    // Commits newer than the graph are parsed normally, so a stale graph still lists them in order.
+    const head = git("rev-parse", "HEAD");
+    try {
+      execFileSync("git", ["-C", repo, "merge", "-q", "--no-ff", "-s", "ours", "-m", "merge after graph", "unmerged"], {
+        env: { ...gitEnv, GIT_AUTHOR_DATE: "2021-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2021-01-01T00:00:00Z" }
+      });
+      for (const scope of ["current", "all"] as const) {
+        const plain = await readPages(new GitService(new NodeProcessRunner()), scope);
+        const withGraph = await readPages(new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar }), scope);
+        expect(withGraph[0]!.subject).toBe("merge after graph");
+        expect(withGraph).toEqual(plain);
+      }
+    } finally {
+      git("reset", "-q", "--hard", head);
+      await sidecar.whenIdle();
+      await fs.rm(sidecarRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("refreshes only the first page and keeps the loaded tail while history is unchanged", async () => {
     const loaded = await readLikeRenderer("all");

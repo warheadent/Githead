@@ -147,6 +147,7 @@ import { readGitFileBlame } from "./gitBlame";
 import { GIT_CONFIG_LIST_ARGS, GIT_INDEX_REFRESH_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
+import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
@@ -280,6 +281,8 @@ interface RepoReadContext {
 export interface GitServiceOptions {
   immutableReadCache?: ImmutableReadCache;
   historyPageCache?: CommitHistoryPageCache;
+  /** App-owned commit-graphs that let paged `--topo-order` history reads stream. */
+  historyCommitGraph?: HistoryCommitGraphSidecar;
   /** Overrides the stat used for history-rewriting input fingerprints. */
   fingerprintStat?: StatLike;
   /** Observes status reads and working-tree rewrites to keep the index stat data fresh. */
@@ -295,6 +298,7 @@ export class GitService {
   private readonly runner: ProcessRunner;
   private readonly immutableReads: ImmutableReadCache;
   private readonly historyPages: CommitHistoryPageCache;
+  private readonly historyCommitGraph: HistoryCommitGraphSidecar | undefined;
   private readonly fingerprintStat: StatLike | undefined;
   private readonly indexRefresh: GitIndexRefreshObserver | undefined;
   /** Successful read validations keyed by normalized repository path. */
@@ -307,6 +311,7 @@ export class GitService {
     this.runner = trackProcessInterruptions(runner);
     this.immutableReads = options.immutableReadCache ?? new ImmutableReadCache();
     this.historyPages = options.historyPageCache ?? new CommitHistoryPageCache();
+    this.historyCommitGraph = options.historyCommitGraph;
     this.fingerprintStat = options.fingerprintStat;
     this.operationRecovery = operationRecovery ?? new GitOperationRecoveryService(runner);
     this.integration = new GitIntegrationService(runner, this.operationRecovery);
@@ -1313,6 +1318,11 @@ export class GitService {
         "--tags"
       ]
       : [];
+    const commonDir = context?.paths?.commonDir;
+    const graph = commonDir && this.historyCommitGraph
+      ? await this.historyCommitGraph.readEnv(commonDir, env)
+      : { env, usesGraph: false };
+    const startedAt = performance.now();
     const result = await this.runGit(repoPath, [
       "log",
       "--topo-order",
@@ -1323,12 +1333,13 @@ export class GitService {
       "--decorate=full",
       "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1e",
       ...revisions
-    ], undefined, undefined, env);
+    ], undefined, undefined, graph.env);
 
     if (result.exitCode !== 0 || result.exceededLimit || (result.terminationReason && result.terminationReason !== "exited")) {
       const fallback = result.stderr.trim() || result.error || "Unable to read commit history.";
       throw new Error(context ? await this.readFailureMessage(repoPath, context, result, fallback) : fallback);
     }
+    if (commonDir) this.historyCommitGraph?.noteRead(repoPath, commonDir, scope, performance.now() - startedAt, graph.usesGraph);
 
     return parseCommitHistory(result.stdout);
   }
