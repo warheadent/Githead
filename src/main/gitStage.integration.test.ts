@@ -35,6 +35,10 @@ async function initRepo(repo: string, files: Record<string, string>): Promise<vo
   git(repo, ["config", "user.name", "Githead Test"]);
   git(repo, ["config", "user.email", "githead@example.test"]);
   git(repo, ["config", "core.autocrlf", "false"]);
+  // git init enables ignorecase on Windows and macOS, which routes bulk stages
+  // with new files to git add. Pin it so every platform exercises the same plan;
+  // the ignorecase scenario turns it back on.
+  git(repo, ["config", "core.ignorecase", "false"]);
   git(repo, ["config", "protocol.file.allow", "always"]);
   for (const [filePath, content] of Object.entries(files)) await write(repo, filePath, content);
   git(repo, ["add", "-A"]);
@@ -261,14 +265,18 @@ describe("stageFiles with real Git", () => {
     });
   });
 
-  it("marks every selected entry assume-unchanged with core.ignoreStat through git add", async () => {
+  it("stages with git add under core.ignoreStat", async () => {
+    // git add only marks an unchanged entry assume-unchanged when its stat
+    // data is racy, which depends on timestamp timing, so the selection holds
+    // changed files only and the scenario pins the git add route.
     await expectSameAsGitAdd({
       method: "add",
-      paths: ["changed.txt", "unchanged.txt"],
+      paths: ["changed.txt", "also-changed.txt"],
       setup: async (repo) => {
-        await initRepo(repo, { "changed.txt": "a\n", "unchanged.txt": "b\n" });
+        await initRepo(repo, { "changed.txt": "a\n", "also-changed.txt": "b\n", "unchanged.txt": "c\n" });
         git(repo, ["config", "core.ignoreStat", "true"]);
         await write(repo, "changed.txt", "changed\n");
+        await write(repo, "also-changed.txt", "changed too\n");
       }
     });
   });
@@ -513,7 +521,8 @@ describe("stageFiles with real Git", () => {
       paths: ["git~1", ".GIT.", "dir/.git /x", "ok.txt"],
       setup: async (repo) => {
         await initRepo(repo, { "a.txt": "a\n" });
-        for (const name of ["git~1", "ok.txt", ...(process.platform === "win32" ? [] : [".GIT.", "dir/.git /x"])]) await write(repo, name, "x\n");
+        // On Windows, git~1 is the 8.3 short name of the .git directory itself.
+        for (const name of ["ok.txt", ...(process.platform === "win32" ? [] : ["git~1", ".GIT.", "dir/.git /x"])]) await write(repo, name, "x\n");
       }
     }]
   ])("stages %s through git add", async (_name, scenario) => {
