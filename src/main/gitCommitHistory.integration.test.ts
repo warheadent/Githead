@@ -357,6 +357,39 @@ describe("commit history pages with real Git", () => {
     }
   }, 30_000);
 
+  it("does not cache tips from an interrupted HEAD probe", async () => {
+    const baseRunner = new NodeProcessRunner();
+    let timeoutNextHeadProbe = true;
+    let headProbeCalls = 0;
+    const flakyService = new GitService({
+      run: async (command, args, options) => {
+        if (args.includes("--git-path") && args.includes("shallow")) {
+          headProbeCalls += 1;
+          if (timeoutNextHeadProbe) {
+            timeoutNextHeadProbe = false;
+            return {
+              exitCode: -1,
+              stdout: `${path.join(repo, ".git", "shallow")}\n`,
+              stderr: "",
+              terminationReason: "timedOut"
+            };
+          }
+        }
+        return baseRunner.run(command, args, options);
+      }
+    });
+
+    const interrupted = await flakyService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 });
+    expect(interrupted.tipsToken).toBeNull();
+    expect(interrupted.rows).toEqual([]);
+
+    // Next healthy read must re-run the HEAD probe and return real commits instead of reusing an empty cached tip.
+    const recovered = await flakyService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 });
+    expect(headProbeCalls).toBe(2);
+    expect(recovered.tipsToken).toBeTruthy();
+    expect(recovered.rows).toHaveLength(5);
+  }, 30_000);
+
   it("supports reftable repositories and detects reftable updates", async () => {
     const reftableDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-reftable-"));
     try {

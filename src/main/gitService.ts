@@ -1279,10 +1279,16 @@ export class GitService {
     }
 
     const [rawShallowPath = "", headLine = ""] = headResult.stdout.split(/\r?\n/);
-    const hasHead = headResult.exitCode === 0 && /^[0-9a-f]{40,64}$/i.test(headLine.trim());
+    const headExitedCleanly = (headResult.terminationReason ?? "exited") === "exited"
+      && !headResult.error
+      && !headResult.exceededLimit;
+    const hasHead = headExitedCleanly && headResult.exitCode === 0 && /^[0-9a-f]{40,64}$/i.test(headLine.trim());
+    // Legitimate unborn HEAD exits cleanly with code 1; interrupted/timed-out or
+    // fatal rev-parse outcomes must not produce a cacheable tips token.
+    const headComplete = headExitedCleanly && (hasHead || headResult.exitCode === 1);
     const resolvedShallowPath = rawShallowPath.trim() ? path.resolve(repoPath, rawShallowPath.trim()) : null;
-    const shallow = resolvedShallowPath ? await readOptionalFile(resolvedShallowPath) : null;
-    const token = refsComplete && shallow !== null
+    const shallow = headComplete && resolvedShallowPath ? await readOptionalFile(resolvedShallowPath) : null;
+    const token = headComplete && refsComplete && shallow !== null
       ? formatHistoryTipsToken(hasHead, hasHistoryRefs, createHash("sha256")
         .update(`head ${hasHead ? headLine.trim() : "-"}\0`)
         .update(`shallow ${createHash("sha256").update(shallow).digest("hex")}\0`)
