@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { KeyboardEvent } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { FixedSizeVirtualList } from "./FixedSizeVirtualList";
+import { FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
 
 let resizeCallback: ResizeObserverCallback | null;
 let resizeCallbacks: ResizeObserverCallback[];
@@ -361,6 +361,129 @@ describe("FixedSizeVirtualList", () => {
       expect(removeListener).toHaveBeenCalledWith("scroll", scrollListener);
       expect(disconnect).toHaveBeenCalledOnce();
     });
+
+    it("skips re-renders and layout measurements while scrolling within the same visible range", () => {
+      const { container, host, scrollTo } = createScrollContainer({ Files: 200 });
+      const items = Array.from({ length: 500 }, (_, index) => `file-${index}`);
+      const renderItem = vi.fn((item: string, index: number, props: VirtualRowProps) => (
+        <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>
+      ));
+      const itemKey = vi.fn((item: string) => item);
+      const getRect = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+
+      render(
+        <FixedSizeVirtualList
+          items={items}
+          itemKey={itemKey}
+          rowHeight={20}
+          overscan={2}
+          ariaLabel="Files"
+          selectedKey="file-250"
+          revealSelection={false}
+          scrollContainer={container}
+          onNavigate={() => {}}
+          renderItem={renderItem}
+        />,
+        { container: host }
+      );
+
+      // Jump into the list once, then scroll pixel-by-pixel within a single 20px row.
+      scrollTo(300);
+      renderItem.mockClear();
+      itemKey.mockClear();
+      getRect.mockClear();
+
+      for (let scrollTop = 301; scrollTop < 320; scrollTop += 1) {
+        scrollTo(scrollTop);
+      }
+
+      expect(renderItem).not.toHaveBeenCalled();
+      expect(itemKey).not.toHaveBeenCalled();
+      expect(getRect).not.toHaveBeenCalled();
+
+      // Crossing the next row boundary re-renders only the visible window without re-scanning all items.
+      scrollTo(320);
+      expect(renderItem).toHaveBeenCalledTimes(9);
+      expect(itemKey).toHaveBeenCalledTimes(9);
+      expect(getRect).not.toHaveBeenCalled();
+    });
+
+    it("refreshes the cached embedded offset when a sibling grows or is inserted before scrolling", async () => {
+      const offsets = { Files: 200 };
+      const { container, host, scrollTo } = createScrollContainer(offsets);
+      render(<EmbeddedList label="Files" container={container} />, { container: host });
+
+      scrollTo(400);
+      expect(optionNames("Files")[0]).toBe("file-8");
+
+      // A new sibling element inserted above the list shifts its offset; MutationObserver triggers a refresh.
+      const banner = document.createElement("div");
+      offsets.Files = 300;
+      act(() => {
+        container.prepend(banner);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(observedElements).toContain(banner);
+      expect(optionNames("Files")[0]).toBe("file-3");
+
+      // Further growth of that dynamically added sibling updates the cached offset before subsequent scrolls.
+      offsets.Files = 360;
+      act(() => {
+        for (const callback of resizeCallbacks) {
+          callback([], {} as ResizeObserver);
+        }
+      });
+      scrollTo(460);
+      expect(optionNames("Files")[0]).toBe("file-3");
+    });
+  });
+
+  it("skips re-renders when standalone scroll stays within the same visible range", () => {
+    const items = Array.from({ length: 500 }, (_, index) => `file-${index}`);
+    const renderItem = vi.fn((item: string, index: number, props: VirtualRowProps) => (
+      <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>
+    ));
+    const itemKey = vi.fn((item: string) => item);
+
+    render(
+      <FixedSizeVirtualList
+        items={items}
+        itemKey={itemKey}
+        rowHeight={20}
+        overscan={2}
+        ariaLabel="Files"
+        selectedKey="file-250"
+        revealSelection={false}
+        onNavigate={() => {}}
+        renderItem={renderItem}
+      />
+    );
+
+    const list = screen.getByRole("listbox", { name: "Files" });
+    let scrollTop = 0;
+    Object.defineProperty(list, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value; }
+    });
+
+    renderItem.mockClear();
+    itemKey.mockClear();
+
+    for (let next = 1; next < 20; next += 1) {
+      scrollTop = next;
+      fireEvent.scroll(list);
+    }
+
+    expect(renderItem).not.toHaveBeenCalled();
+    expect(itemKey).not.toHaveBeenCalled();
+
+    scrollTop = 20;
+    fireEvent.scroll(list);
+    expect(renderItem).toHaveBeenCalledTimes(8);
+    expect(itemKey).toHaveBeenCalledTimes(8);
   });
 
   it("accounts for standalone scroller padding when revealing and clamping rows", () => {

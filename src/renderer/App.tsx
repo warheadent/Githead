@@ -347,8 +347,15 @@ import { areFileDiffsEqual } from "./diffFreshness";
 import { getCommitFileStatusVisuals, getFileStatusVisuals, type FileStatusVisuals } from "./fileStatusVisuals";
 import { FileStatusChip } from "./FileStatusChip";
 import { filterStatusFiles, type StatusFileFilter } from "./statusFileFilter";
-import { FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
-import { buildStatusFileTree, fileName, flattenStatusFileTree, type StatusFileTreeFolder } from "./statusFileTree";
+import { areVirtualRowPropsEqual, FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
+import {
+  buildStatusFileTree,
+  fileName,
+  flattenStatusFileTree,
+  statusFileNameCollator,
+  type StatusFileTreeFolder,
+  type StatusFileTreeRow
+} from "./statusFileTree";
 import { applyColorTheme } from "./themes";
 import { OptionalFeatureBoundary } from "./OptionalFeatureBoundary";
 
@@ -5831,7 +5838,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const quickCommitPlannedFiles = useCallback(async (changes: GitQuickCommitChange[], message: string): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
     if (!current.summary?.isValid || current.summary.kind !== "git" || isOperationRunning(current)) return null;
-    if (getStagedFiles(current.summary).length > 0) {
+    if (hasStagedChanges(current.summary)) {
       return {
         repoPath: current.repoPath,
         exitCode: -1,
@@ -5839,7 +5846,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         stderr: "Unstage existing files before using Quick Commit."
       };
     }
-    const availablePaths = new Set(getUnstagedFiles(current.summary).filter(canStageStatusFile).map((file) => file.path));
+    const availablePaths = new Set<string>();
+    for (const file of current.summary.files) {
+      if (file.isUnstaged && canStageStatusFile(file)) availablePaths.add(file.path);
+    }
     if (changes.length === 0 || changes.some((change) => !availablePaths.has(change.path))) {
       return {
         repoPath: current.repoPath,
@@ -6658,13 +6668,26 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   ]);
 
   const selectFile = useCallback((file: GitStatusFile, side: GitDiffSide, modifiers: FileSelectionModifiers): void => {
-    const availableFiles = getFilesForSide(stateRef.current.summary, side);
-    const filesByPath = modifiers.orderedPaths ? new Map(availableFiles.map((candidate) => [candidate.path, candidate])) : null;
+    const needsOrderedFiles = modifiers.selectAll
+      || ((modifiers.extendRange || modifiers.toggle) && stateRef.current.selection?.side === side);
+    let orderedFiles: GitStatusFile[] = [];
+    if (needsOrderedFiles) {
+      if (modifiers.orderedPaths) {
+        const filesByPath = new Map<string, GitStatusFile>();
+        for (const candidate of stateRef.current.summary?.files ?? []) {
+          if (isFileOnSide(candidate, side)) filesByPath.set(candidate.path, candidate);
+        }
+        for (const path of modifiers.orderedPaths) {
+          const candidate = filesByPath.get(path);
+          if (candidate) orderedFiles.push(candidate);
+        }
+      } else {
+        orderedFiles = getFilesForSide(stateRef.current.summary, side);
+      }
+    }
     const selection = buildFileSelection(
       stateRef.current.selection,
-      filesByPath && modifiers.orderedPaths
-        ? modifiers.orderedPaths.flatMap((path) => { const candidate = filesByPath.get(path); return candidate ? [candidate] : []; })
-        : availableFiles,
+      orderedFiles,
       file.path,
       side,
       modifiers
@@ -10875,19 +10898,29 @@ const FileGroup = memo(function FileGroup({
     () => side === "staged" ? selectionPaths : selectionPaths.filter((path) => actionablePathSet.has(path)),
     [actionablePathSet, selectionPaths, side]
   );
-  const tree = useMemo(() => buildStatusFileTree(files), [files]);
+  const tree = useMemo(
+    () => (viewMode === "tree" ? buildStatusFileTree(files) : null),
+    [files, viewMode]
+  );
   const [collapsedFolders, setCollapsedFolders] = usePersistentWorkspacePanelState<Set<string>>(
     `status-${side}-collapsed-folders`,
     () => new Set()
   );
   const treeRows = useMemo(
-    () => flattenStatusFileTree(tree, collapsedFolders),
+    () => (tree ? flattenStatusFileTree(tree, collapsedFolders) : EMPTY_STATUS_FILE_TREE_ROWS),
     [collapsedFolders, tree]
   );
 
-  const orderedPaths = useMemo(() => viewMode === "tree"
-    ? treeRows.flatMap((row) => row.kind === "file" ? [row.file.path] : [])
-    : files.map((file) => file.path), [files, treeRows, viewMode]);
+  const orderedPaths = useMemo(() => {
+    if (viewMode === "tree") {
+      const paths: string[] = [];
+      for (const row of treeRows) {
+        if (row.kind === "file") paths.push(row.file.path);
+      }
+      return paths;
+    }
+    return files.map((file) => file.path);
+  }, [files, treeRows, viewMode]);
   const selectVisibleFile = (file: GitStatusFile, selectedSide: GitDiffSide, modifiers: FileSelectionModifiers): void => {
     onSelectFile(file, selectedSide, { ...modifiers, orderedPaths });
   };
@@ -10896,12 +10929,17 @@ const FileGroup = memo(function FileGroup({
       selectVisibleFile(file, side, { extendRange: event.shiftKey, selectAll: false, toggle: false });
     }
   };
-  const toggleFolder = (id: string): void => setCollapsedFolders((current) => {
+  const toggleFolder = useCallback((id: string): void => setCollapsedFolders((current) => {
     const next = new Set(current);
     if (next.has(id)) next.delete(id);
     else next.add(id);
     return next;
-  });
+  }), [setCollapsedFolders]);
+  const treeItemKey = useCallback(
+    (row: StatusFileTreeRow) => row.kind === "folder" ? `${side}:folder:${row.folder.id}` : `${side}:${row.file.path}`,
+    [side]
+  );
+  const listItemKey = useCallback((file: GitStatusFile) => `${side}:${file.path}`, [side]);
   const applyToSelection = (): void => {
     if (selection?.side !== side || selectionActionPaths.length === 0) return;
     const targetSide: GitDiffSide = side === "staged" ? "unstaged" : "staged";
@@ -10976,7 +11014,7 @@ const FileGroup = memo(function FileGroup({
       ) : viewMode === "tree" ? (
         <FixedSizeVirtualList
           items={treeRows}
-          itemKey={(row) => row.kind === "folder" ? `${side}:folder:${row.folder.id}` : `${side}:${row.file.path}`}
+          itemKey={treeItemKey}
           rowHeight={STATUS_FILE_ROW_HEIGHT}
           ariaLabel={title}
           role="tree"
@@ -11024,7 +11062,7 @@ const FileGroup = memo(function FileGroup({
                 recoveryMode={recoveryMode}
                 virtualIndex={index}
                 virtualRowProps={treeRowProps}
-                onToggle={() => toggleFolder(row.folder.id)}
+                onToggle={toggleFolder}
                 onContextAction={onContextAction}
               />
             ) : renderFileRow(row.file, index, treeRowProps, row.level);
@@ -11034,7 +11072,7 @@ const FileGroup = memo(function FileGroup({
         <FixedSizeVirtualList
           items={files}
           onNavigate={navigateToFile}
-          itemKey={(file) => `${side}:${file.path}`}
+          itemKey={listItemKey}
           rowHeight={STATUS_FILE_ROW_HEIGHT}
           ariaLabel={title}
           scrollContainer={scrollContainer}
@@ -11048,7 +11086,7 @@ const FileGroup = memo(function FileGroup({
   );
 });
 
-function StatusFileTreeFolderRow({ folder, side, level, collapsed, disabled, recoveryMode, virtualIndex, virtualRowProps, onToggle, onContextAction }: {
+interface StatusFileTreeFolderRowProps {
   folder: StatusFileTreeFolder;
   side: GitDiffSide;
   level: number;
@@ -11057,56 +11095,115 @@ function StatusFileTreeFolderRow({ folder, side, level, collapsed, disabled, rec
   recoveryMode: boolean;
   virtualIndex: number;
   virtualRowProps: VirtualRowProps;
-  onToggle: () => void;
+  onToggle: (folderId: string) => void;
+  onContextAction: (file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, paths?: string[]) => void;
+}
+
+function areStatusFileTreeFolderRowPropsEqual(
+  previous: StatusFileTreeFolderRowProps,
+  next: StatusFileTreeFolderRowProps
+): boolean {
+  return previous.folder === next.folder
+    && previous.side === next.side
+    && previous.level === next.level
+    && previous.collapsed === next.collapsed
+    && previous.disabled === next.disabled
+    && previous.recoveryMode === next.recoveryMode
+    && previous.virtualIndex === next.virtualIndex
+    && previous.onToggle === next.onToggle
+    && previous.onContextAction === next.onContextAction
+    && areVirtualRowPropsEqual(previous.virtualRowProps, next.virtualRowProps);
+}
+
+function StatusFileTreeFolderMenuItems({
+  folder,
+  side,
+  disabled,
+  recoveryMode,
+  onContextAction
+}: {
+  folder: StatusFileTreeFolder;
+  side: GitDiffSide;
+  disabled: boolean;
+  recoveryMode: boolean;
   onContextAction: (file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, paths?: string[]) => void;
 }): ReactNode {
-  const actionableFiles = side === "unstaged" ? folder.descendantFiles.filter(canStageStatusFile) : folder.descendantFiles;
+  const { actionableFiles, canDiscardAll } = useMemo(() => ({
+    actionableFiles: side === "unstaged" ? folder.descendantFiles.filter(canStageStatusFile) : folder.descendantFiles,
+    canDiscardAll: side === "unstaged" && folder.descendantFiles.every(canDiscardStatusFile)
+  }), [folder.descendantFiles, side]);
+
+  return (
+    <>
+      <ContextMenuLabel>{folder.id}</ContextMenuLabel>
+      <ContextMenuItem disabled={disabled || actionableFiles.length === 0} onSelect={() => {
+        const first = actionableFiles[0];
+        if (first) onContextAction(first, side, "toggle-stage", actionableFiles.map((file) => file.path));
+      }}>
+        <Save />
+        {fileActionLabel(side === "unstaged" ? "Stage" : "Unstage", actionableFiles.length)} in folder
+      </ContextMenuItem>
+      <ContextMenuItem disabled={disabled || recoveryMode || folder.descendantFiles.length === 0} onSelect={() => {
+        const first = folder.descendantFiles[0];
+        if (first) onContextAction(first, side, "stash", folder.descendantFiles.map((file) => file.path));
+      }}>
+        <Archive />
+        {fileActionLabel("Stash", folder.descendantFiles.length)} in folder…
+      </ContextMenuItem>
+      <ContextMenuSeparator />
+      {side === "unstaged" ? <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode || !canDiscardAll} onSelect={() => {
+        const first = folder.descendantFiles[0];
+        if (first) onContextAction(first, side, "revert", folder.descendantFiles.map((file) => file.path));
+      }}>
+        <RotateCcw />
+        {fileActionLabel("Discard changes in", folder.descendantFiles.length)}…
+      </ContextMenuItem> : null}
+      <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode} onSelect={() => {
+        const first = folder.descendantFiles[0];
+        if (first) onContextAction(first, side, "delete", folder.descendantFiles.map((file) => file.path));
+      }}>
+        <Trash2 />
+        {fileActionLabel("Delete", folder.descendantFiles.length)} in folder
+      </ContextMenuItem>
+    </>
+  );
+}
+
+const StatusFileTreeFolderRow = memo(function StatusFileTreeFolderRow({
+  folder,
+  side,
+  level,
+  collapsed,
+  disabled,
+  recoveryMode,
+  virtualIndex,
+  virtualRowProps,
+  onToggle,
+  onContextAction
+}: StatusFileTreeFolderRowProps): ReactNode {
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div className="file-tree-folder-row" style={{ ...virtualRowProps.style, paddingLeft: `${(level - 1) * 18 + 4}px` }}>
           <button type="button" className="file-tree-folder-trigger" role="treeitem" aria-level={level} aria-expanded={!collapsed}
             aria-posinset={virtualRowProps["aria-posinset"]} aria-setsize={virtualRowProps["aria-setsize"]}
-            data-folder-id={folder.id} data-virtual-index={virtualIndex} onClick={onToggle} tabIndex={virtualRowProps.tabIndex}>
+            data-folder-id={folder.id} data-virtual-index={virtualIndex} onClick={() => onToggle(folder.id)} tabIndex={virtualRowProps.tabIndex}>
             {collapsed ? <ChevronRight /> : <ChevronDown />}<Folder /><span className="file-path">{folder.name}</span>
           </button>
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent className="w-56">
-        <ContextMenuLabel>{folder.id}</ContextMenuLabel>
-        <ContextMenuItem disabled={disabled || actionableFiles.length === 0} onSelect={() => {
-          const first = actionableFiles[0];
-          if (first) onContextAction(first, side, "toggle-stage", actionableFiles.map((file) => file.path));
-        }}>
-          <Save />
-          {fileActionLabel(side === "unstaged" ? "Stage" : "Unstage", actionableFiles.length)} in folder
-        </ContextMenuItem>
-        <ContextMenuItem disabled={disabled || recoveryMode || folder.descendantFiles.length === 0} onSelect={() => {
-          const first = folder.descendantFiles[0];
-          if (first) onContextAction(first, side, "stash", folder.descendantFiles.map((file) => file.path));
-        }}>
-          <Archive />
-          {fileActionLabel("Stash", folder.descendantFiles.length)} in folder…
-        </ContextMenuItem>
-        <ContextMenuSeparator />
-        {side === "unstaged" ? <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode || !folder.descendantFiles.every(canDiscardStatusFile)} onSelect={() => {
-          const first = folder.descendantFiles[0];
-          if (first) onContextAction(first, side, "revert", folder.descendantFiles.map((file) => file.path));
-        }}>
-          <RotateCcw />
-          {fileActionLabel("Discard changes in", folder.descendantFiles.length)}…
-        </ContextMenuItem> : null}
-        <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode} onSelect={() => {
-          const first = folder.descendantFiles[0];
-          if (first) onContextAction(first, side, "delete", folder.descendantFiles.map((file) => file.path));
-        }}>
-          <Trash2 />
-          {fileActionLabel("Delete", folder.descendantFiles.length)} in folder
-        </ContextMenuItem>
+        <StatusFileTreeFolderMenuItems
+          folder={folder}
+          side={side}
+          disabled={disabled}
+          recoveryMode={recoveryMode}
+          onContextAction={onContextAction}
+        />
       </ContextMenuContent>
     </ContextMenu>
   );
-}
+}, areStatusFileTreeFolderRowPropsEqual);
 
 interface StashComposerState {
   open: boolean;
@@ -11772,7 +11869,7 @@ const HistoryView = memo(function HistoryView({
             ) : null}
             <FixedSizeVirtualList
               items={history}
-              itemKey={(commit) => commit.hash}
+              itemKey={getHistoryCommitKey}
               rowHeight={COMMIT_GRAPH_ROW_HEIGHT}
               overscan={6}
               ariaLabel="Commit history"
@@ -14836,8 +14933,7 @@ function reconcileSelection(state: AppState, followSelection: FileSelection | nu
     }
   }
 
-  const files = getFilesForSide(state.summary, state.selection.side);
-  const availablePaths = new Set(files.map((file) => file.path));
+  const availablePaths = getFilePathsForSide(state.summary, state.selection.side);
   const selectedPaths = getSelectionPaths(state.selection).filter((path) => availablePaths.has(path));
   if (selectedPaths.length === 0) {
     return {
@@ -14898,14 +14994,14 @@ function resolvePostHunkSelection(summary: RepoSummary | null, selection: FileSe
     return null;
   }
 
-  const currentSidePaths = new Set(getFilesForSide(summary, selection.side).map((file) => file.path));
+  const currentSidePaths = getFilePathsForSide(summary, selection.side);
   if (currentSidePaths.has(selection.path)) {
     const selectedPaths = getSelectionPaths(selection).filter((path) => currentSidePaths.has(path));
     return createFileSelection(selection.side, selectedPaths, selection.path, selection.anchorPath);
   }
 
   const destinationSide: GitDiffSide = selection.side === "unstaged" ? "staged" : "unstaged";
-  if (getFilesForSide(summary, destinationSide).some((file) => file.path === selection.path)) {
+  if (summary.files.some((file) => isFileOnSide(file, destinationSide) && file.path === selection.path)) {
     return createFileSelection(destinationSide, [selection.path], selection.path, selection.path);
   }
 
@@ -15120,6 +15216,27 @@ function shouldOfferPublishAfterFailedPush(result: GitRunResult, summary: RepoSu
   return isMissingUpstreamPushFailure(result);
 }
 
+const EMPTY_STATUS_FILE_TREE_ROWS: StatusFileTreeRow[] = [];
+
+function getHistoryCommitKey(commit: GitCommitGraphRow): string {
+  return commit.hash;
+}
+
+function isFileOnSide(file: GitStatusFile, side: GitDiffSide): boolean {
+  return side === "staged" ? file.isStaged : file.isUnstaged;
+}
+
+function getFilePathsForSide(summary: RepoSummary | null, side: GitDiffSide): Set<string> {
+  const paths = new Set<string>();
+  const files = summary?.files;
+  if (!files) return paths;
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index]!;
+    if (isFileOnSide(file, side)) paths.add(file.path);
+  }
+  return paths;
+}
+
 function getStagedFiles(summary: RepoSummary | null): GitStatusFile[] {
   return getSortedFiles(summary, (file) => file.isStaged);
 }
@@ -15233,9 +15350,9 @@ function getOrderedSelectionPaths(files: GitStatusFile[], paths: string[]): stri
 }
 
 function getSortedFiles(summary: RepoSummary | null, predicate: (file: GitStatusFile) => boolean): GitStatusFile[] {
-  return [...(summary?.files ?? [])]
+  return (summary?.files ?? [])
     .filter(predicate)
-    .sort((left, right) => left.path.localeCompare(right.path));
+    .sort((left, right) => statusFileNameCollator.compare(left.path, right.path));
 }
 
 function createSettingsDraftProviderModels(settings: AiSettings | null): Record<AiCommitMessageProvider, string> {
@@ -15358,7 +15475,8 @@ function hasGitIdentityChanges(draft: SettingsDraft, settings: GitIdentitySettin
 
 function getQuickCommitSelectionPaths(summary: RepoSummary | null, selection: FileSelection | null, query: string, statusFilter: StatusFileFilter): string[] {
   if (!summary || !selection) return [];
-  const visiblePaths = new Set(filterStatusFiles(getFilesForSide(summary, selection.side), selection.side, query, statusFilter).map((file) => file.path));
+  const sideFiles = summary.files.filter((file) => isFileOnSide(file, selection.side));
+  const visiblePaths = new Set(filterStatusFiles(sideFiles, selection.side, query, statusFilter).map((file) => file.path));
   return getSelectionPaths(selection).filter((path) => visiblePaths.has(path));
 }
 

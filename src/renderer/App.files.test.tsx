@@ -660,6 +660,46 @@ describe("App", { timeout: 10_000 }, () => {
     await waitFor(() => expect(githead.getFileDiff).toHaveBeenCalledWith(expect.objectContaining({ path: "generated/file-00000.ts" })));
   });
 
+  it("lazily evaluates folder context menu actions in tree view and stages only stageable descendants", async () => {
+    vi.mocked(githead.getAppSettings).mockResolvedValue({
+      visualEffects: "standard",
+      reduceMotion: "system",
+      autoFetchIntervalMinutes: 10, colorTheme: "githead", appearanceMode: "system", uiFont: "inter", codeFont: "system-mono", zoomFactor: 1, statusFileViewMode: "tree", wrapDiffLines: false, gitBehaviors: { tagPushBehavior: "all" }, privacy: { shareAnonymousDiagnostics: true }
+    });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [
+        createStatusFile("src/a.ts", { isUnstaged: true, worktreeStatus: "M" }),
+        createStatusFile("src/new.ts", { isUnstaged: true, worktreeStatus: "?" }),
+        createStatusFile("src/sub", {
+          isUnstaged: true,
+          worktreeStatus: "M",
+          submodule: {
+            commitChanged: false, trackedChanges: true, untrackedChanges: false,
+            initialized: true, canStage: false, canUnstage: false
+          }
+        })
+      ]
+    }));
+
+    render(<App />);
+
+    const folderItem = await screen.findByRole("treeitem", { name: "src" });
+    fireEvent.contextMenu(folderItem);
+
+    const stageItem = await screen.findByRole("menuitem", { name: "Stage 2 files in folder" });
+    const discardItem = screen.getByRole("menuitem", { name: "Discard changes in 3 files…" });
+    expect(discardItem.getAttribute("aria-disabled")).toBe("true");
+
+    fireEvent.click(stageItem);
+    await waitFor(() => {
+      expect(githead.stageFiles).toHaveBeenCalledWith({
+        repoPath,
+        paths: ["src/a.ts", "src/new.ts"],
+        operationId: expect.any(String)
+      });
+    });
+  });
+
   it("reconciles a windowed multi-selection when a watcher refresh removes selected paths", async () => {
     const first = createStatusFile("src/first.ts", { isUnstaged: true, worktreeStatus: "M" });
     const second = createStatusFile("src/second.ts", { isUnstaged: true, worktreeStatus: "M" });
