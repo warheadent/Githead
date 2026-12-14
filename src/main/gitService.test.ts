@@ -286,8 +286,9 @@ function repoSummaryResults(repoRoot: string): ProcessResult[] {
     ok("\0"),
     ok(`${oid}\n`),
     ok("main\torigin/main\t*\n"),
-    ok("refs/remotes/origin/main\torigin/main\t\n"),
-    ok(`${repoRoot}\n`)
+    ok("refs/remotes/origin/main\t\n"),
+    ok(`${repoRoot}\n`),
+    ok("")
   ];
 }
 
@@ -2165,12 +2166,13 @@ describe("GitService", () => {
       ok("origin\thttps://example.test/repo.git (fetch)\norigin\thttps://example.test/repo.git (push)\n"),
       ok("main\torigin/main\t*\nfeature/nav\t\t \n"),
       ok([
-        "refs/remotes/origin/HEAD\torigin\trefs/remotes/origin/main",
-        "refs/remotes/origin/main\torigin/main\t",
-        "refs/remotes/origin/feature/nav\torigin/feature/nav\t"
+        "refs/remotes/origin/HEAD\trefs/remotes/origin/main",
+        "refs/remotes/origin/main\t",
+        "refs/remotes/origin/feature/nav\t"
       ].join("\n")),
       ok("D:\\Repo\n"),
-      ok("3\n")
+      ok("3\n"),
+      ok("")
     ]);
     const service = new GitService(runner);
 
@@ -2189,12 +2191,13 @@ describe("GitService", () => {
       branch: "main"
     });
     expect(summary.commitsAheadOfDefaultBranch).toBe(3);
-    expect(runner.calls.at(-1)?.args).toEqual([
+    // The ahead count uses the full ref so a same-named local branch cannot shadow it.
+    expect(runner.calls.at(-2)?.args).toEqual([
       "-C",
       "D:\\Repo",
       "rev-list",
       "--count",
-      "origin/main..HEAD"
+      "refs/remotes/origin/main..HEAD"
     ]);
     expect(summary.branches).toEqual([
       {
@@ -2269,12 +2272,13 @@ describe("GitService", () => {
       ok("origin\thttps://example.test/repo.git (fetch)\n"),
       ok("main\torigin/main\t*\t\t1700000500\nfeature/nav\t\t \t\t1700000200\n"),
       ok([
-        "refs/remotes/origin/HEAD\torigin\trefs/remotes/origin/main\t1700000500",
-        "refs/remotes/origin/main\torigin/main\t\t1700000500",
-        "refs/remotes/origin/feature/remote\torigin/feature/remote\t\t1700000400"
+        "refs/remotes/origin/HEAD\trefs/remotes/origin/main\t1700000500",
+        "refs/remotes/origin/main\t\t1700000500",
+        "refs/remotes/origin/feature/remote\t\t1700000400"
       ].join("\n")),
       ok("D:\\Repo\n"),
-      ok("0\n")
+      ok("0\n"),
+      ok("")
     ]);
     const service = new GitService(runner);
 
@@ -2288,6 +2292,86 @@ describe("GitService", () => {
       { name: "origin/feature/remote", remote: "origin", branch: "feature/remote", lastCommitAt: 1700000400 },
       { name: "origin/main", remote: "origin", branch: "main", lastCommitAt: 1700000500 }
     ]);
+  });
+
+  describe("remote branch short names", () => {
+    const metadataResults = (remoteRefs: string, ...rest: ProcessResult[]) => [
+      ok(""),
+      ok("origin\thttps://example.test/repo.git (fetch)\n"),
+      ok("main\t\t*\t\t1700000500\n"),
+      ok(remoteRefs),
+      ok("D:\\Repo\n"),
+      ...rest
+    ];
+    const scopeArgs = ["-C", "D:\\Repo", "for-each-ref", "--format=%(refname)"];
+
+    it("keeps plain names when the collision query fails", async () => {
+      const runner = new FakeRunner(metadataResults("refs/remotes/origin/main\t\t1700000500\n", failure("fatal: cannot list refs")));
+
+      const metadata = await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+      expect(metadata.remoteBranches.map((branch) => branch.name)).toEqual(["origin/main"]);
+      expect(runner.calls.at(-1)?.args.slice(0, 4)).toEqual(scopeArgs);
+    });
+
+    it("reads core.warnAmbiguousRefs only after finding a collision", async () => {
+      const runner = new FakeRunner(metadataResults(
+        "refs/remotes/origin/main\t\t1700000500\nrefs/remotes/origin/feature\t\t1700000400\n",
+        ok("refs/heads/origin/main\n"),
+        failure("")
+      ));
+
+      const metadata = await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+      expect(metadata.remoteBranches.map((branch) => branch.name)).toEqual(["origin/feature", "remotes/origin/main"]);
+      expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "config", "--type=bool", "--get", "core.warnAmbiguousRefs"]);
+    });
+
+    it("applies non-strict abbreviation when core.warnAmbiguousRefs is false", async () => {
+      const runner = new FakeRunner(metadataResults(
+        "refs/remotes/origin/main\t\t1700000500\n",
+        ok("refs/heads/origin/main\nrefs/tags/remotes/origin/main\n"),
+        ok("false\n")
+      ));
+
+      const metadata = await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+      expect(metadata.remoteBranches.map((branch) => branch.name)).toEqual(["remotes/origin/main"]);
+    });
+
+    it("skips the collision query when no ref names a remote branch", async () => {
+      const runner = new FakeRunner(metadataResults("refs/remotes/svn-trunk\t\t1700000500\nrefs/remotes/svn-branch\t\t1700000400\n"));
+
+      const metadata = await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+      expect(metadata.remoteBranches).toEqual([]);
+      expect(runner.calls.some((call) => call.args.includes("--format=%(refname)"))).toBe(false);
+    });
+
+    it("bounds the collision query's command line by listing every ref when there are many remotes", async () => {
+      const refs = Array.from({ length: 2000 }, (_, index) => `refs/remotes/contributor-fork-${index}/main\t\t1700000500`);
+      // Slashless refs are not branches and add no patterns.
+      refs.push(...Array.from({ length: 5000 }, (_, index) => `refs/remotes/svn-branch-${index}\t\t1700000500`));
+      const runner = new FakeRunner(metadataResults(`${refs.join("\n")}\n`, ok("")));
+
+      const metadata = await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+      expect(metadata.remoteBranches).toHaveLength(2000);
+      expect(runner.calls.at(-1)?.args).toEqual(scopeArgs);
+    });
+
+    it("passes per-remote patterns for a few remotes", async () => {
+      const refs = Array.from({ length: 30000 }, (_, index) => `refs/remotes/svn-branch-${index}\t\t1700000500`);
+      refs.push("refs/remotes/origin/main\t\t1700000500", "refs/remotes/upstream/main\t\t1700000500");
+      const runner = new FakeRunner(metadataResults(`${refs.join("\n")}\n`, ok("")));
+
+      await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
+
+      expect(runner.calls.at(-1)?.args.slice(scopeArgs.length)).toEqual([
+        "refs/origin", "refs/tags/origin", "refs/heads/origin", "refs/tags/remotes/origin", "refs/heads/remotes/origin",
+        "refs/upstream", "refs/tags/upstream", "refs/heads/upstream", "refs/tags/remotes/upstream", "refs/heads/remotes/upstream"
+      ]);
+    });
   });
 
   it("reads local ahead and behind counts from refs without scanning the working tree", async () => {
@@ -2768,8 +2852,9 @@ describe("GitService", () => {
       ok("origin/main\n"),
       ok("origin\tgit@github.com:openai/githead.git (fetch)\norigin\tgit@github.com:openai/githead.git (push)\n"),
       ok("main\torigin/main\t*\n"),
-      ok("refs/remotes/origin/main\torigin/main\t\n"),
-      ok("D:\\Repo\n")
+      ok("refs/remotes/origin/main\t\n"),
+      ok("D:\\Repo\n"),
+      ok("")
     ]);
     const service = new GitService(runner);
 
@@ -4013,7 +4098,8 @@ describe("GitService", () => {
       ok("main\n"),
       ok(),
       ok("origin\thttps://example.test/repo.git (fetch)\n"),
-      ok("refs/remotes/origin/main\torigin/main\t\n"),
+      ok("refs/remotes/origin/main\t\n"),
+      ok(""),
       ok("branch 'main' set up to track 'origin/main'.\n")
     ]);
     const service = new GitService(runner);
@@ -4038,7 +4124,8 @@ describe("GitService", () => {
     const runner = new FakeRunner([
       ok("true\n"), ok("feature/nav\n"),
       ok("origin\thttps://github.com/openai/githead.git (fetch)\n"),
-      ok("refs/remotes/origin/feature/nav\torigin/feature/nav\t\n"),
+      ok("refs/remotes/origin/feature/nav\t\n"),
+      ok(""),
       failure(""), ok("Switched to a new branch 'feature/nav'\n")
     ]);
     const result = await new GitService(runner).checkoutRemoteBranch({ repoPath: "D:\\Repo", branchName: "feature/nav", remoteBranch: "origin/feature/nav" });
@@ -4050,7 +4137,8 @@ describe("GitService", () => {
     const runner = new FakeRunner([
       ok("true\n"), ok("feature/nav\n"),
       ok("origin\thttps://github.com/openai/githead.git (fetch)\n"),
-      ok("refs/remotes/origin/feature/nav\torigin/feature/nav\t\n"),
+      ok("refs/remotes/origin/feature/nav\t\n"),
+      ok(""),
       ok(""), failure("fatal: no upstream")
     ]);
     const result = await new GitService(runner).checkoutRemoteBranch({ repoPath: "D:\\Repo", branchName: "feature/nav", remoteBranch: "origin/feature/nav" });
@@ -4279,7 +4367,8 @@ describe("GitService", () => {
       ok("main\n"),
       ok(),
       ok("origin\thttps://example.test/repo.git (fetch)\n"),
-      ok("refs/remotes/origin/main\torigin/main\t\n")
+      ok("refs/remotes/origin/main\t\n"),
+      ok("")
     ]);
     const service = new GitService(runner);
 
@@ -4293,12 +4382,23 @@ describe("GitService", () => {
       exitCode: -1,
       stderr: "Upstream must be a fetched remote branch."
     });
+    expect(runner.calls.at(-2)?.args).toEqual([
+      "-C",
+      "D:\\Repo",
+      "for-each-ref",
+      "--format=%(refname)%09%(symref)",
+      "refs/remotes"
+    ]);
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
       "for-each-ref",
-      "--format=%(refname)%09%(refname:short)%09%(symref)",
-      "refs/remotes"
+      "--format=%(refname)",
+      "refs/origin",
+      "refs/tags/origin",
+      "refs/heads/origin",
+      "refs/tags/remotes/origin",
+      "refs/heads/remotes/origin"
     ]);
   });
 
