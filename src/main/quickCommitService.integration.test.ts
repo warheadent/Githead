@@ -222,6 +222,20 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
   });
 
+  it("stops when a selected deletion is restored during generation", async () => {
+    const f = await fixture();
+    await fs.rm(path.join(f.repoPath, "selected.txt"));
+    f.generate.mockImplementation(async () => {
+      await fs.writeFile(path.join(f.repoPath, "selected.txt"), "restored\n");
+      return { repoPath: f.repoPath, exitCode: 0, stdout: "Delete selected file", stderr: "" };
+    });
+    const result = await f.service.generateAndCommit(f.request, f.controller.signal);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("selected changes changed");
+    expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
+    expect(await git(f.repoPath, ["ls-files", "selected.txt"])).toBe("selected.txt");
+  });
+
   it("does not commit after cancellation during generation", async () => {
     const f = await fixture();
     f.generate.mockImplementation(async () => {

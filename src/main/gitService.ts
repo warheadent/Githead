@@ -2610,15 +2610,21 @@ export class GitService {
       if (currentIndexFailure) return currentIndexFailure;
     }
 
-    // Only files whose stat data changed are filtered again here.
+    // Only files whose stat data changed are filtered again here. The diff
+    // skips paths the snapshot deleted, so also look for files recreated there.
+    const changedFailure = this.createOperationFailure(repoPath, "The selected changes changed. Review them and try again.");
     for (const batch of chunkGitStatusPaths(snapshot.paths)) {
       const changed = await this.runGit(repoPath, [
         "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=dirty", "--", ...batch
       ], undefined, undefined, snapshotEnv(snapshot), 0);
-      if (changed.exitCode === 1) return this.createOperationFailure(repoPath, "The selected changes changed. Review them and try again.");
-      if (changed.exitCode !== 0) {
-        return this.createOperationFailure(repoPath, `${changed.stderr}${changed.error ?? ""}`.trim() || "Unable to check the selected files.");
+      if (changed.exitCode === 1) return changedFailure;
+      const recreated = changed.exitCode === 0
+        ? await this.runGit(repoPath, ["--literal-pathspecs", "ls-files", "--others", "-z", "--", ...batch], undefined, undefined, snapshotEnv(snapshot))
+        : changed;
+      if (recreated.exitCode !== 0) {
+        return this.createOperationFailure(repoPath, `${recreated.stderr}${recreated.error ?? ""}`.trim() || "Unable to check the selected files.");
       }
+      if (recreated.stdout) return changedFailure;
     }
 
     const result = await this.commitSelectedIndex({ repoPath, message }, snapshot.paths, snapshot.tree, snapshot);
