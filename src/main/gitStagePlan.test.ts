@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath } from "./gitStagePlan";
+import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
 
 const oid = "0123456789abcdef0123456789abcdef01234567";
 
@@ -52,7 +52,35 @@ describe("stage plan parsers", () => {
   });
 
   it("accepts only normalized repository-relative paths", () => {
-    expect(["a.txt", "dir/file name.txt", ":(top)x", "-dash", "ünï/[x]*?"].every(isPlainStagePath)).toBe(true);
-    expect(["", "dir/", "/abs", "./a", "a/../b", "a//b", "a\\b", "C:file", "."].some(isPlainStagePath)).toBe(false);
+    expect(["a.txt", "dir/file name.txt", ":(top)x", "-dash", "ünï/[x]*?"].every((filePath) => isPlainStagePath(filePath))).toBe(true);
+    expect(["", "dir/", "/abs", "./a", "a/../b", "a//b", "a\\b", "C:file", "."].some((filePath) => isPlainStagePath(filePath))).toBe(false);
+  });
+
+  it("rejects segments that Git's path verification refuses", () => {
+    const reserved = [
+      ".git", ".GIT", "dir/.git/config", ".git.", ".git ", ".git::$INDEX_ALLOCATION", "git~1", "GIT~1/x",
+      ".gitmodules", ".GitModules .", "gitmod~2", "gi7eba~1", "\u200c.g\u200dit", "sub/\ufeff.gitmodules"
+    ];
+    for (const filePath of reserved) expect(isPlainStagePath(filePath, "linux"), filePath).toBe(false);
+    for (const filePath of [".gitignore", ".gitattributes", ".github/x", "git~", "git~x", ".gitx", "x.git", "con", "ab:c", "a."]) {
+      expect(isPlainStagePath(filePath, "linux"), filePath).toBe(true);
+    }
+  });
+
+  it("applies Windows file name rules on Windows", () => {
+    for (const filePath of ["con", "dir/AUX.txt", "nul .txt", "com1", "lpt\u00b9", "ab:c", "a<b", "a.", "a ", "tab\tname"]) {
+      expect(isPlainStagePath(filePath, "win32"), filePath).toBe(false);
+    }
+    for (const filePath of ["console.txt", "com", "com10", "auxiliary", "a.b", "nulled"]) {
+      expect(isPlainStagePath(filePath, "win32"), filePath).toBe(true);
+    }
+  });
+
+  it("bounds the worktree walk with the selection or its coarsened directories", () => {
+    expect(stageWalkPathspecs(["a.txt", "b/c.txt"], 2)).toEqual(["a.txt", "b/c.txt"]);
+    expect(stageWalkPathspecs(["a/1", "a/b/2", "a b/3", "a/b/c/4"], 2)).toEqual(["a", "a b"]);
+    expect(stageWalkPathspecs(["x/a/1", "x/b/2", "x/c/3", "y/d/4"], 2)).toEqual(["x", "y"]);
+    expect(stageWalkPathspecs(["x/a/1", "x/b/2", "root.txt"], 2)).toEqual([]);
+    expect(stageWalkPathspecs(["x/a/1", "y/b/2", "z/c/3"], 2)).toEqual([]);
   });
 });

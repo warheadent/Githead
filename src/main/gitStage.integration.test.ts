@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,13 +19,9 @@ function git(cwd: string, args: string[], input?: string): string {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", input, env, stdio: ["pipe", "pipe", "pipe"] });
 }
 
-function tryGit(cwd: string, args: string[], input?: string): number {
-  try {
-    git(cwd, args, input);
-    return 0;
-  } catch (error) {
-    return (error as { status?: number }).status ?? -1;
-  }
+function tryGit(cwd: string, args: string[], input?: string): { exitCode: number; stderr: string } {
+  const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", input, env });
+  return { exitCode: result.status ?? -1, stderr: result.stderr };
 }
 
 async function write(repo: string, filePath: string, content: string): Promise<void> {
@@ -53,7 +49,11 @@ function snapshot(repo: string): string {
 interface Scenario {
   setup: (repo: string) => Promise<void>;
   paths: string[];
-  method: "update-index" | "add";
+  /**
+   * `update-index`: planned and succeeded. `add`: the planner chose git add.
+   * `update-index, add`: update-index refused a path and git add reran.
+   */
+  method: "update-index" | "add" | "update-index, add";
   /** Paths `git add` receives in the reference repository, after submodule filtering. */
   referencePaths?: string[];
 }
@@ -88,17 +88,24 @@ describe("stageFiles with real Git", () => {
     const commands: string[][] = [];
     const result = await service(commands).stageFiles({ repoPath: actualRepo, paths: scenario.paths });
     const referencePaths = scenario.referencePaths ?? scenario.paths;
-    const referenceExit = tryGit(referenceRepo, ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], `${referencePaths.join("\0")}\0`);
+    const reference = tryGit(referenceRepo, ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], `${referencePaths.join("\0")}\0`);
 
     expect(snapshot(actualRepo)).toBe(snapshot(referenceRepo));
-    expect(result.exitCode === 0, result.stderr).toBe(referenceExit === 0);
-    const usedUpdateIndex = commands.some((args) => args.includes("update-index"));
-    const usedAdd = commands.some((args) => args.includes("add"));
-    expect(scenario.method === "update-index" ? usedUpdateIndex && !usedAdd : usedAdd).toBe(true);
+    expect(result.exitCode === 0, result.stderr).toBe(reference.exitCode === 0);
+    const methods = commands
+      .map((args) => args.includes("update-index") ? "update-index" : args.includes("add") ? "add" : null)
+      .filter(Boolean);
+    expect(methods.join(", ")).toBe(scenario.method);
+    // Whenever git add ran last, its messages reach the user unchanged.
+    if (methods.at(-1) === "add") expect(result.stderr).toBe(reference.stderr);
   }
 
   it("stages modifications, deletions, and new files with unusual names through update-index", async () => {
-    const names = ["new dir/ünï [x] *?.txt", ":(top)magic.txt", "-dash.txt", "sp ace.txt", "#hash.txt"];
+    const names = [
+      "new dir/ünï [x].txt", "-dash.txt", "sp ace.txt", "#hash.txt", ".gitignore", "git~", ".github/ci.yml",
+      // Not valid Windows file names.
+      ...(process.platform === "win32" ? [] : ["glob *?.txt", ":(top)magic.txt"])
+    ];
     await expectSameAsGitAdd({
       method: "update-index",
       paths: ["a.txt", "gone.txt", "src/nested/b.txt", "src/nested/gone.txt", ...names],
@@ -108,7 +115,7 @@ describe("stageFiles with real Git", () => {
         await write(repo, "src/nested/b.txt", "b2\n");
         await fs.rm(path.join(repo, "gone.txt"));
         await fs.rm(path.join(repo, "src/nested/gone.txt"));
-        for (const name of names) await write(repo, name, `${name}\n`);
+        for (const name of names) await write(repo, name, `# ${name}\n`);
         await write(repo, "keep.txt", "unselected\n");
         await write(repo, "unselected.txt", "unselected\n");
       }
@@ -159,7 +166,7 @@ describe("stageFiles with real Git", () => {
     // An irreversible conversion makes update-index exit before writing the
     // index, and git add then reports the same refusal.
     await expectSameAsGitAdd({
-      method: "add",
+      method: "update-index, add",
       paths: ["mixed.txt"],
       setup: async (repo) => {
         await initRepo(repo, { "mixed.txt": "one\n" });
@@ -173,19 +180,23 @@ describe("stageFiles with real Git", () => {
   it("stages intent-to-add entries and resolves conflicts like git add", async () => {
     await expectSameAsGitAdd({
       method: "update-index",
-      paths: ["intent.txt", "intent-gone.txt", "conflict.txt", "conflict-gone.txt"],
+      paths: ["intent.txt", "intent-gone.txt", "conflict.txt", "conflict-gone.txt", "conflict-removed.txt", "conflict-kept.txt"],
       setup: async (repo) => {
-        await initRepo(repo, { "conflict.txt": "base\n", "conflict-gone.txt": "base\n" });
+        const base = { "conflict.txt": "base\n", "conflict-gone.txt": "base\n", "conflict-removed.txt": "base\n", "conflict-kept.txt": "base\n" };
+        await initRepo(repo, base);
         git(repo, ["checkout", "-qb", "other"]);
-        await write(repo, "conflict.txt", "other\n");
-        await write(repo, "conflict-gone.txt", "other\n");
+        for (const filePath of Object.keys(base)) await write(repo, filePath, "other\n");
         git(repo, ["commit", "-qam", "Other"]);
         git(repo, ["checkout", "-q", "main"]);
         await write(repo, "conflict.txt", "main\n");
-        git(repo, ["rm", "-q", "conflict-gone.txt"]);
+        await write(repo, "conflict-removed.txt", "main\n");
+        git(repo, ["rm", "-q", "conflict-gone.txt", "conflict-kept.txt"]);
         git(repo, ["commit", "-qam", "Main"]);
         tryGit(repo, ["merge", "-q", "other"]);
         await write(repo, "conflict.txt", "resolved\n");
+        // Unmerged entries whose worktree files are missing stage as deletions.
+        await fs.rm(path.join(repo, "conflict-gone.txt"));
+        await fs.rm(path.join(repo, "conflict-removed.txt"));
         await write(repo, "intent.txt", "later\n");
         await write(repo, "intent-gone.txt", "later\n");
         git(repo, ["add", "-N", "intent.txt", "intent-gone.txt"]);
@@ -258,14 +269,6 @@ describe("stageFiles with real Git", () => {
         await write(repo, "a/inner.txt", "inner\n");
       }
     }],
-    ["a new file where a deleted tracked file was", {
-      paths: ["a/inner.txt"],
-      setup: async (repo) => {
-        await initRepo(repo, { a: "file\n" });
-        await fs.rm(path.join(repo, "a"));
-        await write(repo, "a/inner.txt", "inner\n");
-      }
-    }],
     ["directory paths", {
       paths: ["dir", "other/"],
       setup: async (repo) => {
@@ -320,9 +323,54 @@ describe("stageFiles with real Git", () => {
         await write(repo, "outside/new.txt", "new\n");
         await write(repo, "inside/new.txt", "new\n");
       }
+    }],
+    ...(["--cone", "--no-cone"] as const).map((mode): [string, Omit<Scenario, "method">] => [`tracked files outside a ${mode.slice(2)} sparse checkout`, {
+      paths: ["outside/b.txt", "inside/a.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { "inside/a.txt": "a\n", "outside/b.txt": "b\n" });
+        git(repo, ["sparse-checkout", "set", mode, mode === "--cone" ? "inside" : "/inside/"]);
+        await write(repo, "outside/b.txt", "changed\n");
+        await write(repo, "inside/a.txt", "changed\n");
+        // Git clears skip-worktree for files present on disk.
+        git(repo, ["update-index", "--no-skip-worktree", "outside/b.txt"]);
+        expect(git(repo, ["ls-files", "-t", "outside/b.txt"])).toBe("H outside/b.txt\n");
+      }
+    }]),
+    ["names Git refuses to track", {
+      paths: ["git~1", ".GIT.", "dir/.git /x", "ok.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { "a.txt": "a\n" });
+        for (const name of ["git~1", "ok.txt", ...(process.platform === "win32" ? [] : [".GIT.", "dir/.git /x"])]) await write(repo, name, "x\n");
+      }
     }]
   ])("stages %s through git add", async (_name, scenario) => {
     await expectSameAsGitAdd({ ...scenario, method: "add" });
+  });
+
+  it("stages a new file where a deleted tracked file was through git add", async () => {
+    // `ls-files --killed` reports the file/directory conflict, so the planner
+    // chooses git add before update-index can refuse the path.
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: ["a/inner.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { a: "file\n" });
+        await fs.rm(path.join(repo, "a"));
+        await write(repo, "a/inner.txt", "inner\n");
+      }
+    });
+  });
+
+  posixOnly("stages a symlinked .gitmodules through git add", async () => {
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: [".gitmodules", "ok.txt"],
+      setup: async (repo) => {
+        await initRepo(repo, { "a.txt": "a\n" });
+        await fs.symlink("a.txt", path.join(repo, ".gitmodules"));
+        await write(repo, "ok.txt", "x\n");
+      }
+    });
   });
 
   it("drops submodules with only internal changes and stages submodule commits with git add", async () => {

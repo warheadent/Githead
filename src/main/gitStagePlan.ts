@@ -111,13 +111,68 @@ export function createStageWorktreeParser(requested: ReadonlySet<string>): {
   };
 }
 
+/** Code points that HFS+ ignores in file names (Git's `next_hfs_char`). */
+const HFS_IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu;
 /**
- * True for a normalized repository-relative path: no empty, `.` or `..`
- * segments, no leading or trailing slash, no backslash, and no drive prefix.
- * Anything else may name a directory or resolve differently in Git, so it
- * goes through `git add`.
+ * `.git` and its NTFS aliases (`git~1`, trailing dots or spaces, an alternate
+ * data stream), plus `.gitmodules` and its NTFS short names. Git rejects the
+ * `.gitmodules` family only for symlinks; matching every file type is a
+ * deliberate superset.
  */
-export function isPlainStagePath(filePath: string): boolean {
+const GIT_RESERVED_SEGMENT = /^(?:\.git|git~\d|\.gitmodules|gitmod~\d|gi7eba~\d)[. ]*(?::|$)/u;
+const WIN32_RESERVED_NAME = /^(?:aux|con|conin\$|conout\$|nul|prn|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:[.:]|$)/iu;
+
+/**
+ * True for a normalized repository-relative path that Git's `verify_path`
+ * accepts: no empty, `.` or `..` segments, no leading or trailing slash, no
+ * backslash, no drive prefix, and no segment Git reserves. update-index prints
+ * "Ignoring path" for a rejected path and still exits 0 after staging the
+ * rest, while `git add` fails without staging anything, so every other path
+ * goes through `git add`.
+ *
+ * The check is a conservative superset of `verify_path`. It applies the
+ * core.protectNTFS rules (on by default everywhere) and the core.protectHFS
+ * rules (on by default on macOS) on every platform. It applies the Windows
+ * file name rules on Windows.
+ */
+export function isPlainStagePath(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   if (!filePath || filePath.includes("\\") || filePath.includes("\0") || /^[A-Za-z]:/.test(filePath)) return false;
-  return filePath.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+  return filePath.split("/").every((segment) => {
+    if (segment === "" || segment === "." || segment === "..") return false;
+    if (GIT_RESERVED_SEGMENT.test(segment.replace(HFS_IGNORABLE, "").toLowerCase())) return false;
+    return platform !== "win32" || isValidWin32Segment(segment);
+  });
+}
+
+/** Mirrors Git for Windows' `is_valid_win32_path` for one path segment. */
+function isValidWin32Segment(segment: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  if (/[<>:"|?*\u0001-\u001f]/u.test(segment) || /[. ]$/u.test(segment)) return false;
+  return !WIN32_RESERVED_NAME.test(segment);
+}
+
+/**
+ * Pathspecs that bound the untracked walk for `paths`: the paths themselves
+ * when there are at most `limit`, otherwise their parent directories,
+ * coarsened to ancestors until at most `limit` remain. Each directory pathspec
+ * covers its whole subtree, so selected paths, anything beneath them, and
+ * nested repositories in their place are all still listed. An empty result
+ * means the whole repository.
+ */
+export function stageWalkPathspecs(paths: readonly string[], limit: number): string[] {
+  if (paths.length <= limit) return [...paths];
+  const parent = (filePath: string): string => filePath.slice(0, Math.max(0, filePath.lastIndexOf("/")));
+  let directories = new Set(paths.map(parent));
+  for (;;) {
+    if (directories.has("")) return [];
+    // Drop directories already covered by an ancestor in the set.
+    const covering = [...directories].filter((directory) => {
+      for (let ancestor = parent(directory); ancestor; ancestor = parent(ancestor)) {
+        if (directories.has(ancestor)) return false;
+      }
+      return true;
+    });
+    if (covering.length <= limit) return covering;
+    directories = new Set(covering.map(parent));
+  }
 }
