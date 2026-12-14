@@ -6,7 +6,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { GitService } from "./gitService";
-import { NodeProcessRunner, type ProcessResult, type ProcessRunner } from "./processRunner";
+import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
 
@@ -40,14 +40,16 @@ async function makeStale(repo: string, file = "a.txt"): Promise<number> {
   return seconds;
 }
 
-function recordingRunner(): { runner: ProcessRunner; results: Array<{ args: string[]; result: ProcessResult }> } {
+interface RecordedRun { args: string[]; options: ProcessRunOptions | undefined; result: ProcessResult }
+
+function recordingRunner(): { runner: ProcessRunner; results: RecordedRun[] } {
   const actual = new NodeProcessRunner();
-  const results: Array<{ args: string[]; result: ProcessResult }> = [];
+  const results: RecordedRun[] = [];
   return {
     results,
     runner: { run: async (command, args, options) => {
       const result = await actual.run(command, args, { ...options, env: gitEnv });
-      results.push({ args, result });
+      results.push({ args, options, result });
       return result;
     } }
   };
@@ -78,6 +80,9 @@ describe("index refresh with real Git", () => {
 
       expect(results.at(-1)?.args).toContain("status");
       expect(results.at(-1)?.result.exitCode).toBe(0);
+      // Only the refresh itself is exempt from failure reporting.
+      expect(Object.fromEntries(results.map((run) => [run.args[2], run.options?.bestEffort === true])))
+        .toEqual({ config: false, "rev-parse": false, status: true });
       await expect(fs.stat(lockPath)).resolves.toBeTruthy();
       await fs.rm(lockPath);
       expect(indexedMtimeSeconds(git, "a.txt")).not.toBe(touched);

@@ -21,30 +21,50 @@ import { repositoryOperationKey } from "./repositoryOperationCoordinator";
  * checksum, which is all zeros when `index.skipHash` is on (implied by
  * `feature.manyFiles`, and set by `scalar register`). A refresh could then
  * write its older view over another writer's index, so it is skipped for
- * those repositories, which keep the slower status reads.
+ * those repositories, which keep the slower status reads. The check reads
+ * Githead's effective config and the index file just before the refresh.
+ * A residual risk is accepted: a client whose own config turns skipHash on
+ * could rewrite the index right after that check and again during the
+ * refresh, and the refresh would then overwrite the second write.
  */
 export const GIT_INDEX_REFRESH_ARGS = ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all", "--no-renames"] as const;
 
 /**
- * Reads the settings that turn on index.skipHash, as Git resolves them
- * (includes, `-c`). `index.skipHash` overrides `feature.manyFiles`
- * (repo-settings.c), and the last value of each key wins.
+ * Lists the effective config, as Git resolves it (includes, `-c`). Unlike
+ * `--get-regexp`, it exits 0 when no key matches, so a non-zero exit means
+ * the config is broken and is worth reporting.
  */
-export const GIT_INDEX_SKIP_HASH_CONFIG_ARGS = ["config", "--type=bool", "--get-regexp", "^(index\\.skiphash|feature\\.manyfiles)$"] as const;
+export const GIT_CONFIG_LIST_ARGS = ["config", "--list", "-z"] as const;
 
-/** Whether index.skipHash is on, or null when the config could not be read. */
+/**
+ * Whether index.skipHash is on, or null when the config could not be read.
+ * `index.skipHash` overrides `feature.manyFiles` (repo-settings.c), and the
+ * last value of each key wins.
+ */
 export function indexSkipHashEnabled(result: Pick<ProcessResult, "exitCode" | "stdout">): boolean | null {
-  // Exit code 1 with no output: neither key is set.
-  if (result.exitCode === 1 && !result.stdout.trim()) return false;
   if (result.exitCode !== 0) return null;
-  let skipHash: boolean | undefined;
-  let manyFiles = false;
-  for (const line of result.stdout.split(/\r?\n/u)) {
-    const [key, value] = line.trim().split(/\s+/u);
-    if (key === "index.skiphash") skipHash = value === "true";
-    else if (key === "feature.manyfiles") manyFiles = value === "true";
+  let skipHash: boolean | null | undefined;
+  let manyFiles: boolean | null = false;
+  // Entries are `key\nvalue\0`, or `key\0` for a key without a value.
+  for (const entry of result.stdout.split("\0")) {
+    const newline = entry.indexOf("\n");
+    const key = newline < 0 ? entry : entry.slice(0, newline);
+    const value = newline < 0 ? null : entry.slice(newline + 1);
+    if (key === "index.skiphash") skipHash = parseGitBoolean(value);
+    else if (key === "feature.manyfiles") manyFiles = parseGitBoolean(value);
   }
-  return skipHash ?? manyFiles;
+  return skipHash === undefined ? manyFiles : skipHash;
+}
+
+/** Git's boolean config syntax (config.c), or null when Git would reject it. */
+function parseGitBoolean(value: string | null): boolean | null {
+  if (value === null) return true;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "" || normalized === "false" || normalized === "no" || normalized === "off") return false;
+  if (normalized === "true" || normalized === "yes" || normalized === "on") return true;
+  // Integers, with an optional k/m/g unit, are true when non-zero.
+  const match = /^[+-]?(\d+)[kmg]?$/u.exec(normalized);
+  return match ? Number(match[1]) !== 0 : null;
 }
 
 /**
@@ -74,11 +94,18 @@ export const SLOW_STATUS_READ_MS = 200;
 export const INDEX_REFRESH_INTERVAL_MS = 30_000;
 /**
  * A slow read triggers a refresh only when it is this many times slower than
- * the fastest read since the last refresh. A repository that is slow for
- * another reason, such as many untracked files or a network drive, is then
- * refreshed again only when its reads get markedly slower.
+ * the first read after the last refresh, the baseline. A repository that is
+ * slow for another reason, such as many untracked files or a network drive,
+ * is then refreshed again mainly when its reads get slower; read-time noise
+ * above this factor can still trigger one, at most once per interval.
  */
 export const INDEX_REFRESH_BASELINE_FACTOR = 1.5;
+/**
+ * The baseline expires after this long. A refresh that did not write, for
+ * example because another process held index.lock, or files touched before
+ * the baseline read, would otherwise make a stale index the baseline.
+ */
+export const INDEX_REFRESH_BASELINE_TTL_MS = 10 * 60_000;
 /**
  * Git compares file times to the index file's time at one-second resolution
  * unless built with USE_NSEC. An index written in the same second as the
@@ -101,6 +128,7 @@ export interface GitIndexRefreshSchedulerOptions {
   slowStatusReadMs?: number;
   intervalMs?: number;
   baselineFactor?: number;
+  baselineTtlMs?: number;
 }
 
 interface RepoIndexRefreshState {
@@ -114,8 +142,9 @@ interface RepoIndexRefreshState {
   lastFinishedAt: number;
   /** The next status read that starts after a refresh sets the baseline. */
   baselinePending: boolean;
-  /** The fastest read since the last refresh; 0 until one is known. */
+  /** The first read after the last refresh; 0 when unknown or expired. */
   baselineMs: number;
+  baselineSetAt: number;
 }
 
 /**
@@ -131,6 +160,7 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
   private readonly slowStatusReadMs: number;
   private readonly intervalMs: number;
   private readonly baselineFactor: number;
+  private readonly baselineTtlMs: number;
   private stopped = false;
 
   constructor(private readonly options: GitIndexRefreshSchedulerOptions) {
@@ -139,6 +169,7 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
     this.slowStatusReadMs = options.slowStatusReadMs ?? SLOW_STATUS_READ_MS;
     this.intervalMs = options.intervalMs ?? INDEX_REFRESH_INTERVAL_MS;
     this.baselineFactor = options.baselineFactor ?? INDEX_REFRESH_BASELINE_FACTOR;
+    this.baselineTtlMs = options.baselineTtlMs ?? INDEX_REFRESH_BASELINE_TTL_MS;
   }
 
   statusReadStarted(repoPath: string): () => void {
@@ -178,11 +209,11 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
       // What a read costs right after a refresh.
       state.baselinePending = false;
       state.baselineMs = durationMs;
+      state.baselineSetAt = finishedAt;
       return;
     }
-    const baselineMs = state.baselineMs;
-    if (baselineMs === 0 || durationMs < baselineMs) state.baselineMs = durationMs;
-    if (durationMs < this.slowStatusReadMs || durationMs < baselineMs * this.baselineFactor) return;
+    if (finishedAt - state.baselineSetAt >= this.baselineTtlMs) state.baselineMs = 0;
+    if (durationMs < this.slowStatusReadMs || durationMs < state.baselineMs * this.baselineFactor) return;
     if (finishedAt - state.lastStartedAt < this.intervalMs) return;
     this.settle(state);
   }
@@ -226,7 +257,8 @@ export class GitIndexRefreshScheduler implements GitIndexRefreshObserver {
         lastStartedAt: Number.NEGATIVE_INFINITY,
         lastFinishedAt: Number.NEGATIVE_INFINITY,
         baselinePending: false,
-        baselineMs: 0
+        baselineMs: 0,
+        baselineSetAt: Number.NEGATIVE_INFINITY
       };
       this.states.set(key, state);
     }

@@ -144,7 +144,7 @@ import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitize
 import { readGitFileHistory } from "./gitFileHistory";
 import { createGitDiffFingerprint } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
-import { GIT_INDEX_REFRESH_ARGS, GIT_INDEX_SKIP_HASH_CONFIG_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
+import { GIT_CONFIG_LIST_ARGS, GIT_INDEX_REFRESH_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
@@ -428,16 +428,15 @@ export class GitService {
    */
   async refreshIndexStat(repoPath: string): Promise<boolean> {
     try {
-      const bestEffort = { bestEffort: true } as const;
       // Resolved on every refresh, which is rare, so config edits apply at once.
       const [config, indexPath] = await Promise.all([
-        this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_SKIP_HASH_CONFIG_ARGS], bestEffort),
-        this.runner.run("git", ["-C", repoPath, "rev-parse", "--git-path", "index"], bestEffort)
+        this.runner.run("git", ["-C", repoPath, ...GIT_CONFIG_LIST_ARGS]),
+        this.runner.run("git", ["-C", repoPath, "rev-parse", "--git-path", "index"])
       ]);
       if (indexSkipHashEnabled(config) !== false || indexPath.exitCode !== 0 || !indexPath.stdout.trim()) return false;
       if (await indexChecksumUnusable(path.resolve(repoPath, indexPath.stdout.trim()))) return false;
       // The output is not needed; streaming without a listener discards it.
-      await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { ...bestEffort, streamStdout: true, timeoutMs: INDEX_REFRESH_TIMEOUT_MS });
+      await this.runner.run("git", ["-C", repoPath, ...GIT_INDEX_REFRESH_ARGS], { bestEffort: true, streamStdout: true, timeoutMs: INDEX_REFRESH_TIMEOUT_MS });
       return true;
     } catch {
       return false;

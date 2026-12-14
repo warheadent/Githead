@@ -17,7 +17,7 @@ function createScheduler() {
     now += 10;
   });
   const scheduler = new GitIndexRefreshScheduler({
-    refresh, now: () => now, settleMs: 1_100, slowStatusReadMs: 200, intervalMs: 30_000, baselineFactor: 1.5
+    refresh, now: () => now, settleMs: 1_100, slowStatusReadMs: 200, intervalMs: 30_000, baselineFactor: 1.5, baselineTtlMs: 600_000
   });
   const read = (repoPath: string, durationMs: number) => {
     const finish = scheduler.statusReadStarted(repoPath);
@@ -117,6 +117,45 @@ describe("GitIndexRefreshScheduler", () => {
     }
   });
 
+  it("compares reads with the first read after a refresh, so a fast outlier does not lower the bar", async () => {
+    vi.useFakeTimers();
+    try {
+      const { refresh, read, advance } = createScheduler();
+      read("/repo", 900);
+      await advance(1_100);
+      read("/repo", 300);
+      for (const durationMs of [250, 400, 420, 380, 440]) {
+        read("/repo", durationMs);
+        await advance(31_100);
+      }
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("expires the baseline, so a refresh that did not write is retried later", async () => {
+    vi.useFakeTimers();
+    try {
+      const { refresh, read, advance } = createScheduler();
+      // The refresh found index.lock held, so the index stays stale.
+      read("/repo", 800);
+      await advance(1_100);
+      for (let attempt = 0; attempt < 18; attempt++) {
+        read("/repo", 800);
+        await advance(31_100);
+      }
+      // About 9.6 minutes after the baseline read: still within its lifetime.
+      expect(refresh).toHaveBeenCalledTimes(1);
+      await advance(60_000);
+      read("/repo", 800);
+      await advance(1_100);
+      expect(refresh).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores status reads that overlap a refresh", async () => {
     vi.useFakeTimers();
     try {
@@ -191,11 +230,15 @@ describe("GitIndexRefreshScheduler", () => {
 
 describe("index.skipHash detection", () => {
   it.each([
-    [{ exitCode: 1, stdout: "" }, false],
-    [{ exitCode: 0, stdout: "feature.manyfiles true\n" }, true],
-    [{ exitCode: 0, stdout: "feature.manyfiles false\n" }, false],
-    [{ exitCode: 0, stdout: "feature.manyfiles true\nindex.skiphash false\n" }, false],
-    [{ exitCode: 0, stdout: "index.skiphash false\nindex.skiphash true\n" }, true],
+    [{ exitCode: 0, stdout: "core.bare\nfalse\0" }, false],
+    [{ exitCode: 0, stdout: "feature.manyfiles\ntrue\0" }, true],
+    [{ exitCode: 0, stdout: "feature.manyfiles\nOff\0" }, false],
+    [{ exitCode: 0, stdout: "feature.manyfiles\n\0" }, false],
+    [{ exitCode: 0, stdout: "feature.manyfiles\0" }, true],
+    [{ exitCode: 0, stdout: "feature.manyfiles\nyes\0index.skiphash\nfalse\0" }, false],
+    [{ exitCode: 0, stdout: "index.skiphash\nno\0index.skiphash\n1k\0" }, true],
+    [{ exitCode: 0, stdout: "index.skiphash\n0\0" }, false],
+    [{ exitCode: 0, stdout: "index.skiphash\nmaybe\0" }, null],
     [{ exitCode: 128, stdout: "" }, null]
   ] as const)("reads %j", (result, expected) => {
     expect(indexSkipHashEnabled(result)).toBe(expected);
