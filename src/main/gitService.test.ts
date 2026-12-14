@@ -4771,7 +4771,7 @@ describe("GitService", () => {
     expect(runner.calls[6]?.options).toMatchObject(viewerLimit);
   });
 
-  it("reads commit-plan diffs with one repository validation and one File Status call", async () => {
+  it("reads commit-plan diffs with one repository validation, one File Status call, and batched tracked diffs", async () => {
     const runner = new BinaryCapableFakeRunner([
       ok("true\n"),
       ok([
@@ -4780,8 +4780,10 @@ describe("GitService", () => {
         "? assets/logo.png",
         ""
       ].join("\0")),
-      ok("diff --git a/src/a.ts b/src/a.ts\n+first\n"),
-      ok("diff --git a/src/b.ts b/src/b.ts\n+second\n"),
+      ok([
+        "diff --git a/src/a.ts b/src/a.ts\n+first\n",
+        "diff --git a/src/b.ts b/src/b.ts\n+second\n"
+      ].join("")),
       {
         exitCode: 1,
         stdout: "diff --git a/assets/logo.png b/assets/logo.png\nnew file mode 100644\nindex 0000000..1234567\nBinary files /dev/null and b/assets/logo.png differ\n",
@@ -4796,14 +4798,121 @@ describe("GitService", () => {
     });
 
     expect(diffs).toMatchObject([
-      { path: "src/a.ts", kind: "text" },
-      { path: "src/b.ts", kind: "text" },
+      { path: "src/a.ts", kind: "text", text: "diff --git a/src/a.ts b/src/a.ts\n+first\n" },
+      { path: "src/b.ts", kind: "text", text: "diff --git a/src/b.ts b/src/b.ts\n+second\n" },
       { path: "assets/logo.png", kind: "binary" }
     ]);
     expect(runner.calls.filter((call) => call.args.includes("--is-inside-work-tree"))).toHaveLength(1);
     expect(runner.calls.filter((call) => call.args.includes("status"))).toHaveLength(1);
-    expect(runner.calls).toHaveLength(5);
+    expect(runner.calls[2]?.args).toEqual([
+      "-C",
+      "D:\\Repo",
+      "--no-optional-locks",
+      "--literal-pathspecs",
+      "diff",
+      "--no-renames",
+      "--submodule=short",
+      "--no-color",
+      "--full-index",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--",
+      "src/a.ts",
+      "src/b.ts"
+    ]);
+    expect(runner.calls).toHaveLength(4);
     expect(runner.binaryCalls).toBe(0);
+  });
+
+  it("chunks long tracked commit-plan diffs under the pathspec budget and preserves requested path order", async () => {
+    const paths = Array.from({ length: 80 }, (_, index) =>
+      `tracked/${String(index).padStart(3, "0")}-${"nested-path-".repeat(14)}file.ts`);
+    const diffCalls: string[][] = [];
+    const runner: ProcessRunner = {
+      async run(_command, args) {
+        if (args.includes("--is-inside-work-tree")) return ok("true\n");
+        if (args.includes("status")) {
+          const batch = args.slice(args.indexOf("--") + 1);
+          return ok(batch.map((filePath) => trackedRecord(" M", filePath)).join("\0"));
+        }
+        expect(args).toContain("--no-optional-locks");
+        expect(args).toContain("--no-renames");
+        const batch = args.slice(args.indexOf("--") + 1);
+        diffCalls.push(batch);
+        // Emit sections in reverse order to ensure caller ordering is preserved.
+        return ok([...batch].reverse().map((filePath) => `diff --git a/${filePath} b/${filePath}\n+${filePath}\n`).join(""));
+      }
+    };
+    const service = new GitService(runner);
+
+    const diffs = await service.getCommitPlanDiffs({ repoPath: "D:\\Repo", paths });
+
+    expect(diffCalls.length).toBeGreaterThan(1);
+    expect(diffCalls.length).toBeLessThan(paths.length);
+    expect(diffCalls.flat()).toEqual(paths);
+    expect(diffCalls.every((batch) => batch.reduce((total, filePath) => total + (filePath.length * 2) + 3, 0)
+      <= 12_000)).toBe(true);
+    expect(diffs.map((diff) => diff.path)).toEqual(paths);
+    expect(diffs.every((diff) => diff.kind === "text" && diff.text.includes(`+${diff.path}\n`))).toBe(true);
+  });
+
+  it("reuses provided commit-plan status files without spawning git status", async () => {
+    const runner = new FakeRunner([
+      ok("true\n"),
+      ok("diff --git a/src/a.ts b/src/a.ts\n+a\n"),
+      { exitCode: 1, stdout: "diff --git a/new.ts b/new.ts\n+new\n", stderr: "" }
+    ]);
+    const service = new GitService(runner);
+
+    const diffs = await service.getCommitPlanDiffs({
+      repoPath: "D:\\Repo",
+      paths: ["src/a.ts", "new.ts"],
+      statusFiles: [
+        { path: "src/a.ts", indexStatus: " ", worktreeStatus: "M", isStaged: false, isUnstaged: true, isConflicted: false },
+        { path: "new.ts", indexStatus: "?", worktreeStatus: "?", isStaged: false, isUnstaged: true, isConflicted: false }
+      ]
+    });
+
+    expect(diffs).toMatchObject([
+      { path: "src/a.ts", kind: "text", text: "diff --git a/src/a.ts b/src/a.ts\n+a\n" },
+      { path: "new.ts", kind: "text", text: "diff --git a/new.ts b/new.ts\n+new\n" }
+    ]);
+    expect(runner.calls.filter((call) => call.args.includes("status"))).toHaveLength(0);
+    expect(runner.calls).toHaveLength(3);
+  });
+
+  it("falls back to per-file diffs when a tracked batch fails or contains unmatched output", async () => {
+    const failedBatchRunner = new FakeRunner([
+      ok("true\n"),
+      ok([trackedRecord(" M", "src/a.ts"), trackedRecord(" M", "src/bad.ts"), ""].join("\0")),
+      { exitCode: 128, stdout: "", stderr: "fatal: bad object" },
+      ok("diff --git a/src/a.ts b/src/a.ts\n+ok\n"),
+      { exitCode: 128, stdout: "", stderr: "fatal: cannot read src/bad.ts" }
+    ]);
+    const failedBatchDiffs = await new GitService(failedBatchRunner).getCommitPlanDiffs({
+      repoPath: "D:\\Repo",
+      paths: ["src/a.ts", "src/bad.ts"]
+    });
+    expect(failedBatchDiffs).toMatchObject([
+      { path: "src/a.ts", kind: "text", text: "diff --git a/src/a.ts b/src/a.ts\n+ok\n" },
+      { path: "src/bad.ts", kind: "error", text: "fatal: cannot read src/bad.ts" }
+    ]);
+
+    const unmatchedRunner = new FakeRunner([
+      ok("true\n"),
+      ok([trackedRecord(" M", "src/a.ts"), trackedRecord(" M", "src/b.ts"), ""].join("\0")),
+      ok("unrecognized custom diff output\n"),
+      ok("diff --git a/src/a.ts b/src/a.ts\n+a\n"),
+      ok("diff --git a/src/b.ts b/src/b.ts\n+b\n")
+    ]);
+    const unmatchedDiffs = await new GitService(unmatchedRunner).getCommitPlanDiffs({
+      repoPath: "D:\\Repo",
+      paths: ["src/a.ts", "src/b.ts"]
+    });
+    expect(unmatchedDiffs).toMatchObject([
+      { path: "src/a.ts", kind: "text", text: "diff --git a/src/a.ts b/src/a.ts\n+a\n" },
+      { path: "src/b.ts", kind: "text", text: "diff --git a/src/b.ts b/src/b.ts\n+b\n" }
+    ]);
   });
 
   it("batches long commit-plan status pathspecs and keeps untracked files", async () => {
@@ -4868,9 +4977,12 @@ describe("GitService", () => {
     expect(runner.calls).toHaveLength(2);
   });
 
-  it("cancels active commit-plan diff processes and stops scheduling paths", async () => {
+  it("cancels active commit-plan diff processes and stops scheduling remaining batches and paths", async () => {
     const controller = new AbortController();
     const cancellation = new DOMException("Operation was cancelled.", "AbortError");
+    // Build enough long tracked paths to require 5 diff batches under the 12,000-char budget.
+    const paths = Array.from({ length: 140 }, (_, index) =>
+      `src/${String(index).padStart(3, "0")}-${"deeply-nested-path-".repeat(10)}file.ts`);
     let diffCalls = 0;
     let resolveStarted!: () => void;
     const started = new Promise<void>((resolve) => { resolveStarted = resolve; });
@@ -4878,7 +4990,8 @@ describe("GitService", () => {
       async run(_command, args, options) {
         if (args.includes("--is-inside-work-tree")) return ok("true\n");
         if (args.includes("status")) {
-          return ok(Array.from({ length: 5 }, (_, index) => trackedRecord(" M", `src/${index}.ts`)).join("\0"));
+          const batch = args.slice(args.indexOf("--") + 1);
+          return ok(batch.map((filePath) => trackedRecord(" M", filePath)).join("\0"));
         }
         diffCalls += 1;
         if (diffCalls === 4) resolveStarted();
@@ -4897,7 +5010,7 @@ describe("GitService", () => {
     const service = new GitService(runner);
     const result = service.getCommitPlanDiffs({
       repoPath: "D:\\Repo",
-      paths: Array.from({ length: 5 }, (_, index) => `src/${index}.ts`),
+      paths,
       signal: controller.signal
     });
     await started;
