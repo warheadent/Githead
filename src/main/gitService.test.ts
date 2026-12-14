@@ -3306,6 +3306,7 @@ describe("GitService", () => {
     ["an ignored or missing untracked path", ["new.log"], "", "", ""],
     ["a skip-worktree entry", ["sparse.ts"], indexEntry("sparse.ts", "100644", "S"), "", ""],
     ["an assume-unchanged entry", ["pinned.ts"], indexEntry("pinned.ts", "100644", "h"), "", ""],
+    ["an unmerged entry", ["conflict.sh"], indexEntry("conflict.sh", "100755", "M", 1) + indexEntry("conflict.sh", "100755", "M", 2), "", ""],
     ["a tracked file replaced by a directory", ["dir"], indexEntry("dir"), "? dir/new.ts\0K dir/new.ts\0", ""],
     ["a tracked file replaced by a nested repository", ["nested"], indexEntry("nested"), "K nested/\0", ""],
     ["a new file with core.ignorecase", ["new.ts"], "", "? new.ts\0", "core.ignorecase\ntrue\0"],

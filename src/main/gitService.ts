@@ -1666,11 +1666,12 @@ export class GitService {
    * the submodule are dropped, as before. Small selections always use `git
    * add`, which is cheapest when there are few pathspecs to match. Bulk
    * selections use `update-index` only when it is equivalent to
-   * `git --literal-pathspecs add` for every path: tracked files (including
-   * deletions) without skip-worktree or assume-unchanged flags or untracked
-   * content beneath them, and untracked files that Git lists as addable,
-   * outside a sparse checkout and with case-sensitive path matching.
-   * Everything else goes through `git add`.
+   * `git --literal-pathspecs add` for every path: merged tracked files
+   * (including deletions) without skip-worktree or assume-unchanged flags or
+   * untracked content beneath them, and untracked files that Git lists as
+   * addable, outside a sparse checkout and with case-sensitive path
+   * matching. Everything else goes through `git add`, including unmerged
+   * paths, whose modes `git add` takes from the stage-2 entry.
    *
    * The plan reflects the worktree when it was read. If a selected tracked
    * file becomes a non-empty directory before update-index runs, the
@@ -1697,6 +1698,9 @@ export class GitService {
     }
 
     let stagePaths = paths;
+    // Only plain paths can name an index entry: the index stores normalized
+    // paths that pass verify_path, so other paths are never gitlinks, and the
+    // old exact-path status lookup never filtered them either.
     const gitlinks = plainPaths.filter((filePath) => entries.get(filePath)?.gitlink);
     if (gitlinks.length > 0) {
       const statuses = await this.getStatusFiles(repoPath, gitlinks);

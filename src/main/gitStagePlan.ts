@@ -9,9 +9,12 @@ export interface StageIndexEntry {
   /** At least one stage records a submodule commit (mode 160000). */
   gitlink: boolean;
   /**
-   * Every stage carries an ordinary `ls-files -v` tag: `H` (cached) or `M`
-   * (unmerged). Skip-worktree (`S`) and assume-unchanged (lowercase) entries
-   * make update-index diverge from `git add`.
+   * A single merged (stage 0) entry with the ordinary `ls-files -v` tag `H`.
+   * Skip-worktree (`S`) and assume-unchanged (lowercase) entries make
+   * update-index diverge from `git add`. So do unmerged entries: with
+   * core.fileMode or core.symlinks off, `git add` takes the executable bit
+   * and symlink type from the stage-2 entry (`index_name_pos_also_unmerged`).
+   * update-index looks up stage 0 only and records a plain file.
    */
   plain: boolean;
 }
@@ -63,7 +66,7 @@ export function createStageIndexParser(requested: ReadonlySet<string>): {
     const previous = entries.get(filePath);
     entries.set(filePath, {
       gitlink: (previous?.gitlink ?? false) || mode === "160000",
-      plain: (previous?.plain ?? true) && known && (tag === "H" || tag === "M")
+      plain: previous === undefined && known && tag === "H" && stage === "0"
     });
   });
   return {
@@ -124,8 +127,11 @@ const WIN32_RESERVED_NAME = /^(?:aux|con|conin\$|conout\$|nul|prn|com[1-9\u00b9\
 
 /**
  * True for a normalized repository-relative path that Git's `verify_path`
- * accepts: no empty, `.` or `..` segments, no leading or trailing slash, no
- * backslash, no drive prefix, and no segment Git reserves. update-index prints
+ * accepts: no empty, `.` or `..` segments, no leading or trailing slash, and
+ * no segment Git reserves. Backslashes and drive prefixes are rejected on
+ * Windows, where Git treats them as separators; elsewhere they are ordinary
+ * characters, but a backslash still starts a segment for the NTFS checks.
+ * update-index prints
  * "Ignoring path" for a rejected path and still exits 0 after staging the
  * rest, while `git add` fails without staging anything, so every other path
  * goes through `git add`.
@@ -136,11 +142,12 @@ const WIN32_RESERVED_NAME = /^(?:aux|con|conin\$|conout\$|nul|prn|com[1-9\u00b9\
  * file name rules on Windows.
  */
 export function isPlainStagePath(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
-  if (!filePath || filePath.includes("\\") || filePath.includes("\0") || /^[A-Za-z]:/.test(filePath)) return false;
+  if (!filePath || filePath.includes("\0")) return false;
+  if (platform === "win32" && (filePath.includes("\\") || /^[A-Za-z]:/.test(filePath))) return false;
   return filePath.split("/").every((segment) => {
     if (segment === "" || segment === "." || segment === "..") return false;
-    if (GIT_RESERVED_SEGMENT.test(segment.replace(HFS_IGNORABLE, "").toLowerCase())) return false;
-    return platform !== "win32" || isValidWin32Segment(segment);
+    const reserved = segment.split("\\").some((part) => GIT_RESERVED_SEGMENT.test(part.replace(HFS_IGNORABLE, "").toLowerCase()));
+    return !reserved && (platform !== "win32" || isValidWin32Segment(segment));
   });
 }
 

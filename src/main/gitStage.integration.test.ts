@@ -125,10 +125,13 @@ describe("stageFiles with real Git", () => {
 
   it("keeps the index case for new files with core.ignorecase", async () => {
     const files = Object.fromEntries(Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => [`src/f${index}.txt`, `${index}\n`]));
-    const caseFolded = async (repo: string) => {
+    const ignoreCase = async (repo: string) => {
       await initRepo(repo, files);
       git(repo, ["config", "core.ignorecase", "true"]);
       for (const filePath of Object.keys(files)) await write(repo, filePath, "changed\n");
+    };
+    const caseFolded = async (repo: string) => {
+      await ignoreCase(repo);
       // Only the directory's on-disk case differs from the index.
       await fs.rename(path.join(repo, "src"), path.join(repo, "SRC"));
     };
@@ -140,12 +143,15 @@ describe("stageFiles with real Git", () => {
         await write(repo, "SRC/new.txt", "new\n");
       }
     });
-    // Tracked paths keep their index case, so update-index stays equivalent.
+    // A case-sensitive filesystem cannot fold tracked paths, so this only
+    // checks that core.ignorecase alone keeps tracked-only bulk stages on
+    // update-index. Selected tracked paths are index paths, so update-index
+    // finds the existing entries just as `git add` does.
     await expectSameAsGitAdd({
       method: "update-index",
       bulk: false,
       paths: Object.keys(files),
-      setup: caseFolded
+      setup: ignoreCase
     });
   });
 
@@ -226,31 +232,93 @@ describe("stageFiles with real Git", () => {
     });
   });
 
-  it("stages intent-to-add entries and resolves conflicts like git add", async () => {
+  it("stages intent-to-add entries through update-index", async () => {
     await expectSameAsGitAdd({
       method: "update-index",
-      paths: ["intent.txt", "intent-gone.txt", "conflict.txt", "conflict-gone.txt", "conflict-removed.txt", "conflict-kept.txt"],
+      paths: ["intent.txt", "intent-gone.txt"],
       setup: async (repo) => {
-        const base = { "conflict.txt": "base\n", "conflict-gone.txt": "base\n", "conflict-removed.txt": "base\n", "conflict-kept.txt": "base\n" };
-        await initRepo(repo, base);
-        git(repo, ["checkout", "-qb", "other"]);
-        for (const filePath of Object.keys(base)) await write(repo, filePath, "other\n");
-        git(repo, ["commit", "-qam", "Other"]);
-        git(repo, ["checkout", "-q", "main"]);
-        await write(repo, "conflict.txt", "main\n");
-        await write(repo, "conflict-removed.txt", "main\n");
-        git(repo, ["rm", "-q", "conflict-gone.txt", "conflict-kept.txt"]);
-        git(repo, ["commit", "-qam", "Main"]);
-        tryGit(repo, ["merge", "-q", "other"]);
-        await write(repo, "conflict.txt", "resolved\n");
-        // Unmerged entries whose worktree files are missing stage as deletions.
-        await fs.rm(path.join(repo, "conflict-gone.txt"));
-        await fs.rm(path.join(repo, "conflict-removed.txt"));
+        await initRepo(repo, { "a.txt": "a\n" });
         await write(repo, "intent.txt", "later\n");
         await write(repo, "intent-gone.txt", "later\n");
         git(repo, ["add", "-N", "intent.txt", "intent-gone.txt"]);
         await write(repo, "intent.txt", "content\n");
         await fs.rm(path.join(repo, "intent-gone.txt"));
+      }
+    });
+  });
+
+  /**
+   * Commits `files` (plus anything `base` creates), then applies `change` on
+   * two branches and merges them, leaving conflicts.
+   */
+  async function conflictedRepo(
+    repo: string,
+    files: Record<string, string>,
+    change: (repo: string, side: "main" | "other") => Promise<void>,
+    base?: (repo: string) => Promise<void>
+  ): Promise<void> {
+    await initRepo(repo, files);
+    if (base) {
+      await base(repo);
+      git(repo, ["add", "-A"]);
+      git(repo, ["commit", "-qm", "Base"]);
+    }
+    git(repo, ["checkout", "-qb", "other"]);
+    await change(repo, "other");
+    git(repo, ["commit", "-qam", "Other"]);
+    git(repo, ["checkout", "-q", "main"]);
+    await change(repo, "main");
+    git(repo, ["commit", "-qam", "Main"]);
+    tryGit(repo, ["merge", "-q", "other"]);
+  }
+
+  it("resolves conflicts through git add", async () => {
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: ["conflict.txt", "conflict-gone.txt", "conflict-removed.txt", "conflict-kept.txt"],
+      setup: async (repo) => {
+        const base = { "conflict.txt": "base\n", "conflict-gone.txt": "base\n", "conflict-removed.txt": "base\n", "conflict-kept.txt": "base\n" };
+        await conflictedRepo(repo, base, async (target, side) => {
+          if (side === "other") {
+            for (const filePath of Object.keys(base)) await write(target, filePath, "other\n");
+            return;
+          }
+          await write(target, "conflict.txt", "main\n");
+          await write(target, "conflict-removed.txt", "main\n");
+          git(target, ["rm", "-q", "conflict-gone.txt", "conflict-kept.txt"]);
+        });
+        await write(repo, "conflict.txt", "resolved\n");
+        // Unmerged entries whose worktree files are missing stage as deletions.
+        await fs.rm(path.join(repo, "conflict-gone.txt"));
+        await fs.rm(path.join(repo, "conflict-removed.txt"));
+      }
+    });
+  });
+
+  posixOnly("keeps conflicted executable bits and symlink types with core.fileMode and core.symlinks off", async () => {
+    // `git add` takes the mode from the stage-2 entry when the filesystem
+    // cannot be trusted; update-index would record plain 100644 files.
+    await expectSameAsGitAdd({
+      method: "add",
+      paths: ["run.sh", "link"],
+      setup: async (repo) => {
+        await conflictedRepo(repo, { "run.sh": "base\n" }, async (target, side) => {
+          await write(target, "run.sh", `${side}\n`);
+          await fs.rm(path.join(target, "link"));
+          await fs.symlink(`${side}-target`, path.join(target, "link"));
+        }, async (target) => {
+          await fs.chmod(path.join(target, "run.sh"), 0o755);
+          await fs.symlink("base-target", path.join(target, "link"));
+        });
+        expect(git(repo, ["ls-files", "--unmerged", "--", "run.sh", "link"])).toMatch(/^100755 .* 2\trun\.sh$/mu);
+        expect(git(repo, ["ls-files", "--unmerged", "--", "run.sh", "link"])).toMatch(/^120000 .* 2\tlink$/mu);
+        git(repo, ["config", "core.fileMode", "false"]);
+        git(repo, ["config", "core.symlinks", "false"]);
+        // Resolve as a checkout without exec bits or symlinks would leave them.
+        await write(repo, "run.sh", "resolved\n");
+        await fs.chmod(path.join(repo, "run.sh"), 0o644);
+        await fs.rm(path.join(repo, "link"));
+        await write(repo, "link", "resolved-target");
       }
     });
   });

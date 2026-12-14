@@ -20,7 +20,7 @@ describe("stage plan parsers", () => {
 
     expect(Object.fromEntries(parser.finish())).toEqual({
       "a.txt": { gitlink: false, plain: true },
-      "conflict.txt": { gitlink: false, plain: true },
+      "conflict.txt": { gitlink: false, plain: false },
       "vendor/lib": { gitlink: true, plain: true },
       "skip.txt": { gitlink: false, plain: false },
       "assume.txt": { gitlink: false, plain: false },
@@ -53,22 +53,24 @@ describe("stage plan parsers", () => {
 
   it("accepts only normalized repository-relative paths", () => {
     expect(["a.txt", "dir/file name.txt", ":(top)x", "-dash", "ünï/[x]*?"].every((filePath) => isPlainStagePath(filePath))).toBe(true);
-    expect(["", "dir/", "/abs", "./a", "a/../b", "a//b", "a\\b", "C:file", "."].some((filePath) => isPlainStagePath(filePath))).toBe(false);
+    expect(["", "dir/", "/abs", "./a", "a/../b", "a//b", "."].some((filePath) => isPlainStagePath(filePath))).toBe(false);
   });
 
   it("rejects segments that Git's path verification refuses", () => {
     const reserved = [
       ".git", ".GIT", "dir/.git/config", ".git.", ".git ", ".git::$INDEX_ALLOCATION", "git~1", "GIT~1/x",
-      ".gitmodules", ".GitModules .", "gitmod~2", "gi7eba~1", "\u200c.g\u200dit", "sub/\ufeff.gitmodules"
+      ".gitmodules", ".GitModules .", "gitmod~2", "gi7eba~1", "\u200c.g\u200dit", "sub/\ufeff.gitmodules",
+      // protectNTFS treats a backslash as a separator for these checks.
+      "a\\.git", "x\\git~1/y"
     ];
     for (const filePath of reserved) expect(isPlainStagePath(filePath, "linux"), filePath).toBe(false);
-    for (const filePath of [".gitignore", ".gitattributes", ".github/x", "git~", "git~x", ".gitx", "x.git", "con", "ab:c", "a."]) {
+    for (const filePath of [".gitignore", ".gitattributes", ".github/x", "git~", "git~x", ".gitx", "x.git", "con", "ab:c", "a.", "a\\b", "C:file"]) {
       expect(isPlainStagePath(filePath, "linux"), filePath).toBe(true);
     }
   });
 
   it("applies Windows file name rules on Windows", () => {
-    for (const filePath of ["con", "dir/AUX.txt", "nul .txt", "com1", "lpt\u00b9", "ab:c", "a<b", "a.", "a ", "tab\tname"]) {
+    for (const filePath of ["con", "dir/AUX.txt", "nul .txt", "com1", "lpt\u00b9", "ab:c", "a<b", "a.", "a ", "tab\tname", "a\\b", "C:file"]) {
       expect(isPlainStagePath(filePath, "win32"), filePath).toBe(false);
     }
     for (const filePath of ["console.txt", "com", "com10", "auxiliary", "a.b", "nulled"]) {
