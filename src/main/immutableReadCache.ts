@@ -345,3 +345,100 @@ export async function readRepoFingerprint(filePaths: readonly string[], stat: St
   return parts.join("|");
 }
 
+interface ReadContextCacheEntry<TContext> {
+  promise: Promise<TContext | null>;
+  settled: boolean;
+  background: boolean;
+}
+
+export interface RepoReadContextLoadResult<TContext, TMeta = undefined> {
+  context: TContext | null;
+  meta?: TMeta;
+}
+
+/**
+ * Shared lane-aware cache for validated repository read contexts (Git and Lore).
+ * Foreground reads never wait on an in-flight background validation so
+ * background stalls cannot block interactive reads on first access.
+ */
+export class RepoReadContextCache<TContext extends { repoKey: string }> {
+  private readonly entries = new Map<string, ReadContextCacheEntry<TContext>>();
+
+  remember(context: TContext, aliasKeys: readonly (string | null | undefined)[] = []): void {
+    const entry: ReadContextCacheEntry<TContext> = {
+      promise: Promise.resolve(context),
+      settled: true,
+      background: false
+    };
+    this.entries.set(context.repoKey, entry);
+    for (const key of aliasKeys) {
+      if (key && key !== context.repoKey) this.entries.set(key, entry);
+    }
+  }
+
+  forget(keys: readonly (string | null | undefined)[]): void {
+    for (const key of keys) {
+      if (key) this.entries.delete(key);
+    }
+  }
+
+  async resolve<TMeta = undefined>(
+    inputKey: string,
+    isBackground: boolean,
+    load: () => Promise<RepoReadContextLoadResult<TContext, TMeta>>,
+    options: {
+      verifyReused?: (context: TContext) => Promise<boolean>;
+      onInvalidated?: (context: TContext) => void;
+    } = {}
+  ): Promise<{
+    context: TContext | null;
+    reused: boolean;
+    ownLoad: RepoReadContextLoadResult<TContext, TMeta> | null;
+  }> {
+    const existing = this.entries.get(inputKey);
+    const wasSettled = existing?.settled === true;
+    const canReuseExisting = existing !== undefined && (wasSettled || isBackground || !existing.background);
+    let pending = canReuseExisting ? existing.promise : undefined;
+    const reused = pending !== undefined;
+    let ownLoadPromise: Promise<RepoReadContextLoadResult<TContext, TMeta>> | null = null;
+
+    if (!pending) {
+      ownLoadPromise = load();
+      const entry: ReadContextCacheEntry<TContext> = {
+        promise: ownLoadPromise.then(({ context }) => context),
+        settled: false,
+        background: isBackground
+      };
+      pending = entry.promise;
+      if (!existing || (!existing.settled && !isBackground)) {
+        this.entries.set(inputKey, entry);
+      }
+      const forget = () => {
+        if (this.entries.get(inputKey) === entry) this.entries.delete(inputKey);
+      };
+      void entry.promise.then((context) => {
+        if (!context) {
+          forget();
+          return;
+        }
+        entry.settled = true;
+        if (!this.entries.get(inputKey)?.settled) {
+          this.entries.set(inputKey, entry);
+        }
+        if (context.repoKey !== inputKey && !this.entries.get(context.repoKey)?.settled) {
+          this.entries.set(context.repoKey, entry);
+        }
+      }, forget);
+    }
+
+    const context = await pending;
+    const ownLoad = ownLoadPromise ? await ownLoadPromise : null;
+    if (context && reused && wasSettled && options.verifyReused && !(await options.verifyReused(context))) {
+      this.forget([inputKey, context.repoKey]);
+      options.onInvalidated?.(context);
+      return { context: null, reused, ownLoad };
+    }
+    return { context, reused, ownLoad };
+  }
+}
+

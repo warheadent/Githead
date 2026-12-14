@@ -900,11 +900,18 @@ Committer : Bot <bot@example.com>
     expect(result.stderr).toContain("not supported for Lore");
   });
 
-  it("runs a single status --scan for getRepoStatus and reports status failures cleanly", async () => {
+  it("runs a single status --scan for getRepoStatus and falls back to validateRepo on scan failure", async () => {
     await withLoreRepo(async (dir) => {
       const runner = new FakeRunner([
         ok(STATUS_MIXED),
-        { exitCode: 1, stdout: "", stderr: "Repository corrupted" }
+        // Transient lock on `status --scan` falls back to `lore status`, which succeeds -> empty files.
+        { exitCode: 1, stdout: "", stderr: "Lock held by another process" },
+        ok(STATUS_MIXED),
+        // Real corruption fails both `status --scan` and fallback `lore status` -> throws.
+        { exitCode: 1, stdout: "", stderr: "scan failed" },
+        { exitCode: 1, stdout: "", stderr: "Repository corrupted" },
+        // Aborted scan does not trigger a fallback validation spawn.
+        { exitCode: -1, stdout: "", stderr: "", terminationReason: "aborted" }
       ]);
       const service = new LoreService(runner);
 
@@ -913,22 +920,50 @@ Committer : Bot <bot@example.com>
       expect(runner.calls).toHaveLength(1);
       expect(runner.calls[0]?.args).toEqual(["--repository", dir, "-P", "status", "--scan"]);
 
-      await expect(service.getRepoStatus({ repoPath: dir, generation: 2 })).rejects.toThrow("Repository corrupted");
-      expect(runner.calls).toHaveLength(2);
+      const transient = await service.getRepoStatus({ repoPath: dir, generation: 2 });
+      expect(transient.files).toEqual([]);
+      expect(runner.calls).toHaveLength(3);
+      expect(runner.calls[2]?.args).toEqual(["--repository", dir, "-P", "status"]);
+
+      await expect(service.getRepoStatus({ repoPath: dir, generation: 3 })).rejects.toThrow("Repository corrupted");
+      expect(runner.calls).toHaveLength(5);
+
+      const aborted = await service.getRepoStatus({ repoPath: dir, generation: 4 });
+      expect(aborted.files).toEqual([]);
+      expect(runner.calls).toHaveLength(6);
     });
   });
 
-  it("returns an invalid summary when status --scan fails in getRepoSummary", async () => {
+  it("preserves valid summary on transient status --scan failure and invalidates only when lore status fails", async () => {
     await withLoreRepo(async (dir) => {
-      const runner = new FakeRunner([
+      const transientRunner = new FakeRunner([
         { exitCode: 1, stdout: "", stderr: "Lock held by another process" },
+        ok(BRANCH_LIST),
+        ok(STATUS_MIXED)
+      ]);
+      const transientSummary = await new LoreService(transientRunner).getRepoSummary(dir);
+      expect(transientSummary.isValid).toBe(true);
+      expect(transientSummary.branch).toBe("main");
+      expect(transientSummary.hasHead).toBe(true);
+      expect(transientSummary.files).toEqual([]);
+
+      const corruptRunner = new FakeRunner([
+        { exitCode: 1, stdout: "", stderr: "scan failed" },
+        ok(BRANCH_LIST),
+        { exitCode: 1, stdout: "", stderr: "Lore repository is corrupt." }
+      ]);
+      const corruptSummary = await new LoreService(corruptRunner).getRepoSummary(dir);
+      expect(corruptSummary.isValid).toBe(false);
+      expect(corruptSummary.validationErrors).toEqual(["Lore repository is corrupt."]);
+
+      const abortedRunner = new FakeRunner([
+        { exitCode: -1, stdout: "", stderr: "", terminationReason: "aborted" },
         ok(BRANCH_LIST)
       ]);
-      const service = new LoreService(runner);
-
-      const summary = await service.getRepoSummary(dir);
-      expect(summary.isValid).toBe(false);
-      expect(summary.validationErrors).toEqual(["Lock held by another process"]);
+      const abortedSummary = await new LoreService(abortedRunner).getRepoSummary(dir);
+      expect(abortedSummary.isValid).toBe(true);
+      expect(abortedSummary.files).toEqual([]);
+      expect(abortedRunner.calls).toHaveLength(2);
     });
   });
 

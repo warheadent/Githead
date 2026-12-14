@@ -104,6 +104,7 @@ import {
   ImmutableReadCache,
   immutableRepoKey,
   readRepoFingerprint,
+  RepoReadContextCache,
   trackProcessInterruptions,
   type ImmutableLoadResult,
   type StatLike
@@ -141,12 +142,6 @@ interface LoreReadContext {
   rootPath: string;
   reused: boolean;
   revisionSignature: string | null;
-}
-
-interface LoreReadContextEntry {
-  promise: Promise<{ repoKey: string; rootPath: string } | null>;
-  settled: boolean;
-  background: boolean;
 }
 
 interface ParentSignatureResult {
@@ -191,7 +186,7 @@ export class LoreService implements VcsService {
   private readonly immutableReads: ImmutableReadCache;
   private readonly fingerprintStat: StatLike | undefined;
   /** Successful read validations keyed by normalized repository path. */
-  private readonly readContexts = new Map<string, LoreReadContextEntry>();
+  private readonly readContexts = new RepoReadContextCache<{ repoKey: string; rootPath: string }>();
 
   constructor(runner: ProcessRunner, options: LoreServiceOptions = {}) {
     this.runner = trackProcessInterruptions(runner);
@@ -221,14 +216,23 @@ export class LoreService implements VcsService {
       tryPromise(() => this.readRemoteUrl(rootPath))
     ], { concurrency: "unbounded" }));
 
+    let status = parseLoreStatus(statusResult.stdout);
     if (statusResult.exitCode !== 0) {
-      this.forgetReadContext(repoPath, rootPath);
-      return this.invalidSummary(repoPath, statusResult.stderr.trim() || "Unable to read Lore repository status.");
+      const interrupted = statusResult.terminationReason === "aborted" || statusResult.terminationReason === "timedOut";
+      if (!interrupted) {
+        const validation = await this.validateRepo(repoPath);
+        if (!validation.isValid) {
+          return this.invalidSummary(repoPath, validation.error);
+        }
+        // A transient `status --scan` failure (for example lock contention or a
+        // read-only workspace) keeps the repository valid with empty files,
+        // matching the previous upfront `lore status` behavior.
+        status = { ...validation.status, files: [] };
+      }
+    } else {
+      this.rememberValidatedContext(repoPath, rootPath);
     }
 
-    this.rememberValidatedContext(repoPath, rootPath);
-
-    const status = parseLoreStatus(statusResult.stdout);
     const branches: GitBranch[] = parseLoreBranchList(branchResult.stdout).map((branch) => ({
       name: branch.name,
       current: branch.current,
@@ -283,8 +287,14 @@ export class LoreService implements VcsService {
     if ("error" in root) throw new Error(root.error);
     const statusResult = await this.runLore(root.rootPath, ["status", "--scan"]);
     if (statusResult.exitCode !== 0) {
-      this.forgetReadContext(request.repoPath, root.rootPath);
-      throw new Error(statusResult.stderr.trim() || "Unable to read Lore repository status.");
+      const interrupted = statusResult.terminationReason === "aborted" || statusResult.terminationReason === "timedOut";
+      if (!interrupted) {
+        const validation = await this.validateRepo(request.repoPath);
+        if (!validation.isValid) {
+          throw new Error(validation.error);
+        }
+      }
+      return { repoPath: root.rootPath, generation: request.generation, ahead: null, behind: null, files: [], operationState: null };
     }
     this.rememberValidatedContext(request.repoPath, root.rootPath);
     const status = parseLoreStatus(statusResult.stdout);
@@ -1413,66 +1423,31 @@ export class LoreService implements VcsService {
         : { error: validation.error };
     }
 
-    const isBackground = isInBackgroundProcessLane();
-    const existing = this.readContexts.get(inputKey);
-    const wasSettled = existing?.settled === true;
-    // A foreground read never waits on an in-flight background validation, so
-    // background host stalls cannot block interactive reads on first access.
-    const canReuseExisting = existing !== undefined && (wasSettled || isBackground || !existing.background);
-    let pending = canReuseExisting ? existing.promise : undefined;
-    const reused = pending !== undefined;
-    let ownLoad: Promise<{
-      context: { repoKey: string; rootPath: string } | null;
-      revisionSignature: string | null;
-      error: string;
-      result: ProcessResult | null;
-    }> | null = null;
-
-    if (!pending) {
-      ownLoad = this.loadReadContext(repoPath, inputKey);
-      const entry: LoreReadContextEntry = {
-        promise: ownLoad.then(({ context }) => context),
-        settled: false,
-        background: isBackground
-      };
-      pending = entry.promise;
-      if (!existing || (!existing.settled && !isBackground)) {
-        this.readContexts.set(inputKey, entry);
+    const { context, reused, ownLoad } = await this.readContexts.resolve(
+      inputKey,
+      isInBackgroundProcessLane(),
+      async () => {
+        const loaded = await this.loadReadContext(repoPath, inputKey);
+        return { context: loaded.context, meta: loaded };
+      },
+      {
+        verifyReused: (cached) => hasLoreDir(cached.rootPath),
+        onInvalidated: (cached) => this.immutableReads.clearRepo(cached.repoKey)
       }
-      const forget = () => {
-        if (this.readContexts.get(inputKey) === entry) this.readContexts.delete(inputKey);
-      };
-      void entry.promise.then((context) => {
-        if (!context) {
-          forget();
-          return;
-        }
-        entry.settled = true;
-        if (!this.readContexts.get(inputKey)?.settled) {
-          this.readContexts.set(inputKey, entry);
-        }
-        if (context.repoKey !== inputKey && !this.readContexts.get(context.repoKey)?.settled) {
-          this.readContexts.set(context.repoKey, entry);
-        }
-      }, forget);
-    }
-
-    const context = await pending;
+    );
     if (context) {
-      if (reused && wasSettled && !(await hasLoreDir(context.rootPath))) {
-        this.forgetReadContext(repoPath, context.rootPath);
-        this.immutableReads.clearRepo(context.repoKey);
-      } else {
-        const revisionSignature = ownLoad ? (await ownLoad).revisionSignature : null;
-        return { ...context, reused, revisionSignature };
-      }
+      return {
+        ...context,
+        reused,
+        revisionSignature: ownLoad?.meta?.revisionSignature ?? null
+      };
     }
 
     // A check this request started ran under its own signal, so a missing .lore
     // marker or normal Lore failure already carries the precise error; reusing
     // it avoids a second spawn for every invalid repository.
-    if (ownLoad) {
-      const loaded = await ownLoad;
+    if (ownLoad?.meta) {
+      const loaded = ownLoad.meta;
       if (!loaded.result || ((loaded.result.terminationReason === undefined || loaded.result.terminationReason === "exited") && !loaded.result.error)) {
         return { error: loaded.error };
       }
@@ -1530,22 +1505,22 @@ export class LoreService implements VcsService {
     const inputKey = immutableRepoKey(repoPath);
     const repoKey = rootKey ?? inputKey;
     if (!repoKey) return;
-    const entry: LoreReadContextEntry = {
-      promise: Promise.resolve({ repoKey, rootPath }),
-      settled: true,
-      background: false
-    };
-    if (inputKey) this.readContexts.set(inputKey, entry);
-    if (rootKey && rootKey !== inputKey) this.readContexts.set(rootKey, entry);
+    this.readContexts.remember({ repoKey, rootPath }, [inputKey]);
   }
 
   private forgetReadContext(repoPath: string, rootPath?: string | null): void {
-    const inputKey = immutableRepoKey(repoPath);
-    const rootKey = rootPath ? immutableRepoKey(rootPath) : null;
-    if (inputKey) this.readContexts.delete(inputKey);
-    if (rootKey) this.readContexts.delete(rootKey);
+    this.readContexts.forget([immutableRepoKey(repoPath), rootPath ? immutableRepoKey(rootPath) : null]);
   }
 
+  /**
+   * Fingerprints the `.lore` directory inode and `.lore/config.toml` so repo
+   * recreation or config changes invalidate cached revision reads.
+   *
+   * Known limitation: `lore file obliterate` (local or remote) leaves `.lore`
+   * and `config.toml` unchanged, so previously cached text diffs, previews, or
+   * images for an obliterated file can remain served until LRU eviction or
+   * restart.
+   */
   private async readFingerprint(context: LoreReadContext): Promise<string | null> {
     const stat = this.fingerprintStat ?? fs.stat;
     const loreDir = path.join(context.rootPath, ".lore");
