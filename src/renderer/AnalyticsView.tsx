@@ -339,6 +339,14 @@ function downsample(values: number[], points = 24): number[] {
   });
 }
 
+const TAG_COLLATOR = new Intl.Collator(undefined, { numeric: true });
+const HOUR_FORMAT = new Intl.DateTimeFormat(undefined, { hour: "numeric" });
+const HOUR_LABELS = Array.from({ length: 24 }, (_, value) => HOUR_FORMAT.format(new Date(2000, 0, 1, value)));
+
+function formatHourLabel(value: number): string {
+  return HOUR_LABELS[value] ?? HOUR_FORMAT.format(new Date(2000, 0, 1, value));
+}
+
 function tagMarkers(data: RepositoryAnalytics, range: AnalyticsRange): Array<{ index: number; label: string; names: string[] }> {
   const groups = new Map<number, string[]>();
   for (const tag of data.tags) {
@@ -349,9 +357,8 @@ function tagMarkers(data: RepositoryAnalytics, range: AnalyticsRange): Array<{ i
     if (names) names.push(tag.name);
     else groups.set(index, [tag.name]);
   }
-  const collator = new Intl.Collator(undefined, { numeric: true });
   return [...groups.entries()].map(([index, names]) => {
-    const sorted = [...names].sort(collator.compare);
+    const sorted = [...names].sort(TAG_COLLATOR.compare);
     return { index, names: sorted, label: sorted.length > 1 ? `${sorted[0]}–${sorted.at(-1)}` : sorted[0]! };
   });
 }
@@ -416,7 +423,6 @@ function ActivitySection({ data, range: rangeKey }: { data: RepositoryAnalytics;
   const lateNight = range.punchCard.reduce((total, value, index) => total + (index % 24 >= 22 || index % 24 < 4 ? value : 0), 0);
   const weekend = range.punchCard.slice(5 * 24).reduce((total, value) => total + value, 0);
   const days = ["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"];
-  const hour = (value: number) => new Intl.DateTimeFormat(undefined, { hour: "numeric" }).format(new Date(2000, 0, 1, value));
   const merged = range.contributors.map((contributor) => data.people[contributor.person]).filter((person): person is AnalyticsPerson => Boolean(person && person.identities.length > 1));
 
   return (
@@ -455,7 +461,7 @@ function ActivitySection({ data, range: rangeKey }: { data: RepositoryAnalytics;
           title="When work happens"
           description="Commits by weekday and hour in each author's local time"
           table={() => ({
-            columns: [{ label: "Day" }, ...Array.from({ length: 24 }, (_, value) => ({ label: hour(value), numeric: true }))],
+            columns: [{ label: "Day" }, ...Array.from({ length: 24 }, (_, value) => ({ label: formatHourLabel(value), numeric: true }))],
             rows: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day, row) => [day, ...range.punchCard.slice(row * 24, row * 24 + 24)])
           })}
         >
@@ -463,7 +469,7 @@ function ActivitySection({ data, range: rangeKey }: { data: RepositoryAnalytics;
             <>
               <PunchCard values={range.punchCard} ariaLabel="Commits by weekday and hour" />
               <p className="analytics-caption">
-                Busiest: <strong>{days[Math.floor(peak / 24)]}, {hour(peak % 24)}</strong>. {formatShare(lateNight / punchTotal)} of commits land between 10 PM and 4 AM and {formatShare(weekend / punchTotal)} on weekends.
+                Busiest: <strong>{days[Math.floor(peak / 24)]}, {formatHourLabel(peak % 24)}</strong>. {formatShare(lateNight / punchTotal)} of commits land between 10 PM and 4 AM and {formatShare(weekend / punchTotal)} on weekends.
               </p>
             </>
           ) : <EmptyChart text="No commits in this period." />}

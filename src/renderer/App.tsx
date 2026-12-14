@@ -262,7 +262,7 @@ import { gitHubQueryStore, useGitHubQueries } from "./useGitHubQueries";
 import { GitHubQueryToolbar } from "./GitHubQueryToolbar";
 import { CreateIssueDialog, type CreateIssueDraft } from "./CreateIssueDialog";
 import { RunStatusIcon, WorkflowRunConsole } from "./WorkflowRunConsole";
-import { formatRelativeDate } from "./relativeTime";
+import { formatDateTime, formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
 import { WorkflowDuration } from "./WorkflowDuration";
 import { DEFAULT_ISSUE_QUERY, DEFAULT_PULL_REQUEST_QUERY, DEFAULT_WORKFLOW_QUERY, filterLoadedWorkflowRuns, sortLoadedWorkflowRuns } from "./githubViewQuery";
 import { useGitHubHistoryInsights } from "./useGitHubHistoryInsights";
@@ -12801,11 +12801,6 @@ function getGitHubFailureTitle(kind: GitHubFailure["kind"]): string {
   return "Unable to load GitHub data";
 }
 
-function formatDateTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
-}
-
 function GitHubListEmptyState({ icon, title, description, actionLabel, onAction }: {
   icon: ReactNode;
   title: string;
@@ -15667,12 +15662,7 @@ function formatCompactUnit(value: number, unit: string): string {
 }
 
 function formatDate(value: string): string {
-  if (!value) {
-    return "-";
-  }
-
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return formatLocaleDateTime(value, "-");
 }
 
 function formatWorkflowRunStatus(run: GitHubWorkflowRun): string {

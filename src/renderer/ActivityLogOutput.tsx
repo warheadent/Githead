@@ -2,6 +2,7 @@ import { ArrowDown, ChevronDown, ChevronRight, Clipboard } from "lucide-react";
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { formatOutcome, isActivityLogRunFailed, type ActivityLogBlock, type ActivityLogRun, type ActivityLogState } from "./activityLog";
+import { formatLocaleDateTime, formatLocaleTime } from "./relativeTime";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
 
 type LogRow = { key: string; block: ActivityLogBlock; run?: never } | { key: string; run: ActivityLogRun; block?: never };
@@ -349,7 +350,7 @@ const ActivityLogVirtualRow = memo(function ActivityLogVirtualRow({
             {isCollapsed ? <ChevronRight /> : <ChevronDown />}
             {run.action}
           </Button>
-          <time dateTime={run.startedAt} title={new Date(run.startedAt).toLocaleString()}>{new Date(run.startedAt).toLocaleTimeString()}</time>
+          <time dateTime={run.startedAt} title={formatLocaleDateTime(run.startedAt)}>{formatLocaleTime(run.startedAt)}</time>
           <span className="activity-log-run-outcome" data-failed={isActivityLogRunFailed(run)}>
             {formatOutcome(run)}
           </span>

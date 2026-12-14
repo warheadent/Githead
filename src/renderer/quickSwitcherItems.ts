@@ -909,7 +909,7 @@ export function buildQuickSwitcherSections(mode: QuickSwitcherMode, input: Quick
 }
 
 export interface QuickSwitcherFilterOptions {
-  /** Remote branch rows kept while the query is empty. Defaults to REMOTE_BRANCH_ROW_LIMIT. */
+  /** Maximum branch rows kept per section before truncation. Defaults to REMOTE_BRANCH_ROW_LIMIT. */
   remoteBranchLimit?: number;
 }
 
@@ -918,21 +918,49 @@ export interface BranchSwitcherFilterOptions extends QuickSwitcherFilterOptions 
   sort?: BranchSwitcherSort | undefined;
   recentBranches?: readonly string[] | undefined;
   showAllRemote?: boolean | undefined;
+  showAllLocal?: boolean | undefined;
 }
 
 const searchTextCache = new WeakMap<QuickSwitcherItem, string>();
+const BRANCH_TITLE_COLLATOR = new Intl.Collator(undefined);
+
+function tokenizeQuery(query: string): string[] {
+  return query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function matchesTokens(item: QuickSwitcherItem, tokens: readonly string[]): boolean {
+  const text = getSearchText(item);
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (!text.includes(tokens[index]!)) return false;
+  }
+  return true;
+}
+
+function capItems(
+  items: readonly QuickSwitcherItem[],
+  limit: number,
+  showAll: boolean
+): { items: QuickSwitcherItem[]; omittedCount?: number } {
+  if (showAll || items.length <= limit) {
+    return { items: [...items] };
+  }
+  return {
+    items: items.slice(0, limit),
+    omittedCount: items.length - limit
+  };
+}
 
 /**
  * Keeps the items whose label, title or keywords contain every whitespace-separated query token, ignoring case.
- * Section order and item order are kept and empty sections are dropped. While the query is empty, remote branch rows
- * are capped and the section reports how many it left out.
+ * Section order and item order are kept and empty sections are dropped. Large branch sections are capped and
+ * report how many items they left out.
  */
 export function filterQuickSwitcherItems(
   sections: readonly QuickSwitcherSection[],
   query: string,
   { remoteBranchLimit = REMOTE_BRANCH_ROW_LIMIT }: QuickSwitcherFilterOptions = {}
 ): QuickSwitcherSection[] {
-  const tokens = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = tokenizeQuery(query);
   const result: QuickSwitcherSection[] = [];
 
   for (const section of sections) {
@@ -949,16 +977,31 @@ export function filterQuickSwitcherItems(
       continue;
     }
 
-    const items = section.items.filter((item) => {
-      const text = getSearchText(item);
-      return tokens.every((token) => text.includes(token));
-    });
-    if (items.length) {
-      result.push(items.length === section.items.length ? section : { ...section, items });
-    }
+    const items = section.items.filter((item) => matchesTokens(item, tokens));
+    if (!items.length) continue;
+
+    result.push(items.length === section.items.length ? section : { ...section, items });
   }
 
   return result;
+}
+
+/**
+ * Returns whether any item in the given sections matches the query, without sorting or allocating.
+ */
+export function hasAnyBranchSwitcherMatch(
+  sections: readonly QuickSwitcherSection[],
+  query: string
+): boolean {
+  const tokens = tokenizeQuery(query);
+  if (!tokens.length) return sections.some((section) => section.items.length > 0);
+  for (const section of sections) {
+    if (section.id === "branches-recent") continue;
+    for (const item of section.items) {
+      if (matchesTokens(item, tokens)) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -976,36 +1019,22 @@ export function filterBranchSwitcherSections(
     sort = "recent",
     recentBranches = [],
     showAllRemote = false,
+    showAllLocal = false,
     remoteBranchLimit = REMOTE_BRANCH_ROW_LIMIT
   }: BranchSwitcherFilterOptions = {}
 ): QuickSwitcherSection[] {
-  const tokens = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = tokenizeQuery(query);
   const searching = tokens.length > 0;
   const mruRank = new Map(recentBranches.map((name, index) => [name, index]));
 
-  const localSection = sections.find((section) => section.id === "branches-local") ?? null;
-  const remoteSection = sections.find((section) => section.id === "branches-remote") ?? null;
-  const actionSections = sections.filter(
-    (section) => section.id !== "branches-local" && section.id !== "branches-remote" && section.id !== "branches-recent"
-  );
-
-  const sortedLocal = localSection ? sortBranchItems(localSection.items, sort, mruRank) : [];
-  const sortedRemote = remoteSection ? sortBranchItems(remoteSection.items, sort, mruRank) : [];
-
-  const filterAndRank = (items: readonly QuickSwitcherItem[]): QuickSwitcherItem[] => {
-    if (!searching) return [...items];
-    const matched = items.filter((item) => {
-      const text = getSearchText(item);
-      return tokens.every((token) => text.includes(token));
-    });
-    return matched.sort((left, right) => scoreBranchMatch(right, tokens) - scoreBranchMatch(left, tokens));
-  };
+  const localSection = scope === "remote" ? null : sections.find((section) => section.id === "branches-local") ?? null;
+  const remoteSection = scope === "local" ? null : sections.find((section) => section.id === "branches-remote") ?? null;
 
   if (scope === "local") {
-    const items = filterAndRank(sortedLocal);
+    const items = localSection ? filterAndRankBranchItems(localSection.items, tokens, sort, mruRank) : [];
     if (!items.length) return [];
     if (!searching && items.length >= RECENT_BRANCH_GROUP_THRESHOLD) {
-      const { recent, remaining } = splitRecentLocalBranches(items, mruRank);
+      const { recent, remaining } = splitRecentLocalBranches(items, sort, mruRank);
       const out: QuickSwitcherSection[] = [];
       if (recent.length) out.push({ id: "branches-recent", key: "branches-recent", label: "Recent", items: recent });
       if (remaining.length) {
@@ -1019,54 +1048,73 @@ export function filterBranchSwitcherSections(
       }
       return out;
     }
+    const capped = searching ? capItems(items, remoteBranchLimit, showAllLocal) : { items };
     return [{
       id: "branches-local",
       key: "branches-local",
       label: localSection?.label ?? "Local",
-      items
+      items: capped.items,
+      ...(capped.omittedCount ? { omittedCount: capped.omittedCount } : {})
     }];
   }
 
   if (scope === "remote") {
-    const items = filterAndRank(sortedRemote);
+    const items = remoteSection ? filterAndRankBranchItems(remoteSection.items, tokens, sort, mruRank) : [];
     if (!items.length) return [];
-    const cap = !searching && !showAllRemote ? remoteBranchLimit : items.length;
-    const omittedCount = items.length > cap ? items.length - cap : undefined;
+    const capped = capItems(items, remoteBranchLimit, showAllRemote);
     return [{
       id: "branches-remote",
       key: "branches-remote",
       label: remoteSection?.label ?? "Remote",
       note: "Enter to checkout & track",
-      items: items.slice(0, cap),
-      ...(omittedCount ? { omittedCount } : {})
+      items: capped.items,
+      ...(capped.omittedCount ? { omittedCount: capped.omittedCount } : {})
     }];
   }
 
   // scope === "all"
-  const filteredLocal = filterAndRank(sortedLocal);
-  const filteredRemote = filterAndRank(sortedRemote);
+  const actionSections = sections.filter(
+    (section) => section.id !== "branches-local" && section.id !== "branches-remote" && section.id !== "branches-recent"
+  );
+  const filteredLocal = localSection ? filterAndRankBranchItems(localSection.items, tokens, sort, mruRank) : [];
+  const filteredRemote = remoteSection ? filterAndRankBranchItems(remoteSection.items, tokens, sort, mruRank) : [];
   const filteredActions = actionSections
     .map((section) => {
       if (!searching) return section;
-      const items = section.items.filter((item) => {
-        const text = getSearchText(item);
-        return tokens.every((token) => text.includes(token));
-      });
+      const items = section.items.filter((item) => matchesTokens(item, tokens));
       return items.length ? { ...section, items } : null;
     })
     .filter((section): section is QuickSwitcherSection => section !== null && section.items.length > 0);
 
   if (searching) {
     const out: QuickSwitcherSection[] = [];
-    if (filteredLocal.length) out.push({ id: "branches-local", key: "branches-local", label: localSection?.label ?? "Local", items: filteredLocal });
-    if (filteredRemote.length) out.push({ id: "branches-remote", key: "branches-remote", label: remoteSection?.label ?? "Remote", items: filteredRemote });
+    if (filteredLocal.length) {
+      const cappedLocal = capItems(filteredLocal, remoteBranchLimit, showAllLocal);
+      out.push({
+        id: "branches-local",
+        key: "branches-local",
+        label: localSection?.label ?? "Local",
+        items: cappedLocal.items,
+        ...(cappedLocal.omittedCount ? { omittedCount: cappedLocal.omittedCount } : {})
+      });
+    }
+    if (filteredRemote.length) {
+      const cappedRemote = capItems(filteredRemote, remoteBranchLimit, showAllRemote);
+      out.push({
+        id: "branches-remote",
+        key: "branches-remote",
+        label: remoteSection?.label ?? "Remote",
+        items: cappedRemote.items,
+        ...(cappedRemote.omittedCount ? { omittedCount: cappedRemote.omittedCount } : {})
+      });
+    }
     out.push(...filteredActions);
     return out;
   }
 
   const out: QuickSwitcherSection[] = [];
   if (filteredLocal.length >= RECENT_BRANCH_GROUP_THRESHOLD) {
-    const { recent, remaining } = splitRecentLocalBranches(filteredLocal, mruRank);
+    const { recent, remaining } = splitRecentLocalBranches(filteredLocal, sort, mruRank);
     if (recent.length) {
       out.push({ id: "branches-recent", key: "branches-recent", label: "Recent", items: recent });
     }
@@ -1096,14 +1144,13 @@ export function filterBranchSwitcherSections(
       out.push({ id: "branches-local", key: "branches-local", label: localSection?.label ?? "Local", items: filteredLocal });
     }
     if (filteredRemote.length) {
-      const cap = showAllRemote ? filteredRemote.length : remoteBranchLimit;
-      const omittedCount = filteredRemote.length > cap ? filteredRemote.length - cap : undefined;
+      const cappedRemote = capItems(filteredRemote, remoteBranchLimit, showAllRemote);
       out.push({
         id: "branches-remote",
         key: "branches-remote",
         label: remoteSection?.label ?? "Remote",
-        items: filteredRemote.slice(0, cap),
-        ...(omittedCount ? { omittedCount } : {})
+        items: cappedRemote.items,
+        ...(cappedRemote.omittedCount ? { omittedCount: cappedRemote.omittedCount } : {})
       });
     }
   }
@@ -1139,50 +1186,82 @@ function getBranchLastCommitAt(item: QuickSwitcherItem): number {
     : item.payload.item.remoteBranch.lastCommitAt ?? 0;
 }
 
+function compareBranchItems(
+  left: QuickSwitcherItem,
+  right: QuickSwitcherItem,
+  sort: BranchSwitcherSort,
+  mruRank: ReadonlyMap<string, number>
+): number {
+  if (left.current !== right.current) {
+    return left.current ? -1 : 1;
+  }
+  if (sort === "recent") {
+    const leftMru = mruRank.get(left.title);
+    const rightMru = mruRank.get(right.title);
+    if (leftMru !== undefined || rightMru !== undefined) {
+      if (leftMru === undefined) return 1;
+      if (rightMru === undefined) return -1;
+      if (leftMru !== rightMru) return leftMru - rightMru;
+    }
+    const leftTime = getBranchLastCommitAt(left);
+    const rightTime = getBranchLastCommitAt(right);
+    if (leftTime !== rightTime) {
+      return rightTime - leftTime;
+    }
+  }
+  return BRANCH_TITLE_COLLATOR.compare(left.title, right.title);
+}
+
 function sortBranchItems(
   items: readonly QuickSwitcherItem[],
   sort: BranchSwitcherSort,
   mruRank: ReadonlyMap<string, number>
 ): QuickSwitcherItem[] {
-  return [...items].sort((left, right) => {
-    if (left.current !== right.current) {
-      return left.current ? -1 : 1;
-    }
-    if (sort === "recent") {
-      const leftMru = mruRank.get(left.title);
-      const rightMru = mruRank.get(right.title);
-      if (leftMru !== undefined || rightMru !== undefined) {
-        if (leftMru === undefined) return 1;
-        if (rightMru === undefined) return -1;
-        if (leftMru !== rightMru) return leftMru - rightMru;
-      }
-      const leftTime = getBranchLastCommitAt(left);
-      const rightTime = getBranchLastCommitAt(right);
-      if (leftTime !== rightTime) {
-        return rightTime - leftTime;
-      }
-    }
-    return left.title.localeCompare(right.title);
-  });
+  return [...items].sort((left, right) => compareBranchItems(left, right, sort, mruRank));
+}
+
+function filterAndRankBranchItems(
+  items: readonly QuickSwitcherItem[],
+  tokens: readonly string[],
+  sort: BranchSwitcherSort,
+  mruRank: ReadonlyMap<string, number>
+): QuickSwitcherItem[] {
+  if (!tokens.length) return sortBranchItems(items, sort, mruRank);
+
+  // Filter before sorting and precompute each match score once (Schwartzian transform) so
+  // sorting only touches matched items and never recomputes scores inside the comparator.
+  const fullQuery = tokens.join(" ");
+  const scored: Array<{ item: QuickSwitcherItem; score: number }> = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (!matchesTokens(item, tokens)) continue;
+    scored.push({ item, score: scoreBranchMatch(item, tokens, fullQuery) });
+  }
+  if (scored.length <= 1) return scored.map((entry) => entry.item);
+
+  scored.sort((left, right) => (
+    right.score - left.score || compareBranchItems(left.item, right.item, sort, mruRank)
+  ));
+  return scored.map((entry) => entry.item);
 }
 
 function splitRecentLocalBranches(
   sortedLocal: readonly QuickSwitcherItem[],
+  sort: BranchSwitcherSort,
   mruRank: ReadonlyMap<string, number>
 ): { recent: QuickSwitcherItem[]; remaining: QuickSwitcherItem[] } {
   // Always rank candidates by recency even if the user switched the main list to A-Z.
-  const recentCandidates = sortBranchItems(sortedLocal, "recent", mruRank);
+  const recentCandidates = sort === "recent" ? sortedLocal : sortBranchItems(sortedLocal, "recent", mruRank);
   const recent = recentCandidates.slice(0, RECENT_BRANCH_GROUP_LIMIT);
   const recentIds = new Set(recent.map((item) => item.id));
   const remaining = sortedLocal.filter((item) => !recentIds.has(item.id));
   return { recent, remaining };
 }
 
-function scoreBranchMatch(item: QuickSwitcherItem, tokens: readonly string[]): number {
+function scoreBranchMatch(item: QuickSwitcherItem, tokens: readonly string[], fullQuery: string): number {
   const title = item.title.toLocaleLowerCase();
   const slashIndex = title.lastIndexOf("/");
   const leaf = slashIndex >= 0 ? title.slice(slashIndex + 1) : title;
-  const fullQuery = tokens.join(" ");
   let score = 0;
   if (title === fullQuery || leaf === fullQuery) score += 100;
   else if (leaf.startsWith(fullQuery)) score += 60;

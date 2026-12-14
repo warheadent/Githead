@@ -27,6 +27,7 @@ import {
   filterBranchSwitcherSections,
   filterQuickSwitcherItems,
   getBranchSectionCounts,
+  hasAnyBranchSwitcherMatch,
   type QuickSwitcherInput,
   type QuickSwitcherItem,
   type QuickSwitcherSection,
@@ -927,5 +928,41 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
       "feat/camera-scroll-zoom",
       "feat/zoom-camera-helper"
     ]);
+  });
+
+  it("caps massive search match lists while keeping highest-ranked matches and supporting Show all", () => {
+    const remoteBranches = Array.from({ length: REMOTE_BRANCH_ROW_LIMIT + 35 }, (_, index) => ({
+      name: `origin/feat/item-${String(index).padStart(3, "0")}`,
+      remote: "origin",
+      branch: `feat/item-${String(index).padStart(3, "0")}`,
+      lastCommitAt: 1_700_000_000 + index
+    }));
+    remoteBranches.push({
+      name: "origin/feat/f",
+      remote: "origin",
+      branch: "feat/f",
+      lastCommitAt: 1_600_000_000
+    });
+    const raw = buildQuickSwitcherSections("branches", createInput({
+      summary: createSummary({ remoteBranches })
+    }));
+
+    // Command-palette search stays uncapped so exact matches past REMOTE_BRANCH_ROW_LIMIT remain reachable.
+    const allMatches = filterQuickSwitcherItems(raw, "f").find((section) => section.id === "branches-remote");
+    expect(allMatches?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 36);
+    expect(allMatches?.items.some((item) => item.title === "feat/f")).toBe(true);
+
+    const cappedBranch = filterBranchSwitcherSections(raw, "f", { scope: "remote" });
+    expect(cappedBranch[0]?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT);
+    expect(cappedBranch[0]?.omittedCount).toBe(36);
+    // Exact leaf match "feat/f" is ranked first even though it is oldest and at the end of input.
+    expect(cappedBranch[0]?.items[0]?.title).toBe("feat/f");
+
+    const expandedBranch = filterBranchSwitcherSections(raw, "f", { scope: "remote", showAllRemote: true });
+    expect(expandedBranch[0]?.items).toHaveLength(REMOTE_BRANCH_ROW_LIMIT + 36);
+    expect(expandedBranch[0]?.omittedCount).toBeUndefined();
+
+    expect(hasAnyBranchSwitcherMatch(raw, "item-120")).toBe(true);
+    expect(hasAnyBranchSwitcherMatch(raw, "nonexistent-branch-xyz")).toBe(false);
   });
 });

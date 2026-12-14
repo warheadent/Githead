@@ -300,4 +300,78 @@ describe("ReviewConsole", () => {
     expect(tooltip.textContent).toContain("conflicts");
     expect(trigger.getAttribute("aria-describedby")).toBe(tooltip.id);
   });
+
+  it("renders file patches through DiffRows in the Files tab", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({
+      ok: true,
+      data: createPullRequestDetail({
+        number: 24,
+        title: "Review console",
+        files: [
+          {
+            path: "src/example.ts",
+            previousPath: null,
+            status: "modified",
+            additions: 1,
+            deletions: 1,
+            patch: "@@ -1,1 +1,1 @@\n-const before = 1;\n+const after = 2;",
+            url: "https://github.com/openai/githead/blob/main/src/example.ts"
+          }
+        ]
+      }),
+      rateLimit: null
+    });
+    renderConsole();
+
+    await user.click(await screen.findByRole("tab", { name: /Files/ }));
+    const diffRegion = screen.getByRole("region", { name: "Diff for src/example.ts" });
+    await waitFor(() => expect(within(diffRegion).getByText(/const after = 2;/)).toBeTruthy());
+  });
+
+  it("preserves an unsent pull request comment draft when switching tabs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({
+      ok: true,
+      data: createPullRequestDetail({ number: 24, title: "Review console" }),
+      rateLimit: null
+    });
+    renderConsole();
+
+    const input = await screen.findByLabelText("Write a comment");
+    await user.type(input, "half written draft");
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    expect(screen.queryByLabelText("Write a comment")).toBeNull();
+
+    await user.click(screen.getByRole("tab", { name: /Overview/ }));
+    const restored = await screen.findByLabelText<HTMLTextAreaElement>("Write a comment");
+    expect(restored.value).toBe("half written draft");
+  });
+
+  it("clears the remounted pull request composer when an in-flight comment succeeds after switching tabs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({
+      ok: true,
+      data: createPullRequestDetail({ number: 24, title: "Review console" }),
+      rateLimit: null
+    });
+    let resolveComment!: (result: Awaited<ReturnType<typeof githead.commentOnGitHubItem>>) => void;
+    vi.mocked(githead.commentOnGitHubItem).mockImplementation(() => new Promise((resolve) => {
+      resolveComment = resolve;
+    }));
+    renderConsole();
+
+    const input = await screen.findByLabelText("Write a comment");
+    await user.type(input, "submitted before tab switch");
+    await user.click(screen.getByRole("button", { name: "Add comment" }));
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    await user.click(screen.getByRole("tab", { name: /Overview/ }));
+    const remounted = await screen.findByLabelText<HTMLTextAreaElement>("Write a comment");
+    expect(remounted.value).toBe("submitted before tab switch");
+
+    resolveComment({ ok: true, data: { number: 24, url: "https://github.com/openai/githead/pull/24", merged: false, message: "Comment added." }, rateLimit: null });
+    await waitFor(() => expect(remounted.value).toBe(""));
+  });
 });

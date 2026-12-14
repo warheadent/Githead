@@ -18,19 +18,24 @@ export function createConflictCodeLines({
   baseText,
   text,
   tone,
-  syntaxHighlight = true
+  changedLines,
+  highlightedLines
 }: {
   filePath: string;
   baseText: string | null;
   text: string;
   tone: ConflictCodeTone;
-  syntaxHighlight?: boolean;
+  /** Precomputed line change flags; avoids re-running O(M×N) LCS when already computed. */
+  changedLines?: readonly boolean[];
+  /** Precomputed syntax-highlighted lines; avoids re-running synchronous tokenization. */
+  highlightedLines?: readonly HighlightedCode[];
 }): ConflictCodeLine[] {
   const textLines = splitCodeLines(text);
-  const highlightedLines = syntaxHighlight
-    ? highlightCode(filePath, text)
-    : textLines.map((value): HighlightedCode => ({ kind: "plain", value }));
-  const changedLines = classifyChangedLines(baseText, text);
+  const resolvedHighlightedLines = highlightedLines ?? highlightCode(filePath, text);
+  const resolvedChangedLines = changedLines ?? classifyChangedLineList(
+    baseText === null ? null : splitCodeLines(baseText),
+    textLines
+  );
   let conflictSection: "current" | "base" | "incoming" | null = null;
 
   return textLines.map((_, index) => {
@@ -40,29 +45,33 @@ export function createConflictCodeLines({
       if (markerKind === "current") conflictSection = "current";
       if (markerKind === "base") conflictSection = "base";
       if (markerKind === "separator") conflictSection = "incoming";
-      const line = createLine(index, "marker", "!", highlightedLines[index]);
+      const line = createLine(index, "marker", "!", resolvedHighlightedLines[index]);
       if (markerKind === "incoming") conflictSection = null;
       return line;
     }
 
     if (tone === "result" && conflictSection) {
-      if (conflictSection === "current") return createLine(index, "delete", "-", highlightedLines[index]);
-      if (conflictSection === "incoming") return createLine(index, "add", "+", highlightedLines[index]);
-      return createLine(index, "marker", "!", highlightedLines[index]);
+      if (conflictSection === "current") return createLine(index, "delete", "-", resolvedHighlightedLines[index]);
+      if (conflictSection === "incoming") return createLine(index, "add", "+", resolvedHighlightedLines[index]);
+      return createLine(index, "marker", "!", resolvedHighlightedLines[index]);
     }
 
-    if (!changedLines[index]) return createLine(index, "context", "", highlightedLines[index]);
-    if (tone === "current") return createLine(index, "delete", "-", highlightedLines[index]);
-    return createLine(index, "add", "+", highlightedLines[index]);
+    if (!resolvedChangedLines[index]) return createLine(index, "context", "", resolvedHighlightedLines[index]);
+    if (tone === "current") return createLine(index, "delete", "-", resolvedHighlightedLines[index]);
+    return createLine(index, "add", "+", resolvedHighlightedLines[index]);
   });
 }
 
 export function classifyChangedLines(baseText: string | null, text: string): boolean[] {
-  const lines = splitCodeLines(text);
+  return classifyChangedLineList(
+    baseText === null ? null : splitCodeLines(baseText),
+    splitCodeLines(text)
+  );
+}
 
-  if (baseText === null) return lines.map(() => true);
+function classifyChangedLineList(baseLines: readonly string[] | null, lines: readonly string[]): boolean[] {
+  if (baseLines === null) return lines.map(() => true);
 
-  const baseLines = splitCodeLines(baseText);
   const changed = lines.map(() => true);
   let prefixLength = 0;
 
@@ -142,6 +151,6 @@ function createLine(
   };
 }
 
-function splitCodeLines(text: string): string[] {
+export function splitCodeLines(text: string): string[] {
   return text.split(/\r?\n/);
 }
