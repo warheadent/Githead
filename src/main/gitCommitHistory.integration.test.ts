@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
 import { buildCommitGraphLayout } from "../renderer/commitGraph";
 import { applyHistoryPage, historyReadRequest, planHistoryRead, type HistoryRead } from "../renderer/historyPaging";
-import { HistoryCommitGraphSidecar, withAlternateObjectDir } from "./gitHistoryCommitGraph";
+import { HistoryCommitGraphSidecar, verifyCommitGraphFile, withAlternateObjectDir } from "./gitHistoryCommitGraph";
 import { GitService } from "./gitService";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
@@ -286,7 +286,10 @@ describe("commit history pages with real Git", () => {
           else expect(output).toBe(plainLog());
 
           await expect(readPages(setup.graphService, "current")).resolves.toEqual(plain);
-          await expect(fs.stat(setup.graphPath)).rejects.toThrow();
+          // Dropped without backing off, so the next background check already wrote a sound graph.
+          await setup.sidecar.whenIdle();
+          await expect(verifyCommitGraphFile(setup.graphPath)).resolves.toBe("ok");
+          expect(setup.gitWithGraph()).toBe(plainLog());
         } finally {
           await fs.rm(setup.rootDir, { recursive: true, force: true });
         }

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import {
+  HISTORY_COMMIT_GRAPH_MAX_COOLDOWN_MS,
   HISTORY_COMMIT_GRAPH_MIN_COMMITS,
   HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS,
   HISTORY_COMMIT_GRAPH_SMALL_RECHECK_MS,
@@ -72,7 +73,7 @@ describe("HistoryCommitGraphSidecar", () => {
     }
   };
 
-  const createSidecar = (options: { maxRepos?: number; runner?: ProcessRunner; inlineVerifyMaxBytes?: number } = {}) => new HistoryCommitGraphSidecar({
+  const createSidecar = (options: { maxRepos?: number; runner?: ProcessRunner } = {}) => new HistoryCommitGraphSidecar({
     rootDir,
     runner,
     now: () => now,
@@ -312,7 +313,9 @@ describe("HistoryCommitGraphSidecar", () => {
     await note(sidecar, "t1");
     await sidecar.discard(commonDir);
     // Only the saved backoff remains.
-    await expect(fs.readdir(sidecar.objectDir(commonDir))).resolves.toEqual(["githead-backoff.json"]);
+    await expect(fs.readdir(path.dirname(graphPathOf(sidecar)))).resolves.toEqual([]);
+    await expect(fs.stat(path.join(sidecar.objectDir(commonDir), "githead-commit-graph.json"))).rejects.toThrow();
+    await expect(fs.stat(path.join(sidecar.objectDir(commonDir), "githead-backoff.json"))).resolves.toBeTruthy();
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
     // A broken graph is written again only after the failure backoff.
     await note(sidecar, "t1");
@@ -343,19 +346,55 @@ describe("HistoryCommitGraphSidecar", () => {
     }
   });
 
-  it("discards a damaged graph instead of handing it to a read, and backs off", async () => {
+  it("drops a damaged graph instead of handing it to a read, and rewrites it at once", async () => {
     const sidecar = createSidecar();
     await note(sidecar, "t1");
     await damage(graphPathOf(sidecar), 30);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toEqual({ env: {}, usesGraph: false });
     await expect(fs.stat(graphPathOf(sidecar))).rejects.toThrow();
 
-    await note(sidecar, "t2");
-    expect(writes()).toHaveLength(1);
-    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
-    await note(sidecar, "t2");
+    // Damage on disk is not a failure: the same tips are checked again without waiting.
+    await note(sidecar, "t1");
     expect(writes()).toHaveLength(2);
+    expect(graphExistedAtWrite).toEqual([false, false]);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
+    await expect(fs.stat(path.join(sidecar.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
+  });
+
+  it("continues an earlier session's failure count when Git rejects a graph", async () => {
+    const backoffPath = () => path.join(createSidecar().objectDir(commonDir), "githead-backoff.json");
+    const first = createSidecar();
+    await note(first, "t1");
+    await first.discard(commonDir);
+    await expect(fs.readFile(backoffPath(), "utf8").then(JSON.parse)).resolves.toMatchObject({ failures: 1 });
+
+    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS / 2;
+    await createSidecar().discard(commonDir);
+    await expect(fs.readFile(backoffPath(), "utf8").then(JSON.parse)).resolves.toMatchObject({
+      failures: 2,
+      retryAt: now + HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS * 2
+    });
+  });
+
+  it("caps a saved backoff that lies too far ahead", async () => {
+    const sidecar = createSidecar();
+    const objectDir = sidecar.objectDir(commonDir);
+    await fs.mkdir(objectDir, { recursive: true });
+    await fs.writeFile(path.join(objectDir, "githead-backoff.json"), JSON.stringify({ version: 1, failures: 3, retryAt: now + 365 * 24 * 60 * 60_000 }));
+    await note(sidecar, "t1");
+    expect(calls).toHaveLength(0);
+    now += HISTORY_COMMIT_GRAPH_MAX_COOLDOWN_MS;
+    await note(sidecar, "t1");
+    expect(writes()).toHaveLength(1);
+  });
+
+  it("removes graphs renamed aside earlier on the next successful write", async () => {
+    const sidecar = createSidecar();
+    const infoDir = path.dirname(graphPathOf(sidecar));
+    await fs.mkdir(infoDir, { recursive: true });
+    await fs.writeFile(path.join(infoDir, "commit-graph.discarded-123-456"), "old");
+    await note(sidecar, "t1");
+    await expect(fs.readdir(infoDir)).resolves.toEqual(["commit-graph"]);
   });
 
   it("rewrites a damaged graph found by a background check without letting Git read it", async () => {
@@ -367,18 +406,6 @@ describe("HistoryCommitGraphSidecar", () => {
     // The damaged file is gone before Git runs, so Git cannot read it while writing.
     expect(graphExistedAtWrite).toEqual([false, false]);
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
-  });
-
-  it("checksums large graphs in the background instead of during a read", async () => {
-    await note(createSidecar(), "t1");
-    const nextSession = createSidecar({ inlineVerifyMaxBytes: 1 });
-    await expect(nextSession.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
-    let usesGraph = false;
-    for (let attempt = 0; attempt < 100 && !usesGraph; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      ({ usesGraph } = await nextSession.readEnv(commonDir, {}));
-    }
-    expect(usesGraph).toBe(true);
   });
 
   it("keeps the backoff across sessions", async () => {

@@ -259,6 +259,15 @@ const emptySummary = (
   validationErrors
 });
 
+/**
+ * Git's report of a commit-graph it could not use, as in "error: commit-graph
+ * signature ... does not match" or "error: improper chunk offset(s) ...".
+ * Matched in English only: the history read keeps the user's locale because
+ * relative dates are localized, so translated messages go undetected here
+ * (the sidecar's checksum check still catches damaged files).
+ */
+const MALFORMED_COMMIT_GRAPH_WARNING = /^(?:error|warning|fatal): (?:.*commit-graph|improper chunk offset)/m;
+
 const DIFF_TEXT_LIMIT = 250_000;
 // UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
 // count still decodes to more than DIFF_TEXT_LIMIT characters.
@@ -1352,9 +1361,8 @@ export class GitService {
           await this.historyCommitGraph.discard(commonDir);
           result = retry;
         }
-      } else if (!failed(result) && /commit-graph|chunk/i.test(result.stderr)) {
-        // Git reported a malformed graph ("commit-graph ...", "improper chunk
-        // offset(s)") and read without it; the rows are fine.
+      } else if (!failed(result) && MALFORMED_COMMIT_GRAPH_WARNING.test(result.stderr)) {
+        // Git reported a malformed graph and read without it; the rows are fine.
         await this.historyCommitGraph.discard(commonDir);
       }
     }

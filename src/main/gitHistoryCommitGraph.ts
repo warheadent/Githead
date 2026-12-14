@@ -17,18 +17,13 @@ export const HISTORY_COMMIT_GRAPH_MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 /** Sidecar graphs retained on disk; the least recently used are removed first. */
 export const HISTORY_COMMIT_GRAPH_MAX_REPOS = 16;
 export const HISTORY_COMMIT_GRAPH_WRITE_TIMEOUT_MS = 5 * 60_000;
-/**
- * Graphs up to this size are checksummed before the first read that uses
- * them (about 5 ms for 6 MB, the size for 100k commits). Larger graphs are
- * checksummed in the background while reads go without them.
- */
-export const HISTORY_COMMIT_GRAPH_INLINE_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
 const CHECK_TIMEOUT_MS = 60_000;
 const MAX_TRACKED_REPOS = 256;
 const STATE_FILE = "githead-commit-graph.json";
 const BACKOFF_FILE = "githead-backoff.json";
 const STATE_VERSION = 1;
 const HASH_READ_CHUNK_BYTES = 1024 * 1024;
+const DISCARDED_SUFFIX = ".discarded-";
 
 export interface HistoryCommitGraphSidecarOptions {
   /** App-owned directory that holds one alternate object directory per repository. */
@@ -44,7 +39,6 @@ export interface HistoryCommitGraphSidecarOptions {
   minCommits?: number;
   staleCommits?: number;
   maxRepos?: number;
-  inlineVerifyMaxBytes?: number;
 }
 
 type EnsureOutcome = "fresh" | "written" | "notNeeded" | "small" | "failed" | "aborted";
@@ -54,7 +48,6 @@ interface GraphVerification {
   /** Identity of the file that was checked: inode, size, and mtime. */
   stamp: string;
   result: Promise<GraphCheck>;
-  settled?: GraphCheck;
 }
 
 interface RepoGraphState {
@@ -111,14 +104,12 @@ export class HistoryCommitGraphSidecar {
   private readonly minCommits: number;
   private readonly staleCommits: number;
   private readonly maxRepos: number;
-  private readonly inlineVerifyMaxBytes: number;
 
   constructor(private readonly options: HistoryCommitGraphSidecarOptions) {
     this.now = options.now ?? Date.now;
     this.minCommits = options.minCommits ?? HISTORY_COMMIT_GRAPH_MIN_COMMITS;
     this.staleCommits = options.staleCommits ?? HISTORY_COMMIT_GRAPH_STALE_COMMITS;
     this.maxRepos = options.maxRepos ?? HISTORY_COMMIT_GRAPH_MAX_REPOS;
-    this.inlineVerifyMaxBytes = options.inlineVerifyMaxBytes ?? HISTORY_COMMIT_GRAPH_INLINE_VERIFY_MAX_BYTES;
   }
 
   /** The sidecar object directory for a repository's common Git directory. */
@@ -135,12 +126,16 @@ export class HistoryCommitGraphSidecar {
     if (!stat) return without;
     const state = this.state(commonDir);
     if (state.quarantined) return without;
-    const verification = this.verify(state, graphPath, stat);
-    // Never hash a large graph on a read's critical path; use it once the background check passes.
-    if (verification.settled === undefined && stat.size > this.inlineVerifyMaxBytes) return without;
-    const check = await verification.result;
+    // Checked once per file identity. Hashing reads asynchronously in 1 MB
+    // chunks (about 4 ms for 6 MB, 80 ms for 128 MB), far below the no-graph
+    // walk it saves, so even the largest graphs are worth waiting for.
+    const check = await this.verify(state, graphPath, stat).result;
     if (check === "corrupt") {
-      await this.discard(commonDir);
+      // Damaged on disk, not rejected by Git: drop it without backing off so
+      // the next background check writes a new one right away.
+      state.settledToken = undefined;
+      state.verification = undefined;
+      state.quarantined = !await removeSidecarGraph(objectDir);
       return without;
     }
     if (check !== "ok") return without;
@@ -154,9 +149,10 @@ export class HistoryCommitGraphSidecar {
   }
 
   /**
-   * Removes a sidecar that broke a history read and backs off before writing
-   * a new one. If the files cannot be removed, for example while another
-   * process maps them on Windows, the sidecar stays unused this session.
+   * Removes a sidecar that passed its checksum but that Git rejected, and
+   * backs off before writing a new one: rewriting would likely produce the
+   * same file. If the graph cannot be removed, for example while another
+   * process maps it on Windows, the sidecar stays unused this session.
    * Never throws.
    */
   async discard(commonDir: string): Promise<void> {
@@ -164,8 +160,9 @@ export class HistoryCommitGraphSidecar {
     state.settledToken = undefined;
     state.verification = undefined;
     const objectDir = this.objectDir(commonDir);
-    const removed = await removeSidecar(objectDir);
-    state.quarantined = !removed;
+    // Continue an earlier session's failure count instead of restarting it.
+    await this.loadBackoff(state, objectDir);
+    state.quarantined = !await removeSidecarGraph(objectDir);
     await this.recordFailure(state, objectDir);
   }
 
@@ -182,16 +179,9 @@ export class HistoryCommitGraphSidecar {
 
     const objectDir = this.objectDir(commonDir);
     const check = async () => {
-      if (!state.backoffLoaded) {
-        state.backoffLoaded = true;
-        const backoff = await readPersistedBackoff(objectDir);
-        if (backoff && backoff.retryAt > this.now()) {
-          // An earlier session's attempts kept failing; keep waiting.
-          state.failures = backoff.failures;
-          state.retryAt = backoff.retryAt;
-          return;
-        }
-      }
+      // An earlier session's attempts kept failing; keep waiting.
+      await this.loadBackoff(state, objectDir);
+      if (state.retryAt !== undefined && this.now() < state.retryAt) return;
       let outcome: EnsureOutcome;
       try {
         outcome = await this.ensure(repoPath, commonDir, state);
@@ -318,6 +308,7 @@ export class HistoryCommitGraphSidecar {
     if (await this.verify(state, graphPath, stat).result !== "ok") return false;
     await writeJsonAtomic(path.join(objectDir, STATE_FILE), { version: STATE_VERSION, tips } satisfies PersistedState);
     state.quarantined = false;
+    await removeDiscardedGraphs(infoDir);
     await this.prune(objectDir).catch(() => undefined);
     return true;
   }
@@ -342,11 +333,12 @@ export class HistoryCommitGraphSidecar {
   /** Checksums a graph file once per file identity. */
   private verify(state: RepoGraphState, graphPath: string, stat: Stats): GraphVerification {
     const stamp = fileStamp(stat);
-    if (state.verification?.stamp === stamp && state.verification.settled !== "changed") return state.verification;
+    if (state.verification?.stamp === stamp) return state.verification;
     const verification: GraphVerification = {
       stamp,
       result: verifyCommitGraphFile(graphPath, stamp).then((check) => {
-        verification.settled = check;
+        // A file replaced while it was read is checked again next time.
+        if (check === "changed" && state.verification === verification) state.verification = undefined;
         return check;
       })
     };
@@ -369,6 +361,17 @@ export class HistoryCommitGraphSidecar {
       if (dir === keep) continue;
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
     }
+  }
+
+  /** Applies the backoff an earlier session saved, once per session. */
+  private async loadBackoff(state: RepoGraphState, objectDir: string): Promise<void> {
+    if (state.backoffLoaded) return;
+    state.backoffLoaded = true;
+    const backoff = await readPersistedBackoff(objectDir);
+    if (!backoff || backoff.retryAt <= this.now()) return;
+    state.failures = Math.max(state.failures, backoff.failures);
+    // A clock change or a damaged file must not disable the sidecar indefinitely.
+    state.retryAt = Math.min(backoff.retryAt, this.now() + HISTORY_COMMIT_GRAPH_MAX_COOLDOWN_MS);
   }
 
   /** Backs off and saves the wait so a restart does not retry a failing repository at once. */
@@ -473,22 +476,26 @@ function fileStamp(stat: Stats): string {
   return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 }
 
-/** Removes a sidecar directory; on failure, at least its graph file. True when no graph remains. */
-async function removeSidecar(objectDir: string): Promise<boolean> {
+/** Removes a sidecar's graph and recorded tips. True when no graph remains in use. */
+async function removeSidecarGraph(objectDir: string): Promise<boolean> {
+  const graphPath = path.join(objectDir, "info", "commit-graph");
+  await fs.rm(path.join(objectDir, STATE_FILE), { force: true }).catch(() => undefined);
   try {
-    await fs.rm(objectDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    await fs.rm(graphPath, { force: true, maxRetries: 3, retryDelay: 100 });
     return true;
   } catch {
-    const graphPath = path.join(objectDir, "info", "commit-graph");
-    await fs.rm(path.join(objectDir, STATE_FILE), { force: true }).catch(() => undefined);
-    try {
-      await fs.rm(graphPath, { force: true, maxRetries: 3, retryDelay: 100 });
-      return true;
-    } catch {
-      // A mapped file can often still be renamed aside on Windows.
-      return fs.rename(graphPath, `${graphPath}.discarded-${process.pid}-${Date.now()}`).then(() => true, () => false);
-    }
+    // A mapped file can often still be renamed aside on Windows; the next
+    // successful write removes it.
+    return fs.rename(graphPath, `${graphPath}${DISCARDED_SUFFIX}${process.pid}-${Date.now()}`).then(() => true, () => false);
   }
+}
+
+/** Removes graphs renamed aside earlier; ones still mapped stay until a later write. */
+async function removeDiscardedGraphs(infoDir: string): Promise<void> {
+  const names = await fs.readdir(infoDir).catch(() => [] as string[]);
+  await Promise.all(names
+    .filter((name) => name.startsWith(`commit-graph${DISCARDED_SUFFIX}`))
+    .map((name) => fs.rm(path.join(infoDir, name), { force: true }).catch(() => undefined)));
 }
 
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
