@@ -161,6 +161,8 @@ import { planGitPush, validateGitPushRemoteName, type GitPushCommandPlan, type V
 const PULL_BASE_REF_PREFIX = "refs/githead/pull-base";
 const PULL_HEAD_REF_PREFIX = "refs/githead/pull-head";
 const PULL_RECOVERY_REF_PREFIX = "refs/githead/recovery";
+/** Remote-tracking ref listing; short names are derived by `shortenRemoteRefName`. */
+const REMOTE_REF_FORMAT = "%(refname)%09%(symref)";
 
 export type GitOutputHandler = (event: GitOutputEvent) => void;
 
@@ -403,17 +405,47 @@ export class GitService {
       this.runGitEffect(request.repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
       this.runGitEffect(request.repoPath, ["remote", "-v"]),
       this.runGitEffect(request.repoPath, ["branch", "--format=%(refname:short)%09%(upstream:short)%09%(HEAD)%09%(worktreepath)%09%(committerdate:unix)"]),
-      this.runGitEffect(request.repoPath, ["for-each-ref", "--format=%(refname)%09%(refname:short)%09%(symref)%09%(committerdate:unix)", "refs/remotes"]),
+      this.runGitEffect(request.repoPath, ["for-each-ref", `--format=${REMOTE_REF_FORMAT}%09%(committerdate:unix)`, "refs/remotes"]),
       this.runGitEffect(request.repoPath, ["rev-parse", "--show-toplevel"])
     ], { concurrency: "unbounded" }));
     const remoteBranchesResult = remoteBranchesWithDateResult.exitCode === 0
       ? remoteBranchesWithDateResult
-      : await this.runGit(request.repoPath, ["for-each-ref", "--format=%(refname)%09%(refname:short)%09%(symref)", "refs/remotes"]);
+      : await this.runGit(request.repoPath, ["for-each-ref", `--format=${REMOTE_REF_FORMAT}`, "refs/remotes"]);
     const remotes = parseRemotes(remotesResult.stdout);
-    const remoteBranches = remoteBranchesResult.exitCode === 0 ? parseRemoteBranches(remoteBranchesResult.stdout, remotes) : [];
-    const defaultRemoteBranch = remoteBranchesResult.exitCode === 0 ? parseRemoteDefaultBranch(remoteBranchesResult.stdout, remotes) : null;
-    const actionsConfig = root.exitCode === 0 ? await readActionsConfig(root.stdout.trim()) : { ...createEmptyActionsConfig(), error: root.stderr.trim() || "Unable to locate repository root." };
-    return { repoPath: request.repoPath, generation: request.generation, upstream: upstream.exitCode === 0 ? upstream.stdout.trim() || null : null, branches: parseBranches(branchesResult.stdout, null), remotes, remoteBranches, defaultRemoteBranch, commitsAheadOfDefaultBranch: defaultRemoteBranch ? await this.countCommitsAhead(request.repoPath, defaultRemoteBranch.name) : null, githubRepository: getSupportedGitHubOrigin(remotes), actionsConfig };
+    const remoteRefs = remoteBranchesResult.exitCode === 0 ? parseRemoteRefs(remoteBranchesResult.stdout) : [];
+    const defaultRemoteRef = findRemoteDefaultRef(remoteRefs, remotes);
+    // The ahead count names the full ref so a same-named local branch or tag
+    // cannot shadow the remote-tracking ref.
+    const [commitsAheadOfDefaultBranch, knownRefNames, actionsConfig] = await Promise.all([
+      defaultRemoteRef ? this.countCommitsAhead(request.repoPath, defaultRemoteRef.refName) : null,
+      this.readRemoteRefShortNameScope(request.repoPath, remoteRefs),
+      root.exitCode === 0 ? readActionsConfig(root.stdout.trim()) : { ...createEmptyActionsConfig(), error: root.stderr.trim() || "Unable to locate repository root." }
+    ]);
+    const remoteBranches = createRemoteBranches(remoteRefs, remotes, knownRefNames);
+    const defaultRemoteBranch = defaultRemoteRef
+      ? { name: shortenRemoteRefName(defaultRemoteRef.refName, knownRefNames), remote: defaultRemoteRef.remote, branch: defaultRemoteRef.branch }
+      : null;
+    return { repoPath: request.repoPath, generation: request.generation, upstream: upstream.exitCode === 0 ? upstream.stdout.trim() || null : null, branches: parseBranches(branchesResult.stdout, null), remotes, remoteBranches, defaultRemoteBranch, commitsAheadOfDefaultBranch, githubRepository: getSupportedGitHubOrigin(remotes), actionsConfig };
+  }
+
+  /**
+   * Returns the remote-tracking refs plus every other ref that could make a
+   * remote-tracking short name ambiguous. Git's `%(refname:short)` performs
+   * that check with several ref lookups per ref, which dominates the listing
+   * cost in repositories with many remote branches; one narrow listing of the
+   * candidate namespaces gives `shortenRemoteRefName` the same answer.
+   */
+  private async readRemoteRefShortNameScope(repoPath: string, remoteRefs: readonly RemoteRefRecord[]): Promise<Set<string>> {
+    const known = new Set(remoteRefs.map((ref) => ref.refName));
+    const patterns = remoteRefShortNameScopePatterns(remoteRefs);
+    if (patterns.length === 0) return known;
+    const result = await this.runGit(repoPath, ["for-each-ref", "--format=%(refname)", ...patterns]);
+    if (result.exitCode === 0) {
+      for (const line of splitLines(result.stdout)) {
+        if (line) known.add(line);
+      }
+    }
+    return known;
   }
 
   private async countCommitsAhead(repoPath: string, baseRef: string): Promise<number | null> {
@@ -4889,7 +4921,7 @@ export class GitService {
       ]),
       this.runGitEffect(repoPath, [
         "for-each-ref",
-        "--format=%(refname)%09%(refname:short)%09%(symref)",
+        `--format=${REMOTE_REF_FORMAT}`,
         "refs/remotes"
       ])
     ], { concurrency: "unbounded" }));
@@ -4898,9 +4930,11 @@ export class GitService {
       return [];
     }
 
-    return parseRemoteBranches(
-      remoteBranchesResult.stdout,
-      remotesResult.exitCode === 0 ? parseRemotes(remotesResult.stdout) : []
+    const remoteRefs = parseRemoteRefs(remoteBranchesResult.stdout);
+    return createRemoteBranches(
+      remoteRefs,
+      remotesResult.exitCode === 0 ? parseRemotes(remotesResult.stdout) : [],
+      await this.readRemoteRefShortNameScope(repoPath, remoteRefs)
     );
   }
 
@@ -6284,69 +6318,111 @@ export function parseWorktrees(text: string): GitWorktree[] {
   });
 }
 
-function parseRemoteDefaultBranch(text: string, remotes: GitRemote[]): GitRemoteBranch | null {
-  const remoteNames = [...new Set(remotes.map((remote) => remote.name))]
-    .sort((left, right) => right.length - left.length);
-  const defaultBranches: GitRemoteBranch[] = [];
-
-  for (const line of splitLines(text)) {
-    const [refName = "", , symref = ""] = line.split("\t");
-    if (!refName.startsWith("refs/remotes/") || !refName.endsWith("/HEAD") || !symref.trim()) {
-      continue;
-    }
-
-    const targetPath = symref.trim().replace(/^refs\/remotes\//, "");
-    const remote = remoteNames.find((remoteName) => targetPath.startsWith(`${remoteName}/`))
-      ?? targetPath.split("/")[0]
-      ?? "";
-    const branch = remote ? targetPath.slice(remote.length + 1) : "";
-
-    if (!remote || !branch) {
-      continue;
-    }
-
-    defaultBranches.push({
-      name: targetPath,
-      remote,
-      branch
-    });
-  }
-
-  return defaultBranches.find((candidate) => candidate.remote === "origin")
-    ?? defaultBranches[0]
-    ?? null;
+/** One `REMOTE_REF_FORMAT` line, optionally followed by a committer date. */
+interface RemoteRefRecord {
+  refName: string;
+  symref: string;
+  lastCommitAt?: number;
 }
 
-function parseRemoteBranches(text: string, remotes: GitRemote[]): GitRemoteBranch[] {
-  const remoteNames = [...new Set(remotes.map((remote) => remote.name))]
-    .sort((left, right) => right.length - left.length);
-  const branchesByName = new Map<string, GitRemoteBranch>();
-
-  for (const line of splitLines(text)) {
-    const [refName = "", shortName = "", symref = "", committerDate = ""] = line.split("\t");
-    if (!refName.startsWith("refs/remotes/") || !shortName.trim() || symref.trim()) {
-      continue;
-    }
-
-    const refPath = refName.slice("refs/remotes/".length);
-    const remote = remoteNames.find((remoteName) => refPath.startsWith(`${remoteName}/`))
-      ?? refPath.split("/")[0]
-      ?? "";
-    const branch = remote ? refPath.slice(remote.length + 1) : "";
-
-    if (!remote || !branch) {
-      continue;
-    }
-
+function parseRemoteRefs(text: string): RemoteRefRecord[] {
+  return splitLines(text).flatMap((line) => {
+    const [refName = "", symref = "", committerDate = ""] = line.split("\t");
+    if (!refName.startsWith("refs/remotes/")) return [];
     const lastCommitAt = parseUnixTimestamp(committerDate);
-    branchesByName.set(shortName.trim(), {
-      name: shortName.trim(),
-      remote,
-      branch,
-      ...(lastCommitAt !== undefined ? { lastCommitAt } : {})
+    return [{ refName, symref: symref.trim(), ...(lastCommitAt !== undefined ? { lastCommitAt } : {}) }];
+  });
+}
+
+/** Splits `refs/remotes/<remote>/<branch>`, preferring the longest configured remote name. */
+function splitRemoteRefName(refName: string, remoteNames: readonly string[]): { remote: string; branch: string } | null {
+  const refPath = refName.slice("refs/remotes/".length);
+  const remote = remoteNames.find((remoteName) => refPath.startsWith(`${remoteName}/`))
+    ?? refPath.split("/")[0]
+    ?? "";
+  const branch = remote ? refPath.slice(remote.length + 1) : "";
+  return remote && branch ? { remote, branch } : null;
+}
+
+function sortedRemoteNames(remotes: readonly GitRemote[]): string[] {
+  return [...new Set(remotes.map((remote) => remote.name))].sort((left, right) => right.length - left.length);
+}
+
+// Git's ref_rev_parse_rules, in DWIM lookup order.
+const REF_REV_PARSE_RULES = [
+  { prefix: "", suffix: "" },
+  { prefix: "refs/", suffix: "" },
+  { prefix: "refs/tags/", suffix: "" },
+  { prefix: "refs/heads/", suffix: "" },
+  { prefix: "refs/remotes/", suffix: "" },
+  { prefix: "refs/remotes/", suffix: "/HEAD" }
+] as const;
+
+/**
+ * Matches Git's strict `%(refname:short)` (`refs_shorten_unambiguous_ref`
+ * with core.warnAmbiguousRefs on) for a ref under refs/remotes/, so names
+ * agree with `@{upstream}` abbreviations and `upstream:short`. `knownRefNames`
+ * must contain the remote-tracking refs and the refs that
+ * `remoteRefShortNameScopePatterns` selects. Top-level names (Git's bare
+ * `%s` rule) are not listed by for-each-ref and are treated as absent; Git
+ * only reads those from files such as `.git/origin/main`.
+ */
+function shortenRemoteRefName(refName: string, knownRefNames: ReadonlySet<string>): string {
+  for (let ruleIndex = REF_REV_PARSE_RULES.length - 1; ruleIndex > 0; ruleIndex -= 1) {
+    const rule = REF_REV_PARSE_RULES[ruleIndex]!;
+    if (!refName.startsWith(rule.prefix) || !refName.endsWith(rule.suffix) || refName.length <= rule.prefix.length + rule.suffix.length) {
+      continue;
+    }
+    const shortName = refName.slice(rule.prefix.length, refName.length - rule.suffix.length);
+    const ambiguous = REF_REV_PARSE_RULES.some((other, otherIndex) =>
+      otherIndex !== 0 && otherIndex !== ruleIndex && knownRefNames.has(`${other.prefix}${shortName}${other.suffix}`)
+    );
+    if (!ambiguous) return shortName;
+  }
+  return refName;
+}
+
+/**
+ * for-each-ref patterns covering every ref outside refs/remotes/ that
+ * `shortenRemoteRefName` can probe: refs/<name>, refs/tags/<name> and
+ * refs/heads/<name> for `<remote>/...` and `remotes/<remote>/...` names.
+ * Patterns match whole path components, and ref names cannot contain glob
+ * characters, so each pattern is a plain prefix.
+ */
+function remoteRefShortNameScopePatterns(remoteRefs: readonly RemoteRefRecord[]): string[] {
+  const firstSegments = new Set(remoteRefs.map((ref) => ref.refName.slice("refs/remotes/".length).split("/")[0] ?? "").filter(Boolean));
+  return [...firstSegments].sort().flatMap((segment) => [
+    `refs/${segment}`,
+    `refs/tags/${segment}`,
+    `refs/heads/${segment}`,
+    `refs/tags/remotes/${segment}`,
+    `refs/heads/remotes/${segment}`
+  ]);
+}
+
+function findRemoteDefaultRef(remoteRefs: readonly RemoteRefRecord[], remotes: readonly GitRemote[]): { refName: string; remote: string; branch: string } | null {
+  const remoteNames = sortedRemoteNames(remotes);
+  const defaultRefs = remoteRefs.flatMap((ref) => {
+    if (!ref.refName.endsWith("/HEAD") || !ref.symref.startsWith("refs/remotes/")) return [];
+    const parts = splitRemoteRefName(ref.symref, remoteNames);
+    return parts ? [{ refName: ref.symref, ...parts }] : [];
+  });
+  return defaultRefs.find((candidate) => candidate.remote === "origin") ?? defaultRefs[0] ?? null;
+}
+
+function createRemoteBranches(remoteRefs: readonly RemoteRefRecord[], remotes: readonly GitRemote[], knownRefNames: ReadonlySet<string>): GitRemoteBranch[] {
+  const remoteNames = sortedRemoteNames(remotes);
+  const branchesByName = new Map<string, GitRemoteBranch>();
+  for (const ref of remoteRefs) {
+    const parts = ref.symref ? null : splitRemoteRefName(ref.refName, remoteNames);
+    if (!parts) continue;
+    const name = shortenRemoteRefName(ref.refName, knownRefNames);
+    branchesByName.set(name, {
+      name,
+      ...parts,
+      ...(ref.lastCommitAt !== undefined ? { lastCommitAt: ref.lastCommitAt } : {})
     });
   }
-
   return [...branchesByName.values()].sort((left, right) => left.name.localeCompare(right.name));
 }
 
