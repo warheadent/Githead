@@ -233,17 +233,15 @@ export const AnalyticsView = memo(function AnalyticsView({
           </div>
         )}
       />
-      {excludedPathsOpen ? (
-        <ExcludedPathsDialog
-          open={excludedPathsOpen}
-          repoPath={repoPath}
-          onOpenChange={setExcludedPathsOpen}
-          onSaved={() => {
-            setExcludePaths(true);
-            void analytics.refresh();
-          }}
-        />
-      ) : null}
+      <ExcludedPathsDialog
+        open={excludedPathsOpen}
+        repoPath={repoPath}
+        onOpenChange={setExcludedPathsOpen}
+        onSaved={() => {
+          setExcludePaths(true);
+          void analytics.refresh();
+        }}
+      />
     </>
   );
 });

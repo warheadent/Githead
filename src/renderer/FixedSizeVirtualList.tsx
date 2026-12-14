@@ -164,11 +164,13 @@ export function FixedSizeVirtualList<T>({
   }, []);
 
   const getScrollFrame = useCallback((): ScrollFrame | null => {
+    const spacer = spacerRef.current;
     if (scrollContainer === undefined) {
       const scroller = scrollerRef.current;
-      return scroller ? { scroller, offset: 0 } : null;
+      if (!scroller) return null;
+      const offset = spacer ? getSpacerOffset(scroller, spacer, 0) : 0;
+      return { scroller, offset };
     }
-    const spacer = spacerRef.current;
     if (!scrollContainer || !spacer) return null;
     embeddedOffsetRef.current = getSpacerOffset(scrollContainer, spacer, embeddedOffsetRef.current);
     return { scroller: scrollContainer, offset: embeddedOffsetRef.current };
@@ -261,10 +263,13 @@ export function FixedSizeVirtualList<T>({
     const scroller = scrollerRef.current;
     // The outer scroller clamps itself when embedded content shrinks.
     if (embedded || !scroller) return;
-    const maxScrollTop = Math.max(0, items.length * rowHeight - scroller.clientHeight);
+    const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, 0) : 0;
+    const paddingBottom = Number.parseFloat(window.getComputedStyle(scroller).paddingBottom);
+    const bottomInset = Number.isFinite(paddingBottom) ? paddingBottom : 0;
+    const maxScrollTop = Math.max(0, offset + items.length * rowHeight + bottomInset - scroller.clientHeight);
     if (scroller.scrollTop <= maxScrollTop) return;
     scroller.scrollTop = maxScrollTop;
-    setScrollTop(maxScrollTop);
+    setScrollTop(Math.max(0, maxScrollTop - offset));
   }, [embedded, items.length, rowHeight]);
 
   useLayoutEffect(() => {
@@ -333,7 +338,8 @@ export function FixedSizeVirtualList<T>({
 
   const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
     const scroller = event.currentTarget;
-    const nextScrollTop = scroller.scrollTop;
+    const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, 0) : 0;
+    const nextScrollTop = scroller.scrollTop - offset;
     keepFocusInList(getVisibleRange(items.length, nextScrollTop, scroller.clientHeight, rowHeight, boundedOverscan));
     setScrollTop(nextScrollTop);
   };

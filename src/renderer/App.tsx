@@ -5815,7 +5815,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     } finally {
       finishActiveOperation(activeOperation.token);
     }
-  }, [appendOperationLog, commitMessageStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
+  }, [appendOperationLog, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
 
   const validateCommitPlan = useCallback(async (request: CommitPlanValidationRequest): Promise<CommitPlanValidationResult> => {
     cancelRepositoryRead("commit-plan-validation", requestIds.current.commitPlanValidation);
@@ -6108,7 +6108,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     } finally {
       finishActiveOperation(activeOperation.token);
     }
-  }, [appendOperationLog, commitMessageStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
+  }, [appendOperationLog, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
 
   const loadGitHubConnection = useCallback(async (): Promise<void> => {
     const generation = ++githubConnectionGenerationRef.current;
@@ -8773,56 +8773,52 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           window.githead.removeGitIndexLock({ repoPath: state.repoPath, fingerprint, operationId })
         )}
       />
-      {state.safeDirectoryDialogOpen ? (
-        <SafeDirectoryDialog
-          open
-          safeDirectory={state.summary?.safeDirectory ?? null}
-          saving={state.safeDirectoryRunning}
-          onCancel={() => requestModalClose(["safe-directory"], closeSafeDirectoryDialog)}
-          onAllow={() => { void allowSafeDirectory(); }}
-        />
-      ) : null}
-      {state.generateContextDialog.open ? (
-        <GenerateWithContextDialog
-          open
-          context={state.generateContextDialog.context}
-          generating={state.runningOperation === "Generating commit message"}
-          cancelStatus={state.runningOperation === "Generating commit message"
-            ? state.activeOperation?.cancelStatus ?? "idle"
-            : "idle"}
-          error={state.commitMessageGenerationError}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["repo-operation"], () => updateState({
-                generateContextDialog: emptyGenerateContextDialog
-              }));
+      <SafeDirectoryDialog
+        open={state.safeDirectoryDialogOpen}
+        safeDirectory={state.summary?.safeDirectory ?? null}
+        saving={state.safeDirectoryRunning}
+        onCancel={() => requestModalClose(["safe-directory"], closeSafeDirectoryDialog)}
+        onAllow={() => { void allowSafeDirectory(); }}
+      />
+      <GenerateWithContextDialog
+        open={state.generateContextDialog.open}
+        context={state.generateContextDialog.context}
+        generating={state.runningOperation === "Generating commit message"}
+        cancelStatus={state.runningOperation === "Generating commit message"
+          ? state.activeOperation?.cancelStatus ?? "idle"
+          : "idle"}
+        error={state.commitMessageGenerationError}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["repo-operation"], () => updateState({
+              generateContextDialog: emptyGenerateContextDialog
+            }));
+          }
+        }}
+        onContextChange={(context) => {
+          updateState({
+            commitMessageGenerationError: "",
+            generateContextDialog: {
+              ...stateRef.current.generateContextDialog,
+              context
             }
-          }}
-          onContextChange={(context) => {
-            updateState({
-              commitMessageGenerationError: "",
-              generateContextDialog: {
-                ...stateRef.current.generateContextDialog,
-                context
-              }
-            });
-          }}
-          onGenerate={async (event) => {
-            event.preventDefault();
-            const context = stateRef.current.generateContextDialog.context.trim();
-            if (!context) {
-              return;
-            }
+          });
+        }}
+        onGenerate={async (event) => {
+          event.preventDefault();
+          const context = stateRef.current.generateContextDialog.context.trim();
+          if (!context) {
+            return;
+          }
 
-            const generated = await generateCommitMessage(context);
-            if (generated) {
-              updateState({
-                generateContextDialog: emptyGenerateContextDialog
-              });
-            }
-          }}
-        />
-      ) : null}
+          const generated = await generateCommitMessage(context);
+          if (generated) {
+            updateState({
+              generateContextDialog: emptyGenerateContextDialog
+            });
+          }
+        }}
+      />
 
       {amendDialogSource ? (
         <AmendDialog
@@ -8839,51 +8835,49 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         />
       ) : null}
 
-      {state.settingsOpen ? (
-        <RedesignedSettingsDialog
-          repoPath={state.repoPath}
-          open
-          initialCategory={state.settingsCategory}
-          draft={state.settingsDraft}
-          aiSettings={state.aiSettings}
-          saving={state.settingsSaving}
-          error={state.settingsError}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["settings-save"], closeSettingsDialog);
-            }
-          }}
-          onDraftChange={(settingsDraft) => {
-            applyColorTheme(settingsDraft.colorTheme);
-            if (settingsDraft.zoomFactor !== stateRef.current.settingsDraft.zoomFactor) {
-              void window.githead.setWindowZoomFactor(settingsDraft.zoomFactor).catch(() => undefined);
-            }
-            updateState({
-              settingsDraft
-            });
-          }}
-          onSave={(event) => {
-            event.preventDefault();
-            void saveSettings();
-          }}
-          onOpenPerformanceDiagnostics={() => setPerformanceDiagnosticsOpen(true)}
-          githubConnection={state.githubConnection}
-          githubConnectionLoading={state.githubConnectionLoading}
-          githubConnecting={state.githubConnecting}
-          githubDeviceFlow={state.githubDeviceFlow}
-          githubConnectionError={state.githubConnectionError}
-          githubRepository={state.summary?.githubRepository ?? null}
-          onConnectGitHub={() => { void connectGitHub(); }}
-          onDisconnectGitHub={() => { void disconnectGitHub(); }}
-          onRetryGitHubConnection={() => { void loadGitHubConnection(); }}
-          onReviewGitHubAccess={() => { void window.githead.openExternalUrl({ url: GITHUB_APP_INSTALL_URL }); }}
-          onManageRemotes={openRemoteManager}
-          onOpenGitHubRepository={() => {
-            const url = stateRef.current.summary?.githubRepository?.webUrl;
-            if (url) void window.githead.openExternalUrl({ url });
-          }}
-        />
-      ) : null}
+      <RedesignedSettingsDialog
+        repoPath={state.repoPath}
+        open={state.settingsOpen}
+        initialCategory={state.settingsCategory}
+        draft={state.settingsDraft}
+        aiSettings={state.aiSettings}
+        saving={state.settingsSaving}
+        error={state.settingsError}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["settings-save"], closeSettingsDialog);
+          }
+        }}
+        onDraftChange={(settingsDraft) => {
+          applyColorTheme(settingsDraft.colorTheme);
+          if (settingsDraft.zoomFactor !== stateRef.current.settingsDraft.zoomFactor) {
+            void window.githead.setWindowZoomFactor(settingsDraft.zoomFactor).catch(() => undefined);
+          }
+          updateState({
+            settingsDraft
+          });
+        }}
+        onSave={(event) => {
+          event.preventDefault();
+          void saveSettings();
+        }}
+        onOpenPerformanceDiagnostics={() => setPerformanceDiagnosticsOpen(true)}
+        githubConnection={state.githubConnection}
+        githubConnectionLoading={state.githubConnectionLoading}
+        githubConnecting={state.githubConnecting}
+        githubDeviceFlow={state.githubDeviceFlow}
+        githubConnectionError={state.githubConnectionError}
+        githubRepository={state.summary?.githubRepository ?? null}
+        onConnectGitHub={() => { void connectGitHub(); }}
+        onDisconnectGitHub={() => { void disconnectGitHub(); }}
+        onRetryGitHubConnection={() => { void loadGitHubConnection(); }}
+        onReviewGitHubAccess={() => { void window.githead.openExternalUrl({ url: GITHUB_APP_INSTALL_URL }); }}
+        onManageRemotes={openRemoteManager}
+        onOpenGitHubRepository={() => {
+          const url = stateRef.current.summary?.githubRepository?.webUrl;
+          if (url) void window.githead.openExternalUrl({ url });
+        }}
+      />
       {performanceDiagnosticsOpen ? (
         <OptionalFeatureBoundary name="performance diagnostics">
           <PerformanceDiagnosticsDialog
@@ -8892,9 +8886,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           />
         </OptionalFeatureBoundary>
       ) : null}
-      {repositorySettingsPath ? (
-        <RepositorySettingsDialog open repoPath={repositorySettingsPath} onOpenChange={(open) => { if (!open) setRepositorySettingsPath(""); }} onSaved={handleRepositorySettingsSaved} onSaveGitIdentity={saveRepositoryGitIdentity} />
-      ) : null}
+      <RepositorySettingsDialog open={Boolean(repositorySettingsPath)} repoPath={repositorySettingsPath} onOpenChange={(open) => { if (!open) setRepositorySettingsPath(""); }} onSaved={handleRepositorySettingsSaved} onSaveGitIdentity={saveRepositoryGitIdentity} />
 
       {state.remoteManager.open ? (
       <OptionalFeatureBoundary name="remote management">
@@ -8940,25 +8932,23 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       </OptionalFeatureBoundary>
       ) : null}
 
-      {state.branchManagerOpen ? (
-        <BranchManagementDialog
-          open
-          repoPath={state.repoPath}
-          kind={state.summary?.kind ?? "git"}
-          capabilities={state.summary?.capabilities ?? gitCapabilities()}
-          branches={state.summary?.branches ?? []}
-          busy={branchMutationRunning}
-          mutationBlocked={running || repositoryOperationActive}
-          onOpenChange={(open) => {
-            if (!open) {
-              if (branchMutationRunning) requestModalClose(["repo-operation"], closeBranchManager);
-              else closeBranchManager();
-            }
-          }}
-          onRename={(branchName, newBranchName) => runBranchOperation("rename", `Renaming branch ${branchName}`, [branchName], (repoPath, operationId) => window.githead.renameBranch({ repoPath, branchName, newBranchName, operationId }))}
-          onRemove={(branchNames, force) => runBranchOperation("remove", `${force ? "Force deleting" : "Removing"} ${branchNames.length === 1 ? `branch ${branchNames[0]}` : `${branchNames.length} branches`}`, branchNames, (repoPath, operationId) => window.githead.deleteBranch({ repoPath, branchNames, force, operationId }))}
-        />
-      ) : null}
+      <BranchManagementDialog
+        open={state.branchManagerOpen}
+        repoPath={state.repoPath}
+        kind={state.summary?.kind ?? "git"}
+        capabilities={state.summary?.capabilities ?? gitCapabilities()}
+        branches={state.summary?.branches ?? []}
+        busy={branchMutationRunning}
+        mutationBlocked={running || repositoryOperationActive}
+        onOpenChange={(open) => {
+          if (!open) {
+            if (branchMutationRunning) requestModalClose(["repo-operation"], closeBranchManager);
+            else closeBranchManager();
+          }
+        }}
+        onRename={(branchName, newBranchName) => runBranchOperation("rename", `Renaming branch ${branchName}`, [branchName], (repoPath, operationId) => window.githead.renameBranch({ repoPath, branchName, newBranchName, operationId }))}
+        onRemove={(branchNames, force) => runBranchOperation("remove", `${force ? "Force deleting" : "Removing"} ${branchNames.length === 1 ? `branch ${branchNames[0]}` : `${branchNames.length} branches`}`, branchNames, (repoPath, operationId) => window.githead.deleteBranch({ repoPath, branchNames, force, operationId }))}
+      />
 
       {integrationDialog ? (
         <GitIntegrationDialog
@@ -8976,201 +8966,181 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         />
       ) : null}
 
-      {forceLeaseOffer ? (
-        <Dialog open onOpenChange={(open) => { if (!open && !running) setForceLeaseOffer(null); }}>
-          <DialogContent>
-            <DialogHeader>
-              <p className="eyebrow">Rebase complete</p>
-              <DialogTitle>Publish rewritten history?</DialogTitle>
-              <DialogDescription>
-                The rebased branch no longer fast-forwards its upstream. Publishing is a separate, explicit action and uses force-with-lease so Git refuses if the remote changed.
-              </DialogDescription>
-            </DialogHeader>
-            <div className="dialog-notice" data-tone="warning"><TriangleAlert aria-hidden="true" /><div><p className="dialog-notice-title">{forceLeaseOffer.branchName} → {forceLeaseOffer.remoteName}/{forceLeaseOffer.remoteBranchName}</p><p className="text-muted-foreground">Plain force is never used. No push has happened yet.</p></div></div>
-            <DialogFooter>
-              <Button type="button" variant="outline" disabled={running} onClick={() => setForceLeaseOffer(null)}>Not now</Button>
-              <Button type="button" variant="destructive" disabled={running} onClick={() => { void publishRebasedBranch(); }}>{running ? <Loader2 className="animate-spin" /> : <Upload />}Publish with force-with-lease</Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      ) : null}
+      <Dialog open={Boolean(forceLeaseOffer)} onOpenChange={(open) => { if (!open && !running) setForceLeaseOffer(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <p className="eyebrow">Rebase complete</p>
+            <DialogTitle>Publish rewritten history?</DialogTitle>
+            <DialogDescription>
+              The rebased branch no longer fast-forwards its upstream. Publishing is a separate, explicit action and uses force-with-lease so Git refuses if the remote changed.
+            </DialogDescription>
+          </DialogHeader>
+          {forceLeaseOffer ? <div className="dialog-notice" data-tone="warning"><TriangleAlert aria-hidden="true" /><div><p className="dialog-notice-title">{forceLeaseOffer.branchName} → {forceLeaseOffer.remoteName}/{forceLeaseOffer.remoteBranchName}</p><p className="text-muted-foreground">Plain force is never used. No push has happened yet.</p></div></div> : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={running} onClick={() => setForceLeaseOffer(null)}>Not now</Button>
+            <Button type="button" variant="destructive" disabled={running || !forceLeaseOffer} onClick={() => { void publishRebasedBranch(); }}>{running ? <Loader2 className="animate-spin" /> : <Upload />}Publish with force-with-lease</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
-      {conflictResolverPath ? (
-        <ConflictResolutionDialog
-          open
-          repoPath={state.repoPath}
-          initialPath={conflictResolverPath}
-          operation={state.summary?.operationState ?? null}
-          busy={running}
-          onOpenChange={(open) => { if (!open) setConflictResolverPath(null); }}
-          onOpenFile={openRepositoryOperationConflictFile}
-          onSave={saveRepositoryOperationConflict}
-        />
-      ) : null}
+      <ConflictResolutionDialog
+        open={Boolean(conflictResolverPath)}
+        repoPath={state.repoPath}
+        initialPath={conflictResolverPath}
+        operation={state.summary?.operationState ?? null}
+        busy={running}
+        onOpenChange={(open) => { if (!open) setConflictResolverPath(null); }}
+        onOpenFile={openRepositoryOperationConflictFile}
+        onSave={saveRepositoryOperationConflict}
+      />
 
-      {state.pullRecoveryOpen ? (
-        <PullRecoveryDialog
-          recovery={state.pullRecovery}
-          open
-          busy={running}
-          error={state.pullRecoveryError}
-          onOpenChange={(open) => updateState({ pullRecoveryOpen: open, ...(open ? {} : { pullRecoveryError: "" }) })}
-          onAction={(action) => { void resolvePullRecovery(action); }}
-          onReview={() => {
-            updateState({ pullRecoveryOpen: false });
-            setWorkspaceView("history");
-            void changeHistoryScope("all");
-          }}
-          onOpenFileStatus={() => {
-            updateState({ pullRecoveryOpen: false });
-            setWorkspaceView("status");
-          }}
-          onOpenActivityLog={() => {
-            updateState({ pullRecoveryOpen: false });
-            setWorkspaceView("activity");
-          }}
-          onCancel={() => {
-            if (cancellationRequestTarget) void cancelRunningOperation(cancellationRequestTarget);
-          }}
-        />
-      ) : null}
+      <PullRecoveryDialog
+        recovery={state.pullRecovery}
+        open={state.pullRecoveryOpen}
+        busy={running}
+        error={state.pullRecoveryError}
+        onOpenChange={(open) => updateState({ pullRecoveryOpen: open, ...(open ? {} : { pullRecoveryError: "" }) })}
+        onAction={(action) => { void resolvePullRecovery(action); }}
+        onReview={() => {
+          updateState({ pullRecoveryOpen: false });
+          setWorkspaceView("history");
+          void changeHistoryScope("all");
+        }}
+        onOpenFileStatus={() => {
+          updateState({ pullRecoveryOpen: false });
+          setWorkspaceView("status");
+        }}
+        onOpenActivityLog={() => {
+          updateState({ pullRecoveryOpen: false });
+          setWorkspaceView("activity");
+        }}
+        onCancel={() => {
+          if (cancellationRequestTarget) void cancelRunningOperation(cancellationRequestTarget);
+        }}
+      />
 
-      {state.worktreeDialogOpen ? (
-        <WorktreeCreateDialog
-          open
-          group={findRepositoryGroup(state.repositoryGroups, state.repoPath)}
-          branches={state.summary?.branches ?? []}
-          remoteBranches={state.summary?.remoteBranches ?? []}
-          busy={running}
-          cancelling={state.activeOperation?.cancelStatus === "canceling"}
-          cancelError={state.activeOperation?.cancelError ?? ""}
-          onCancel={() => { void cancelRunningOperation(); }}
-          onOpenChange={(open) => { if (!open) requestModalClose(["repo-operation"], closeWorktreeDialog); }}
-          onChooseParent={(defaultPath) => window.githead.chooseWorktreeParent(defaultPath)}
-          onCreate={createWorktree}
-        />
-      ) : null}
+      <WorktreeCreateDialog
+        open={state.worktreeDialogOpen}
+        group={findRepositoryGroup(state.repositoryGroups, state.repoPath)}
+        branches={state.summary?.branches ?? []}
+        remoteBranches={state.summary?.remoteBranches ?? []}
+        busy={running}
+        cancelling={state.activeOperation?.cancelStatus === "canceling"}
+        cancelError={state.activeOperation?.cancelError ?? ""}
+        onCancel={() => { void cancelRunningOperation(); }}
+        onOpenChange={(open) => { if (!open) requestModalClose(["repo-operation"], closeWorktreeDialog); }}
+        onChooseParent={(defaultPath) => window.githead.chooseWorktreeParent(defaultPath)}
+        onCreate={createWorktree}
+      />
 
-      {state.worktreeRemoveTarget ? (
-        <WorktreeRemoveDialog
-          target={state.worktreeRemoveTarget}
-          check={state.worktreeRemovalCheck}
-          checking={state.worktreeRemovalChecking}
-          busy={running}
-          onClose={() => requestModalClose(["repo-operation"], closeWorktreeRemoval)}
-          onRemove={() => { void removeWorktree(); }}
-        />
-      ) : null}
+      <WorktreeRemoveDialog
+        target={state.worktreeRemoveTarget}
+        check={state.worktreeRemovalCheck}
+        checking={state.worktreeRemovalChecking}
+        busy={running}
+        onClose={() => requestModalClose(["repo-operation"], closeWorktreeRemoval)}
+        onRemove={() => { void removeWorktree(); }}
+      />
 
-      {state.gitIdentityPrompt.open ? (
-        <GitIdentityDialog
-          open
-          state={state.gitIdentityPrompt}
-          saving={state.gitIdentitySaving}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["identity-save"], closeGitIdentityPrompt);
-            }
-          }}
-          onStateChange={(gitIdentityPrompt) => {
-            updateState({
-              gitIdentityPrompt
-            });
-          }}
-          onSave={(event) => {
-            event.preventDefault();
-            void saveGitIdentityPrompt();
-          }}
-        />
-      ) : null}
+      <GitIdentityDialog
+        open={state.gitIdentityPrompt.open}
+        state={state.gitIdentityPrompt}
+        saving={state.gitIdentitySaving}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["identity-save"], closeGitIdentityPrompt);
+          }
+        }}
+        onStateChange={(gitIdentityPrompt) => {
+          updateState({
+            gitIdentityPrompt
+          });
+        }}
+        onSave={(event) => {
+          event.preventDefault();
+          void saveGitIdentityPrompt();
+        }}
+      />
 
-      {scriptActionPrompt && isSameRepoPath(scriptActionPrompt.repoPath, state.repoPath) ? (
-        <ScriptActionPromptDialog
-          repoPath={scriptActionPrompt.repoPath}
-          action={scriptActionPrompt.action}
-          onOpenChange={(open) => {
-            if (!open) setScriptActionPrompt(null);
-          }}
-          onRun={(action, values) => {
-            setScriptActionPrompt(null);
-            void runConfiguredAction(action, values);
-          }}
-        />
-      ) : null}
+      <ScriptActionPromptDialog
+        repoPath={scriptActionPrompt?.repoPath ?? state.repoPath}
+        action={scriptActionPrompt && isSameRepoPath(scriptActionPrompt.repoPath, state.repoPath) ? scriptActionPrompt.action : null}
+        onOpenChange={(open) => {
+          if (!open) setScriptActionPrompt(null);
+        }}
+        onRun={(action, values) => {
+          setScriptActionPrompt(null);
+          void runConfiguredAction(action, values);
+        }}
+      />
 
-      {state.actionManager.open ? (
-        <RepositoryActionsDialog
-          open
-          summary={state.summary}
-          draft={state.actionManager.draft}
-          savingTarget={state.actionManager.savingTarget}
-          error={state.actionManager.error}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["action-save"], closeActionManager);
-            }
-          }}
-          onDraftChange={updateActionManagerDraft}
-          onAddAction={addRepositoryAction}
-          onDeleteAction={deleteRepositoryAction}
-          onRestoreAction={restoreRepositoryAction}
-          onMoveAction={moveRepositoryAction}
-          onSave={(target) => {
-            void saveRepositoryActions(target);
-          }}
-        />
-      ) : null}
+      <RepositoryActionsDialog
+        open={state.actionManager.open}
+        summary={state.summary}
+        draft={state.actionManager.draft}
+        savingTarget={state.actionManager.savingTarget}
+        error={state.actionManager.error}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["action-save"], closeActionManager);
+          }
+        }}
+        onDraftChange={updateActionManagerDraft}
+        onAddAction={addRepositoryAction}
+        onDeleteAction={deleteRepositoryAction}
+        onRestoreAction={restoreRepositoryAction}
+        onMoveAction={moveRepositoryAction}
+        onSave={(target) => {
+          void saveRepositoryActions(target);
+        }}
+      />
 
-      {state.branchDialogOpen ? (
-        <BranchDialog
-          open
-          branchName={state.branchNameDraft}
-          checkout={state.branchCheckoutTarget !== null}
-          saving={state.runningOperation !== null}
-          error={state.branchError}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["repo-operation"], closeBranchDialog);
-            }
-          }}
-          onBranchNameChange={(branchNameDraft) => {
-            updateState({
-              branchNameDraft,
-              branchError: ""
-            });
-          }}
-          onCreate={(event) => {
-            event.preventDefault();
-            void createBranch();
-          }}
-        />
-      ) : null}
+      <BranchDialog
+        open={state.branchDialogOpen}
+        branchName={state.branchNameDraft}
+        checkout={state.branchCheckoutTarget !== null}
+        saving={state.branchDialogOpen && state.runningOperation !== null}
+        error={state.branchError}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["repo-operation"], closeBranchDialog);
+          }
+        }}
+        onBranchNameChange={(branchNameDraft) => {
+          updateState({
+            branchNameDraft,
+            branchError: ""
+          });
+        }}
+        onCreate={(event) => {
+          event.preventDefault();
+          void createBranch();
+        }}
+      />
 
-      {state.publishDialogOpen ? (
-        <PublishBranchDialog
-          open
-          branchName={state.summary?.branch ?? null}
-          remotes={getPushRemotes(state.summary)}
-          remote={state.publishRemoteDraft}
-          saving={state.runningAction === "publish"}
-          error={state.publishError}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["action"], closePublishDialog);
-            }
-          }}
-          onRemoteChange={(publishRemoteDraft) => {
-            updateState({
-              publishRemoteDraft,
-              publishError: ""
-            });
-          }}
-          onPublish={(event) => {
-            event.preventDefault();
-            void publishBranch();
-          }}
-        />
-      ) : null}
+      <PublishBranchDialog
+        open={state.publishDialogOpen}
+        branchName={state.summary?.branch ?? null}
+        remotes={getPushRemotes(state.summary)}
+        remote={state.publishRemoteDraft}
+        saving={state.runningAction === "publish"}
+        error={state.publishError}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["action"], closePublishDialog);
+          }
+        }}
+        onRemoteChange={(publishRemoteDraft) => {
+          updateState({
+            publishRemoteDraft,
+            publishError: ""
+          });
+        }}
+        onPublish={(event) => {
+          event.preventDefault();
+          void publishBranch();
+        }}
+      />
 
       {state.pushToBranchDialog.open ? (
       <OptionalFeatureBoundary name="push to branch">
@@ -9196,43 +9166,41 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       </OptionalFeatureBoundary>
       ) : null}
 
-      {state.createPrDialog.open ? (
-        <CreatePullRequestDialog
-          state={state.createPrDialog}
-          baseBranches={getCreatePrBaseBranches(state.summary)}
-          needsPush={shouldPublishInsteadOfPush(state.summary) || hasUnpushedCommits(state.summary)}
-          canGenerate={canUseSelectedAiProvider(state.aiSettings)}
-          generateTitle={getGeneratePrDescriptionTitle(state)}
-          onGenerateTitle={() => {
-            void generatePrTitleForDialog();
-          }}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["pr-generation", "pr-push", "pr-create"], closeCreatePrDialog);
-            }
-          }}
-          onStateChange={(createPrDialog) => {
-            updateState({
-              createPrDialog
-            });
-          }}
-          onGenerate={() => {
-            void generatePrDescriptionForDialog();
-          }}
-          onReviewUnknownOutcome={() => {
-            const repository = stateRef.current.summary?.githubRepository;
-            if (repository) void window.githead.openExternalUrl({ url: `${repository.webUrl}/pulls` });
-            updateState((latest) => ({
-              ...latest,
-              createPrDialog: { ...latest.createPrDialog, unknownOutcomeReviewed: true }
-            }));
-          }}
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submitCreatePullRequest();
-          }}
-        />
-      ) : null}
+      <CreatePullRequestDialog
+        state={state.createPrDialog}
+        baseBranches={getCreatePrBaseBranches(state.summary)}
+        needsPush={shouldPublishInsteadOfPush(state.summary) || hasUnpushedCommits(state.summary)}
+        canGenerate={canUseSelectedAiProvider(state.aiSettings)}
+        generateTitle={getGeneratePrDescriptionTitle(state)}
+        onGenerateTitle={() => {
+          void generatePrTitleForDialog();
+        }}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["pr-generation", "pr-push", "pr-create"], closeCreatePrDialog);
+          }
+        }}
+        onStateChange={(createPrDialog) => {
+          updateState({
+            createPrDialog
+          });
+        }}
+        onGenerate={() => {
+          void generatePrDescriptionForDialog();
+        }}
+        onReviewUnknownOutcome={() => {
+          const repository = stateRef.current.summary?.githubRepository;
+          if (repository) void window.githead.openExternalUrl({ url: `${repository.webUrl}/pulls` });
+          updateState((latest) => ({
+            ...latest,
+            createPrDialog: { ...latest.createPrDialog, unknownOutcomeReviewed: true }
+          }));
+        }}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submitCreatePullRequest();
+        }}
+      />
 
       {state.tagCheckoutOpen && state.summary?.kind === "git" ? <CheckoutTagDialog
         key={state.repoPath}
@@ -9242,92 +9210,84 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         onClose={() => { if (!isOperationRunning(stateRef.current)) updateState({ tagCheckoutOpen: false }); }}
         onCheckout={checkoutTag}
       /> : null}
-      {state.tagDialog.open ? (
-        <TagDialog
-          state={state.tagDialog}
-          commit={getCommitByHash(state.history, state.tagDialog.hash)}
-          remotes={getPushRemotes(state.summary)}
-          saving={Boolean(state.runningOperation?.startsWith("Creating tag ") || state.runningOperation?.startsWith("Removing tag "))}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["repo-operation"], closeTagDialog);
-            }
-          }}
-          onStateChange={(tagDialog) => {
-            updateState({
-              tagDialog
-            });
-          }}
-          onCreate={(event) => {
-            event.preventDefault();
-            void createTag();
-          }}
-          onDelete={(event) => {
-            event.preventDefault();
-            void deleteTag();
-          }}
-        />
-      ) : null}
+      <TagDialog
+        state={state.tagDialog}
+        commit={getCommitByHash(state.history, state.tagDialog.hash)}
+        remotes={getPushRemotes(state.summary)}
+        saving={Boolean(state.runningOperation?.startsWith("Creating tag ") || state.runningOperation?.startsWith("Removing tag "))}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["repo-operation"], closeTagDialog);
+          }
+        }}
+        onStateChange={(tagDialog) => {
+          updateState({
+            tagDialog
+          });
+        }}
+        onCreate={(event) => {
+          event.preventDefault();
+          void createTag();
+        }}
+        onDelete={(event) => {
+          event.preventDefault();
+          void deleteTag();
+        }}
+      />
 
-      {state.resetCommitDialog.open ? (
-        <ResetCommitDialog
-          state={state.resetCommitDialog}
-          commit={getCommitByHash(state.history, state.resetCommitDialog.hash)}
-          branchName={state.summary?.branch ?? null}
-          saving={state.runningOperation === "Resetting branch to commit"}
-          resetModesEnabled={state.summary?.capabilities.resetModes ?? true}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["repo-operation"], closeResetCommitDialog);
-            }
-          }}
-          onStateChange={(resetCommitDialog) => {
-            updateState({
-              resetCommitDialog
-            });
-          }}
-          onReset={(event) => {
-            event.preventDefault();
-            void resetBranchToCommit();
-          }}
-        />
-      ) : null}
+      <ResetCommitDialog
+        state={state.resetCommitDialog}
+        commit={getCommitByHash(state.history, state.resetCommitDialog.hash)}
+        branchName={state.summary?.branch ?? null}
+        saving={state.runningOperation === "Resetting branch to commit"}
+        resetModesEnabled={state.summary?.capabilities.resetModes ?? true}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["repo-operation"], closeResetCommitDialog);
+          }
+        }}
+        onStateChange={(resetCommitDialog) => {
+          updateState({
+            resetCommitDialog
+          });
+        }}
+        onReset={(event) => {
+          event.preventDefault();
+          void resetBranchToCommit();
+        }}
+      />
 
-      {state.resetCommitFileDialog.open ? (
-        <ResetCommitFileDialog
-          state={state.resetCommitFileDialog}
-          saving={state.runningOperation === "Resetting file to commit" || state.runningOperation === "Resetting files to commit"}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["repo-operation"], closeResetCommitFileDialog);
-            }
-          }}
-          onCopy={() => {
-            void copyResetCommitFileDialogPaths();
-          }}
-          onReset={(event) => {
-            event.preventDefault();
-            void resetFilesToCommit();
-          }}
-        />
-      ) : null}
+      <ResetCommitFileDialog
+        state={state.resetCommitFileDialog}
+        saving={state.runningOperation === "Resetting file to commit" || state.runningOperation === "Resetting files to commit"}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["repo-operation"], closeResetCommitFileDialog);
+          }
+        }}
+        onCopy={() => {
+          void copyResetCommitFileDialogPaths();
+        }}
+        onReset={(event) => {
+          event.preventDefault();
+          void resetFilesToCommit();
+        }}
+      />
 
-      {state.revertCommitDialog.open ? (
-        <RevertCommitDialog
-          state={state.revertCommitDialog}
-          commit={getCommitByHash(state.history, state.revertCommitDialog.hash)}
-          saving={state.runningOperation === "Reversing commit"}
-          onOpenChange={(open) => {
-            if (!open) {
-              requestModalClose(["repo-operation"], closeRevertCommitDialog);
-            }
-          }}
-          onReverse={(event) => {
-            event.preventDefault();
-            void revertCommit();
-          }}
-        />
-      ) : null}
+      <RevertCommitDialog
+        state={state.revertCommitDialog}
+        commit={getCommitByHash(state.history, state.revertCommitDialog.hash)}
+        saving={state.runningOperation === "Reversing commit"}
+        onOpenChange={(open) => {
+          if (!open) {
+            requestModalClose(["repo-operation"], closeRevertCommitDialog);
+          }
+        }}
+        onReverse={(event) => {
+          event.preventDefault();
+          void revertCommit();
+        }}
+      />
 
     </AppChrome>
   );
@@ -11669,42 +11629,13 @@ interface HistoryViewProps {
 function areHistoryViewPropsEqual(previous: HistoryViewProps, next: HistoryViewProps): boolean {
   if (!previous.active && !next.active) return true;
   if (previous.active !== next.active) return false;
-  return previous.summary === next.summary
-    && previous.historyScope === next.historyScope
-    && previous.history === next.history
-    && previous.historyLoading === next.historyLoading
-    && previous.historyLoadingMore === next.historyLoadingMore
-    && previous.historyHasMore === next.historyHasMore
-    && previous.onLoadMoreHistory === next.onLoadMoreHistory
-    && previous.onRetryHistory === next.onRetryHistory
-    && previous.historyError === next.historyError
-    && previous.selectedCommitHash === next.selectedCommitHash
-    && previous.commitDetails === next.commitDetails
-    && previous.commitDetailsLoading === next.commitDetailsLoading
-    && previous.commitDetailsError === next.commitDetailsError
-    && previous.selectedCommitFilePath === next.selectedCommitFilePath
-    && previous.commitFileDiff === next.commitFileDiff
-    && previous.commitFileDiffLoading === next.commitFileDiffLoading
-    && previous.commitFileDiffError === next.commitFileDiffError
-    && previous.wrapLines === next.wrapLines
-    && previous.allowCherryPickingContainedCommits === next.allowCherryPickingContainedCommits
-    && previous.currentHeadHash === next.currentHeadHash
-    && previous.amendDisabledReason === next.amendDisabledReason
-    && previous.disabled === next.disabled
-    && previous.insights === next.insights
-    && previous.insightsLoading === next.insightsLoading
-    && previous.insightsError === next.insightsError
-    && previous.onRetryInsights === next.onRetryInsights
-    && previous.onOpenExternalUrl === next.onOpenExternalUrl
-    && previous.onHistoryScopeChange === next.onHistoryScopeChange
-    && previous.onSelectCommit === next.onSelectCommit
-    && previous.onSelectCommitFile === next.onSelectCommitFile
-    && previous.onCopyCommit === next.onCopyCommit
-    && previous.onCommitContextAction === next.onCommitContextAction
-    && previous.onCommitFileContextAction === next.onCommitFileContextAction
-    && previous.onDownloadImage === next.onDownloadImage
-    && previous.onDownloadVideo === next.onDownloadVideo
-    && previous.onWrapLinesChange === next.onWrapLinesChange;
+  const keys = Object.keys(next) as Array<keyof HistoryViewProps>;
+  if (Object.keys(previous).length !== keys.length) return false;
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    if (!Object.is(previous[key], next[key])) return false;
+  }
+  return true;
 }
 
 const HistoryView = memo(function HistoryView({
