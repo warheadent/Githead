@@ -4,8 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
+import { CHANGE_ADDED, CHANGE_LFS, type AnalyticsHistory } from "./gitAnalyticsHistory";
 import { NodeProcessRunner, type ProcessRunner, type ProcessRunOptions } from "./processRunner";
-import { fileExtension, RepositoryAnalyticsService } from "./repositoryAnalyticsService";
+import { decodeStoredHistory, encodeStoredHistory, fileExtension, RepositoryAnalyticsService } from "./repositoryAnalyticsService";
 
 class RecordingRunner implements ProcessRunner {
   readonly commands: string[][] = [];
@@ -265,4 +266,59 @@ describe("fileExtension", () => {
     expect(fileExtension("dir/.gitattributes")).toBe(".gitattributes");
     expect(fileExtension("Makefile")).toBe("");
   });
+});
+
+describe("analytics binary history cache encoding", () => {
+  it("round-trips commits, typed arrays, LFS sizes, and UTF-8 metadata", () => {
+    const history: AnalyticsHistory = {
+      head: "a".repeat(40),
+      truncated: true,
+      paths: ["src/app.ts", "Content/Héllo/Hero.uasset"],
+      identities: [{ name: "Ada Lovelace", email: "ada@example.test" }],
+      commits: [
+        {
+          hash: "a".repeat(40),
+          time: 1_700_000_000,
+          tzOffsetMinutes: -420,
+          identity: 0,
+          merge: false,
+          changes: new Int32Array([0, 12, 3, 0, 1, 0, 0, CHANGE_ADDED | CHANGE_LFS]),
+          lfsSizes: new Float64Array([0, 5_000_000])
+        },
+        {
+          hash: "b".repeat(40),
+          time: -86_400,
+          tzOffsetMinutes: 330,
+          identity: 0,
+          merge: true,
+          changes: new Int32Array(0)
+        }
+      ]
+    };
+
+    const encoded = encodeStoredHistory("repo-key", history);
+    const decoded = decodeStoredHistory(encoded, "repo-key");
+    expect(decoded).toEqual(history);
+    expect(decodeStoredHistory(encoded, "other-key")).toBeNull();
+    expect(decodeStoredHistory(encoded.subarray(0, encoded.byteLength - 5), "repo-key")).toBeNull();
+    expect(decodeStoredHistory(Buffer.from('{"version":2}'), "repo-key")).toBeNull();
+  });
+
+  it("cleans up legacy .json.gz cache files and skips cat-file for tiny non-LFS blobs", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await fs.mkdir(cacheDirectory, { recursive: true });
+      const legacy = path.join(cacheDirectory, "legacy.json.gz");
+      await fs.writeFile(legacy, "old-cache");
+      await fs.writeFile(path.join(repo, "tiny.txt"), "hi\n");
+      git("add", ".");
+      git("commit", "-qm", "Tiny");
+
+      const runner = new RecordingRunner();
+      const service = new RepositoryAnalyticsService(runner, { cacheDirectory });
+      const result = await service.getAnalytics({ repoPath: repo, excludePaths: false, excludedPathPatterns: [] });
+      expect(result.assets.treeFiles).toBe(1);
+      expect(runner.commands.some((args) => args.includes("cat-file") && args.includes("--batch"))).toBe(false);
+      await expect(fs.access(legacy)).rejects.toThrow();
+    });
+  }, 30_000);
 });

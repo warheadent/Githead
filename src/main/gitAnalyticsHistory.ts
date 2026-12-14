@@ -1,12 +1,10 @@
 import os from "node:os";
-import { parseGitLfsPointer } from "./gitLfs";
+import { LFS_POINTER_MAX_BYTES, LFS_POINTER_MIN_BYTES, parseGitLfsPointer } from "./gitLfs";
 import type { ProcessRunner } from "./processRunner";
 
 const RECORD_SEPARATOR = "\x1e";
 const FIELD_SEPARATOR = "\x1f";
 const GITLINK_MODE = "160000";
-/** Git LFS pointer files are at most 1 KiB by specification. */
-const LFS_POINTER_MAX_BYTES = 1024;
 
 export const CHANGE_STRIDE = 4;
 export const CHANGE_BINARY = 1;
@@ -417,7 +415,8 @@ export async function readLfsPointerSizes(
     if (check.exitCode !== 0) throw new Error(check.error || check.stderr.trim() || "Unable to inspect Git objects.");
     for (const line of check.stdout.split("\n")) {
       const [oid = "", type = "", size = ""] = line.split(" ");
-      if (type === "blob" && Number(size) <= LFS_POINTER_MAX_BYTES) small.push(oid);
+      const bytes = Number(size);
+      if (type === "blob" && bytes >= LFS_POINTER_MIN_BYTES && bytes <= LFS_POINTER_MAX_BYTES) small.push(oid);
     }
   }
   for (let start = 0; start < small.length; start += 20_000) {
