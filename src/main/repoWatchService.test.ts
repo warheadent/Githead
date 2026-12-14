@@ -8,6 +8,7 @@ import { RepoWatchService, type RepoWatchFactory, type RepoWatcherLike, type Rep
 
 class FakeWatcher extends EventEmitter implements RepoWatcherLike {
   close = vi.fn();
+  prune = vi.fn<(relativePath: string) => void>();
   ready?: Promise<void>;
 
   constructor(
@@ -374,7 +375,7 @@ describe("RepoWatchService", () => {
     expect(fixture.send).not.toHaveBeenCalled();
   });
 
-  it("recomputes ignored directories and restarts the content watcher when .gitignore changes", async () => {
+  it("updates the live content watcher in-place and prunes newly ignored directories when .gitignore adds ignores", async () => {
     let ignored = ["dist"];
     const resolveIgnoredDirectories = vi.fn(async () => ignored);
     const fixture = createWatchFixture();
@@ -387,10 +388,38 @@ describe("RepoWatchService", () => {
     await vi.advanceTimersByTimeAsync(750);
 
     expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(fixture.content()).toBe(first);
+    expect(first.prune).toHaveBeenCalledTimes(1);
+    expect(first.prune).toHaveBeenCalledWith("node_modules");
+    expect(first.isIgnored("node_modules/a.js")).toBe(true);
+    expect(fixture.metadata(gitDir).close).not.toHaveBeenCalled();
+
+    // Events under the newly ignored directory are dropped immediately.
+    fixture.emitChange("node_modules/a.js");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+    expect(fixture.send).toHaveBeenLastCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem" }));
+  });
+
+  it("recomputes ignored directories and restarts the content watcher when .gitignore un-ignores a directory", async () => {
+    let ignored = ["dist", "node_modules"];
+    const resolveIgnoredDirectories = vi.fn(async () => ignored);
+    const fixture = createWatchFixture();
+    fixture.service.watchRepo(repoPath, metadataTargets, { resolveIgnoredDirectories });
+    await settle();
+    const first = fixture.content();
+
+    ignored = ["dist"];
+    fixture.emitChange(".gitignore");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
     expect(first.close).toHaveBeenCalledTimes(1);
     const second = fixture.content();
     expect(second).not.toBe(first);
-    expect(second.isIgnored("node_modules/a.js")).toBe(true);
+    expect(second.isIgnored("node_modules/a.js")).toBe(false);
+    expect(second.isIgnored("dist/a.js")).toBe(true);
     expect(fixture.metadata(gitDir).close).not.toHaveBeenCalled();
 
     // Stale events from the replaced watcher are dropped.
@@ -403,7 +432,7 @@ describe("RepoWatchService", () => {
   });
 
   it("refreshes once a restarted background watcher finishes walking the tree", async () => {
-    let ignored = ["dist"];
+    let ignored = ["dist", "node_modules"];
     const resolveIgnoredDirectories = vi.fn(async () => ignored);
     const fixture = createWatchFixture();
     let finishWalk: (() => void) | undefined;
@@ -421,7 +450,7 @@ describe("RepoWatchService", () => {
     await settle();
     const first = fixture.content();
 
-    ignored = ["dist", "node_modules"];
+    ignored = ["dist"];
     fixture.emitChange(".gitignore");
     await vi.advanceTimersByTimeAsync(750);
     expect(fixture.content()).not.toBe(first);
@@ -448,7 +477,7 @@ describe("RepoWatchService", () => {
     expect(fixture.content().close).not.toHaveBeenCalled();
   });
 
-  it("stops watching a newly created ignored directory", async () => {
+  it("stops watching a newly created ignored directory without restarting the content watcher", async () => {
     let ignored: string[] = [];
     const resolveIgnoredDirectories = vi.fn(async () => ignored);
     const fixture = createWatchFixture();
@@ -466,8 +495,237 @@ describe("RepoWatchService", () => {
     expect(fixture.isDirectory).toHaveBeenCalledTimes(2);
     expect(fixture.isDirectory).toHaveBeenCalledWith(path.join(path.resolve(repoPath), "node_modules"));
     expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(fixture.content()).toBe(first);
+    expect(first.prune).toHaveBeenCalledTimes(1);
+    expect(first.prune).toHaveBeenCalledWith("node_modules");
+    expect(first.isIgnored("node_modules/b.js")).toBe(true);
+  });
+
+  it("checks only candidate directories without a full scan when new directories appear", async () => {
+    const resolveIgnoredDirectories = vi.fn(async () => ["dist"]);
+    const resolveIgnoredDirectoryCandidates = vi.fn(async (candidates: readonly string[]) =>
+      candidates.filter((candidate) => candidate === "node_modules" || candidate.startsWith("node_modules/"))
+    );
+    const fixture = createWatchFixture();
+    fixture.isDirectory.mockImplementation(async (absolutePath) =>
+      absolutePath.endsWith("node_modules") || absolutePath.endsWith("nested") || absolutePath.endsWith("feature")
+    );
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    // New non-ignored directory: candidate check only, no full scan, no prune, no restart.
+    fixture.emitChange("src/feature", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(1);
+    expect(resolveIgnoredDirectoryCandidates).toHaveBeenCalledTimes(1);
+    expect(resolveIgnoredDirectoryCandidates).toHaveBeenCalledWith(["src/feature"]);
+    expect(first.prune).not.toHaveBeenCalled();
+    expect(first.close).not.toHaveBeenCalled();
+
+    // New ignored directory with nested child: candidate check only, prunes only the top-level directory.
+    fixture.emitChange("node_modules", "rename");
+    fixture.emitChange("node_modules/nested", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(1);
+    expect(resolveIgnoredDirectoryCandidates).toHaveBeenCalledTimes(2);
+    expect(resolveIgnoredDirectoryCandidates).toHaveBeenLastCalledWith(["node_modules", "node_modules/nested"]);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(fixture.content()).toBe(first);
+    expect(first.prune).toHaveBeenCalledTimes(1);
+    expect(first.prune).toHaveBeenCalledWith("node_modules");
+    expect(first.isIgnored("node_modules/nested/index.js")).toBe(true);
+
+    // Subsequent events inside the newly ignored directory are dropped.
+    fixture.send.mockClear();
+    fixture.emitChange("node_modules/nested/index.js", "change");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it("updates the live ignore predicate in-place when the watcher has no prune method", async () => {
+    const resolveIgnoredDirectories = vi.fn(async () => []);
+    const resolveIgnoredDirectoryCandidates = vi.fn(async () => ["build"]);
+    const fixture = createWatchFixture();
+    fixture.watchFactory.mockImplementation((watchedPath, options, listener) => {
+      const watcher = new FakeWatcher(path.resolve(watchedPath), options, listener);
+      // Simulate Windows/macOS native fs.watch which has no per-directory prune method.
+      (watcher as { prune?: unknown }).prune = undefined;
+      fixture.watchers.push(watcher);
+      return watcher;
+    });
+    fixture.isDirectory.mockResolvedValue(true);
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    fixture.emitChange("build", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(first.close).not.toHaveBeenCalled();
+    expect(fixture.content()).toBe(first);
+    expect(first.isIgnored("build/out.js")).toBe(true);
+
+    fixture.send.mockClear();
+    fixture.emitChange("build/out.js", "change");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it("treats subsuming a child ignore under an ancestor as monotonic without restarting", async () => {
+    let ignored = ["dist/sub"];
+    const resolveIgnoredDirectories = vi.fn(async () => ignored);
+    const fixture = createWatchFixture();
+    fixture.service.watchRepo(repoPath, undefined, { resolveIgnoredDirectories });
+    await settle();
+    const first = fixture.content();
+
+    ignored = ["dist"];
+    fixture.emitChange(".gitignore");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(first.close).not.toHaveBeenCalled();
+    expect(fixture.content()).toBe(first);
+    expect(first.prune).toHaveBeenCalledTimes(1);
+    expect(first.prune).toHaveBeenCalledWith("dist");
+    expect(first.isIgnored("dist/other.js")).toBe(true);
+    expect(first.isIgnored("dist/sub/file.js")).toBe(true);
+  });
+
+  it("restarts the content watcher when an ignore narrows from parent to child", async () => {
+    let ignored = ["dist"];
+    const resolveIgnoredDirectories = vi.fn(async () => ignored);
+    const fixture = createWatchFixture();
+    fixture.service.watchRepo(repoPath, undefined, { resolveIgnoredDirectories });
+    await settle();
+    const first = fixture.content();
+
+    ignored = ["dist/sub"];
+    fixture.emitChange(".gitignore");
+    await vi.advanceTimersByTimeAsync(750);
+
     expect(first.close).toHaveBeenCalledTimes(1);
-    expect(fixture.content().isIgnored("node_modules/b.js")).toBe(true);
+    const second = fixture.content();
+    expect(second).not.toBe(first);
+    expect(second.isIgnored("dist/other.js")).toBe(false);
+    expect(second.isIgnored("dist/sub/file.js")).toBe(true);
+  });
+
+  it("keeps watching .githead even when candidate check reports it as ignored", async () => {
+    const resolveIgnoredDirectories = vi.fn(async () => []);
+    const resolveIgnoredDirectoryCandidates = vi.fn(async () => [".githead"]);
+    const fixture = createWatchFixture();
+    fixture.isDirectory.mockResolvedValue(true);
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    fixture.emitChange(".githead", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(first.prune).not.toHaveBeenCalled();
+    expect(first.isIgnored(".githead/actions.local.toml")).toBe(false);
+  });
+
+  it("lets a .gitignore full refresh supersede an in-flight candidate check", async () => {
+    let fullIgnored: string[] = [];
+    const resolveIgnoredDirectories = vi.fn(async () => fullIgnored);
+    let resolvePendingCandidates: ((value: string[]) => void) | undefined;
+    const resolveIgnoredDirectoryCandidates = vi.fn(() => new Promise<string[]>((resolve) => {
+      resolvePendingCandidates = resolve;
+    }));
+    const fixture = createWatchFixture();
+    fixture.isDirectory.mockResolvedValue(true);
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    // Start a candidate check for `dist` that stays in flight.
+    fixture.emitChange("dist", "rename");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(resolveIgnoredDirectoryCandidates).toHaveBeenCalledTimes(1);
+
+    // Meanwhile `.gitignore` changes so `dist` is NOT ignored.
+    fullIgnored = [];
+    fixture.emitChange(".gitignore", "change");
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Stale candidate check resolves claiming `dist` was ignored.
+    resolvePendingCandidates?.(["dist"]);
+    await vi.advanceTimersByTimeAsync(750);
+
+    // Full refresh superseded the stale candidate result, so `dist` stays watched.
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
+    expect(first.prune).not.toHaveBeenCalled();
+    expect(first.isIgnored("dist/app.js")).toBe(false);
+  });
+
+  it("falls back to a full ignore refresh when candidate ignore check fails", async () => {
+    let fullIgnored = ["dist"];
+    const resolveIgnoredDirectories = vi.fn(async () => fullIgnored);
+    const resolveIgnoredDirectoryCandidates = vi.fn(async () => {
+      throw new Error("fatal: Pathspec 'mod/newdir' is in submodule 'mod'");
+    });
+    const fixture = createWatchFixture();
+    fixture.isDirectory.mockResolvedValue(true);
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    fullIgnored = ["dist", "build"];
+    fixture.emitChange("mod/newdir", "rename");
+    fixture.emitChange("build", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(first.prune).toHaveBeenCalledWith("build");
+    expect(first.isIgnored("dist/a.js")).toBe(true);
+    expect(first.isIgnored("build/a.js")).toBe(true);
+  });
+
+  it("falls back to a full ignore refresh when a burst exceeds the per-burst candidate cap", async () => {
+    let fullIgnored: string[] = [];
+    const resolveIgnoredDirectories = vi.fn(async () => fullIgnored);
+    const resolveIgnoredDirectoryCandidates = vi.fn(async () => []);
+    const fixture = createWatchFixture();
+    fixture.isDirectory.mockResolvedValue(true);
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories,
+      resolveIgnoredDirectoryCandidates
+    });
+    await settle();
+    const first = fixture.content();
+
+    fullIgnored = ["dist"];
+    for (let index = 0; index < 32; index += 1) {
+      fixture.emitChange(`dir-${index}`, "rename");
+    }
+    // 33rd candidate overflows MAX_DIRECTORY_CANDIDATES_PER_BURST.
+    fixture.emitChange("dist", "rename");
+    await vi.advanceTimersByTimeAsync(750);
+
+    expect(resolveIgnoredDirectoryCandidates).not.toHaveBeenCalled();
+    expect(resolveIgnoredDirectories).toHaveBeenCalledTimes(2);
+    expect(first.close).not.toHaveBeenCalled();
+    expect(first.prune).toHaveBeenCalledWith("dist");
+    expect(first.isIgnored("dist/bundle.js")).toBe(true);
   });
 
   it("checks a new non-ignored directory only once", async () => {
