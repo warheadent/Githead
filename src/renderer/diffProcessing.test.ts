@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
+import { createHunkPatch } from "./diffParser";
 import { processDiff } from "./diffProcessing";
 import { processDiffPlain } from "./diffProcessingPlain";
+import { MAX_TOKENIZED_CODE_LENGTH } from "./syntaxHighlighter";
 
 const INPUT = {
   filePath: "src/example.ts",
@@ -37,5 +39,26 @@ describe("diff processing", () => {
     expect(result.highlightedRows.flat().map((row) => row.value)).toEqual(
       result.groups.flatMap((group) => group.rows.map((row) => row.text))
     );
+  });
+
+  it("defers hunk patch concatenation during processing and builds patches on demand", () => {
+    const result = processDiff(INPUT);
+    const hunk = result.groups[1]!;
+
+    expect(hunk.patch).toBeNull();
+    expect(createHunkPatch(hunk)).toBe(`${INPUT.text}\n`);
+  });
+
+  it("skips highlighting across multi-hunk diffs that exceed MAX_TOKENIZED_CODE_LENGTH", () => {
+    const hunkCount = 40;
+    const linesPerHunk = Math.ceil((MAX_TOKENIZED_CODE_LENGTH + 20_000) / (hunkCount * 65));
+    const text = Array.from({ length: hunkCount }, (_, hunk) => [
+      `@@ -${hunk * 200 + 1},${linesPerHunk} +${hunk * 200 + 1},${linesPerHunk} @@`,
+      ...Array.from({ length: linesPerHunk }, (_, line) => `+export const value_${hunk}_${line} = "${"x".repeat(35)}";`)
+    ].join("\n")).join("\n");
+
+    const result = processDiff({ filePath: "src/large.ts", text, truncated: false });
+
+    expect(result.highlightedRows.flat().every((row) => row.kind === "plain")).toBe(true);
   });
 });

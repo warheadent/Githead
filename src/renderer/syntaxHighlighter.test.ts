@@ -202,6 +202,68 @@ describe("highlightDiffRows", () => {
     expect(result[1]?.value).not.toContain("<script>");
     expect(result[1]?.value).not.toContain("</script>");
   });
+
+  it("keeps diffs exceeding MAX_TOKENIZED_CODE_LENGTH plain without calling Highlight.js", () => {
+    const lineCount = Math.ceil(MAX_TOKENIZED_CODE_LENGTH / 50) + 10;
+    const addedLines = Array.from({ length: lineCount }, (_, index) => `+const item${index} = "${"a".repeat(30)}";`);
+    const rows = parseUnifiedDiff([`@@ -0,0 +1,${lineCount} @@`, ...addedLines].join("\n"));
+    const highlightSpy = vi.spyOn(hljs, "highlight");
+
+    try {
+      const result = highlightDiffRows("src/large.ts", rows);
+
+      expect(highlightSpy).not.toHaveBeenCalled();
+      expect(result.every((row) => row.kind === "plain")).toBe(true);
+    } finally {
+      highlightSpy.mockRestore();
+    }
+  });
+
+  it("tokenizes a long leading context prefix only once when it ends in root state", () => {
+    const context = Array.from({ length: 40 }, (_, index) => ` const value${index} = ${index};`);
+    const rows = parseUnifiedDiff([
+      "@@ -1,41 +1,41 @@",
+      ...context,
+      "-const removed = false;",
+      "+const added = true;"
+    ].join("\n"));
+    const highlightSpy = vi.spyOn(hljs, "highlight");
+
+    try {
+      const result = highlightDiffRows("src/example.ts", rows);
+
+      expect(result[1]?.value).toContain("hljs-keyword");
+      expect(result[41]?.value).toContain("hljs-literal");
+      expect(result[42]?.value).toContain("hljs-literal");
+      // The 40-line prefix appears in only one hljs.highlight call, not both old and new passes.
+      const callsWithPrefix = highlightSpy.mock.calls.filter(([code]) => code.includes("const value0 = 0;"));
+      expect(callsWithPrefix).toHaveLength(1);
+    } finally {
+      highlightSpy.mockRestore();
+    }
+  });
+
+  it("falls back to separate streams when a long leading context prefix leaves an open multiline comment", () => {
+    const commentLines = Array.from({ length: 20 }, (_, index) => `  * line ${index}`);
+    const rows = parseUnifiedDiff([
+      "@@ -1,23 +1,22 @@",
+      " /**",
+      ...commentLines,
+      "- * old false",
+      "- */",
+      "+ */ bool added = false;",
+      " bool context = false;"
+    ].join("\n"));
+
+    const result = highlightDiffRows("src/example.cpp", rows);
+
+    expect(result[22]?.value).toContain("hljs-comment");
+    expect(result[23]?.value).toContain("hljs-comment");
+    expect(result[24]?.value).toContain("hljs-comment");
+    expect(result[24]?.value).toContain("hljs-literal");
+    expect(result[25]?.value).not.toContain("hljs-comment");
+    expect(result[25]?.value).toContain("hljs-literal");
+  });
 });
 
 describe("highlightCode", () => {

@@ -1,13 +1,13 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { GitDiffSide } from "../shared/types";
-import { LoadingState } from "./LoadingState";
-import { createLinePatch, type DiffRow, type DiffRowGroup } from "./diffParser";
-import { createDiffProcessingSession, type ProcessedDiff } from "./diffProcessingClient";
+import { createHunkPatch, createLinePatch, hasHunkPatch, type DiffRow, type DiffRowGroup } from "./diffParser";
+import { createDiffProcessingSession, getCachedProcessedDiff } from "./diffProcessingClient";
+import { parseDiffGroups } from "./diffProcessingPlain";
 import { DIFF_ROW_GUTTER_PX, planDiffRender, type DiffRenderChunk, type DiffRenderPlan } from "./diffRenderPlan";
-import type { HighlightedCode } from "./syntaxHighlighter";
+import { canHighlightDiff, type HighlightedCode } from "./syntaxHighlighter";
 import { selectionIntersectsElement, useSelectionSafeValue } from "./useSelectionSafeValue";
 
 export interface DiffHunkAction {
@@ -25,6 +25,18 @@ const MIN_MOUNT_STEP_ROWS = 64;
 const MAX_MOUNT_STEP_ROWS = 2048;
 
 type DiffActionVerb = "Stage" | "Unstage";
+
+/** Keeps hunk-toolbar disabled updates out of chunk props so toggling disabled skips chunk re-renders. */
+const DiffActionsDisabledContext = createContext(false);
+
+function hasHighlightedCode(highlightedRows: readonly (readonly HighlightedCode[])[]): boolean {
+  for (const groupRows of highlightedRows) {
+    for (const row of groupRows) {
+      if (row.kind === "highlighted") return true;
+    }
+  }
+  return false;
+}
 
 interface MountProgress {
   plan: DiffRenderPlan | null;
@@ -105,27 +117,42 @@ export const DiffRows = memo(function DiffRows({
   filePath,
   text,
   truncated,
-  hunkAction
+  hunkAction,
+  groups: parsedGroups
 }: {
   filePath: string;
   text: string;
   truncated: boolean;
   hunkAction?: DiffHunkAction | undefined;
+  groups?: DiffRowGroup[] | undefined;
 }): ReactNode {
   const [discardTarget, setDiscardTarget] = useState<{ patch: string; filePath: string; text: string } | null>(null);
   const discardTargetCurrent = discardTarget?.filePath === filePath && discardTarget.text === text;
   const sessionRef = useRef<ReturnType<typeof createDiffProcessingSession> | null>(null);
   const {
-    value: processedValue,
-    requestValue: requestProcessedValue,
+    value: highlightedValue,
+    requestValue: requestHighlightedValue,
     rootRef,
     onPointerDownCapture
   } = useSelectionSafeValue<{
     filePath: string;
     text: string;
     truncated: boolean;
-    result: ProcessedDiff;
+    highlightedRows: HighlightedCode[][];
   } | null>(null);
+
+  const fallbackGroups = useMemo(
+    () => parsedGroups ? null : parseDiffGroups({ filePath, text, truncated }),
+    [filePath, parsedGroups, text, truncated]
+  );
+  const groups = parsedGroups ?? fallbackGroups!;
+  const plan = useMemo(() => planDiffRender(groups), [groups]);
+
+  const needsHighlighting = canHighlightDiff(filePath, text);
+  const cached = needsHighlighting ? getCachedProcessedDiff({ filePath, text, truncated }) : null;
+  const cachedHighlightedRows = cached && hasHighlightedCode(cached.highlightedRows)
+    ? cached.highlightedRows
+    : null;
 
   useEffect(() => {
     const session = createDiffProcessingSession();
@@ -138,25 +165,33 @@ export const DiffRows = memo(function DiffRows({
 
   useEffect(() => {
     const session = sessionRef.current;
-    if (!session) return;
+    if (!session || !needsHighlighting || cachedHighlightedRows) return;
     let cancelled = false;
 
     void session.process({ filePath, text, truncated }).then((result) => {
-      if (!cancelled && result) requestProcessedValue({ filePath, text, truncated, result });
+      if (!cancelled && result && hasHighlightedCode(result.highlightedRows)) {
+        requestHighlightedValue({
+          filePath,
+          text,
+          truncated,
+          highlightedRows: result.highlightedRows
+        });
+      }
     });
 
     return () => {
       cancelled = true;
       session.cancel();
     };
-  }, [filePath, requestProcessedValue, text, truncated]);
+  }, [cachedHighlightedRows, filePath, needsHighlighting, requestHighlightedValue, text, truncated]);
 
-  const processed = processedValue?.filePath === filePath
-    && processedValue.text === text
-    && processedValue.truncated === truncated
-    ? processedValue.result
-    : null;
-  const plan = useMemo(() => processed ? planDiffRender(processed.groups) : null, [processed]);
+  const highlightedRows = cachedHighlightedRows ?? (
+    highlightedValue?.filePath === filePath
+      && highlightedValue.text === text
+      && highlightedValue.truncated === truncated
+      ? highlightedValue.highlightedRows
+      : undefined
+  );
 
   // Chunks near the viewport, from the IntersectionObserver. A new plan mounts them first.
   const nearViewportRef = useRef(new Set<number>());
@@ -213,15 +248,18 @@ export const DiffRows = memo(function DiffRows({
     return () => observer.disconnect();
   }, [plan, rootRef]);
 
-  // Rows read the action through refs, so a background refresh that toggles `disabled` re-renders
-  // only the hunk toolbars. The fieldset disables every line action at once.
+  // Rows read the action through refs and toolbars read `disabled` through context, so a background
+  // refresh that toggles `disabled` re-renders only the hunk toolbars without touching chunks or rows.
+  // The fieldset disables every line action at once.
   const hunkActionRef = useRef(hunkAction);
   useLayoutEffect(() => {
     hunkActionRef.current = hunkAction;
   });
-  const applyHunk = useCallback((patch: string): void => {
+  const applyHunk = useCallback((group: DiffRowGroup): void => {
     const action = hunkActionRef.current;
-    if (action && !action.disabled) action.onApply(patch);
+    if (!action || action.disabled) return;
+    const patch = createHunkPatch(group);
+    if (patch) action.onApply(patch);
   }, []);
   const applyLine = useCallback((group: DiffRowGroup, rowIndex: number): void => {
     const action = hunkActionRef.current;
@@ -229,8 +267,9 @@ export const DiffRows = memo(function DiffRows({
     const patch = createLinePatch(group, rowIndex, action.side);
     if (patch) action.onApply(patch);
   }, []);
-  const requestDiscard = useCallback((patch: string): void => {
-    setDiscardTarget({ patch, filePath, text });
+  const requestDiscard = useCallback((group: DiffRowGroup): void => {
+    const patch = createHunkPatch(group);
+    if (patch) setDiscardTarget({ patch, filePath, text });
   }, [filePath, text]);
 
   const actionVerb: DiffActionVerb | null = hunkAction ? (hunkAction.side === "unstaged" ? "Stage" : "Unstage") : null;
@@ -238,8 +277,7 @@ export const DiffRows = memo(function DiffRows({
   const canDiscard = Boolean(hunkAction?.onDiscard);
 
   return (
-    <div className="diff-rows" ref={rootRef} aria-busy={!processed || progress.pending > 0} onPointerDownCapture={onPointerDownCapture}>
-      {!processed ? <LoadingState label="Processing diff" className="min-h-32" /> : null}
+    <div className="diff-rows" ref={rootRef} aria-busy={progress.pending > 0} onPointerDownCapture={onPointerDownCapture}>
       <Dialog open={Boolean(discardTarget && discardTargetCurrent && hunkAction?.onDiscard)} onOpenChange={(open) => { if (!open) setDiscardTarget(null); }}>
         <DialogContent>
           <DialogHeader>
@@ -255,25 +293,27 @@ export const DiffRows = memo(function DiffRows({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {processed && plan ? (
-        <fieldset className="diff-rows-content" role="presentation" disabled={actionsDisabled}>
-          {plan.chunks.map((chunk) => (
-            <DiffRowChunk
-              key={chunk.index}
-              chunk={chunk}
-              groups={processed.groups}
-              highlightedRows={processed.highlightedRows}
-              mounted={progress.mounted[chunk.index] !== 0}
-              actionVerb={actionVerb}
-              actionsDisabled={actionsDisabled}
-              canDiscard={canDiscard}
-              onApplyHunk={applyHunk}
-              onRequestDiscard={requestDiscard}
-              onApplyLine={applyLine}
-            />
-          ))}
-        </fieldset>
-      ) : null}
+      <fieldset className="diff-rows-content" role="presentation" disabled={actionsDisabled}>
+        <DiffActionsDisabledContext.Provider value={actionsDisabled}>
+          {plan.chunks.map((chunk) => {
+            const mounted = progress.mounted[chunk.index] !== 0;
+            return (
+              <DiffRowChunk
+                key={chunk.index}
+                chunk={chunk}
+                groups={groups}
+                highlightedRows={mounted ? highlightedRows : undefined}
+                mounted={mounted}
+                actionVerb={actionVerb}
+                canDiscard={canDiscard}
+                onApplyHunk={applyHunk}
+                onRequestDiscard={requestDiscard}
+                onApplyLine={applyLine}
+              />
+            );
+          })}
+        </DiffActionsDisabledContext.Provider>
+      </fieldset>
     </div>
   );
 });
@@ -289,7 +329,6 @@ const DiffRowChunk = memo(function DiffRowChunk({
   highlightedRows,
   mounted,
   actionVerb,
-  actionsDisabled,
   canDiscard,
   onApplyHunk,
   onRequestDiscard,
@@ -297,12 +336,11 @@ const DiffRowChunk = memo(function DiffRowChunk({
 }: DiffRowActionProps & {
   chunk: DiffRenderChunk;
   groups: readonly DiffRowGroup[];
-  highlightedRows: readonly (readonly HighlightedCode[])[];
+  highlightedRows: readonly (readonly HighlightedCode[])[] | undefined;
   mounted: boolean;
-  actionsDisabled: boolean;
   canDiscard: boolean;
-  onApplyHunk: (patch: string) => void;
-  onRequestDiscard: (patch: string) => void;
+  onApplyHunk: (group: DiffRowGroup) => void;
+  onRequestDiscard: (group: DiffRowGroup) => void;
 }): ReactNode {
   const style = {
     "--diff-chunk-width": `calc(${DIFF_ROW_GUTTER_PX}px + ${chunk.columns}ch)`,
@@ -322,7 +360,7 @@ const DiffRowChunk = memo(function DiffRowChunk({
               group={group}
               row={row}
               rowIndex={rowIndex}
-              highlighted={highlightedRows[piece.groupIndex]?.[rowIndex]}
+              highlighted={highlightedRows?.[piece.groupIndex]?.[rowIndex]}
               actionVerb={actionVerb}
               onApplyLine={onApplyLine}
             />
@@ -334,10 +372,8 @@ const DiffRowChunk = memo(function DiffRowChunk({
           <div className="diff-hunk-block" key={piece.groupIndex}>
             {piece.startsHunk ? (
               <DiffHunkToolbar
-                header={group.rows[0]?.text ?? ""}
-                patch={group.patch}
+                group={group}
                 actionVerb={actionVerb}
-                disabled={actionsDisabled}
                 canDiscard={canDiscard}
                 onApply={onApplyHunk}
                 onRequestDiscard={onRequestDiscard}
@@ -352,40 +388,39 @@ const DiffRowChunk = memo(function DiffRowChunk({
 });
 
 const DiffHunkToolbar = memo(function DiffHunkToolbar({
-  header,
-  patch,
+  group,
   actionVerb,
-  disabled,
   canDiscard,
   onApply,
   onRequestDiscard
 }: {
-  header: string;
-  patch: string | null;
+  group: DiffRowGroup;
   actionVerb: DiffActionVerb | null;
-  disabled: boolean;
   canDiscard: boolean;
-  onApply: (patch: string) => void;
-  onRequestDiscard: (patch: string) => void;
+  onApply: (group: DiffRowGroup) => void;
+  onRequestDiscard: (group: DiffRowGroup) => void;
 }): ReactNode {
+  const disabled = useContext(DiffActionsDisabledContext);
+  const header = group.rows[0]?.text ?? "";
+  const actionable = hasHunkPatch(group);
   const label = actionVerb === "Stage" ? "Stage hunk" : "Unstage hunk";
   return (
     <div className="diff-hunk-toolbar">
       <span className="diff-hunk-header">{header}</span>
       <span className="diff-hunk-actions">
-        {canDiscard && patch ? (
+        {canDiscard && actionable ? (
           <Button
             type="button"
             variant="ghost"
             size="xs"
             className="diff-hunk-action"
             disabled={disabled}
-            onClick={() => onRequestDiscard(patch)}
+            onClick={() => onRequestDiscard(group)}
           >
             Discard hunk
           </Button>
         ) : null}
-        {actionVerb && patch ? (
+        {actionVerb && actionable ? (
           <Button
             type="button"
             variant="ghost"
@@ -393,7 +428,7 @@ const DiffHunkToolbar = memo(function DiffHunkToolbar({
             className="diff-hunk-action"
             aria-label={label}
             disabled={disabled}
-            onClick={() => onApply(patch)}
+            onClick={() => onApply(group)}
           >
             {label}
           </Button>

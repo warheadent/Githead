@@ -131,5 +131,17 @@ describe("DiffRows", () => {
     expect(onApply).toHaveBeenCalledTimes(1);
     expect(onApply.mock.calls[0]![0]).toContain("+const value1 = 1;");
     expect(onApply.mock.calls[0]![0]).not.toContain("+const value2 = 2;");
+
+    fireEvent.click(screen.getByRole("button", { name: "Stage hunk" }));
+    expect(onApply).toHaveBeenCalledTimes(2);
+    expect(onApply.mock.calls[1]![0]).toContain("diff --git a/file.ts b/file.ts");
+    expect(onApply.mock.calls[1]![0]).toContain("+const value2 = 2;");
+  });
+
+  it("renders initial plain rows immediately on first render without a loading state", () => {
+    render(<DiffRows filePath="file.ts" text={additionDiff(500)} truncated={false} />);
+
+    expect(rows().length).toBeGreaterThan(0);
+    expect(screen.queryByText("Processing diff")).toBeNull();
   });
 });

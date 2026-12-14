@@ -59,6 +59,14 @@ export class DiffProcessingService {
     this.requestTimeoutMs = toPositiveInteger(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
   }
 
+  getCached(input: DiffProcessingInput): ProcessedDiff | null {
+    if (this.disposed) {
+      return null;
+    }
+
+    return this.cache.get(createCacheKey(input)) ?? null;
+  }
+
   createSession(): DiffProcessingSession {
     const sessionId = this.nextSessionId;
     this.nextSessionId += 1;
@@ -311,6 +319,10 @@ let sharedService: DiffProcessingService | null = null;
 export function createDiffProcessingSession(): DiffProcessingSession {
   sharedService ??= new DiffProcessingService();
   return sharedService.createSession();
+}
+
+export function getCachedProcessedDiff(input: DiffProcessingInput): ProcessedDiff | null {
+  return sharedService?.getCached(input) ?? null;
 }
 
 function createBrowserWorker(): DiffWorkerLike | null {

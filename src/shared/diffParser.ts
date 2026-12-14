@@ -22,6 +22,17 @@ export interface DiffRowGroup {
   kind: DiffRowGroupKind;
   rows: DiffRow[];
   patch: string | null;
+  /** File-level header lines (`diff --git`, `---`, `+++`) preceding this hunk, for on-demand patch building. */
+  filePatchLines?: readonly string[] | undefined;
+}
+
+export interface GroupDiffRowsOptions {
+  /**
+   * When false, hunk groups omit the eagerly concatenated `patch` string and keep only
+   * `filePatchLines` so callers can materialize patches on demand via `createHunkPatch`.
+   * Defaults to true.
+   */
+  includePatches?: boolean | undefined;
 }
 
 interface HunkState {
@@ -83,6 +94,23 @@ export function countDiffLineChanges(text: string): DiffLineChangeCounts {
 }
 
 /**
+ * Counts added and deleted lines from already-parsed diff groups so callers that also render
+ * the groups do not scan the diff text a second time.
+ */
+export function countDiffGroupLineChanges(groups: readonly DiffRowGroup[]): DiffLineChangeCounts {
+  const counts: DiffLineChangeCounts = { additions: 0, deletions: 0 };
+
+  for (const group of groups) {
+    for (const row of group.rows) {
+      if (row.kind === "add") counts.additions += 1;
+      else if (row.kind === "delete") counts.deletions += 1;
+    }
+  }
+
+  return counts;
+}
+
+/**
  * The one hunk state machine for unified diffs. It tracks the line counts of the current hunk
  * header, so a `+++` or `---` line is file metadata outside a hunk or after the hunk's lines on
  * that side are used up, and an added or deleted content line (for example `--- note` from a
@@ -90,8 +118,17 @@ export function countDiffLineChanges(text: string): DiffLineChangeCounts {
  */
 function classifyUnifiedDiffLines(text: string, visit: DiffLineVisitor): void {
   let hunkState: HunkState | null = null;
+  let start = 0;
+  const length = text.length;
 
-  for (const line of splitDiffLines(text)) {
+  while (start < length) {
+    let end = text.indexOf("\n", start);
+    const nextStart = end === -1 ? length : end + 1;
+    if (end === -1) end = length;
+    if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
+    const line = text.slice(start, end);
+    start = nextStart;
+
     const hunk = parseHunkHeader(line);
     if (hunk) {
       hunkState = hunk;
@@ -143,28 +180,46 @@ function isFileHeaderLine(line: string, hunk: HunkState): boolean {
   return false;
 }
 
-export function groupDiffRowsByHunk(rows: DiffRow[]): DiffRowGroup[] {
+export function groupDiffRowsByHunk(rows: DiffRow[], options?: GroupDiffRowsOptions): DiffRowGroup[] {
+  const includePatches = options?.includePatches ?? true;
   const groups: DiffRowGroup[] = [];
   let currentRows: DiffRowGroup | null = null;
   let currentHunk: DiffRowGroup | null = null;
+  let currentPatchLines: string[] | null = null;
   let filePatchLines: string[] = [];
+  let sharedFilePatchLines: readonly string[] | undefined;
+
+  const finalizeCurrentHunk = (): void => {
+    if (currentHunk && currentPatchLines) {
+      currentHunk.patch = createPatch(currentPatchLines);
+    }
+    currentHunk = null;
+    currentPatchLines = null;
+  };
 
   for (const row of rows) {
     if (row.kind === "file") {
       filePatchLines = row.patchLine ? [row.patchLine] : [];
+      sharedFilePatchLines = undefined;
     } else if (!currentHunk && row.kind === "meta" && row.patchLine) {
       filePatchLines.push(row.patchLine);
+      sharedFilePatchLines = undefined;
     }
 
     if (row.kind === "hunk") {
-      const patchLines = [
-        ...filePatchLines,
-        ...(row.patchLine ? [row.patchLine] : [])
-      ];
+      finalizeCurrentHunk();
+      if (filePatchLines.length > 0) {
+        sharedFilePatchLines ??= filePatchLines.slice();
+      }
+      if (includePatches) {
+        currentPatchLines = filePatchLines.slice();
+        if (row.patchLine) currentPatchLines.push(row.patchLine);
+      }
       currentHunk = {
         kind: "hunk",
         rows: [row],
-        patch: createPatch(patchLines)
+        patch: null,
+        ...(sharedFilePatchLines ? { filePatchLines: sharedFilePatchLines } : {})
       };
       currentRows = null;
       groups.push(currentHunk);
@@ -173,13 +228,13 @@ export function groupDiffRowsByHunk(rows: DiffRow[]): DiffRowGroup[] {
 
     if (currentHunk && isHunkContentRow(row)) {
       currentHunk.rows.push(row);
-      if (row.patchLine) {
-        currentHunk.patch = appendPatchLine(currentHunk.patch, row.patchLine);
+      if (currentPatchLines && row.patchLine) {
+        currentPatchLines.push(row.patchLine);
       }
       continue;
     }
 
-    currentHunk = null;
+    finalizeCurrentHunk();
 
     if (!currentRows) {
       currentRows = {
@@ -193,7 +248,38 @@ export function groupDiffRowsByHunk(rows: DiffRow[]): DiffRowGroup[] {
     currentRows.rows.push(row);
   }
 
+  finalizeCurrentHunk();
+
   return groups;
+}
+
+/** Reports whether a parsed hunk group has enough patch metadata to produce a Git patch. */
+export function hasHunkPatch(group: DiffRowGroup): boolean {
+  if (group.kind !== "hunk") return false;
+  if (group.patch) return true;
+  if (group.filePatchLines && group.filePatchLines.length > 0) return true;
+  for (const row of group.rows) {
+    if (row.patchLine) return true;
+  }
+  return false;
+}
+
+/** Builds a full hunk patch on demand when `group.patch` was not eagerly materialized. */
+export function createHunkPatch(group: DiffRowGroup): string | null {
+  if (group.kind !== "hunk") return null;
+  if (group.patch) return group.patch;
+  const lines: string[] = [];
+  if (group.filePatchLines) {
+    for (const line of group.filePatchLines) {
+      lines.push(line);
+    }
+  }
+  for (const row of group.rows) {
+    if (row.patchLine) {
+      lines.push(row.patchLine);
+    }
+  }
+  return createPatch(lines);
 }
 
 /**
@@ -211,7 +297,7 @@ export function createLinePatch(
   const header = hunkRow?.patchLine ? parseHunkHeaderDetails(hunkRow.patchLine) : null;
 
   if (
-    !group.patch
+    !hasHunkPatch(group)
     || !hunkRow?.patchLine
     || !header
     || !selectedRow
@@ -220,11 +306,17 @@ export function createLinePatch(
     return null;
   }
 
-  const patchLines = splitDiffLines(group.patch);
-  const hunkHeaderIndex = patchLines.indexOf(hunkRow.patchLine);
-  if (hunkHeaderIndex < 0) return null;
-
-  const filePatchLines = patchLines.slice(0, hunkHeaderIndex);
+  let filePatchLines: readonly string[];
+  if (group.filePatchLines) {
+    filePatchLines = group.filePatchLines;
+  } else if (group.patch) {
+    const patchLines = splitDiffLines(group.patch);
+    const hunkHeaderIndex = patchLines.indexOf(hunkRow.patchLine);
+    if (hunkHeaderIndex < 0) return null;
+    filePatchLines = patchLines.slice(0, hunkHeaderIndex);
+  } else {
+    filePatchLines = [];
+  }
   const changedRowCount = group.rows.filter((row) => row.kind === "add" || row.kind === "delete").length;
   const isPartialFileChange = changedRowCount > 1;
   const isNewFile = filePatchLines.some((line) => line === "--- /dev/null" || line.startsWith("new file mode "));
@@ -305,10 +397,10 @@ export function isTechnicalFileHeader(row: DiffRow): boolean {
 }
 
 function splitDiffLines(text: string): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = text.includes("\r") ? text.split(/\r?\n/) : text.split("\n");
 
-  if (lines.at(-1) === "") {
-    return lines.slice(0, -1);
+  if (lines[lines.length - 1] === "") {
+    lines.pop();
   }
 
   return lines;
@@ -345,7 +437,7 @@ function formatHunkRange(start: number, count: number): string {
   return count === 1 ? String(start) : `${start},${count}`;
 }
 
-function normalizeWholeFileHeaders(lines: string[], kind: "new" | "deleted"): string[] {
+function normalizeWholeFileHeaders(lines: readonly string[], kind: "new" | "deleted"): string[] {
   const pathHeader = lines.find((line) => line.startsWith(kind === "new" ? "+++ " : "--- "));
   const replacement = pathHeader
     ? `${kind === "new" ? "---" : "+++"} ${swapPatchPathPrefix(pathHeader.slice(4), kind === "new" ? "b" : "a")}`
@@ -396,8 +488,4 @@ function createRow(
 
 function createPatch(lines: string[]): string | null {
   return lines.length > 0 ? `${lines.join("\n")}\n` : null;
-}
-
-function appendPatchLine(patch: string | null, line: string): string {
-  return `${patch ?? ""}${line}\n`;
 }
