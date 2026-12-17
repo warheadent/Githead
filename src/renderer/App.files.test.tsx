@@ -847,8 +847,9 @@ describe("App", { timeout: 10_000 }, () => {
     fireEvent.contextMenu(folderItem);
 
     const stageItem = await screen.findByRole("menuitem", { name: "Stage 2 files in folder" });
-    const discardItem = screen.getByRole("menuitem", { name: "Discard changes in 3 files…" });
-    expect(discardItem.getAttribute("aria-disabled")).toBe("true");
+    // Only the modified file has changes to discard; the untracked file and submodule are left alone.
+    const discardItem = screen.getByRole("menuitem", { name: "Discard changes in 1 file…" });
+    expect(discardItem.getAttribute("aria-disabled")).toBeNull();
 
     fireEvent.click(stageItem);
     await waitFor(() => {
@@ -858,6 +859,40 @@ describe("App", { timeout: 10_000 }, () => {
         operationId: expect.any(String)
       });
     });
+  });
+
+  it("discards the discardable files in a folder and names the files it leaves", async () => {
+    vi.mocked(githead.getAppSettings).mockResolvedValue({
+      visualEffects: "standard",
+      reduceMotion: "system",
+      autoFetchIntervalMinutes: 10, colorTheme: "githead", appearanceMode: "system", uiFont: "inter", codeFont: "system-mono", zoomFactor: 1, statusFileViewMode: "tree", wrapDiffLines: false, gitBehaviors: { tagPushBehavior: "all" }, privacy: { shareAnonymousDiagnostics: true }
+    });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [
+        createStatusFile("src/a.ts", { isUnstaged: true, worktreeStatus: "M" }),
+        createStatusFile("src/new.ts", { isUnstaged: true, worktreeStatus: "?" }),
+        createStatusFile("src/sub", {
+          isUnstaged: true,
+          worktreeStatus: "M",
+          submodule: {
+            commitChanged: false, trackedChanges: true, untrackedChanges: false,
+            initialized: true, canStage: false, canUnstage: false
+          }
+        })
+      ]
+    }));
+
+    render(<App />);
+
+    fireEvent.contextMenu(await screen.findByRole("treeitem", { name: "src" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Discard changes in 1 file…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("src/a.ts")).toBeTruthy();
+    expect(within(dialog).getByText("2 other files will be left as they are. Untracked, conflicted, and submodule files can't be discarded here.")).toBeTruthy();
+    const confirm = within(dialog).getByRole("button", { name: "Discard changes" });
+    await waitFor(() => expect(confirm.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(githead.revertFileChanges).toHaveBeenCalledWith(expect.objectContaining({ paths: ["src/a.ts"], side: "unstaged" })));
   });
 
   it("reconciles a windowed multi-selection when a watcher refresh removes selected paths", async () => {
@@ -956,6 +991,64 @@ describe("App", { timeout: 10_000 }, () => {
         operationId: expect.any(String)
       });
     });
+  });
+
+  it("discards only the files with changes to discard from a mixed selection", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [
+        createStatusFile("src/first.ts", { isUnstaged: true, worktreeStatus: "M" }),
+        createStatusFile("src/new-a.ts", { isUnstaged: true, worktreeStatus: "?" }),
+        createStatusFile("src/second.ts", { isUnstaged: true, worktreeStatus: "M" }),
+        createStatusFile("src/new-b.ts", { isUnstaged: true, worktreeStatus: "?" })
+      ]
+    }));
+
+    render(<App />);
+
+    const firstFile = await screen.findByRole("option", { name: /src\/first\.ts/ });
+    await user.click(firstFile);
+    fireEvent.keyDown(firstFile, { key: "a", ctrlKey: true });
+    fireEvent.contextMenu(firstFile);
+    expect(screen.getByText("4 files selected")).toBeTruthy();
+    await user.click(await screen.findByRole("menuitem", { name: "Discard changes in 2 files…" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("heading", { name: "Discard changes in 2 files?" })).toBeTruthy();
+    expect(within(dialog).getByText("src/first.ts")).toBeTruthy();
+    expect(within(dialog).getByText("src/second.ts")).toBeTruthy();
+    expect(within(dialog).queryByText("src/new-a.ts")).toBeNull();
+    expect(within(dialog).getByText("2 untracked files will be left as they are. Use Delete to remove them.")).toBeTruthy();
+    expect(githead.getDiscardSnapshot).toHaveBeenCalledWith({ repoPath, paths: ["src/first.ts", "src/second.ts"], side: "unstaged" });
+
+    const confirm = within(dialog).getByRole("button", { name: "Discard changes" });
+    await waitFor(() => expect(confirm.hasAttribute("disabled")).toBe(false));
+    await user.click(confirm);
+    await waitFor(() => expect(githead.revertFileChanges).toHaveBeenCalledWith({
+      repoPath,
+      paths: ["src/first.ts", "src/second.ts"],
+      side: "unstaged",
+      expectedSnapshot: "unchanged-snapshot",
+      operationId: expect.any(String)
+    }));
+  });
+
+  it("disables discard when no selected file has changes to discard", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [
+        createStatusFile("src/new-a.ts", { isUnstaged: true, worktreeStatus: "?" }),
+        createStatusFile("src/new-b.ts", { isUnstaged: true, worktreeStatus: "?" })
+      ]
+    }));
+
+    render(<App />);
+
+    const firstFile = await screen.findByRole("option", { name: /src\/new-a\.ts/ });
+    fireEvent.click(firstFile);
+    fireEvent.click(screen.getByRole("option", { name: /src\/new-b\.ts/ }), { ctrlKey: true });
+    fireEvent.contextMenu(firstFile);
+    expect(screen.getByRole("menuitem", { name: "Discard changes…" }).getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getByRole("menuitem", { name: "Delete 2 files" }).getAttribute("aria-disabled")).toBeNull();
   });
 
   it("reverts multiple selected files from a selected row context menu", async () => {

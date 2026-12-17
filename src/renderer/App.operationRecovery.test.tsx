@@ -221,7 +221,7 @@ describe("App repository operation recovery", { timeout: 10_000 }, () => {
     expect((await screen.findByRole("menuitem", { name: "Stage 1 file" })).getAttribute("data-disabled")).toBeNull();
     expect(screen.getByRole("menuitem", { name: /^Stash \d+ files?…$/ }).getAttribute("data-disabled")).not.toBeNull();
     expect(screen.getByRole("menuitem", { name: "Delete 1 file" }).getAttribute("data-disabled")).not.toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Discard changes in 1 file…" }).getAttribute("data-disabled")).not.toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Discard changes…" }).getAttribute("data-disabled")).not.toBeNull();
     expect(screen.getByRole("menuitem", { name: "Add to ignore" }).getAttribute("data-disabled")).not.toBeNull();
   });
 });

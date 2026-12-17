@@ -10550,6 +10550,7 @@ function StatusView({
   const [discardTarget, setDiscardTarget] = useState<{
     file: GitStatusFile; side: GitDiffSide; paths: string[]; repoPath: string; version: number;
     snapshot: Promise<string | null> | null;
+    skipped: DiscardSkippedFiles | null;
   } | null>(null);
   const [discardCheck, setDiscardCheck] = useState<{
     target: typeof discardTarget; version: number; snapshot: string | null; error: string | null;
@@ -10593,17 +10594,20 @@ function StatusView({
   const handleContextAction = useCallback((file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, explicitPaths?: string[]): void => {
     const paths = explicitPaths ?? getContextActionPaths(matchingSelection, file, side);
     if (kind === "revert") {
+      // A mixed selection discards the files that can be discarded and leaves the rest.
+      const { discardPaths, skipped } = partitionDiscardPaths(side === "staged" ? stagedFiles : unstagedFiles, paths);
+      if (discardPaths.length === 0) return;
       setDiscardTarget({
-        file, side, paths, repoPath, version: repositoryStatusVersion,
+        file, side, paths: discardPaths, repoPath, version: repositoryStatusVersion, skipped,
         snapshot: repositoryKind === "git"
-          ? window.githead.getDiscardSnapshot({ repoPath, paths, side }).catch(() => null)
+          ? window.githead.getDiscardSnapshot({ repoPath, paths: discardPaths, side }).catch(() => null)
           : null
       });
     } else {
       if (kind === "toggle-stage") expectSelectionMove(side === "staged" ? "unstaged" : "staged", paths);
       onContextAction(file, side, kind, paths);
     }
-  }, [expectSelectionMove, matchingSelection, onContextAction, repoPath, repositoryKind, repositoryStatusVersion]);
+  }, [expectSelectionMove, matchingSelection, onContextAction, repoPath, repositoryKind, repositoryStatusVersion, stagedFiles, unstagedFiles]);
   const selectedFile = selection
     ? (selection.side === "staged" ? stagedFiles : unstagedFiles).find((file) => file.path === selection.path) ?? null
     : null;
@@ -10824,6 +10828,7 @@ function StatusView({
           </DialogHeader>
           <ul className="dialog-code-block discard-path-list">{discardTarget?.paths.slice(0, 100).map((path) => <li key={path}>{path}</li>)}</ul>
           {discardTarget && discardTarget.paths.length > 100 ? <p className="text-sm text-muted-foreground">Showing the first 100 of {discardTarget.paths.length} files.</p> : null}
+          {discardTarget?.skipped ? <p className="text-sm text-muted-foreground">{discardSkippedMessage(discardTarget.skipped)}</p> : null}
           {discardChecking ? <p role="status" className="text-sm text-muted-foreground">Checking selected files…</p> : null}
           {discardError ? <p role="alert" className="dialog-error">{discardError}</p> : null}
           <DialogFooter>
@@ -10917,7 +10922,7 @@ const FileGroup = memo(function FileGroup({
   );
   const selectedFiles = useMemo(() => files.filter((file) => selectedPathSet.has(file.path)), [files, selectedPathSet]);
   const stageableSelectedCount = side === "staged" ? selectedFiles.length : selectedFiles.filter(canStageStatusFile).length;
-  const canDiscardSelection = selectedFiles.every(canDiscardStatusFile);
+  const discardableSelectedCount = side === "unstaged" ? selectedFiles.filter(canDiscardStatusFile).length : 0;
   // The selection already holds only matching paths, in selection order.
   const selectionPaths = useMemo(() => selection?.side === side ? getSelectionPaths(selection) : [], [selection, side]);
   const actionablePaths = useMemo(
@@ -10988,7 +10993,7 @@ const FileGroup = memo(function FileGroup({
         selected={selected}
         selectedCount={selected ? selectedPathSet.size : 1}
         stageCount={selected ? stageableSelectedCount : side === "staged" || canStageStatusFile(file) ? 1 : 0}
-        canDiscard={selected ? canDiscardSelection : canDiscardStatusFile(file)}
+        discardCount={selected ? discardableSelectedCount : canDiscardStatusFile(file) ? 1 : 0}
         disabled={disabled}
         recoveryMode={recoveryMode}
         onSelectFile={selectVisibleFile}
@@ -11159,9 +11164,9 @@ function StatusFileTreeFolderMenuItems({
   recoveryMode: boolean;
   onContextAction: (file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, paths?: string[]) => void;
 }): ReactNode {
-  const { actionableFiles, canDiscardAll } = useMemo(() => ({
+  const { actionableFiles, discardableFiles } = useMemo(() => ({
     actionableFiles: side === "unstaged" ? folder.descendantFiles.filter(canStageStatusFile) : folder.descendantFiles,
-    canDiscardAll: side === "unstaged" && folder.descendantFiles.every(canDiscardStatusFile)
+    discardableFiles: side === "unstaged" ? folder.descendantFiles.filter(canDiscardStatusFile) : []
   }), [folder.descendantFiles, side]);
 
   return (
@@ -11182,12 +11187,12 @@ function StatusFileTreeFolderMenuItems({
         {fileActionLabel("Stash", folder.descendantFiles.length)} in folder…
       </ContextMenuItem>
       <ContextMenuSeparator />
-      {side === "unstaged" ? <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode || !canDiscardAll} onSelect={() => {
-        const first = folder.descendantFiles[0];
+      {side === "unstaged" ? <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode || discardableFiles.length === 0} onSelect={() => {
+        const first = discardableFiles[0];
         if (first) onContextAction(first, side, "revert", folder.descendantFiles.map((file) => file.path));
       }}>
         <RotateCcw />
-        {fileActionLabel("Discard changes in", folder.descendantFiles.length)}…
+        {discardActionLabel(discardableFiles.length)}…
       </ContextMenuItem> : null}
       <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode} onSelect={() => {
         const first = folder.descendantFiles[0];
@@ -11265,7 +11270,7 @@ function FileRow({
   selected,
   selectedCount,
   stageCount,
-  canDiscard,
+  discardCount,
   disabled,
   recoveryMode,
   onSelectFile,
@@ -11282,7 +11287,8 @@ function FileRow({
   selected: boolean;
   selectedCount: number;
   stageCount: number;
-  canDiscard: boolean;
+  /** How many of the files this menu acts on have changes that can be discarded. */
+  discardCount: number;
   disabled: boolean;
   recoveryMode: boolean;
   onSelectFile: (file: GitStatusFile, side: GitDiffSide, modifiers: FileSelectionModifiers) => void;
@@ -11414,8 +11420,8 @@ function FileRow({
         </ContextMenuItem>}
         {!file.submodule ? <>
           <ContextMenuSeparator />
-          {side === "unstaged" ? <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode || !canDiscard} onSelect={() => onContextAction(file, side, "revert")}>
-            <RotateCcw />{fileActionLabel("Discard changes in", selectedCount)}…
+          {side === "unstaged" ? <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode || discardCount === 0} onSelect={() => onContextAction(file, side, "revert")}>
+            <RotateCcw />{discardActionLabel(discardCount)}…
           </ContextMenuItem> : null}
           <ContextMenuItem variant="destructive" disabled={disabled || recoveryMode} onSelect={() => onContextAction(file, side, "delete")}>
             <Trash2 />{fileActionLabel("Delete", selectedCount)}
@@ -11459,6 +11465,46 @@ function FileRowActionButton({ label, tooltip, disabled, onClick, children }: {
 
 function fileActionLabel(action: string, count: number): string {
   return count === 0 ? action : `${action} ${count} ${count === 1 ? "file" : "files"}`;
+}
+
+function discardActionLabel(count: number): string {
+  return count === 0 ? "Discard changes" : fileActionLabel("Discard changes in", count);
+}
+
+interface DiscardSkippedFiles {
+  count: number;
+  /** True when every skipped file is untracked, so Delete is the action that removes them. */
+  allUntracked: boolean;
+}
+
+/**
+ * Splits the paths a discard was requested for into those with changes to discard and those it
+ * leaves alone (untracked, conflicted, and submodule files). Paths missing from `files` are dropped:
+ * a discard acts only on files the user can see, and not every repository kind takes a snapshot.
+ */
+function partitionDiscardPaths(files: GitStatusFile[], paths: string[]): { discardPaths: string[]; skipped: DiscardSkippedFiles | null } {
+  const filesByPath = new Map(files.map((file) => [file.path, file]));
+  const discardPaths: string[] = [];
+  let skippedCount = 0;
+  let allUntracked = true;
+  for (const path of paths) {
+    const file = filesByPath.get(path);
+    if (!file) continue;
+    if (canDiscardStatusFile(file)) {
+      discardPaths.push(path);
+      continue;
+    }
+    skippedCount += 1;
+    if (file.submodule || file.isConflicted) allUntracked = false;
+  }
+  return { discardPaths, skipped: skippedCount > 0 ? { count: skippedCount, allUntracked } : null };
+}
+
+function discardSkippedMessage({ count, allUntracked }: DiscardSkippedFiles): string {
+  const one = count === 1;
+  return allUntracked
+    ? `${count} untracked ${one ? "file" : "files"} will be left as ${one ? "it is" : "they are"}. Use Delete to remove ${one ? "it" : "them"}.`
+    : `${count} other ${one ? "file" : "files"} will be left as ${one ? "it is" : "they are"}. Untracked, conflicted, and submodule files can't be discarded here.`;
 }
 
 function StatusBadge({ file, side }: { file: GitStatusFile; side: GitDiffSide }): ReactNode {
