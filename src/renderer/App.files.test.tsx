@@ -888,7 +888,7 @@ describe("App", { timeout: 10_000 }, () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Discard changes in 1 file…" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("src/a.ts")).toBeTruthy();
-    expect(within(dialog).getByText("2 other files will be left as they are. Untracked, conflicted, and submodule files have no changes to discard.")).toBeTruthy();
+    expect(within(dialog).getByText("2 other files will be left as they are. Untracked, conflicted, and submodule files can't be discarded here.")).toBeTruthy();
     const confirm = within(dialog).getByRole("button", { name: "Discard changes" });
     await waitFor(() => expect(confirm.hasAttribute("disabled")).toBe(false));
     fireEvent.click(confirm);

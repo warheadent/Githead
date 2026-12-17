@@ -11479,8 +11479,8 @@ interface DiscardSkippedFiles {
 
 /**
  * Splits the paths a discard was requested for into those with changes to discard and those it
- * leaves alone (untracked, conflicted, and submodule files). Paths missing from `files` are kept:
- * the discard snapshot check refuses them if the working tree no longer matches.
+ * leaves alone (untracked, conflicted, and submodule files). Paths missing from `files` are dropped:
+ * a discard acts only on files the user can see, and not every repository kind takes a snapshot.
  */
 function partitionDiscardPaths(files: GitStatusFile[], paths: string[]): { discardPaths: string[]; skipped: DiscardSkippedFiles | null } {
   const filesByPath = new Map(files.map((file) => [file.path, file]));
@@ -11489,7 +11489,8 @@ function partitionDiscardPaths(files: GitStatusFile[], paths: string[]): { disca
   let allUntracked = true;
   for (const path of paths) {
     const file = filesByPath.get(path);
-    if (!file || canDiscardStatusFile(file)) {
+    if (!file) continue;
+    if (canDiscardStatusFile(file)) {
       discardPaths.push(path);
       continue;
     }
@@ -11503,7 +11504,7 @@ function discardSkippedMessage({ count, allUntracked }: DiscardSkippedFiles): st
   const one = count === 1;
   return allUntracked
     ? `${count} untracked ${one ? "file" : "files"} will be left as ${one ? "it is" : "they are"}. Use Delete to remove ${one ? "it" : "them"}.`
-    : `${count} other ${one ? "file" : "files"} will be left as ${one ? "it is" : "they are"}. Untracked, conflicted, and submodule files have no changes to discard.`;
+    : `${count} other ${one ? "file" : "files"} will be left as ${one ? "it is" : "they are"}. Untracked, conflicted, and submodule files can't be discarded here.`;
 }
 
 function StatusBadge({ file, side }: { file: GitStatusFile; side: GitDiffSide }): ReactNode {
