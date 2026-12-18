@@ -4687,6 +4687,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "restore",
       "--worktree",
       "--pathspec-from-file=-",

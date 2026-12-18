@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -56,6 +57,51 @@ it("detects changed binary content", async () => {
   await fs.writeFile(path.join(repoPath, "file.txt"), Buffer.from([0, 5, 6]));
   expect(await service.getDiscardSnapshot(request)).not.toBe(expectedSnapshot);
   expect((await service.revertFileChanges({ ...request, expectedSnapshot })).exitCode).not.toBe(0);
+});
+
+it("checks and discards a binary file whose patch exceeds the git output limit", async () => {
+  const { repoPath, git, service } = await fixture();
+  // A full binary patch of 4 MB of random bytes exceeds the 8 MB process output limit.
+  await fs.writeFile(path.join(repoPath, "Hero.uasset"), randomBytes(4 * 1024 * 1024));
+  await git("add", "Hero.uasset");
+  await git("commit", "-m", "asset");
+  const original = await fs.readFile(path.join(repoPath, "Hero.uasset"));
+  await fs.writeFile(path.join(repoPath, "Hero.uasset"), randomBytes(4 * 1024 * 1024));
+  const request = { repoPath, paths: ["Hero.uasset"], side: "unstaged" as const };
+  const expectedSnapshot = await service.getDiscardSnapshot(request);
+  expect(await service.getDiscardSnapshot(request)).toBe(expectedSnapshot);
+
+  const edited = randomBytes(4 * 1024 * 1024);
+  await fs.writeFile(path.join(repoPath, "Hero.uasset"), edited);
+  expect((await service.revertFileChanges({ ...request, expectedSnapshot })).exitCode).not.toBe(0);
+  expect((await fs.readFile(path.join(repoPath, "Hero.uasset"))).equals(edited)).toBe(true);
+
+  const currentSnapshot = await service.getDiscardSnapshot(request);
+  expect((await service.revertFileChanges({ ...request, expectedSnapshot: currentSnapshot })).exitCode).toBe(0);
+  expect((await fs.readFile(path.join(repoPath, "Hero.uasset"))).equals(original)).toBe(true);
+});
+
+it("discards only the literal path when a file name looks like a glob", async () => {
+  const { repoPath, git, service } = await fixture();
+  // As a pathspec, `Tex[1].txt` also matches `Tex1.txt`.
+  await fs.writeFile(path.join(repoPath, "Tex[1].txt"), "original\n");
+  await fs.writeFile(path.join(repoPath, "Tex1.txt"), "original\n");
+  await git("add", ".");
+  await git("commit", "-m", "glob-like names");
+  await fs.writeFile(path.join(repoPath, "Tex[1].txt"), "changed\n");
+  await fs.writeFile(path.join(repoPath, "Tex1.txt"), "changed\n");
+  const request = { repoPath, paths: ["Tex[1].txt"], side: "unstaged" as const };
+  const expectedSnapshot = await service.getDiscardSnapshot(request);
+  expect((await service.revertFileChanges({ ...request, expectedSnapshot })).exitCode).toBe(0);
+  expect(await fs.readFile(path.join(repoPath, "Tex[1].txt"), "utf8")).toBe("original\n");
+  expect(await fs.readFile(path.join(repoPath, "Tex1.txt"), "utf8")).toBe("changed\n");
+});
+
+it("detects a deleted file", async () => {
+  const { repoPath, service, request } = await fixture();
+  const expectedSnapshot = await service.getDiscardSnapshot(request);
+  await fs.rm(path.join(repoPath, "file.txt"));
+  expect(await service.getDiscardSnapshot(request)).not.toBe(expectedSnapshot);
 });
 
 it("ignores external target edits but detects a changed symlink itself", async () => {
