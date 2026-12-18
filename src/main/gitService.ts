@@ -143,7 +143,7 @@ import { exportVideoFile, openVideoFile, validateVideoPath, type VideoFile } fro
 import { resolvePreviewFile, validatePreviewPath, readMarkdownPreviewFile, validateMarkdownPreviewPath, validateMarkdownPreviewText } from "./filePreview";
 import { sanitizeCommitHash, sanitizeHistoryLimit, sanitizeHistorySkip, sanitizeSingleRepoPath, uniqueRepoFilePaths } from "./gitReadValidation";
 import { readGitFileHistory } from "./gitFileHistory";
-import { createGitDiffFingerprint } from "./gitDiffFingerprint";
+import { createGitDiffFingerprint, hashFile, readWorktreeIdentity } from "./gitDiffFingerprint";
 import { readGitFileBlame } from "./gitBlame";
 import { GIT_CONFIG_LIST_ARGS, GIT_INDEX_REFRESH_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
@@ -294,6 +294,8 @@ const DIFF_TEXT_LIMIT = 250_000;
 // UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
 // count still decodes to more than DIFF_TEXT_LIMIT characters.
 const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
+/** Working-tree files hashed at once for a discard snapshot. */
+const DISCARD_SNAPSHOT_HASH_CONCURRENCY = 8;
 // Keep status pathspec arguments well below CreateProcessW's command-line
 // limit. The cost estimate allows room for quoting and the fixed Git args.
 const GIT_STATUS_PATHSPEC_CHARACTER_BUDGET = 12_000;
@@ -3772,16 +3774,18 @@ export class GitService {
   async getDiscardSnapshot(request: GitFileChangesRequest): Promise<string> {
     const pathsResult = sanitizeRepoPaths(request.paths);
     if ("error" in pathsResult) throw new Error(pathsResult.error);
-    // Git compares the link itself, not the contents of an external symlink target.
-    // Full binary patches also detect changes that a display diff cannot represent.
+    // Every part of the snapshot has a fixed size per file, so large binary files fit the git
+    // output limit. The raw diff records modes, deletions, type changes, and HEAD and index
+    // blobs; the working tree, which Git leaves unhashed in a raw diff, is hashed directly.
+    // Literal pathspecs keep a name such as `a*.txt` from also matching `ab.txt`.
     const paths = [...pathsResult.paths].sort();
     const hash = createHash("sha256").update(JSON.stringify([request.side, paths]));
     for (const batch of chunkGitStatusPaths(paths)) {
       const commands = [
-        ["ls-files", "--stage", "-z", "--", ...batch],
-        ["diff", ...(request.side === "staged" ? ["--cached"] : []),
-          "--binary", "--full-index", "--no-renames", "--no-color", "--no-ext-diff",
-          "--no-textconv", "--ignore-submodules=none", "--", ...batch]
+        ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...batch],
+        ["--literal-pathspecs", "diff", ...(request.side === "staged" ? ["--cached"] : []),
+          "--raw", "-z", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff",
+          "--ignore-submodules=none", "--", ...batch]
       ];
       for (const args of commands) {
         const result = await this.runGit(request.repoPath, args);
@@ -3790,6 +3794,11 @@ export class GitService {
         }
         hash.update("\0").update(result.stdout);
       }
+    }
+    if (request.side === "unstaged") {
+      const identities = await mapWithConcurrency(paths, DISCARD_SNAPSHOT_HASH_CONCURRENCY,
+        (filePath) => readWorktreeIdentity(request.repoPath, filePath, { fullContent: true }));
+      for (const identity of identities) hash.update("\0").update(identity);
     }
     return hash.digest("hex");
   }
@@ -3831,6 +3840,7 @@ export class GitService {
     }
 
     return this.runGitOperation(request.repoPath, [
+      "--literal-pathspecs",
       "restore",
       "--worktree",
       "--pathspec-from-file=-",
@@ -5926,17 +5936,6 @@ async function copyFileIfPresent(source: string, destination: string): Promise<b
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-}
-
-async function hashFile(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  const handle = await fs.open(filePath, "r");
-  try {
-    for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer);
-  } finally {
-    await handle.close();
-  }
-  return hash.digest("hex");
 }
 
 function createRunOptions(

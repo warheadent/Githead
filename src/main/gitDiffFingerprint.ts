@@ -110,7 +110,16 @@ async function fingerprintParts(
     : ["unstaged", worktreeStatus, modeIndex, modeWorktree, hashIndex, await readWorktreeIdentity(repoPath, filePath)];
 }
 
-async function readWorktreeIdentity(repoPath: string, filePath: string): Promise<string> {
+/**
+ * Identifies a working-tree path. A symlink is identified by its target path, not by the file it
+ * points to. Large files fall back to their stat identity unless `fullContent` is set, which hashes
+ * every byte of a regular file whatever its size.
+ */
+export async function readWorktreeIdentity(
+  repoPath: string,
+  filePath: string,
+  options: { fullContent?: boolean } = {}
+): Promise<string> {
   const absolutePath = path.join(repoPath, filePath);
   let stats: BigIntStats;
   try {
@@ -129,7 +138,9 @@ async function readWorktreeIdentity(repoPath: string, filePath: string): Promise
 
   const statIdentity = `stat:${stats.mode}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}:${stats.ino}:${stats.dev}`;
   // Only regular files are read; opening a FIFO or device could block.
-  if (!stats.isFile() || stats.size > BigInt(DIFF_FINGERPRINT_CONTENT_LIMIT_BYTES)) return statIdentity;
+  if (!stats.isFile()) return statIdentity;
+  if (options.fullContent) return `content-sha256:${await hashFile(absolutePath)}`;
+  if (stats.size > BigInt(DIFF_FINGERPRINT_CONTENT_LIMIT_BYTES)) return statIdentity;
   const content = await readFileUpTo(absolutePath, Number(stats.size));
   return content
     ? `content:${content.byteLength}:${createHash("sha1").update(content).digest("hex")}`
@@ -162,4 +173,16 @@ async function readFileUpTo(filePath: string, expectedSize: number): Promise<Buf
 
 function errorCode(error: unknown): string {
   return error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "unknown";
+}
+
+/** Streams a file through SHA-256, so its size does not limit the hash. */
+export async function hashFile(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const handle = await fs.open(filePath, "r");
+  try {
+    for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer);
+  } finally {
+    await handle.close();
+  }
+  return hash.digest("hex");
 }
