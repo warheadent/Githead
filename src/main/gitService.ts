@@ -2,10 +2,11 @@ import { gitSyncArgs } from "./gitSyncConfig";
 import type { GitTagListRequest, GitTagCheckoutRequest, GitCheckoutTag } from "../shared/types";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { availableParallelism, devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
 import { CONFIGURED_ACTION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
+import { stripGitProgress } from "../shared/gitProgress";
 import { classifyGitOperationError } from "./gitOperationFailure";
 import { isGitIndexLockError } from "../shared/gitIndexLock";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
@@ -167,6 +168,8 @@ const PULL_RECOVERY_REF_PREFIX = "refs/githead/recovery";
 /** Remote-tracking ref listing; short names are derived by `shortenRemoteRefName`. */
 const REMOTE_REF_FORMAT = "%(refname)%09%(symref)";
 
+/** More workers than this add little and compete with the rest of the app for disk and CPU. */
+const MAX_CHECKOUT_WORKERS = 8;
 export type GitOutputHandler = (event: GitOutputEvent) => void;
 
 export interface GitPushExecutionOptions {
@@ -3095,7 +3098,7 @@ export class GitService {
     });
   }
 
-  async checkoutTag(request: GitTagCheckoutRequest): Promise<GitOperationResult> {
+  async checkoutTag(request: GitTagCheckoutRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
     const fail = (message: string): GitOperationResult => this.createOperationFailure(request.repoPath, message);
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) return fail(validation.validationErrors.join(" "));
@@ -3115,19 +3118,19 @@ export class GitService {
     if (request.remoteName !== undefined) {
       const remote = await this.validateRemoteName(request.repoPath, request.remoteName);
       if ("error" in remote) return fail(remote.error);
-      const fetched = await this.runGitOperation(request.repoPath, ["fetch", "--no-tags", "--", remote.remoteName, `${ref}:${ref}`]);
+      const fetched = await this.runCheckoutFetch(request.repoPath, ["--no-tags", "--", remote.remoteName, `${ref}:${ref}`], onOutput);
       if (fetched.exitCode !== 0) return fetched;
     }
     const object = await this.runGit(request.repoPath, ["rev-parse", "--verify", ref]);
     if (object.exitCode !== 0 || object.stdout.trim() !== request.expectedObjectId) return fail("This tag changed or is no longer available. Refresh the tag list and try again.");
     const commit = await this.runGit(request.repoPath, ["rev-parse", "--verify", `${request.expectedObjectId}^{commit}`]);
     if (commit.exitCode !== 0) return fail("This tag does not point to a commit.");
-    return this.runGitOperation(request.repoPath, branchName
-      ? ["switch", "--no-track", "-c", branchName, commit.stdout.trim()]
-      : ["switch", "--detach", commit.stdout.trim()]);
+    return this.runCheckout(request.repoPath, branchName
+      ? ["--no-track", "-c", branchName, commit.stdout.trim()]
+      : ["--detach", commit.stdout.trim()], onOutput);
   }
 
-  async switchBranch(request: GitBranchRequest): Promise<GitOperationResult> {
+  async switchBranch(request: GitBranchRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) {
       return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
@@ -3138,11 +3141,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, branchResult.error);
     }
 
-    return this.runGitOperation(request.repoPath, [
-      "switch",
-      "--no-guess",
-      branchResult.branchName
-    ]);
+    return this.runCheckout(request.repoPath, ["--no-guess", branchResult.branchName], onOutput);
   }
 
   async createBranch(request: GitBranchRequest): Promise<GitOperationResult> {
@@ -3219,7 +3218,7 @@ export class GitService {
     ]);
   }
 
-  async checkoutRemoteBranch(request: GitRemoteBranchCheckoutRequest): Promise<GitOperationResult> {
+  async checkoutRemoteBranch(request: GitRemoteBranchCheckoutRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     const branchResult = await this.validateBranchName(request.repoPath, request.branchName);
@@ -3232,14 +3231,14 @@ export class GitService {
     if (existing.exitCode === 0) {
       const upstream = await this.runGit(request.repoPath, ["rev-parse", "--abbrev-ref", `${branchResult.branchName}@{upstream}`]);
       if (upstream.exitCode === 0 && upstream.stdout.trim() === request.remoteBranch) {
-        return this.runGitOperation(request.repoPath, ["switch", "--no-guess", branchResult.branchName]);
+        return this.runCheckout(request.repoPath, ["--no-guess", branchResult.branchName], onOutput);
       }
       return { ...this.createOperationFailure(request.repoPath, "A different local branch already uses this name."), errorKind: "branch-name-conflict" };
     }
-    return this.runGitOperation(request.repoPath, ["switch", "-c", branchResult.branchName, "--track", request.remoteBranch]);
+    return this.runCheckout(request.repoPath, ["-c", branchResult.branchName, "--track", request.remoteBranch], onOutput);
   }
 
-  async checkoutGitHubPullRequest(request: GitHubPullRequestCheckoutRequest): Promise<GitOperationResult> {
+  async checkoutGitHubPullRequest(request: GitHubPullRequestCheckoutRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     const branchResult = await this.validateBranchName(request.repoPath, request.branchName);
@@ -3253,9 +3252,9 @@ export class GitService {
     if (existing.exitCode === 0) {
       return { ...this.createOperationFailure(request.repoPath, "A local branch already uses this name."), errorKind: "branch-name-conflict" };
     }
-    const fetched = await this.runGitOperation(request.repoPath, ["fetch", "origin", `refs/pull/${request.pullRequestNumber}/head`]);
+    const fetched = await this.runCheckoutFetch(request.repoPath, ["origin", `refs/pull/${request.pullRequestNumber}/head`], onOutput);
     if (fetched.exitCode !== 0) return fetched;
-    const switched = await this.runGitOperation(request.repoPath, ["switch", "-c", branchResult.branchName, "FETCH_HEAD"]);
+    const switched = await this.runCheckout(request.repoPath, ["-c", branchResult.branchName, "FETCH_HEAD"], onOutput);
     if (switched.exitCode !== 0) return switched;
     if (request.sourceRepositoryFullName.toLowerCase() !== repository.fullName.toLowerCase()) return switched;
     const upstream = `origin/${request.sourceBranch}`;
@@ -5710,6 +5709,45 @@ export class GitService {
       return { error: "Staged-only stashes cannot include untracked files or keep staged changes." };
     }
     return request.scope === "selected" ? sanitizeRepoPaths(request.paths) : { paths: [] };
+  }
+
+  /**
+   * Runs `git switch` for a checkout that can rewrite many files. It has no
+   * deadline, because stopping Git partway leaves a half-updated working tree;
+   * the operation stays cancellable.
+   */
+  private async runCheckout(repoPath: string, switchArgs: string[], onOutput?: GitOutputHandler): Promise<GitOperationResult> {
+    return this.runWithProgress(repoPath, [
+      ...await this.checkoutWorkerArgs(repoPath), "switch", "--progress", ...switchArgs
+    ], 0, onOutput);
+  }
+
+  /** Fetches the ref that a checkout is about to switch to. */
+  private runCheckoutFetch(repoPath: string, fetchArgs: string[], onOutput?: GitOutputHandler): Promise<GitOperationResult> {
+    return this.runWithProgress(repoPath, ["fetch", "--progress", ...fetchArgs], NETWORK_OPERATION_TIMEOUT_MS, onOutput);
+  }
+
+  private async runWithProgress(repoPath: string, args: string[], timeoutMs: number, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
+    const result = await this.runGitOperation(repoPath, args, undefined, undefined, {
+      timeoutMs,
+      onOutput,
+      // Git waits two seconds before it reports checkout progress by default.
+      env: { ...process.env, GIT_PROGRESS_DELAY: "1" }
+    });
+    return { ...result, stderr: stripGitProgress(result.stderr) };
+  }
+
+  /**
+   * Git writes checkout files one at a time unless `checkout.workers` is set.
+   * Use several workers, but leave a value the user configured alone. Git
+   * itself stays sequential below `checkout.thresholdForParallelism` files.
+   */
+  private async checkoutWorkerArgs(repoPath: string): Promise<string[]> {
+    const workers = Math.min(MAX_CHECKOUT_WORKERS, availableParallelism());
+    if (workers < 2) return [];
+    // Exit code 1 means the key is unset; anything else is a value or a broken config.
+    const configured = await this.runGit(repoPath, ["config", "--get", "checkout.workers"]);
+    return configured.exitCode === 1 ? ["-c", `checkout.workers=${workers}`] : [];
   }
 
   private async runGitOperation(

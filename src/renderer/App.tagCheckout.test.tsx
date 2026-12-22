@@ -5,7 +5,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { App } from "./App";
 import { CheckoutTagDialog } from "./CheckoutTagDialog";
 import { createPullRecovery, createSummary, defer, flushRendererAsync, githead, openBranchSwitcher, repoPath, waitForRepositoryWorkspace } from "./AppTestHarness";
-import type { GitCheckoutTag } from "../shared/types";
+import type { GitCheckoutTag, GitOperationResult } from "../shared/types";
 
 const tag = { name: "v2", objectId: "a".repeat(40), commitId: "b".repeat(40), description: "Release two" };
 
@@ -22,6 +22,25 @@ describe("tag checkout UI", () => {
     fireEvent.click(screen.getByRole("option", { name: /v2/ }));
     fireEvent.click(screen.getByRole("button", { name: "Check out tag" }));
     await waitFor(() => expect(githead.checkoutTag).toHaveBeenCalledWith({ repoPath, tagName: "v2", expectedObjectId: tag.objectId, operationId: expect.any(String) }));
+  });
+  it("shows progress in the dialog and cancels a running tag checkout", async () => {
+    const pending = defer<GitOperationResult>();
+    vi.mocked(githead.getCheckoutTags).mockResolvedValue([tag]);
+    vi.mocked(githead.checkoutTag).mockReturnValueOnce(pending.promise);
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    fireEvent.click(within(await openBranchSwitcher()).getByRole("option", { name: "Check out tag…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Check out tag" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Select tag" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Select tag" }));
+    fireEvent.click(screen.getByRole("option", { name: /v2/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Check out tag" }));
+    expect(await within(dialog).findByRole("progressbar", { name: "Checking out tag v2" })).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel checkout" }));
+    const { operationId } = vi.mocked(githead.checkoutTag).mock.calls[0]![0];
+    await waitFor(() => expect(githead.cancelGitOperation).toHaveBeenCalledWith({ operationId }));
+    pending.resolve({ repoPath, exitCode: -1, stdout: "", stderr: "Command was cancelled." });
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("Command was cancelled.");
   });
   it("shows the tag on restart and disables Pull", async () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: null, currentTag: "v2", upstream: null }));

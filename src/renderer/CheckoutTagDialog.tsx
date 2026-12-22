@@ -7,10 +7,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { ReferencePicker } from "./ReferencePicker";
 import type { GitCheckoutTag, GitRemote, GitTagCheckoutRequest } from "../shared/types";
 
-export function CheckoutTagDialog({ repoPath, remotes, busy, onClose, onCheckout }: {
+export function CheckoutTagDialog({ repoPath, remotes, busy, progress, onClose, onCheckout }: {
   repoPath: string;
   remotes: GitRemote[];
   busy: boolean;
+  progress?: ReactNode;
+  /** Also cancels the running checkout while `busy`. */
   onClose: () => void;
   onCheckout: (request: GitTagCheckoutRequest) => Promise<string | null>;
 }): ReactNode {
@@ -92,9 +94,10 @@ export function CheckoutTagDialog({ repoPath, remotes, busy, onClose, onCheckout
         <label className="checkbox-row"><input type="checkbox" checked={createBranch} disabled={saving} onChange={(event) => setCreateBranch(event.target.checked)} />Create a branch from this tag</label>
         {createBranch ? <div className="grid gap-2"><Label htmlFor="checkout-tag-branch">New branch name</Label><Input id="checkout-tag-branch" value={branchName} disabled={saving} onChange={(event) => setBranchName(event.target.value)} placeholder="release-fix" /></div>
           : <p className="text-sm text-muted-foreground">View this version without being on a branch. Create a branch when you’re ready to make commits.</p>}
+        {progress}
         {error ? <p role="alert" className="dialog-error">{error}</p> : null}
         <DialogFooter>
-          <Button type="button" variant="outline" disabled={saving} onClick={onClose}>Cancel</Button>
+          <Button type="button" variant="outline" disabled={saving && !busy} onClick={onClose}>{busy ? "Cancel checkout" : "Cancel"}</Button>
           <Button type="submit" disabled={saving || loading || !selected || (createBranch && !branchName.trim())}>{saving ? <Loader2 className="animate-spin" /> : createBranch ? <GitBranch /> : <Tag />}{createBranch ? "Create branch from tag" : "Check out tag"}</Button>
         </DialogFooter>
       </form>

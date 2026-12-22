@@ -1224,15 +1224,16 @@ ipcMain.handle(IPC_CHANNELS.getCheckoutTags, async (_event, request: GitTagListR
 
 ipcMain.handle(IPC_CHANNELS.checkoutTag, async (event, request: CoordinatedRequest<GitTagCheckoutRequest>) => {
   return runTrustedExclusiveGitOperation(
-    () => gitService.checkoutTag(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS)
+    () => withOperationProgress(event, request, (onOutput) => gitService.checkoutTag(request, onOutput)),
+    repositoryOperationOptions(event, request.operationId, request.repoPath, 0)
   );
 });
 
 ipcMain.handle(IPC_CHANNELS.switchBranch, async (event, request: CoordinatedRequest<GitBranchRequest>) => {
   return runTrustedExclusiveGitOperation(
-    async () => (await vcsRouter.serviceForRepo(request.repoPath)).switchBranch(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    () => withOperationProgress(event, request, async (onOutput) =>
+      (await vcsRouter.serviceForRepo(request.repoPath)).switchBranch(request, onOutput)),
+    repositoryOperationOptions(event, request.operationId, request.repoPath, 0)
   );
 });
 
@@ -1425,15 +1426,17 @@ ipcMain.handle(IPC_CHANNELS.saveRepositoryAnalyticsSettings, async (_event, requ
 
 ipcMain.handle(IPC_CHANNELS.checkoutRemoteBranch, async (event, request: CoordinatedRequest<GitRemoteBranchCheckoutRequest>) => {
   return runTrustedExclusiveGitOperation(
-    async () => (await vcsRouter.serviceForRepo(request.repoPath)).checkoutRemoteBranch(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    () => withOperationProgress(event, request, async (onOutput) =>
+      (await vcsRouter.serviceForRepo(request.repoPath)).checkoutRemoteBranch(request, onOutput)),
+    repositoryOperationOptions(event, request.operationId, request.repoPath, 0)
   );
 });
 
 ipcMain.handle(IPC_CHANNELS.checkoutGitHubPullRequest, async (event, request: CoordinatedRequest<GitHubPullRequestCheckoutRequest>) => {
   return runTrustedExclusiveGitOperation(
-    async () => (await vcsRouter.serviceForRepo(request.repoPath)).checkoutGitHubPullRequest(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS)
+    () => withOperationProgress(event, request, async (onOutput) =>
+      (await vcsRouter.serviceForRepo(request.repoPath)).checkoutGitHubPullRequest(request, onOutput)),
+    repositoryOperationOptions(event, request.operationId, request.repoPath, 0)
   );
 });
 
@@ -1962,6 +1965,20 @@ async function withOwnedGitOutput<T extends Pick<GitOperationResult, "repoPath" 
   operation: (onOutput: (output: GitOutputEvent) => void) => Promise<T>
 ): Promise<T> {
   return runWithRepositoryGitOutput(gitOutputBatcher.createSink(event.sender), repoPath, operation);
+}
+
+/**
+ * Streams output that only drives the renderer's progress display. The events
+ * carry the operation's own ID, and the activity log skips them because it
+ * records the operation's result instead.
+ */
+async function withOperationProgress(
+  event: Electron.IpcMainInvokeEvent,
+  request: CoordinatedRequest<{ repoPath: string }>,
+  operation: (onOutput: (output: GitOutputEvent) => void) => Promise<GitOperationResult>
+): Promise<GitOperationResult> {
+  return withOwnedGitOutput(event, request.repoPath, (onOutput) =>
+    operation((output) => onOutput({ ...output, runId: request.operationId, progressOnly: true })));
 }
 
 /**

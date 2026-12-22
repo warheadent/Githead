@@ -1701,6 +1701,49 @@ textarea,
   background: color-mix(in oklab, var(--destructive) 8%, var(--surface));
 }
 
+.operation-banner[data-tone="info"] {
+  --operation-banner-accent: var(--primary);
+  background: color-mix(in oklab, var(--primary) 6%, var(--surface));
+}
+
+.operation-progress-track {
+  min-width: 0;
+  height: 4px;
+  flex: 1 1 0;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--operation-banner-accent) 18%, var(--surface));
+}
+
+.operation-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--operation-banner-accent);
+  transition: width 150ms ease-out;
+}
+
+.operation-progress-fill[data-indeterminate="true"] {
+  width: 30%;
+  animation: operation-progress-slide 1.4s ease-in-out infinite;
+}
+
+.operation-progress-percent {
+  min-width: 4ch;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+@keyframes operation-progress-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(334%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .operation-progress-fill { transition: none; }
+  .operation-progress-fill[data-indeterminate="true"] { width: 100%; opacity: 0.4; animation: none; }
+}
+
 /* The same banner as a card inside a column, for example on the setup screen. Its text wraps instead of truncating. */
 .operation-banner.is-inline {
   border: 1px solid color-mix(in oklab, var(--operation-banner-accent) 30%, var(--border));
