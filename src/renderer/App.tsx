@@ -257,6 +257,8 @@ import { WorktreeCreateDialog, WorktreeRemoveDialog } from "./WorktreeDialogs";
 import { PullRecoveryDialog } from "./PullRecoveryDialog";
 import { GitOperationRecoveryBanner } from "./GitOperationRecoveryBanner";
 import { OperationBanner } from "./OperationBanner";
+import { OperationProgressBanner } from "./OperationProgressBanner";
+import { OperationProgressStore } from "./operationProgressStore";
 import { ConflictResolutionDialog } from "./ConflictResolutionDialog";
 import { emptyPushToBranchDialog, type PushToBranchDialogState } from "./pushToBranchState";
 import { gitHubQueryStore, useGitHubQueries } from "./useGitHubQueries";
@@ -698,6 +700,8 @@ interface ActiveRendererOperation {
   kind: ActiveRendererOperationKind;
   cancellable: boolean;
   coordinated: boolean;
+  /** Shows the progress banner while the operation runs. */
+  showProgress: boolean;
   cancelStatus: OperationCancelStatus;
   cancelError: string;
 }
@@ -1040,6 +1044,7 @@ const initialWindowState: AppWindowState = {
 export function App({ initialAppSettings = null }: { initialAppSettings?: AppSettings | null } = {}): ReactNode {
   const [state, setState] = useState<AppState>(() => ({ ...initialState, appSettings: initialAppSettings }));
   const [activityLogStore] = useState(() => new ActivityLogStore());
+  const [operationProgressStore] = useState(() => new OperationProgressStore());
   const activityLogAttention = useSyncExternalStore(
     activityLogStore.subscribeAttention,
     activityLogStore.getAttentionSnapshot,
@@ -1399,11 +1404,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [activityLogStore, state.lastResult]);
 
   const appendLog = useCallback((event: GitOutputEvent): void => {
+    if (event.progressOnly) {
+      operationProgressStore.append(event);
+      return;
+    }
     activityLogStore.append({ ...event, repoPath: event.repoPath ?? stateRef.current.repoPath });
     if (event.runId === stateRef.current.activeOperation?.operationId && event.action === "quick-commit-committing") {
       updateState({ runningOperation: "Committing selected files" });
     }
-  }, [activityLogStore, updateState]);
+  }, [activityLogStore, operationProgressStore, updateState]);
 
   const appendOperationLog = useCallback((label: string, result: GitOperationResult): void => {
     activityLogStore.appendOperationResult(label, result);
@@ -2848,7 +2857,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     label: string,
     repoPath: string,
     kind: ActiveRendererOperationKind,
-    options: { cancellable?: boolean; coordinated?: boolean } = {}
+    options: { cancellable?: boolean; coordinated?: boolean; showProgress?: boolean } = {}
   ): ActiveRendererOperation => {
     const token = ++rendererOperationTokenRef.current;
     return {
@@ -2859,6 +2868,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       kind,
       cancellable: options.cancellable ?? true,
       coordinated: options.coordinated ?? true,
+      showProgress: options.showProgress ?? false,
       cancelStatus: "idle",
       cancelError: ""
     };
@@ -4061,6 +4071,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       refreshScope?: "full" | "status";
       /** Resolves after the follow-up refresh instead of starting it in the background. */
       awaitRefresh?: boolean;
+      /** For operations that can rewrite many files and report progress. */
+      showProgress?: boolean;
     } = {}
   ): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
@@ -4074,7 +4086,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     repositorySnapshots.current.delete(current.repoPath);
     const repoPath = current.repoPath;
     const activeOperation = createActiveOperation(label, repoPath, "repo-operation", {
-      cancellable: options.cancellable ?? true
+      cancellable: options.cancellable ?? true,
+      showProgress: options.showProgress ?? false
     });
 
     let operationResult: GitOperationResult | null = null;
@@ -4747,7 +4760,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (!isSameRepoPath(request.repoPath, current.repoPath) || !current.tagCheckoutOpen || isOperationRunning(current)) return "The repository changed or is busy. Try again.";
     if (!(await ensureTrustedRepo(request.repoPath)) || !isInvocationCurrent(request.repoPath)) return "Repository is no longer available.";
     const result = await runRepoOperation(`Checking out tag ${request.tagName}`, null, (operationId) =>
-      window.githead.checkoutTag({ ...request, operationId }));
+      window.githead.checkoutTag({ ...request, operationId }), { showProgress: true });
     if (result?.exitCode !== 0) return getOperationFailureMessage(result, "Unable to check out tag.");
     if (isSameRepoPath(request.repoPath, stateRef.current.repoPath)) updateState({ tagCheckoutOpen: false });
     return null;
@@ -4775,7 +4788,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath,
         branchName: nextBranchName,
         operationId
-      })
+      }), { showProgress: true }
     );
   }, [ensureTrustedRepo, isInvocationCurrent, runRepoOperation]);
 
@@ -5521,7 +5534,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       ? window.githead.checkoutRemoteBranch({ repoPath, branchName, remoteBranch: target.remoteBranch, operationId })
       : target?.kind === "pullRequest"
         ? window.githead.checkoutGitHubPullRequest({ repoPath, branchName, pullRequestNumber: target.pullRequest.number, sourceBranch: target.pullRequest.sourceBranch, sourceRepositoryFullName: target.pullRequest.sourceRepositoryFullName, operationId })
-        : window.githead.createBranch({ repoPath, branchName, operationId }));
+        : window.githead.createBranch({ repoPath, branchName, operationId }), { showProgress: Boolean(target) });
 
     if (result?.exitCode === 0) {
       updateState({
@@ -5550,7 +5563,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
     void (async () => {
       if (!(await ensureTrustedRepo(repoPath)) || !isInvocationCurrent(repoPath)) return;
-      await runRepoOperation(`Checking out ${remoteBranch.name}`, null, (operationId) => window.githead.checkoutRemoteBranch({ repoPath, branchName: remoteBranch.branch, remoteBranch: remoteBranch.name, operationId }));
+      await runRepoOperation(`Checking out ${remoteBranch.name}`, null, (operationId) => window.githead.checkoutRemoteBranch({ repoPath, branchName: remoteBranch.branch, remoteBranch: remoteBranch.name, operationId }), { showProgress: true });
     })();
   }, [ensureTrustedRepo, isInvocationCurrent, runRepoOperation, updateState]);
 
@@ -5565,7 +5578,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
     void (async () => {
       if (!(await ensureTrustedRepo(repoPath)) || !isInvocationCurrent(repoPath)) return;
-      const result = await runRepoOperation(`Checking out pull request #${pullRequest.number}`, null, (operationId) => window.githead.checkoutGitHubPullRequest({ repoPath, branchName: pullRequest.sourceBranch, pullRequestNumber: pullRequest.number, sourceBranch: pullRequest.sourceBranch, sourceRepositoryFullName: pullRequest.sourceRepositoryFullName, operationId }));
+      const result = await runRepoOperation(`Checking out pull request #${pullRequest.number}`, null, (operationId) => window.githead.checkoutGitHubPullRequest({ repoPath, branchName: pullRequest.sourceBranch, pullRequestNumber: pullRequest.number, sourceBranch: pullRequest.sourceBranch, sourceRepositoryFullName: pullRequest.sourceRepositoryFullName, operationId }), { showProgress: true });
       if (result?.errorKind === "branch-name-conflict" && isSameRepoPath(repoPath, stateRef.current.repoPath)) updateState({ branchDialogOpen: true, branchNameDraft: pullRequest.sourceBranch, branchError: getOperationFailureMessage(result, "Choose another branch name."), branchCheckoutTarget: { kind: "pullRequest", pullRequest } });
     })();
   }, [ensureTrustedRepo, isInvocationCurrent, runRepoOperation, updateState]);
@@ -7676,6 +7689,17 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const cloneCancellationRequestTarget: RendererCancellationTarget | null = cloneCancellation
     ? { kind: "active", token: cloneCancellation.token, operationId: cloneCancellation.operationId }
     : null;
+  const progressOperation = state.activeOperation?.showProgress ? state.activeOperation : null;
+  const renderProgress = (className?: string): ReactNode => progressOperation ? (
+    <OperationProgressBanner
+      key={progressOperation.operationId}
+      operationId={progressOperation.operationId}
+      title={progressOperation.label}
+      canceling={progressOperation.cancelStatus === "canceling"}
+      store={operationProgressStore}
+      {...(className ? { className } : {})}
+    />
+  ) : null;
   const showGitHubTabs = Boolean(state.summary?.githubRepository);
   const showAnalyticsTab = Boolean(state.summary?.isValid && state.summary.capabilities.analytics);
   // The stashes panel stays mounted while it holds the guest slot, even when it is not the active view.
@@ -8372,6 +8396,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         />
         </WorkspacePanelStateProvider>
         <div className="operation-banner-slot">
+          {/* A dialog that started the checkout stays open and shows the progress itself. */}
+          {state.branchDialogOpen || state.tagCheckoutOpen ? null : renderProgress()}
           {state.summary?.isValid !== false && cancellationTarget?.cancelError ? (
             <p className="operation-banner-alert selectable-text" role="alert">{cancellationTarget.cancelError}</p>
           ) : null}
@@ -9155,6 +9181,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         branchName={state.branchNameDraft}
         checkout={state.branchCheckoutTarget !== null}
         saving={state.branchDialogOpen && state.runningOperation !== null}
+        progress={renderProgress("is-inline")}
         error={state.branchError}
         onOpenChange={(open) => {
           if (!open) {
@@ -9262,7 +9289,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath={state.repoPath}
         remotes={state.summary.remotes}
         busy={isOperationRunning(state)}
-        onClose={() => { if (!isOperationRunning(stateRef.current)) updateState({ tagCheckoutOpen: false }); }}
+        onClose={() => requestModalClose(["repo-operation"], () => { if (!isOperationRunning(stateRef.current)) updateState({ tagCheckoutOpen: false }); })}
+        progress={renderProgress("is-inline")}
         onCheckout={checkoutTag}
       /> : null}
       <TagDialog
@@ -14111,6 +14139,7 @@ function BranchDialog({
   branchName,
   checkout,
   saving,
+  progress,
   error,
   onOpenChange,
   onBranchNameChange,
@@ -14120,6 +14149,7 @@ function BranchDialog({
   branchName: string;
   checkout: boolean;
   saving: boolean;
+  progress: ReactNode;
   error: string;
   onOpenChange: (open: boolean) => void;
   onBranchNameChange: (branchName: string) => void;
@@ -14149,6 +14179,7 @@ function BranchDialog({
             />
           </div>
 
+          {progress}
           <p className="dialog-error min-h-5" role="alert">{error}</p>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>

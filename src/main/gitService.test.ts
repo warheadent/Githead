@@ -4156,7 +4156,8 @@ describe("GitService", () => {
     const runner = new FakeRunner([
       ok("true\n"),
       ok("feature/nav\n"),
-      ok("Switched to branch 'feature/nav'\n")
+      ok("2\n"),
+      { ...ok(), stderr: "Updating files:  50% (1/2)\rUpdating files: 100% (2/2), done.\nSwitched to branch 'feature/nav'\n" }
     ]);
     const service = new GitService(runner);
 
@@ -4166,13 +4167,18 @@ describe("GitService", () => {
     });
 
     expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("Switched to branch 'feature/nav'\n");
+    // The configured worker count is kept, so no override is passed.
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
       "switch",
+      "--progress",
       "--no-guess",
       "feature/nav"
     ]);
+    // A deadline would kill Git partway through a large checkout.
+    expect(runner.calls.at(-1)?.options?.timeoutMs).toBe(0);
   });
 
   it("creates and switches to a new branch", async () => {
@@ -4241,11 +4247,11 @@ describe("GitService", () => {
       ok("origin\thttps://github.com/openai/githead.git (fetch)\n"),
       ok("refs/remotes/origin/feature/nav\t\n"),
       ok(""),
-      failure(""), ok("Switched to a new branch 'feature/nav'\n")
+      failure(""), ok("2\n"), ok("Switched to a new branch 'feature/nav'\n")
     ]);
     const result = await new GitService(runner).checkoutRemoteBranch({ repoPath: "D:\\Repo", branchName: "feature/nav", remoteBranch: "origin/feature/nav" });
     expect(result.exitCode).toBe(0);
-    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "switch", "-c", "feature/nav", "--track", "origin/feature/nav"]);
+    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "switch", "--progress", "-c", "feature/nav", "--track", "origin/feature/nav"]);
   });
 
   it("classifies a remote checkout name collision", async () => {
@@ -4263,12 +4269,12 @@ describe("GitService", () => {
   it("fetches a GitHub pull request head without adding a fork remote", async () => {
     const runner = new FakeRunner([
       ok("true\n"), ok("feature/fork\n"), ok("true\n"), ok("https://github.com/openai/githead.git\n"),
-      failure(""), ok("fetched\n"), ok("switched\n")
+      failure(""), ok("fetched\n"), ok("2\n"), ok("switched\n")
     ]);
     const result = await new GitService(runner).checkoutGitHubPullRequest({ repoPath: "D:\\Repo", branchName: "feature/fork", pullRequestNumber: 42, sourceBranch: "feature/fork", sourceRepositoryFullName: "contributor/githead" });
     expect(result.exitCode).toBe(0);
-    expect(runner.calls.at(-2)?.args).toEqual(["-C", "D:\\Repo", "fetch", "origin", "refs/pull/42/head"]);
-    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "switch", "-c", "feature/fork", "FETCH_HEAD"]);
+    expect(runner.calls.at(-3)?.args).toEqual(["-C", "D:\\Repo", "fetch", "--progress", "origin", "refs/pull/42/head"]);
+    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "switch", "--progress", "-c", "feature/fork", "FETCH_HEAD"]);
   });
 
   it("renames a local branch without force", async () => {

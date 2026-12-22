@@ -2636,6 +2636,8 @@ export interface GitOutputEvent {
   startedAt?: string;
   /** Present only when the operation completes, including completion without output. */
   exitCode?: number;
+  /** Drives an operation's progress display. `runId` is the operation ID, and the activity log skips the event. */
+  progressOnly?: boolean;
   runId: string;
   action: string;
   stream: "stdout" | "stderr" | "system";
