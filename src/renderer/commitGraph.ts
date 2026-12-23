@@ -32,6 +32,8 @@ export interface CommitGraphLayout {
   width: number;
   height: number;
   rowHeight: number;
+  /** The width each row's own lanes need, so a deep stretch of history does not indent the other rows. */
+  rowWidths: number[];
   nodes: CommitGraphNode[];
   edges: CommitGraphEdge[];
 }
@@ -63,11 +65,14 @@ export function buildCommitGraphLayout(
   const mergeLanes: boolean[] = [];
   const { rowByHash, chainByHash } = indexFirstParentChains(commits);
   const nodes: CommitGraphNode[] = [];
+  const rowWidths: number[] = [];
   const pendingEdges: PendingEdge[] = [];
   const nodeByHash = new Map<string, CommitGraphNode>();
   let maxLane = 0;
 
   commits.forEach((commit, row) => {
+    // Tracks that end on this row still cross its top half, so count them before they are released.
+    const incomingLaneCount = activeLanes.length;
     for (let index = 0; index < activeLanes.length; index += 1) {
       if (activeLanes[index] === HELD_LANE && laneHoldRows[index]! <= row) activeLanes[index] = null;
     }
@@ -127,6 +132,7 @@ export function buildCommitGraphLayout(
     });
 
     while (activeLanes.length > 0 && activeLanes.at(-1) == null) activeLanes.pop();
+    rowWidths.push(getGraphWidth(Math.max(incomingLaneCount - 1, lane, activeLanes.length - 1)));
   });
 
   const height = commits.length * rowHeight;
@@ -150,9 +156,10 @@ export function buildCommitGraphLayout(
   });
 
   return {
-    width: Math.max(COMMIT_GRAPH_MIN_WIDTH, COMMIT_GRAPH_PADDING_X * 2 + maxLane * COMMIT_GRAPH_LANE_WIDTH),
+    width: getGraphWidth(maxLane),
     height,
     rowHeight,
+    rowWidths,
     nodes,
     edges
   };
@@ -222,6 +229,10 @@ function findChainLane(
 function getFirstEmptyLane(activeLanes: Array<string | null>): number {
   const lane = activeLanes.findIndex((value) => value == null);
   return lane === -1 ? activeLanes.length : lane;
+}
+
+function getGraphWidth(maxLane: number): number {
+  return Math.max(COMMIT_GRAPH_MIN_WIDTH, COMMIT_GRAPH_PADDING_X * 2 + maxLane * COMMIT_GRAPH_LANE_WIDTH);
 }
 
 function getLaneX(lane: number): number {

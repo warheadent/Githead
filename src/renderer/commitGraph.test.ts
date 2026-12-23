@@ -262,6 +262,25 @@ describe("commit graph layout", () => {
     expect(layout.nodes[0]?.isMerge).toBe(false);
   });
 
+  it("indents only the rows that a deep stretch of history crosses", () => {
+    const layout = buildCommitGraphLayout([
+      createCommit("recent-1", ["recent-2"]),
+      createCommit("recent-2", ["merge"]),
+      createCommit("merge", ["main", "topic-1", "topic-2"]),
+      createCommit("topic-1", ["base"]),
+      createCommit("topic-2", ["base"]),
+      createCommit("main", ["base"]),
+      createCommit("base", ["old"]),
+      createCommit("old")
+    ]);
+    const deep = COMMIT_GRAPH_PADDING_X * 2 + COMMIT_GRAPH_LANE_WIDTH * 2;
+    const flat = COMMIT_GRAPH_MIN_WIDTH;
+
+    expect(layout.width).toBe(deep);
+    // The base row keeps the width because the topic tracks bend into it.
+    expect(layout.rowWidths).toEqual([flat, flat, deep, deep, deep, deep, deep, flat]);
+  });
+
   it("handles an empty history", () => {
     expect(buildCommitGraphLayout([])).toMatchObject({
       width: COMMIT_GRAPH_MIN_WIDTH, height: 0, nodes: [], edges: []
@@ -315,6 +334,13 @@ describe("commit graph layout", () => {
         }
       }
       for (const node of layout.nodes) expect(node.x + 7).toBeLessThan(layout.width);
+      expect(layout.rowWidths).toHaveLength(commits.length);
+      expect(Math.max(...layout.rowWidths)).toBe(layout.width);
+      for (const [row, width] of layout.rowWidths.entries()) {
+        const crossing = layout.edges.filter((edge) => edge.fromRow <= row && edge.toRow >= row);
+        const maxLane = Math.max(layout.nodes[row]!.lane, ...crossing.map((edge) => edge.colorLane));
+        expect(width).toBe(COMMIT_GRAPH_PADDING_X * 2 + maxLane * COMMIT_GRAPH_LANE_WIDTH);
+      }
     }
   });
 });

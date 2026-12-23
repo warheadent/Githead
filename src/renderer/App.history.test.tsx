@@ -828,7 +828,12 @@ describe("App", { timeout: 10_000 }, () => {
     await user.click(screen.getByRole("tab", { name: /^History$/ }));
 
     const svg = await screen.findByTestId("commit-graph-svg");
-    expect(screen.getByRole("region", { name: "Commit list" }).style.getPropertyValue("--history-graph-width")).toBe(`${layout.width}px`);
+    // Every row reserves only its own lanes, so the deepest row does not indent the rows above it.
+    const rows = within(screen.getByRole("listbox", { name: "Commit history" })).getAllByRole("option");
+    const cellWidths = rows.map((row) => row.querySelector<HTMLElement>(".history-graph-cell")?.style.getPropertyValue("--history-graph-width"));
+    expect(cellWidths.length).toBeGreaterThan(1);
+    expect(cellWidths).toEqual(layout.rowWidths.slice(0, rows.length).map((width) => `${width}px`));
+    expect(layout.rowWidths[0]).toBeLessThan(layout.width);
     expect(svg.getAttribute("width")).toBe(String(layout.width));
     // A capped overlay clips the outer lanes at their real scale.
     expect(svg.getAttribute("preserveAspectRatio")).toBe("xMinYMin slice");

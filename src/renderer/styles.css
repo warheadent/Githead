@@ -6289,7 +6289,8 @@ textarea,
   outline-offset: -2px;
 }
 
-/* Many lanes would squeeze the subject to nothing, so the gutter takes at most 40% of the row,
+/* Each row sets --history-graph-width for its own lanes, so a deep stretch of history indents only its rows.
+   Many lanes would squeeze the subject to nothing, so the gutter takes at most 40% of the row,
    or more while the text keeps its minimum. The graph overlay clips to the same width. */
 .history-graph-cell {
   flex: 0 0 var(--history-graph-width, 28px);
