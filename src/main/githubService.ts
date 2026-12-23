@@ -759,11 +759,12 @@ export class GitHubService {
 
   private async mergePullRequestData(request: GitHubPullRequestMergeRequest, signal?: AbortSignal): Promise<GitHubMutationResult> {
     const number = validateItemNumber(request.number);
+    const sha = validateHeadSha(request.sha);
     const repository = await this.getRepository(request.repoPath);
     const { payload } = await this.client.requestJson<unknown>(
       repository,
       `/repos/${encodePath(repository.owner)}/${encodePath(repository.name)}/pulls/${number}/merge`,
-      { method: "PUT", body: { merge_method: request.method ?? "merge" }, ...(signal ? { signal } : {}) }
+      { method: "PUT", body: { sha, merge_method: request.method ?? "merge" }, ...(signal ? { signal } : {}) }
     );
     const response = asRecord(payload);
     if (!response || typeof response.merged !== "boolean") throw new GitHubMutationResponseError("GitHub returned an unexpected response while merging the pull request.");
@@ -1195,6 +1196,11 @@ function sumCounts(...values: Array<number | null | undefined>): number {
 
 function validateItemNumber(value: number): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new Error("GitHub item number must be a positive safe integer.");
+  return value;
+}
+
+function validateHeadSha(value: string): string {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value)) throw new Error("The pull request's latest commit is unknown. Refresh details, then try again.");
   return value;
 }
 

@@ -897,6 +897,8 @@ export interface GitHubItemCommentRequest extends GitHubRepositoryRequest {
 
 export interface GitHubPullRequestMergeRequest extends GitHubRepositoryRequest {
   number: number;
+  /** The head commit that was shown when the user asked to merge. GitHub refuses the merge if the head has moved. */
+  sha: string;
   method?: "merge" | "squash" | "rebase";
 }
 

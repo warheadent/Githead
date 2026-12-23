@@ -163,6 +163,23 @@ describe("GitHubService", () => {
     } });
   });
 
+  it("merges only the requested head commit", async () => {
+    const sha = "a".repeat(40);
+    const client = new FakeClient([{ merged: true, message: "Pull Request successfully merged" }]);
+    const service = new GitHubService(provider(repository), client);
+
+    await expect(service.mergePullRequest({ repoPath: "D:\\Repo", number: 24, sha })).resolves.toMatchObject({ ok: true, data: { number: 24, merged: true } });
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0]).toMatchObject({ path: "/repos/openai/githead/pulls/24/merge", request: { method: "PUT", body: { sha, merge_method: "merge" } } });
+  });
+
+  it.each(["", "main", "abc123"])("does not merge without a full head commit (%j)", async (sha) => {
+    const client = new FakeClient([]);
+    const result = await new GitHubService(provider(repository), client).mergePullRequest({ repoPath: "D:\\Repo", number: 24, sha });
+    expect(result).toMatchObject({ ok: false, error: { message: "The pull request's latest commit is unknown. Refresh details, then try again.", outcomeUnknown: false } });
+    expect(client.calls).toHaveLength(0);
+  });
+
   it("uses supported workflow mutation endpoints and invalidates repository data", async () => {
     const client = new FakeClient([null, null]);
     const service = new GitHubService(provider(repository), client);
