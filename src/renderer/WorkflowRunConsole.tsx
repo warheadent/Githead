@@ -9,7 +9,7 @@ import {
   X,
   XCircle
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import type { GitHubWorkflowJob, GitHubWorkflowRun } from "../shared/types";
 import { useGitHubWorkflowRunDetail } from "./useGitHubQueries";
@@ -35,13 +35,15 @@ interface MutationState {
 }
 
 interface JobExpansion {
-  /** The run attempt that the expanded jobs belong to. */
+  /** The run that the expanded jobs belong to. */
   scope: string;
-  /** Null until the first jobs of this run attempt arrive. */
-  expanded: Set<string> | null;
+  /** The IDs of the jobs that were last listed. Empty until the first jobs arrive. */
+  listed: string[];
+  expanded: Set<string>;
 }
 
 const IDLE_MUTATION: MutationState = { kind: null, message: "", error: "" };
+const RERUN_PAUSE_MS = 1_000;
 
 export function WorkflowRunConsole({
   repoPath,
@@ -64,22 +66,47 @@ export function WorkflowRunConsole({
   const detail = useGitHubWorkflowRunDetail(repository, run.id, active);
   const current = detail.data ?? run;
   const jobs = detail.data?.jobs;
-  const jobsScope = JSON.stringify([repoPath, githubFullName, run.id, current.attempt]);
-  const [jobExpansion, setJobExpansion] = useState<JobExpansion>({ scope: jobsScope, expanded: null });
+  const runScope = JSON.stringify([repoPath, githubFullName, run.id]);
+  const attemptScope = `${runScope}:${current.attempt}`;
+  const canCancel = ["queued", "in_progress", "waiting", "pending", "requested"].includes(current.status);
+  const canRerun = current.status === "completed";
+
+  const [storedExpansion, setJobExpansion] = useState<JobExpansion>(() => createJobExpansion(runScope));
+  const jobExpansion = storedExpansion.scope === runScope ? storedExpansion : createJobExpansion(runScope);
+  const nextExpansion = updateJobExpansion(jobExpansion, jobs ?? []);
   // This runs during render so the jobs never appear collapsed before the initial ones expand.
-  if (jobExpansion.scope !== jobsScope || (!jobExpansion.expanded && jobs?.length)) {
-    setJobExpansion({ scope: jobsScope, expanded: jobs?.length ? getInitialExpandedJobs(jobs) : null });
+  if (nextExpansion !== storedExpansion) setJobExpansion(nextExpansion);
+
+  /** The run attempt that the open confirmation would cancel. */
+  const [confirmCancelScope, setConfirmCancelScope] = useState<string | null>(null);
+  // The run can finish or restart while the confirmation is open.
+  if (confirmCancelScope !== null && (!canCancel || confirmCancelScope !== attemptScope)) setConfirmCancelScope(null);
+
+  // When a run finishes, "Re-run all jobs" appears where "Cancel run" was. Pause it briefly in case the user
+  // was about to click.
+  const cancellableScope = canCancel ? runScope : null;
+  const [lastCancellableScope, setLastCancellableScope] = useState(cancellableScope);
+  const [rerunPausedScope, setRerunPausedScope] = useState<string | null>(null);
+  if (cancellableScope !== lastCancellableScope) {
+    setLastCancellableScope(cancellableScope);
+    if (canRerun && lastCancellableScope === runScope) setRerunPausedScope(runScope);
   }
-  const [confirmCancel, setConfirmCancel] = useState(false);
+
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const mutationGeneration = useRef(0);
+  const footerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     mutationGeneration.current += 1;
-    setConfirmCancel(false);
     setMutation(IDLE_MUTATION);
     return () => { mutationGeneration.current += 1; };
   }, [repoPath, githubFullName, run.id]);
+
+  useEffect(() => {
+    if (rerunPausedScope === null) return;
+    const timeout = window.setTimeout(() => setRerunPausedScope(null), RERUN_PAUSE_MS);
+    return () => window.clearTimeout(timeout);
+  }, [rerunPausedScope]);
 
   const runMutation = async (kind: MutationKind): Promise<void> => {
     const generation = mutationGeneration.current + 1;
@@ -116,11 +143,10 @@ export function WorkflowRunConsole({
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (event.key !== "Escape" || !event.currentTarget.contains(document.activeElement)) return;
     event.preventDefault();
-    onClose();
+    if (confirmCancelScope !== null) setConfirmCancelScope(null);
+    else onClose();
   };
 
-  const canCancel = ["queued", "in_progress", "waiting", "pending", "requested"].includes(current.status);
-  const canRerun = current.status === "completed";
   const statusText = formatRunStatus(current.status, current.conclusion);
   const runLabel = current.runNumber === null ? "Run" : `Run #${current.runNumber}`;
 
@@ -165,7 +191,7 @@ export function WorkflowRunConsole({
               {detail.data.jobs.length ? (
                 <div className="workflow-jobs">
                   {detail.data.jobs.map((job) => {
-                    const expanded = jobExpansion.expanded?.has(job.id) ?? false;
+                    const expanded = jobExpansion.expanded.has(job.id);
                     return (
                       <article className="workflow-job" key={job.id} data-expanded={expanded ? "true" : "false"}>
                         <div className="workflow-job-header">
@@ -173,7 +199,7 @@ export function WorkflowRunConsole({
                             type="button"
                             className="workflow-job-toggle"
                             aria-expanded={expanded}
-                            onClick={() => setJobExpansion((value) => ({ ...value, expanded: toggleSetValue(value.expanded ?? new Set(), job.id) }))}
+                            onClick={() => setJobExpansion((value) => ({ ...value, expanded: toggleSetValue(value.expanded, job.id) }))}
                           >
                             {expanded ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
                             <RunStatusIcon status={job.status} conclusion={job.conclusion} />
@@ -222,25 +248,25 @@ export function WorkflowRunConsole({
         <span className="sr-only">{mutation.message}</span>
       </div>
 
-      <footer className="github-detail-footer">
-        {confirmCancel ? (
-          <div className="github-detail-confirmation" role="group" aria-label="Confirm workflow cancellation">
+      <footer className="github-detail-footer outline-none" ref={footerRef} tabIndex={-1}>
+        {confirmCancelScope !== null ? (
+          <CancelConfirmation footerRef={footerRef}>
             <span>Cancel {runLabel.toLowerCase()} and its active jobs?</span>
-            <Button type="button" variant="ghost" size="sm" disabled={Boolean(mutation.kind)} onClick={() => setConfirmCancel(false)}>Keep running</Button>
+            <Button type="button" variant="ghost" size="sm" disabled={Boolean(mutation.kind)} onClick={() => setConfirmCancelScope(null)}>Keep running</Button>
             <Button type="button" variant="destructive" size="sm" disabled={Boolean(mutation.kind)} onClick={() => {
-              setConfirmCancel(false);
+              setConfirmCancelScope(null);
               void runMutation("cancel");
             }}>{mutation.kind === "cancel" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Ban />}Cancel run</Button>
-          </div>
+          </CancelConfirmation>
         ) : (
           <>
             {mutation.message ? <span className="workflow-run-mutation-message"><CheckCircle2 />{mutation.message}</span> : null}
             {!canRerun && !canCancel ? <span className="workflow-run-actions-unavailable">Run actions are unavailable for {statusText.toLowerCase()} runs.</span> : null}
             <span className="github-detail-footer-spacer" />
-            {canCancel ? <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind)} onClick={() => setConfirmCancel(true)}>
+            {canCancel ? <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind)} onClick={() => setConfirmCancelScope(attemptScope)}>
               {mutation.kind === "cancel" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Cancel run
             </Button> : null}
-            {canRerun ? <Button type="button" size="sm" disabled={Boolean(mutation.kind)} onClick={() => void runMutation("rerun")}>
+            {canRerun ? <Button type="button" size="sm" disabled={Boolean(mutation.kind) || rerunPausedScope === runScope} onClick={() => void runMutation("rerun")}>
               {mutation.kind === "rerun" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <RotateCcw />}Re-run all jobs
             </Button> : null}
           </>
@@ -248,6 +274,20 @@ export function WorkflowRunConsole({
       </footer>
     </aside>
   );
+}
+
+/** Focuses the safe choice when it opens and the footer when it closes, so Escape keeps working. */
+function CancelConfirmation({ footerRef, children }: { footerRef: RefObject<HTMLElement | null>; children: ReactNode }): ReactNode {
+  const groupRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const group = groupRef.current;
+    const footer = footerRef.current;
+    group?.querySelector("button")?.focus({ preventScroll: true });
+    return () => {
+      if (group?.contains(document.activeElement)) footer?.focus({ preventScroll: true });
+    };
+  }, [footerRef]);
+  return <div ref={groupRef} className="github-detail-confirmation" role="group" aria-label="Confirm workflow cancellation">{children}</div>;
 }
 
 /** The status icon of a workflow run, job or step. Shared by the run list and the run details. */
@@ -272,9 +312,28 @@ function isFailed(job: GitHubWorkflowJob): boolean {
   return job.status === "completed" && !["success", "neutral", "skipped"].includes(job.conclusion ?? "");
 }
 
-function getInitialExpandedJobs(jobs: GitHubWorkflowJob[]): Set<string> {
+function createJobExpansion(scope: string): JobExpansion {
+  return { scope, listed: [], expanded: new Set() };
+}
+
+/**
+ * Expands the failed jobs, or else the first one, when jobs first arrive and again among the new jobs when a re-run
+ * replaces some. GitHub can return the new attempt before its jobs, so this follows the job IDs and not the attempt.
+ * Other jobs stay as the user left them.
+ */
+function updateJobExpansion(expansion: JobExpansion, jobs: GitHubWorkflowJob[]): JobExpansion {
+  const listed = jobs.map((job) => job.id);
+  const newJobs = jobs.filter((job) => !expansion.listed.includes(job.id));
+  // A job that disappears stays listed until its replacement arrives.
+  if (!newJobs.length) return expansion;
+  const replaced = !expansion.listed.length || expansion.listed.some((id) => !listed.includes(id));
+  const expanded = replaced ? new Set([...expansion.expanded, ...getInitialExpandedJobs(newJobs)]) : expansion.expanded;
+  return { ...expansion, listed, expanded };
+}
+
+function getInitialExpandedJobs(jobs: GitHubWorkflowJob[]): string[] {
   const failed = jobs.filter(isFailed);
-  return new Set((failed.length ? failed : jobs.slice(0, 1)).map((job) => job.id));
+  return (failed.length ? failed : jobs.slice(0, 1)).map((job) => job.id);
 }
 
 function formatRunStatus(status: string, conclusion: string | null): string {

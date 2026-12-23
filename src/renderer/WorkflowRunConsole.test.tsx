@@ -34,6 +34,27 @@ function refreshRun(runId = "1"): Promise<void> {
   });
 }
 
+const RUNNING = { status: "in_progress", conclusion: null };
+
+/** Returns each detail in turn, then keeps returning the last one. */
+function mockDetails(...details: Array<Parameters<typeof createWorkflowRunDetail>[0]>): void {
+  let index = 0;
+  vi.mocked(githead.getGitHubWorkflowRunDetail).mockImplementation(async () => ({
+    ok: true,
+    data: createWorkflowRunDetail(details[Math.min(index++, details.length - 1)]),
+    rateLimit: null
+  }));
+}
+
+function createJobs(conclusions: Record<string, string>) {
+  const job = createWorkflowRunDetail().jobs[0]!;
+  return Object.entries(conclusions).map(([id, conclusion]) => ({ ...job, id, name: `job-${id}`, conclusion }));
+}
+
+function expandedJobNames(): string[] {
+  return screen.queryAllByRole("button", { name: /^job-/, expanded: true }).map((button) => button.querySelector("strong")?.textContent ?? "");
+}
+
 describe("WorkflowRunConsole", () => {
   it("updates elapsed run, job, and step times without waiting for another GitHub response", async () => {
     vi.useFakeTimers();
@@ -189,6 +210,157 @@ describe("WorkflowRunConsole", () => {
 
     expect(screen.getByRole("button", { name: /build-linux/ }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("list", { name: "build-linux steps" })).toBeTruthy();
+  });
+
+  it("expands the new attempt's jobs when they arrive after the previous attempt's jobs", async () => {
+    const jobs = createJobs({ "11": "success", "12": "failure" });
+    mockDetails({ jobs }, { attempt: 2, jobs }, { attempt: 2, jobs: createJobs({ "21": "success", "22": "failure" }) });
+    const user = userEvent.setup();
+    renderConsole();
+    await screen.findByRole("list", { name: "job-12 steps" });
+
+    await act(() => refreshRun());
+    await act(() => refreshRun());
+    expect(expandedJobNames()).toEqual(["job-22"]);
+
+    await user.click(screen.getByRole("button", { name: /job-22/ }));
+    await act(() => refreshRun());
+    expect(expandedJobNames()).toEqual([]);
+  });
+
+  it("keeps the user's open and closed jobs when a re-run replaces only some jobs", async () => {
+    const jobs = createJobs({ "11": "success", "12": "failure", "13": "failure" });
+    mockDetails({ attempt: 2, jobs }, { attempt: 2, jobs: createJobs({ "11": "success", "13": "failure", "22": "failure" }) });
+    const user = userEvent.setup();
+    renderConsole();
+    await screen.findByRole("list", { name: "job-12 steps" });
+    await user.click(screen.getByRole("button", { name: /job-11/ }));
+    await user.click(screen.getByRole("button", { name: /job-13/ }));
+
+    await act(() => refreshRun());
+
+    expect(expandedJobNames()).toEqual(["job-11", "job-22"]);
+  });
+
+  it("expands a re-run job instead of an unrelated job that the user closed", async () => {
+    mockDetails(
+      { attempt: 2, jobs: createJobs({ "11": "success", "12": "failure" }) },
+      { attempt: 2, jobs: createJobs({ "11": "success", "22": "success" }) }
+    );
+    const user = userEvent.setup();
+    renderConsole();
+    await screen.findByRole("list", { name: "job-12 steps" });
+    await user.click(screen.getByRole("button", { name: /job-11/ }));
+    await user.click(screen.getByRole("button", { name: /job-11/ }));
+
+    await act(() => refreshRun());
+
+    expect(expandedJobNames()).toEqual(["job-22"]);
+  });
+
+  it("expands only the re-run job when other jobs were listed later or are still listed", async () => {
+    mockDetails(
+      { jobs: createJobs({ "11": "success" }) },
+      { jobs: createJobs({ "11": "success", "14": "failure" }) },
+      { attempt: 2, jobs: createJobs({ "21": "success", "14": "failure" }) },
+      { attempt: 3, jobs: createJobs({ "21": "success", "34": "failure" }) }
+    );
+    renderConsole();
+    await screen.findByRole("list", { name: "job-11 steps" });
+
+    await act(() => refreshRun());
+    expect(expandedJobNames()).toEqual(["job-11"]);
+    await act(() => refreshRun());
+    expect(expandedJobNames()).toEqual(["job-21"]);
+    await act(() => refreshRun());
+    expect(expandedJobNames()).toEqual(["job-21", "job-34"]);
+  });
+
+  it("keeps the user's open and closed jobs when only the attempt number changes", async () => {
+    const jobs = createJobs({ "21": "success", "22": "failure" });
+    mockDetails({ jobs }, { attempt: 2, jobs });
+    const user = userEvent.setup();
+    renderConsole();
+    await screen.findByRole("list", { name: "job-22 steps" });
+    await user.click(screen.getByRole("button", { name: /job-21/ }));
+    await user.click(screen.getByRole("button", { name: /job-22/ }));
+
+    await act(() => refreshRun());
+
+    expect(expandedJobNames()).toEqual(["job-21"]);
+  });
+
+  it("closes the cancel confirmation when the run finishes without letting the same click re-run it", async () => {
+    const user = userEvent.setup();
+    mockDetails(RUNNING, {}, { ...RUNNING, attempt: 2 });
+    const { props } = renderConsole({ run: createWorkflowRun(RUNNING) });
+    await screen.findByRole("main", { name: "Workflow jobs" });
+    await user.click(screen.getByRole("button", { name: "Cancel run" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Keep running" }));
+
+    await act(() => refreshRun());
+
+    expect(screen.queryByRole("group", { name: "Confirm workflow cancellation" })).toBeNull();
+    const rerun = screen.getByRole("button", { name: "Re-run all jobs" });
+    expect(rerun.hasAttribute("disabled")).toBe(true);
+    await waitFor(() => expect(rerun.hasAttribute("disabled")).toBe(false), { timeout: 5_000 });
+    await user.keyboard("{Escape}");
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+
+    await act(() => refreshRun());
+    expect(screen.queryByRole("group", { name: "Confirm workflow cancellation" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel run" })).toBeTruthy();
+  });
+
+  it("closes only the cancel confirmation on the first Escape", async () => {
+    const user = userEvent.setup();
+    mockDetails(RUNNING);
+    const { props } = renderConsole({ run: createWorkflowRun(RUNNING) });
+    await screen.findByRole("main", { name: "Workflow jobs" });
+    await user.click(screen.getByRole("button", { name: "Cancel run" }));
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("group", { name: "Confirm workflow cancellation" })).toBeNull();
+    expect(props.onClose).not.toHaveBeenCalled();
+
+    await user.keyboard("{Escape}");
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    expect(githead.cancelGitHubWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it("pauses re-running only when the shown run finishes, not when another run is selected", async () => {
+    vi.mocked(githead.getGitHubWorkflowRunDetail).mockImplementation(async ({ runId }) => ({
+      ok: true,
+      data: createWorkflowRunDetail(runId === "1" ? RUNNING : { id: runId }),
+      rateLimit: null
+    }));
+    const { rerenderConsole } = renderConsole({ run: createWorkflowRun(RUNNING) });
+    await screen.findByRole("main", { name: "Workflow jobs" });
+
+    rerenderConsole({ run: createWorkflowRun({ id: "2" }) });
+    expect(screen.getByRole("button", { name: "Re-run all jobs" }).hasAttribute("disabled")).toBe(false);
+
+    rerenderConsole({ run: createWorkflowRun(RUNNING) });
+    await screen.findByRole("button", { name: "Cancel run" });
+    mockDetails({});
+    await act(() => refreshRun());
+    expect(screen.getByRole("button", { name: "Re-run all jobs" }).hasAttribute("disabled")).toBe(true);
+
+    rerenderConsole({ run: createWorkflowRun({ id: "2" }) });
+    expect(screen.getByRole("button", { name: "Re-run all jobs" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("closes the cancel confirmation when the run has already moved to another attempt", async () => {
+    const user = userEvent.setup();
+    mockDetails(RUNNING, { ...RUNNING, attempt: 2 });
+    renderConsole({ run: createWorkflowRun(RUNNING) });
+    await screen.findByRole("main", { name: "Workflow jobs" });
+    await user.click(screen.getByRole("button", { name: "Cancel run" }));
+
+    await act(() => refreshRun());
+
+    expect(screen.queryByRole("group", { name: "Confirm workflow cancellation" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel run" })).toBeTruthy();
   });
 
   it("lists jobs under a heading and offers only the run actions GitHub supports", async () => {
