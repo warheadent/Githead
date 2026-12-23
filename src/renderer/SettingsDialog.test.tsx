@@ -29,7 +29,7 @@ const savedDraft: SettingsDraft = {
   codeFont: "system-mono",
   zoomFactor: 1,
   tagPushBehavior: "all",
-  requireUpToDateUpstreamBeforeCommit: false,
+  requireUpToDateUpstreamBeforeCommit: true,
   quickCommitByDefault: false,
   remoteCheckLeaseSeconds: 120,
   allowCherryPickingContainedCommits: false,
@@ -198,11 +198,11 @@ describe("SettingsDialog footer status", () => {
     const upstreamCheckToggle = screen.getByRole("checkbox", {
       name: /Check the upstream before committing/
     }) as HTMLInputElement;
-    expect(upstreamCheckToggle.checked).toBe(false);
+    expect(upstreamCheckToggle.checked).toBe(true);
     expect(screen.getByText(/Branches without a remote upstream can still commit locally/)).toBeTruthy();
     const leaseSelect = screen.getByRole("combobox", { name: "Reuse a remote check for" }) as HTMLSelectElement;
     expect(leaseSelect.value).toBe("120");
-    expect(screen.getByText(/Commit Plan checks while generating/)).toBeTruthy();
+    expect(screen.getByText(/Commits made within this time skip the network/)).toBeTruthy();
     const containedCommitToggle = screen.getByRole("checkbox", {
       name: /Allow commits already contained in the current branch/
     }) as HTMLInputElement;
@@ -212,7 +212,7 @@ describe("SettingsDialog footer status", () => {
     fireEvent.change(select, { target: { value: "follow" } });
     expect(onDraftChange).toHaveBeenCalledWith(expect.objectContaining({ tagPushBehavior: "follow" }));
     fireEvent.click(upstreamCheckToggle);
-    expect(onDraftChange).toHaveBeenCalledWith(expect.objectContaining({ requireUpToDateUpstreamBeforeCommit: true }));
+    expect(onDraftChange).toHaveBeenCalledWith(expect.objectContaining({ requireUpToDateUpstreamBeforeCommit: false }));
     fireEvent.change(leaseSelect, { target: { value: "300" } });
     expect(onDraftChange).toHaveBeenCalledWith(expect.objectContaining({ remoteCheckLeaseSeconds: 300 }));
     fireEvent.click(containedCommitToggle);

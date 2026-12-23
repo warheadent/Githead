@@ -244,7 +244,7 @@ import type {
   RepositoryGroup,
   StatusFileViewMode
 } from "../shared/types";
-import { AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
+import { AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT, requiresUpToDateUpstreamBeforeCommit, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
 import { hasFilePreview, isMarkdownPath, isMp4Path, isSvgPath } from "../shared/filePreview";
 import { parseCommitSubject, parseMergeSubject, splitPullRequestSuffix, type ParsedCommitSubject } from "../shared/commitSubject";
 import { parseGitHubReferences } from "../shared/githubReference";
@@ -842,7 +842,7 @@ const emptySettingsDraft: SettingsDraft = {
   codeFont: DEFAULT_CODE_FONT,
   zoomFactor: 1,
   tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR,
-  requireUpToDateUpstreamBeforeCommit: false,
+  requireUpToDateUpstreamBeforeCommit: DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT,
   quickCommitByDefault: false,
   remoteCheckLeaseSeconds: DEFAULT_REMOTE_CHECK_LEASE_SECONDS,
   allowCherryPickingContainedCommits: false,
@@ -5744,7 +5744,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const current = stateRef.current;
     const requireRemoteCheck = isSameRepoPath(repoPath, current.repoPath)
       && current.summary?.kind === "git"
-      && current.appSettings?.gitBehaviors?.requireUpToDateUpstreamBeforeCommit === true;
+      && requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors);
     return requireRemoteCheck
       ? window.githead.commitWithRemoteCheck({ repoPath, message, operationId })
       : window.githead.commitChanges({ repoPath, message, operationId });
@@ -5763,7 +5763,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     const requireRemoteCheck = current.summary.kind === "git"
-      && current.appSettings?.gitBehaviors?.requireUpToDateUpstreamBeforeCommit === true;
+      && requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors);
     updateState({ commitPushSafetyNotice: null });
 
     const result = await runRepoOperation(
@@ -5781,7 +5781,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       commitMessageStore.set("");
       updateState({
         commitMessageSuggestion: null,
-        commitPushSafetyNotice: null
+        commitPushSafetyNotice: createRemoteCheckNotice(result)
       });
       return result;
     }
@@ -5957,7 +5957,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     const repoPath = current.repoPath;
     if (!(await ensureTrustedRepo(repoPath)) || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return null;
-    const operationLabel = current.appSettings?.gitBehaviors?.requireUpToDateUpstreamBeforeCommit === true
+    const operationLabel = requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors)
       ? "Checking remote and creating quick commit"
       : "Creating quick commit";
     const result = await runRepoOperation(operationLabel, null, (operationId) => window.githead.quickCommitFiles({
@@ -5966,11 +5966,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       message,
       operationId
     }));
+    if (result?.exitCode === 0 && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
+      updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
+    }
     if (result?.errorKind === "missing-author-identity") {
       await openGitIdentityPrompt(repoPath, message);
     }
     return result;
-  }, [ensureTrustedRepo, openGitIdentityPrompt, runRepoOperation]);
+  }, [ensureTrustedRepo, openGitIdentityPrompt, runRepoOperation, updateState]);
 
   const quickCommitSelectedFiles = useCallback(async (side: GitDiffSide, paths: string[]): Promise<void> => {
     const current = stateRef.current;
@@ -5990,6 +5993,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       { successFeedback: { action: "commit", surface: "commit-panel" } }
     );
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
+    if (result.exitCode === 0) updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
     if (result.exitCode !== 0 && "generatedMessage" in result && typeof result.generatedMessage === "string") {
       updateState({ commitMessageSuggestion: { message: result.generatedMessage, reason: "quick-commit-failed" } });
       // A normal identity retry commits the entire index, which may include unselected files.
@@ -6326,7 +6330,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         codeFont: appSettings?.codeFont ?? DEFAULT_CODE_FONT,
         zoomFactor: appSettings?.zoomFactor ?? 1,
         tagPushBehavior: appSettings?.gitBehaviors?.tagPushBehavior ?? DEFAULT_TAG_PUSH_BEHAVIOR,
-        requireUpToDateUpstreamBeforeCommit: appSettings?.gitBehaviors?.requireUpToDateUpstreamBeforeCommit ?? false,
+        requireUpToDateUpstreamBeforeCommit: requiresUpToDateUpstreamBeforeCommit(appSettings?.gitBehaviors),
         quickCommitByDefault: appSettings?.gitBehaviors?.quickCommitByDefault ?? false,
         remoteCheckLeaseSeconds: appSettings?.gitBehaviors?.remoteCheckLeaseSeconds ?? DEFAULT_REMOTE_CHECK_LEASE_SECONDS,
         allowCherryPickingContainedCommits: appSettings?.gitBehaviors?.allowCherryPickingContainedCommits ?? false,
@@ -15963,7 +15967,7 @@ function hasAppSettingsChanges(draft: SettingsDraft, settings: AppSettings | nul
     || draft.codeFont !== settings.codeFont
     || draft.zoomFactor !== settings.zoomFactor
     || draft.tagPushBehavior !== (settings.gitBehaviors?.tagPushBehavior ?? DEFAULT_TAG_PUSH_BEHAVIOR)
-    || draft.requireUpToDateUpstreamBeforeCommit !== (settings.gitBehaviors?.requireUpToDateUpstreamBeforeCommit ?? false)
+    || draft.requireUpToDateUpstreamBeforeCommit !== requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)
     || draft.quickCommitByDefault !== (settings.gitBehaviors?.quickCommitByDefault ?? false)
     || draft.remoteCheckLeaseSeconds !== (settings.gitBehaviors?.remoteCheckLeaseSeconds ?? DEFAULT_REMOTE_CHECK_LEASE_SECONDS)
     || draft.allowCherryPickingContainedCommits !== (settings.gitBehaviors?.allowCherryPickingContainedCommits ?? false)
@@ -15994,6 +15998,10 @@ function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiff
   if ("error" in selection) return selection.error;
   if (!aiReady) return "Configure an AI provider in Settings to use Quick Commit.";
   return null;
+}
+
+function createRemoteCheckNotice(result: GitOperationResult): CommitPushSafetyNotice | null {
+  return result.remoteCheckWarning ? { message: result.remoteCheckWarning, undoRequest: null } : null;
 }
 
 function canCommitStaged(state: AppState): boolean {

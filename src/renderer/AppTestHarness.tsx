@@ -29,6 +29,7 @@ import type {
   AppWindowState,
   GitCommitDetails,
   GitCommitAndPushResult,
+  GitCommitWithRemoteCheckResult,
   GitCommitGraphRow,
   GitFileDiff,
   GitHubIssue,
@@ -1002,6 +1003,19 @@ export function createOperationResult(overrides: Partial<GitOperationResult> = {
     exitCode: 0,
     stdout: "",
     stderr: "",
+    ...overrides
+  };
+}
+
+export function createCommitResult(overrides: Partial<GitCommitWithRemoteCheckResult> = {}): GitCommitWithRemoteCheckResult {
+  const committed = (overrides.exitCode ?? 0) === 0;
+  return {
+    ...createOperationResult(),
+    outcome: committed ? "committed" : "commit-failed",
+    commitCreated: committed,
+    branchName: "main",
+    ahead: 0,
+    behind: 0,
     ...overrides
   };
 }

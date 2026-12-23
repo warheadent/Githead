@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import { availableParallelism, devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
-import { CONFIGURED_ACTION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
+import { COMMIT_REMOTE_CHECK_TIMEOUT_MS, CONFIGURED_ACTION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 import { stripGitProgress } from "../shared/gitProgress";
 import { classifyGitOperationError } from "./gitOperationFailure";
 import { isGitIndexLockError } from "../shared/gitIndexLock";
@@ -187,10 +187,13 @@ interface GitPushExecutionResult extends ProcessResult {
 interface CommitRemotePreflightReady {
   ready: true;
   runId: string;
-  branchName: string;
+  /** Null when HEAD is detached, which only a commit without a push allows. */
+  branchName: string | null;
   ahead: number | null;
   behind: number | null;
   stdout: string;
+  /** Set when the remote could not be reached and the last fetched upstream was used. */
+  warning?: string;
 }
 
 interface CommitRemotePreflightBlocked {
@@ -1973,44 +1976,50 @@ export class GitService {
     const runId = randomUUID();
     const branchResult = await this.runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
     const branchName = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "";
+    const readyWithoutUpstream: CommitRemotePreflightReady = {
+      ready: true, runId, branchName: branchName || null, ahead: null, behind: null, stdout: ""
+    };
     if (!branchName) {
-      return createCommitRemotePreflightFailure("preflight-failed", "Check out a branch before committing.");
+      return requireRemoteUpstream
+        ? createCommitRemotePreflightFailure("preflight-failed", "Check out a branch before committing and pushing.")
+        : readyWithoutUpstream;
     }
 
-    const upstreamResult = await this.runGit(repoPath, [
-      "rev-parse",
-      "--abbrev-ref",
-      "--symbolic-full-name",
-      "@{upstream}"
+    const [upstreamResult, fetchRemoteResult, mergeRefResult] = await Promise.all([
+      this.runGit(repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
+      this.runGit(repoPath, ["config", "--get", `branch.${branchName}.remote`]),
+      this.runGit(repoPath, ["config", "--get", `branch.${branchName}.merge`])
     ]);
-    if (upstreamResult.exitCode !== 0 || !upstreamResult.stdout.trim()) {
+    const upstreamName = upstreamResult.exitCode === 0 ? upstreamResult.stdout.trim() : "";
+    if (!upstreamName) {
       return requireRemoteUpstream
         ? createCommitRemotePreflightFailure(
           "preflight-failed",
           "Publish this branch before committing and pushing staged changes.",
           { branchName }
         )
-        : { ready: true, runId, branchName, ahead: null, behind: null, stdout: "" };
+        : readyWithoutUpstream;
     }
-    const upstreamName = upstreamResult.stdout.trim();
 
-    const fetchRemoteResult = await this.runGit(repoPath, ["config", "--get", `branch.${branchName}.remote`]);
     const fetchRemote = fetchRemoteResult.exitCode === 0 ? fetchRemoteResult.stdout.trim() : "";
-    if (!fetchRemote || fetchRemote === ".") {
+    const mergeRef = mergeRefResult.exitCode === 0 ? mergeRefResult.stdout.trim() : "";
+    if (!fetchRemote || fetchRemote === "." || !mergeRef) {
       return requireRemoteUpstream
         ? createCommitRemotePreflightFailure(
           "preflight-failed",
           "The current branch does not track a remote branch. Set a remote upstream before committing and pushing.",
           { branchName }
         )
-        : { ready: true, runId, branchName, ahead: null, behind: null, stdout: "" };
+        : readyWithoutUpstream;
     }
-    const validatedFetchRemote = await this.validateRemoteName(repoPath, fetchRemote);
+    const [validatedFetchRemote, upstreamOidResult] = await Promise.all([
+      this.validateRemoteName(repoPath, fetchRemote),
+      this.runGit(repoPath, ["rev-parse", "--verify", "@{upstream}"])
+    ]);
     if ("error" in validatedFetchRemote) {
       return createCommitRemotePreflightFailure("preflight-failed", validatedFetchRemote.error, { branchName });
     }
 
-    const upstreamOidResult = await this.runGit(repoPath, ["rev-parse", "--verify", "@{upstream}"]);
     let upstreamOid = upstreamOidResult.exitCode === 0 ? upstreamOidResult.stdout.trim() : "";
     if (!upstreamOid) {
       return createCommitRemotePreflightFailure(
@@ -2032,25 +2041,45 @@ export class GitService {
       && lease.remoteName === validatedFetchRemote.remoteName
       && lease.upstreamOid === upstreamOid;
     let fetchStdout = "";
+    let warning: string | undefined;
 
     if (canReuseLease) {
       onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", "Using a recent remote check before creating a commit.\n"));
     } else {
       onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", "Checking the remote before creating a commit.\n"));
-      const fetchResult = await this.runNamedActionCommand(
-        repoPath,
-        "commit-remote-check:fetch",
-        runId,
-        await gitSyncArgs(this.runner, repoPath, "fetch", undefined, validatedFetchRemote.remoteName),
-        onOutput
-      );
+      const timeoutMs = requireRemoteUpstream ? NETWORK_OPERATION_TIMEOUT_MS : COMMIT_REMOTE_CHECK_TIMEOUT_MS;
+      const runFetch = (args: string[]) =>
+        this.runNamedActionCommand(repoPath, "commit-remote-check:fetch", runId, args, onOutput, timeoutMs);
+      // Only the tracked branch matters here. Other branches, tags, and submodules wait for an ordinary fetch.
+      const fetchResult = await runFetch([
+        "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-gc", validatedFetchRemote.remoteName, mergeRef
+      ]);
       if (fetchResult.exitCode !== 0) {
         this.remoteCheckLeases.delete(leaseKey);
-        return createCommitRemotePreflightFailure(
-          "fetch-failed",
-          processFailureMessage(fetchResult, "Unable to fetch the upstream branch. No commit was created."),
-          { branchName, stdout: fetchResult.stdout }
-        );
+        let aborted = fetchResult.terminationReason === "aborted";
+        if (!aborted && isMissingRemoteRefError(fetchResult)) {
+          // The branch was deleted on the remote. An ordinary fetch applies the user's prune policy to the stale ref.
+          const pruneResult = await runFetch(await gitSyncArgs(this.runner, repoPath, "fetch", undefined, validatedFetchRemote.remoteName));
+          aborted = pruneResult.terminationReason === "aborted";
+          if (!aborted) {
+            return requireRemoteUpstream
+              ? createCommitRemotePreflightFailure(
+                "preflight-failed",
+                "The upstream branch no longer exists on the remote. Publish this branch before committing and pushing. No commit was created.",
+                { branchName }
+              )
+              : readyWithoutUpstream;
+          }
+        }
+        if (requireRemoteUpstream || aborted) {
+          return createCommitRemotePreflightFailure(
+            "fetch-failed",
+            processFailureMessage(fetchResult, "Unable to fetch the upstream branch. No commit was created."),
+            { branchName, stdout: fetchResult.stdout }
+          );
+        }
+        warning = `Githead could not check ${validatedFetchRemote.remoteName} for new commits. It compared with the last fetched ${upstreamName} instead.`;
+        onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", `${warning}\n`));
       }
       fetchStdout = fetchResult.stdout;
       const fetchedUpstreamOidResult = await this.runGit(repoPath, ["rev-parse", "--verify", "@{upstream}"]);
@@ -2063,13 +2092,15 @@ export class GitService {
           { branchName, stdout: fetchStdout }
         );
       }
-      this.remoteCheckLeases.set(leaseKey, {
-        branchName,
-        upstreamName,
-        remoteName: validatedFetchRemote.remoteName,
-        upstreamOid,
-        checkedAt: Date.now()
-      });
+      if (!warning) {
+        this.remoteCheckLeases.set(leaseKey, {
+          branchName,
+          upstreamName,
+          remoteName: validatedFetchRemote.remoteName,
+          upstreamOid,
+          checkedAt: Date.now()
+        });
+      }
     }
 
     const countsResult = await this.runGit(repoPath, [
@@ -2104,12 +2135,9 @@ export class GitService {
       branchName,
       ahead: counts.ahead,
       behind: counts.behind,
-      stdout: fetchStdout
+      stdout: fetchStdout,
+      ...(warning ? { warning } : {})
     };
-  }
-
-  async warmRemoteCheckLease(repoPath: string, leaseDurationMs: number): Promise<void> {
-    await this.checkRemoteBeforeCommit(repoPath, undefined, false, leaseDurationMs);
   }
 
   async commitWithRemoteCheck(
@@ -2146,7 +2174,8 @@ export class GitService {
       commitCreated: true,
       branchName: preflight.branchName,
       ahead: preflight.ahead,
-      behind: preflight.behind
+      behind: preflight.behind,
+      ...(preflight.warning ? { remoteCheckWarning: preflight.warning } : {})
     };
   }
 
@@ -2400,6 +2429,7 @@ export class GitService {
     if (initialIndexFailure) return initialIndexFailure;
 
     let preflightStdout = "";
+    let remoteCheckWarning: { remoteCheckWarning?: string } = {};
     if (remoteCheckLeaseDurationMs !== undefined) {
       const preflight = await this.checkRemoteBeforeCommit(
         request.repoPath,
@@ -2416,6 +2446,7 @@ export class GitService {
         };
       }
       preflightStdout = preflight.stdout;
+      if (preflight.warning) remoteCheckWarning = { remoteCheckWarning: preflight.warning };
 
       const currentIndexFailure = await this.checkQuickCommitIndex(request.repoPath, index?.tree);
       if (currentIndexFailure) return currentIndexFailure;
@@ -2430,7 +2461,7 @@ export class GitService {
 
     if (index?.side === "staged") {
       const result = await this.commitSelectedIndex(request, selection.filePaths, index.tree);
-      return { ...result, stdout: preflightStdout + result.stdout };
+      return { ...result, ...remoteCheckWarning, stdout: preflightStdout + result.stdout };
     }
 
     if (selection.hunkPatch) {
@@ -2480,7 +2511,7 @@ export class GitService {
     const commitResult = index?.tree
       ? await this.commitSelectedIndex(request, selection.filePaths)
       : await this.commitChanges(request);
-    const combinedCommitResult = { ...commitResult, stdout: `${preflightStdout}${commitResult.stdout}` };
+    const combinedCommitResult = { ...commitResult, ...remoteCheckWarning, stdout: `${preflightStdout}${commitResult.stdout}` };
     if (commitResult.exitCode === 0 || (!index && commitResult.errorKind === "missing-author-identity")) {
       return combinedCommitResult;
     }
@@ -2622,10 +2653,12 @@ export class GitService {
     const initialIndexFailure = await this.checkQuickCommitIndex(repoPath, snapshot.baseTree);
     if (initialIndexFailure) return initialIndexFailure;
     let preflightStdout = "";
+    let remoteCheckWarning: { remoteCheckWarning?: string } = {};
     if (remoteCheckLeaseDurationMs !== undefined) {
       const preflight = await this.checkRemoteBeforeCommit(repoPath, onOutput, false, remoteCheckLeaseDurationMs);
       if (!preflight.ready) return { repoPath, exitCode: -1, stdout: preflight.stdout, stderr: preflight.stderr };
       preflightStdout = preflight.stdout;
+      if (preflight.warning) remoteCheckWarning = { remoteCheckWarning: preflight.warning };
       const currentIndexFailure = await this.checkQuickCommitIndex(repoPath, snapshot.baseTree);
       if (currentIndexFailure) return currentIndexFailure;
     }
@@ -2648,7 +2681,7 @@ export class GitService {
     }
 
     const result = await this.commitSelectedIndex({ repoPath, message }, snapshot.paths, snapshot.tree, snapshot);
-    return { ...result, stdout: preflightStdout + result.stdout };
+    return { ...result, ...remoteCheckWarning, stdout: preflightStdout + result.stdout };
   }
 
   /**
@@ -5455,14 +5488,15 @@ export class GitService {
     action: string,
     runId: string,
     commandArgs: string[],
-    onOutput?: GitOutputHandler
+    onOutput?: GitOutputHandler,
+    timeoutMs = NETWORK_OPERATION_TIMEOUT_MS
   ): Promise<ProcessResult> {
     const displayCommand = `git -C "${repoPath}" ${commandArgs.join(" ")}`;
     onOutput?.(this.createOutputEvent(runId, action, "system", `> ${displayCommand}\n`));
 
     return await this.runGit(repoPath, commandArgs, (output) => {
       onOutput?.(this.createOutputEvent(runId, action, output.stream, output.text));
-    }, undefined, createTerminalColorEnv(), NETWORK_OPERATION_TIMEOUT_MS);
+    }, undefined, createTerminalColorEnv(), timeoutMs);
   }
 
   private async runPush(
@@ -6157,6 +6191,10 @@ function remoteCheckLeaseKey(repoPath: string): string {
 
 function processFailureMessage(result: ProcessResult, fallback: string): string {
   return result.stderr.trim() || result.error?.trim() || result.stdout.trim() || fallback;
+}
+
+function isMissingRemoteRefError(result: ProcessResult): boolean {
+  return result.stderr.toLowerCase().includes("couldn't find remote ref");
 }
 
 function isNonFastForwardPushError(result: ProcessResult): boolean {
