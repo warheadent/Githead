@@ -275,6 +275,35 @@ describe("ReviewConsole", () => {
     expect(props.onOpenExternalUrl).toHaveBeenNthCalledWith(3, "https://github.com/openai/githead/pull/31");
   });
 
+  it("merges only the commit that was shown when the question opened", async () => {
+    const user = userEvent.setup();
+    const [shown, pushed] = ["a".repeat(40), "b".repeat(40)];
+    vi.mocked(githead.getGitHubPullRequestDetail)
+      .mockResolvedValueOnce({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", sourceSha: shown }), rateLimit: null })
+      .mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", sourceSha: pushed }), rateLimit: null });
+    vi.mocked(githead.mergeGitHubPullRequest).mockResolvedValueOnce({
+      ok: false,
+      error: { kind: "unexpected", message: "Head branch was modified. Review and try the merge again.", retryable: false, retryAfterAt: null, outcomeUnknown: false, source: "rest", rateLimit: null }
+    });
+    const { props } = renderConsole();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Merge into main" }).hasAttribute("disabled")).toBe(false));
+    await user.click(screen.getByRole("button", { name: "Merge into main" }));
+    await user.click(screen.getByRole("button", { name: "Refresh details" }));
+    await waitFor(() => expect(githead.getGitHubPullRequestDetail).toHaveBeenCalledTimes(2));
+
+    await user.click(screen.getByRole("button", { name: "Confirm merge" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Head branch was modified.");
+    expect(githead.mergeGitHubPullRequest).toHaveBeenLastCalledWith(expect.objectContaining({ number: 24, sha: shown }));
+    await waitFor(() => expect(githead.getGitHubPullRequestDetail).toHaveBeenCalledTimes(3));
+    expect(props.onMerged).not.toHaveBeenCalled();
+
+    await user.click(await screen.findByRole("button", { name: "Merge into main" }));
+    await user.click(screen.getByRole("button", { name: "Confirm merge" }));
+    await waitFor(() => expect(props.onMerged).toHaveBeenCalledTimes(1));
+    expect(githead.mergeGitHubPullRequest).toHaveBeenLastCalledWith(expect.objectContaining({ number: 24, sha: pushed }));
+  });
+
   it("does not merge when a double-click opens the confirmation", async () => {
     vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
     renderConsole();
