@@ -898,7 +898,7 @@ describe("App", { timeout: 10_000 }, () => {
         wrapDiffLines: false,
         gitBehaviors: {
           tagPushBehavior: "all",
-          requireUpToDateUpstreamBeforeCommit: false,
+          requireUpToDateUpstreamBeforeCommit: true,
           quickCommitByDefault: false,
           remoteCheckLeaseSeconds: 120,
           allowCherryPickingContainedCommits: false
@@ -935,7 +935,7 @@ describe("App", { timeout: 10_000 }, () => {
       wrapDiffLines: false,
       gitBehaviors: {
         tagPushBehavior: "none",
-        requireUpToDateUpstreamBeforeCommit: true,
+        requireUpToDateUpstreamBeforeCommit: false,
         quickCommitByDefault: true,
         remoteCheckLeaseSeconds: 300,
         allowCherryPickingContainedCommits: true
@@ -1126,7 +1126,7 @@ describe("App", { timeout: 10_000 }, () => {
       wrapDiffLines: false,
       gitBehaviors: {
         tagPushBehavior: "all",
-        requireUpToDateUpstreamBeforeCommit: false,
+        requireUpToDateUpstreamBeforeCommit: true,
           quickCommitByDefault: false,
         remoteCheckLeaseSeconds: 120,
         allowCherryPickingContainedCommits: false

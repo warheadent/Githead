@@ -38,7 +38,7 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     await act(async () => pending.resolve({ repoPath, exitCode: 0, stdout: "Committed", stderr: "", generatedMessage: "AI message" }));
     expect(screen.getByRole("textbox", { name: "Commit message" })).toHaveProperty("value", "My manual draft");
     expect(githead.generateAndCommit).toHaveBeenCalledTimes(1);
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
     expect(githead.stageFiles).not.toHaveBeenCalled();
     expect(githead.runGitAction).not.toHaveBeenCalled();
   });
@@ -106,7 +106,7 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     await user.type(within(dialog).getByLabelText("Email"), "taylor@example.test");
     await user.click(within(dialog).getByRole("button", { name: "Save identity" }));
     await waitFor(() => expect(githead.saveGitIdentity).toHaveBeenCalledTimes(1));
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
     expect(githead.generateAndCommit).toHaveBeenCalledTimes(1);
   });
 
@@ -120,7 +120,7 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     expect(screen.getByRole("button", { name: "Quick Commit" }).hasAttribute("disabled")).toBe(true);
     await user.click(screen.getByRole("button", { name: "More commit actions" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit" }));
-    await waitFor(() => expect(githead.commitChanges).toHaveBeenCalledWith({ repoPath, message: "Manual message", operationId: expect.any(String) }));
+    await waitFor(() => expect(githead.commitWithRemoteCheck).toHaveBeenCalledWith({ repoPath, message: "Manual message", operationId: expect.any(String) }));
     expect(githead.generateAndCommit).not.toHaveBeenCalled();
   });
 

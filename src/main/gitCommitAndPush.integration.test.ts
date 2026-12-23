@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { GitService } from "./gitService";
+import { COMMIT_REMOTE_CHECK_TIMEOUT_MS } from "./operationTimeouts";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
 const runner = new NodeProcessRunner();
@@ -12,8 +13,11 @@ class CountingRunner implements ProcessRunner {
   readonly calls: string[][] = [];
   private readonly delegate = new NodeProcessRunner();
 
-  run(command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
+  constructor(private readonly interceptFetch?: (options?: ProcessRunOptions) => ProcessResult) {}
+
+  async run(command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
     this.calls.push(args);
+    if (this.interceptFetch && args.includes("fetch")) return this.interceptFetch(options);
     return this.delegate.run(command, args, options);
   }
 
@@ -27,12 +31,11 @@ afterEach(async () => {
 });
 
 describe("GitService safe commit and push", { timeout: 30_000 }, () => {
-  it("reuses one warmed remote check across several protected commits", async () => {
+  it("reuses one remote check across several protected commits", async () => {
     const repo = await createRepositories();
     const countingRunner = new CountingRunner();
     const service = new GitService(countingRunner);
 
-    await service.warmRemoteCheckLease(repo.local, 120_000);
     await stageLocalChange(repo.local);
     const first = await service.commitWithRemoteCheck({ repoPath: repo.local, message: "First local change" }, undefined, 120_000);
     await fs.writeFile(path.join(repo.local, "second.txt"), "second\n", "utf8");
@@ -48,15 +51,17 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
     const repo = await createRepositories();
     const countingRunner = new CountingRunner();
     const service = new GitService(countingRunner);
-    await service.warmRemoteCheckLease(repo.local, 120_000);
+    await stageLocalChange(repo.local);
+    await service.commitWithRemoteCheck({ repoPath: repo.local, message: "First local change" }, undefined, 120_000);
 
     await writeAndCommit(repo.other, "remote.txt", "remote\n", "Remote advance");
     await runGit(repo.other, ["push"]);
     await runGit(repo.local, ["fetch", "origin"]);
-    await stageLocalChange(repo.local);
+    await fs.writeFile(path.join(repo.local, "second.txt"), "second\n", "utf8");
+    await runGit(repo.local, ["add", "second.txt"]);
     const result = await service.commitWithRemoteCheck({ repoPath: repo.local, message: "Local change" }, undefined, 120_000);
 
-    expect(result.outcome).toBe("remote-ahead");
+    expect(result.outcome).toBe("diverged");
     expect(countingRunner.fetchCount()).toBe(2);
   });
 
@@ -119,6 +124,102 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
       behind: null
     });
     expect(await stagedPaths(repo.local)).toEqual([]);
+  });
+
+  it("fetches only the tracked branch before an ordinary commit", async () => {
+    const repo = await createRepositories();
+    await runGit(repo.other, ["push", "origin", "HEAD:refs/heads/unrelated", "HEAD:refs/tags/unrelated"]);
+    await stageLocalChange(repo.local);
+
+    const result = await new GitService(runner).commitWithRemoteCheck({ repoPath: repo.local, message: "Local staged change" });
+
+    expect(result.outcome, result.stderr).toBe("committed");
+    const refs = (await runGit(repo.local, ["for-each-ref", "--format=%(refname)"])).stdout;
+    expect(refs).not.toContain("unrelated");
+  });
+
+  it("allows an ordinary commit on a detached HEAD but not Commit and Push", async () => {
+    const repo = await createRepositories();
+    await runGit(repo.local, ["checkout", "--detach"]);
+    await stageLocalChange(repo.local);
+    const service = new GitService(runner);
+
+    const push = await service.commitAndPush({ repoPath: repo.local, message: "Detached" });
+    expect(push).toMatchObject({ outcome: "preflight-failed", commitCreated: false });
+    const result = await service.commitWithRemoteCheck({ repoPath: repo.local, message: "Detached" });
+    expect(result, result.stderr).toMatchObject({ outcome: "committed", branchName: null, ahead: null, behind: null });
+  });
+
+  it("allows an ordinary commit after its upstream branch is deleted on the remote", async () => {
+    const repo = await createRepositories();
+    await runGit(repo.local, ["checkout", "-b", "merged"]);
+    await runGit(repo.local, ["push", "--set-upstream", "origin", "merged"]);
+    await runGit(repo.other, ["push", "origin", "--delete", "merged"]);
+    await stageLocalChange(repo.local);
+
+    const result = await new GitService(runner).commitWithRemoteCheck({ repoPath: repo.local, message: "Local staged change" });
+
+    expect(result, result.stderr).toMatchObject({ outcome: "committed", ahead: null, behind: null });
+    expect(result.remoteCheckWarning).toBeUndefined();
+    expect((await runGit(repo.local, ["branch", "--remotes"])).stdout).not.toContain("origin/merged");
+  });
+
+  it("commits with a warning when the remote is unreachable, but does not commit and push", async () => {
+    const repo = await createRepositories();
+    await fs.rename(repo.remote, `${repo.remote}.offline`);
+    await stageLocalChange(repo.local);
+    const service = new GitService(runner);
+
+    const push = await service.commitAndPush({ repoPath: repo.local, message: "Offline" });
+    expect(push).toMatchObject({ outcome: "fetch-failed", commitCreated: false });
+    const result = await service.commitWithRemoteCheck({ repoPath: repo.local, message: "Offline" }, undefined, 120_000);
+    expect(result, result.stderr).toMatchObject({ outcome: "committed", ahead: 0, behind: 0 });
+    expect(result.remoteCheckWarning).toContain("could not check origin");
+
+    await fs.writeFile(path.join(repo.local, "quick.txt"), "quick\n", "utf8");
+    const quick = await service.quickCommitFiles({ repoPath: repo.local, paths: ["quick.txt"], message: "Quick" }, undefined, 120_000);
+    expect(quick.exitCode, quick.stderr).toBe(0);
+    expect(quick.remoteCheckWarning).toContain("could not check origin");
+  });
+
+  it("still stops an offline commit when the last fetched upstream is ahead", async () => {
+    const repo = await createRepositories();
+    await writeAndCommit(repo.other, "remote.txt", "remote\n", "Remote advance");
+    await runGit(repo.other, ["push"]);
+    await runGit(repo.local, ["fetch", "origin"]);
+    await fs.rename(repo.remote, `${repo.remote}.offline`);
+    await stageLocalChange(repo.local);
+
+    const result = await new GitService(runner).commitWithRemoteCheck({ repoPath: repo.local, message: "Offline" });
+    expect(result).toMatchObject({ outcome: "remote-ahead", commitCreated: false, behind: 1 });
+  });
+
+  it("limits how long a stalled remote can hold up a commit", async () => {
+    const repo = await createRepositories();
+    await stageLocalChange(repo.local);
+    let timeoutMs: number | undefined;
+    const stalled = new CountingRunner((options) => {
+      timeoutMs = options?.timeoutMs;
+      return { exitCode: -1, stdout: "", stderr: "", error: "Command timed out.", terminationReason: "timedOut" };
+    });
+
+    const result = await new GitService(stalled).commitWithRemoteCheck({ repoPath: repo.local, message: "Stalled" });
+    expect(timeoutMs).toBe(COMMIT_REMOTE_CHECK_TIMEOUT_MS);
+    expect(result.outcome, result.stderr).toBe("committed");
+    expect(result.remoteCheckWarning).toBeDefined();
+  });
+
+  it("does not commit when the remote check is cancelled", async () => {
+    const repo = await createRepositories();
+    await stageLocalChange(repo.local);
+    const previousHead = await readHead(repo.local);
+    const cancelled = new CountingRunner(() => ({
+      exitCode: -1, stdout: "", stderr: "", error: "Command was cancelled.", terminationReason: "aborted"
+    }));
+
+    const result = await new GitService(cancelled).commitWithRemoteCheck({ repoPath: repo.local, message: "Cancelled" });
+    expect(result).toMatchObject({ outcome: "fetch-failed", commitCreated: false });
+    expect(await readHead(repo.local)).toBe(previousHead);
   });
 
   it("fetches and stops before creating a commit when the remote is ahead", async () => {

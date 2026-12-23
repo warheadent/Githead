@@ -40,7 +40,7 @@ const settingsDraft: SettingsDraft = {
   codeFont: "system-mono",
   zoomFactor: 1,
   tagPushBehavior: "all",
-  requireUpToDateUpstreamBeforeCommit: false,
+  requireUpToDateUpstreamBeforeCommit: true,
   quickCommitByDefault: false,
   remoteCheckLeaseSeconds: 120,
   allowCherryPickingContainedCommits: false,

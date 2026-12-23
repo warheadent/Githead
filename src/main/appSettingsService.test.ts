@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AppSettingsSaveRequest } from "../shared/types";
+import { requiresUpToDateUpstreamBeforeCommit, type AppSettingsSaveRequest } from "../shared/types";
 import { describe, expect, it } from "vite-plus/test";
 import {
   APP_SETTINGS_VERSION,
@@ -154,9 +154,10 @@ describe("AppSettingsService", () => {
     });
   });
 
-  it("saves the opt-in and lease duration for checking the upstream before a commit", async () => {
+  it("checks the upstream before a commit by default and keeps an opt-out and lease duration across restarts", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
+      expect(requiresUpToDateUpstreamBeforeCommit((await service.getSettings()).gitBehaviors)).toBe(true);
       const saved = await service.saveSettings({
         autoFetchIntervalMinutes: 10,
         colorTheme: "githead",
@@ -166,18 +167,18 @@ describe("AppSettingsService", () => {
         zoomFactor: 1,
         gitBehaviors: {
           tagPushBehavior: "all",
-          requireUpToDateUpstreamBeforeCommit: true,
+          requireUpToDateUpstreamBeforeCommit: false,
           remoteCheckLeaseSeconds: 300
         }
       });
 
       expect(saved.gitBehaviors).toEqual({
         tagPushBehavior: "all",
-        requireUpToDateUpstreamBeforeCommit: true,
+        requireUpToDateUpstreamBeforeCommit: false,
         remoteCheckLeaseSeconds: 300
       });
       await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
-        gitBehaviors: { requireUpToDateUpstreamBeforeCommit: true, remoteCheckLeaseSeconds: 300 }
+        gitBehaviors: { requireUpToDateUpstreamBeforeCommit: false, remoteCheckLeaseSeconds: 300 }
       });
     });
   });
@@ -565,7 +566,7 @@ describe("AppSettingsService", () => {
     });
   });
 
-  it("omits disabled Git behavior flags from disk while preserving a zero lease", async () => {
+  it("omits default Git behavior flags from disk while preserving a zero lease", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
       await service.saveSettings({
@@ -574,7 +575,7 @@ describe("AppSettingsService", () => {
           tagPushBehavior: "follow",
           quickCommitByDefault: false,
           allowCherryPickingContainedCommits: false,
-          requireUpToDateUpstreamBeforeCommit: false,
+          requireUpToDateUpstreamBeforeCommit: true,
           remoteCheckLeaseSeconds: 0
         }
       });

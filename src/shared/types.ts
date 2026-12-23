@@ -2321,7 +2321,7 @@ export const TAG_PUSH_BEHAVIORS = ["all", "follow", "none"] as const;
 export type TagPushBehavior = (typeof TAG_PUSH_BEHAVIORS)[number];
 export const DEFAULT_TAG_PUSH_BEHAVIOR: TagPushBehavior = "all";
 export const DEFAULT_ALLOW_CHERRY_PICKING_CONTAINED_COMMITS = false;
-export const DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT = false;
+export const DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT = true;
 export const REMOTE_CHECK_LEASE_SECONDS = [0, 30, 60, 120, 300, 600] as const;
 export type RemoteCheckLeaseSeconds = (typeof REMOTE_CHECK_LEASE_SECONDS)[number];
 export const DEFAULT_REMOTE_CHECK_LEASE_SECONDS: RemoteCheckLeaseSeconds = 120;
@@ -2332,6 +2332,10 @@ export interface GitBehaviorSettings {
   allowCherryPickingContainedCommits?: boolean;
   requireUpToDateUpstreamBeforeCommit?: boolean;
   remoteCheckLeaseSeconds?: RemoteCheckLeaseSeconds;
+}
+
+export function requiresUpToDateUpstreamBeforeCommit(gitBehaviors: GitBehaviorSettings | undefined): boolean {
+  return gitBehaviors?.requireUpToDateUpstreamBeforeCommit ?? DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT;
 }
 
 export interface PrivacySettings {
@@ -2601,6 +2605,8 @@ export interface GitOperationResult {
   stdout: string;
   stderr: string;
   errorKind?: GitOperationErrorKind;
+  /** Set when a commit went ahead although its remote could not be checked. */
+  remoteCheckWarning?: string;
 }
 
 export interface GitIndexLockInspection extends GitOperationResult {

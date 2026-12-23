@@ -322,7 +322,7 @@ export function SettingsDialog({
                       />
                       <label htmlFor="require-up-to-date-upstream-before-commit"><span id="require-up-to-date-upstream-before-commit-label" className="text-sm font-medium">Check the upstream before committing</span>
                         <span id="require-up-to-date-upstream-before-commit-description" className="mt-1 block text-sm font-normal normal-case text-muted-foreground">
-                          Fetch the tracked remote and stop before creating a commit when the remote is ahead or has diverged. Branches without a remote upstream can still commit locally.
+                          Fetch the tracked remote and stop before creating a commit when the remote is ahead or has diverged. If the remote cannot be reached, Githead compares with the last fetched upstream instead. Branches without a remote upstream can still commit locally.
                         </span></label>
                     </div>
                     <div className="settings-field grid max-w-2xl gap-2">
@@ -342,7 +342,7 @@ export function SettingsDialog({
                         {remoteCheckLeaseOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                       </select>
                       <p className="text-caption text-muted-foreground">
-                        Commit Plan checks while generating. Other protected commits reuse that result until this time ends, while still validating the branch and fetched upstream locally.
+                        Commits made within this time skip the network and compare with the upstream that was just fetched.
                       </p>
                     </div>
                   </SettingsCard>

@@ -13,7 +13,7 @@ import { isLoreSource, parseRepositorySource } from "../shared/repositorySource"
 import { inspectCloneDestination } from "./cloneValidation";
 import { GitHubRepositoryDiscoveryService } from "./githubRepositoryDiscovery";
 import { cloneRepositoryWithSource } from "./repositoryClone";
-import { DEFAULT_REMOTE_CHECK_LEASE_SECONDS, PERFORMANCE_REFRESH_KINDS } from "../shared/types";
+import { DEFAULT_REMOTE_CHECK_LEASE_SECONDS, PERFORMANCE_REFRESH_KINDS, requiresUpToDateUpstreamBeforeCommit } from "../shared/types";
 import type {
   GitIndexLockRemoveRequest,
   AiSettingsSaveRequest,
@@ -1341,7 +1341,7 @@ ipcMain.handle(IPC_CHANNELS.quickCommitFiles, async (event, request: Coordinated
         return createOperationFailure(request.repoPath, "Quick Commit is available only for Git repositories.");
       }
       const settings = await getAppSettingsService().getSettings();
-      const leaseDurationMs = settings.gitBehaviors?.requireUpToDateUpstreamBeforeCommit === true
+      const leaseDurationMs = requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)
         ? remoteCheckLeaseDurationMs(settings)
         : undefined;
       return gitService.quickCommitFiles(request, onOutput, leaseDurationMs);
@@ -1359,7 +1359,7 @@ ipcMain.handle(IPC_CHANNELS.generateAndCommit, async (event, request: Coordinate
         return createOperationFailure(request.repoPath, "Quick Commit is available only for Git repositories.");
       }
       const settings = await getAppSettingsService().getSettings();
-      const leaseDurationMs = settings.gitBehaviors?.requireUpToDateUpstreamBeforeCommit === true
+      const leaseDurationMs = requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)
         ? remoteCheckLeaseDurationMs(settings) : undefined;
       return new QuickCommitService(gitService, getCommitMessageService()).generateAndCommit(
         request, signal, onOutput, leaseDurationMs,

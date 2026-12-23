@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   createCommit,
-  createOperationResult,
+  createCommitResult, createOperationResult,
   createStatusFile,
   createSummary,
   createTextDiff,
@@ -1552,12 +1552,7 @@ describe("App", { timeout: 10_000 }, () => {
         })
       ]
     }));
-    vi.mocked(githead.commitChanges).mockResolvedValue({
-      repoPath,
-      exitCode: 0,
-      stdout: longCommitOutput,
-      stderr: ""
-    });
+    vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({ stdout: longCommitOutput }));
 
     render(<App />);
 
@@ -1571,7 +1566,7 @@ describe("App", { timeout: 10_000 }, () => {
     await user.click(commitButton);
 
     await waitFor(() => {
-      expect(githead.commitChanges).toHaveBeenCalledWith({
+      expect(githead.commitWithRemoteCheck).toHaveBeenCalledWith({
         repoPath,
         message: "feat: log commit output",
         operationId: expect.any(String)
@@ -2111,7 +2106,7 @@ describe("App", { timeout: 10_000 }, () => {
       expect(githead.addRepoTrust).toHaveBeenCalledWith({
         repoPath
       });
-      expect(githead.commitChanges).toHaveBeenCalledWith({
+      expect(githead.commitWithRemoteCheck).toHaveBeenCalledWith({
         repoPath,
         message: "feat: trust repo",
         operationId: expect.any(String)
@@ -2147,7 +2142,7 @@ describe("App", { timeout: 10_000 }, () => {
         repoPath
       });
     });
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
   });
 
   it("does not repeat a declined trust request during the modal focus refresh", async () => {
@@ -2179,7 +2174,7 @@ describe("App", { timeout: 10_000 }, () => {
     await flushRendererAsync();
 
     expect(githead.addRepoTrust).toHaveBeenCalledTimes(1);
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
   });
 
   it("does not retarget a pending repository trust request after a repository switch", async () => {
@@ -2216,7 +2211,7 @@ describe("App", { timeout: 10_000 }, () => {
     pendingTrust.resolve({ trusted: true });
     await flushRendererAsync();
 
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
   });
 
   it("prompts for Git identity when commit fails with missing author identity and retries after saving", async () => {
@@ -2229,13 +2224,13 @@ describe("App", { timeout: 10_000 }, () => {
         })
       ]
     }));
-    vi.mocked(githead.commitChanges)
-      .mockResolvedValueOnce(createOperationResult({
+    vi.mocked(githead.commitWithRemoteCheck)
+      .mockResolvedValueOnce(createCommitResult({
         exitCode: 1,
         stderr: "Author identity unknown",
         errorKind: "missing-author-identity"
       }))
-      .mockResolvedValueOnce(createOperationResult({
+      .mockResolvedValueOnce(createCommitResult({
         stdout: "[main abc123] feat: identify author\n"
       }));
 
@@ -2258,8 +2253,8 @@ describe("App", { timeout: 10_000 }, () => {
         scope: "repository",
         operationId: expect.any(String)
       });
-      expect(githead.commitChanges).toHaveBeenCalledTimes(2);
-      expect(githead.commitChanges).toHaveBeenLastCalledWith({
+      expect(githead.commitWithRemoteCheck).toHaveBeenCalledTimes(2);
+      expect(githead.commitWithRemoteCheck).toHaveBeenLastCalledWith({
         repoPath,
         message: "feat: identify author",
         operationId: expect.any(String)
@@ -2290,7 +2285,7 @@ describe("App", { timeout: 10_000 }, () => {
       }
       return Promise.reject(new Error("Identity unavailable during startup."));
     });
-    vi.mocked(githead.commitChanges).mockResolvedValue(createOperationResult({
+    vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({
       exitCode: 1,
       stderr: "Author identity unknown",
       errorKind: "missing-author-identity"
@@ -2324,7 +2319,7 @@ describe("App", { timeout: 10_000 }, () => {
 
     expect(screen.queryByRole("dialog", { name: "Set Git author identity" })).toBeNull();
     expect(githead.saveGitIdentity).not.toHaveBeenCalled();
-    expect(githead.commitChanges).toHaveBeenCalledTimes(1);
+    expect(githead.commitWithRemoteCheck).toHaveBeenCalledTimes(1);
   });
 
   it("saves missing Git identity globally when selected", async () => {
@@ -2337,13 +2332,13 @@ describe("App", { timeout: 10_000 }, () => {
         })
       ]
     }));
-    vi.mocked(githead.commitChanges)
-      .mockResolvedValueOnce(createOperationResult({
+    vi.mocked(githead.commitWithRemoteCheck)
+      .mockResolvedValueOnce(createCommitResult({
         exitCode: 1,
         stderr: "fatal: unable to auto-detect email address",
         errorKind: "missing-author-identity"
       }))
-      .mockResolvedValueOnce(createOperationResult());
+      .mockResolvedValueOnce(createCommitResult());
 
     render(<App />);
 
@@ -2374,7 +2369,7 @@ describe("App", { timeout: 10_000 }, () => {
         })
       ]
     }));
-    vi.mocked(githead.commitChanges).mockResolvedValue(createOperationResult({
+    vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({
       exitCode: 1,
       stderr: "Author identity unknown",
       errorKind: "missing-author-identity"
@@ -2392,7 +2387,7 @@ describe("App", { timeout: 10_000 }, () => {
 
     expect(await screen.findByText("error: could not lock config file")).toBeTruthy();
     expect(screen.getByRole("dialog", { name: "Set Git author identity" })).toBeTruthy();
-    expect(githead.commitChanges).toHaveBeenCalledTimes(1);
+    expect(githead.commitWithRemoteCheck).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry the commit when the Git identity prompt is canceled", async () => {
@@ -2405,7 +2400,7 @@ describe("App", { timeout: 10_000 }, () => {
         })
       ]
     }));
-    vi.mocked(githead.commitChanges).mockResolvedValue(createOperationResult({
+    vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({
       exitCode: 1,
       stderr: "Author identity unknown",
       errorKind: "missing-author-identity"
@@ -2422,10 +2417,10 @@ describe("App", { timeout: 10_000 }, () => {
       expect(screen.queryByRole("dialog", { name: "Set Git author identity" })).toBeNull();
     });
     expect(githead.saveGitIdentity).not.toHaveBeenCalled();
-    expect(githead.commitChanges).toHaveBeenCalledTimes(1);
+    expect(githead.commitWithRemoteCheck).toHaveBeenCalledTimes(1);
   });
 
-  it("uses the optional upstream safety check for an ordinary commit", async () => {
+  it("commits without the upstream check when it is turned off", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getAppSettings).mockResolvedValue({
       visualEffects: "standard",
@@ -2440,7 +2435,7 @@ describe("App", { timeout: 10_000 }, () => {
       wrapDiffLines: false,
       gitBehaviors: {
         tagPushBehavior: "all",
-        requireUpToDateUpstreamBeforeCommit: true
+        requireUpToDateUpstreamBeforeCommit: false
       },
       privacy: { shareAnonymousDiagnostics: true }
     });
@@ -2451,18 +2446,37 @@ describe("App", { timeout: 10_000 }, () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/safe\.ts/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: safe commit");
+    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: local commit");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
-    await waitFor(() => expect(githead.commitWithRemoteCheck).toHaveBeenCalledWith({
+    await waitFor(() => expect(githead.commitChanges).toHaveBeenCalledWith({
       repoPath,
-      message: "fix: safe commit",
+      message: "fix: local commit",
       operationId: expect.any(String)
     }));
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
   });
 
-  it("keeps the optional upstream safety check when retrying after Git identity is saved", async () => {
+  it("says when a commit went ahead without reaching the remote", async () => {
+    const user = userEvent.setup();
+    const remoteCheckWarning = "Githead could not check origin for new commits. It compared with the last fetched origin/main instead.";
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [createStatusFile("src/offline.ts", { indexStatus: "M", isStaged: true })]
+    }));
+    vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({ remoteCheckWarning }));
+
+    render(<App />);
+
+    await screen.findByRole("option", { name: /src\/offline\.ts/ });
+    const message = screen.getByPlaceholderText("Summarize staged changes...");
+    await user.type(message, "fix: offline commit");
+    await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
+
+    expect(await screen.findByText(remoteCheckWarning)).toBeTruthy();
+    expect((message as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("keeps the upstream safety check when retrying after Git identity is saved", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getAppSettings).mockResolvedValue({
       visualEffects: "standard",
@@ -2527,7 +2541,7 @@ describe("App", { timeout: 10_000 }, () => {
     expect(githead.commitChanges).not.toHaveBeenCalled();
   });
 
-  it("keeps the staged commit ready when the optional upstream check finds remote commits", async () => {
+  it("keeps the staged commit ready when the upstream check finds remote commits", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getAppSettings).mockResolvedValue({
       visualEffects: "standard",
@@ -2599,7 +2613,7 @@ describe("App", { timeout: 10_000 }, () => {
       message: "fix: restore commit and push",
       operationId: expect.any(String)
     }));
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
     expect(githead.runGitAction).not.toHaveBeenCalled();
 
     pendingCommit.resolve({
@@ -2695,7 +2709,7 @@ describe("App", { timeout: 10_000 }, () => {
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
     expect((await screen.findByRole("alert")).textContent).toContain("No commit was created");
     expect(githead.commitAndPush).toHaveBeenCalledTimes(1);
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
     expect(githead.runGitAction).not.toHaveBeenCalled();
   });
 
@@ -2722,7 +2736,7 @@ describe("App", { timeout: 10_000 }, () => {
     expect(await screen.findByRole("dialog", { name: "Publish branch" })).toBeTruthy();
     expect(screen.getByText(/No commit has been created/)).toBeTruthy();
     expect(githead.commitAndPush).not.toHaveBeenCalled();
-    expect(githead.commitChanges).not.toHaveBeenCalled();
+    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
   });
 
   it("offers and runs the guarded undo after a non-fast-forward race", async () => {

@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import * as Schema from "effect/Schema";
-import { APP_VISUAL_EFFECTS, APP_REDUCE_MOTION_MODES, DEFAULT_VISUAL_EFFECTS, DEFAULT_REDUCE_MOTION, APP_APPEARANCE_MODES, APP_CODE_FONTS, APP_COLOR_THEMES, APP_UI_FONTS, DEFAULT_CODE_FONT, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, REMOTE_CHECK_LEASE_SECONDS, STATUS_FILE_VIEW_MODES, TAG_PUSH_BEHAVIORS, DEFAULT_ZOOM_FACTOR, isAppZoomFactor, type AppAppearanceMode, type AppCodeFont, type AppColorTheme, type AppSettings, type AppSettingsSaveRequest, type AppUiFont, type GitBehaviorSettings, type PrivacySettings, type StatusFileViewMode } from "../shared/types";
+import { APP_VISUAL_EFFECTS, APP_REDUCE_MOTION_MODES, DEFAULT_VISUAL_EFFECTS, DEFAULT_REDUCE_MOTION, APP_APPEARANCE_MODES, APP_CODE_FONTS, APP_COLOR_THEMES, APP_UI_FONTS, DEFAULT_CODE_FONT, DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, REMOTE_CHECK_LEASE_SECONDS, STATUS_FILE_VIEW_MODES, TAG_PUSH_BEHAVIORS, DEFAULT_ZOOM_FACTOR, isAppZoomFactor, type AppAppearanceMode, type AppCodeFont, type AppColorTheme, type AppSettings, type AppSettingsSaveRequest, type AppUiFont, type GitBehaviorSettings, type PrivacySettings, type StatusFileViewMode } from "../shared/types";
 import {
   normalizeAutoFetchIntervalForSave,
   parseStoredAutoFetchInterval
@@ -72,7 +72,7 @@ const gitBehaviorFields = {
   tagPushBehavior: settingField(Schema.Literals(TAG_PUSH_BEHAVIORS), DEFAULT_TAG_PUSH_BEHAVIOR, "Unknown tag push behavior."),
   quickCommitByDefault: settingField(Schema.Boolean, false, "Quick Commit default must be a Boolean value."),
   allowCherryPickingContainedCommits: settingField(Schema.Boolean, false, "Cherry-pick contained commit behavior must be a Boolean value."),
-  requireUpToDateUpstreamBeforeCommit: settingField(Schema.Boolean, false, "Pre-commit upstream behavior must be a Boolean value."),
+  requireUpToDateUpstreamBeforeCommit: settingField(Schema.Boolean, DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT, "Pre-commit upstream behavior must be a Boolean value."),
   remoteCheckLeaseSeconds: settingField(Schema.UndefinedOr(Schema.Literals(REMOTE_CHECK_LEASE_SECONDS)), undefined, "Unknown remote check reuse duration.")
 };
 
@@ -222,8 +222,8 @@ function parseStoredGitBehaviors(value: unknown): GitBehaviorSettings {
       ? { allowCherryPickingContainedCommits: true }
       : {}),
     ...(gitBehaviorFields.requireUpToDateUpstreamBeforeCommit.read(stored.requireUpToDateUpstreamBeforeCommit)
-      ? { requireUpToDateUpstreamBeforeCommit: true }
-      : {}),
+      ? {}
+      : { requireUpToDateUpstreamBeforeCommit: false }),
     ...(gitBehaviorFields.quickCommitByDefault.read(stored.quickCommitByDefault) ? { quickCommitByDefault: true } : {}),
     ...(remoteCheckLeaseSeconds !== undefined
       ? { remoteCheckLeaseSeconds }
