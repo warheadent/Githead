@@ -21,6 +21,7 @@ import {
   GitHubDetailStatus,
   OpenOnGitHubButton,
   StateBadge,
+  ignoreRepeatedClicks,
   type StateBadgeTone
 } from "./GitHubDetailStatus";
 import { formatDateTime, formatRelativeDate } from "./relativeTime";
@@ -248,7 +249,7 @@ export function WorkflowRunConsole({
         <span className="sr-only">{mutation.message}</span>
       </div>
 
-      <footer className="github-detail-footer outline-none" ref={footerRef} tabIndex={-1}>
+      <footer className="github-detail-footer outline-none" ref={footerRef} tabIndex={-1} {...ignoreRepeatedClicks}>
         {confirmCancelScope !== null ? (
           <CancelConfirmation footerRef={footerRef}>
             <span>Cancel {runLabel.toLowerCase()} and its active jobs?</span>

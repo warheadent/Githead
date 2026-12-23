@@ -1,5 +1,5 @@
 import { ExternalLink, Loader2, RefreshCw } from "lucide-react";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import type { GitHubQuerySnapshot } from "./githubQueryStore";
 
@@ -8,6 +8,19 @@ type DetailQuery = Pick<GitHubQuerySnapshot<unknown>, "status" | "data" | "error
 function refreshDetail(detail: DetailQuery): void {
   void detail.refresh().catch(() => undefined);
 }
+
+function ignoreRepeatedClick(event: MouseEvent<HTMLElement>): void {
+  if (event.detail <= 1) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+/**
+ * Footer props that drop the later clicks of a double-click. Footer buttons replace each other under the pointer, so
+ * the second click could confirm a question or start another action that the user did not choose. Dropping the mouse
+ * press too keeps it from moving focus to that button.
+ */
+export const ignoreRepeatedClicks = { onMouseDownCapture: ignoreRepeatedClick, onClickCapture: ignoreRepeatedClick };
 
 export function GitHubDetailRefreshButton({ detail, label = "Refresh details" }: { detail: DetailQuery; label?: string }): ReactNode {
   const refreshing = detail.status === "loading" || detail.status === "refreshing";

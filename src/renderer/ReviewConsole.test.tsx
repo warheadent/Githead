@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -273,6 +273,47 @@ describe("ReviewConsole", () => {
     expect(props.onOpenExternalUrl).toHaveBeenNthCalledWith(1, "https://github.com/alex");
     expect(props.onOpenExternalUrl).toHaveBeenNthCalledWith(2, "https://github.com/openai/githead/milestone/2");
     expect(props.onOpenExternalUrl).toHaveBeenNthCalledWith(3, "https://github.com/openai/githead/pull/31");
+  });
+
+  it("does not merge when a double-click opens the confirmation", async () => {
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
+    renderConsole();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Merge into main" }).hasAttribute("disabled")).toBe(false));
+
+    // Browsers count the second click of a double-click even when another button has replaced the first one.
+    fireEvent.click(screen.getByRole("button", { name: "Merge into main" }), { detail: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm merge" }), { detail: 2 });
+    expect(githead.mergeGitHubPullRequest).not.toHaveBeenCalled();
+    expect(screen.getByRole("group", { name: "Confirm merge" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm merge" }), { detail: 1 });
+    await waitFor(() => expect(githead.mergeGitHubPullRequest).toHaveBeenCalledTimes(1));
+  });
+
+  it("does not approve when a double-click dismisses the merge confirmation", async () => {
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
+    renderConsole();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Merge into main" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Merge into main" }), { detail: 1 });
+
+    fireEvent.click(within(screen.getByRole("group", { name: "Confirm merge" })).getByRole("button", { name: "Cancel" }), { detail: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }), { detail: 2 });
+    expect(githead.approveGitHubPullRequest).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }), { detail: 1 });
+    await waitFor(() => expect(githead.approveGitHubPullRequest).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps the cursor in an empty issue composer when Comment is double-clicked", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubIssueDetail).mockResolvedValue({ ok: true, data: createIssueDetail({ number: 12, title: "Issue console" }), rateLimit: null });
+    renderConsole({ selection: { itemType: "issue", item: createIssue({ number: 12, title: "Issue console" }) } });
+    const input = await screen.findByRole("textbox", { name: "Write a comment" });
+
+    await user.dblClick(screen.getByRole("button", { name: "Comment" }));
+
+    expect(document.activeElement).toBe(input);
+    expect(githead.commentOnGitHubItem).not.toHaveBeenCalled();
   });
 
   it("requires confirmation, disables non-mergeable requests, and reports successful merges", async () => {

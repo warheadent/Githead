@@ -47,6 +47,7 @@ import {
   GitHubDetailStatus,
   OpenOnGitHubButton,
   StateBadge,
+  ignoreRepeatedClicks,
   type StateBadgeTone
 } from "./GitHubDetailStatus";
 import { formatDateTime, formatRelativeDate } from "./relativeTime";
@@ -238,7 +239,7 @@ export function ReviewConsole({
         <span className="sr-only">{mutation.message}</span>
       </div>
 
-      <footer className="github-detail-footer">
+      <footer className="github-detail-footer" {...ignoreRepeatedClicks}>
         {selection.itemType === "pullRequest" ? (
           confirmMerge ? (
             <div className="github-detail-confirmation" role="group" aria-label="Confirm merge">
