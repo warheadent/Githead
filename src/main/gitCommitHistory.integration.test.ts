@@ -131,6 +131,24 @@ describe("commit history pages with real Git", () => {
     }, 30_000);
   }
 
+  it("reports whether any tag names a version", async () => {
+    // The fixture's own tags, such as v10, do not name one.
+    const before = await service.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 });
+    expect(before.hasVersionTags).toBe(false);
+    git("tag", "v1.2.0", "unmerged");
+    try {
+      const tagged = await service.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 });
+      expect(tagged.hasVersionTags).toBe(true);
+      expect(tagged.tipsToken).not.toBe(before.tipsToken);
+      // Served from the page cache, and on a later page.
+      await expect(service.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5 })).resolves.toMatchObject({ hasVersionTags: true });
+      await expect(service.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 5, skip: 5, tipsToken: tagged.tipsToken! }))
+        .resolves.toMatchObject({ hasVersionTags: true });
+    } finally {
+      git("tag", "-d", "v1.2.0");
+    }
+  }, 30_000);
+
   it("pages through date order with every commit above its parents", async () => {
     const topology = await readSingle("all");
     const single = (await service.getCommitHistoryPage({ repoPath: repo, scope: "all", order: "date", limit: 100_000 })).rows;
@@ -421,7 +439,7 @@ describe("commit history pages with real Git", () => {
     expect(read).toMatchObject({ kind: "refresh", limit: 200 });
     const page = await service.getCommitHistoryPage({ repoPath: repo, scope: "all", ...historyReadRequest(read) });
     expect(page.rows).toHaveLength(201);
-    expect(applyHistoryPage(loaded.history, false, read, page)).toEqual({ history: loaded.history, hasMore: false, tipsToken: loaded.tipsToken });
+    expect(applyHistoryPage(loaded.history, false, read, page)).toEqual({ history: loaded.history, hasMore: false, tipsToken: loaded.tipsToken, hasVersionTags: false });
   }, 30_000);
 
   it("reports moved history instead of appending rows from a different listing", async () => {
@@ -739,7 +757,8 @@ describe("commit history pages in empty repositories", () => {
         await expect(service.getCommitHistoryPage({ repoPath: repo, scope, limit: 201 })).resolves.toEqual({
           rows: [],
           tipsToken: expect.stringMatching(/^[h-][r-][0-9a-f]{64}$/),
-          tipsChanged: false
+          tipsChanged: false,
+          hasVersionTags: false
         });
       }
     } finally {

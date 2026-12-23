@@ -377,20 +377,23 @@ import {
   buildHistoryDays,
   buildHistoryGraphRows,
   buildHistoryListRows,
-  formatHistoryDay,
-  formatHistoryDayCount,
-  formatHistoryDaySummary,
+  buildHistoryReleaseGroups,
+  formatHistoryGroupCount,
+  formatHistoryGroupLabel,
+  formatHistoryGroupSummary,
   getHistoryListRowKey,
   getHistoryOrder,
   getLocalDate,
   HISTORY_GROUPING_OPTIONS,
-  isHistoryDayKey,
+  isHistoryGroupKey,
+  toHistoryGrouping,
   usePersistentHistoryGrouping,
-  type HistoryDay,
+  type HistoryGroup,
   type HistoryGrouping,
   type HistoryListRow
 } from "./historyGrouping";
 import { buildHistoryMerges, formatHistoryMergeAuthors, formatHistoryMergeCount, usePersistentFoldMerges, type HistoryMerge } from "./historyMerges";
+import { readHistoryReleases } from "./historyReleases";
 import { HISTORY_ROW_HEIGHT_OPTIONS, HISTORY_ROW_HEIGHTS, usePersistentHistoryRowHeight } from "./historyRowHeight";
 import { VisualEffectsProvider, defaultVisualPreferences, useVisualEffects } from "./VisualEffects";
 import { StartLayout } from "./StartLayout";
@@ -591,6 +594,8 @@ interface AppState {
   historyLoadingMore: boolean;
   historyLoaded: boolean;
   historyHasMore: boolean;
+  /** Without a version tag there is nothing to group releases by. */
+  historyHasVersionTags: boolean;
   historyError: string;
   selectedCommitHash: string | null;
   resetCommitDialog: ResetCommitDialogState;
@@ -1033,6 +1038,7 @@ const initialState: AppState = {
   historyLoadingMore: false,
   historyLoaded: false,
   historyHasMore: false,
+  historyHasVersionTags: false,
   historyError: "",
   selectedCommitHash: null,
   resetCommitDialog: emptyResetCommitDialog,
@@ -1733,6 +1739,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         historyOrder: order,
         historyTipsToken: applied.tipsToken,
         historyHasMore: applied.hasMore,
+        historyHasVersionTags: applied.hasVersionTags,
         historyLoaded: true,
         historyError: "",
         selectedCommitHash,
@@ -1748,6 +1755,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         historyOrder: order,
         historyTipsToken: applied.tipsToken,
         historyHasMore: applied.hasMore,
+        historyHasVersionTags: applied.hasVersionTags,
         historyLoaded: true,
         historyError: ""
       });
@@ -2519,6 +2527,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         history: leaving.history,
         historyTipsToken: leaving.historyTipsToken,
         historyHasMore: leaving.historyHasMore,
+        historyHasVersionTags: leaving.historyHasVersionTags,
         historyScope: leaving.historyScope,
         historyOrder: leaving.historyOrder,
         selection: leaving.selection,
@@ -2636,7 +2645,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       diffLoading: false,
       diffChanged: false
       }));
-      const restored = cached ? { ...reset, history: cached.history, historyTipsToken: cached.historyTipsToken, historyScope: cached.historyScope, historyOrder: cached.historyOrder, historyLoaded: cached.history.length > 0, historyHasMore: cached.historyHasMore, selection: cached.selection } : reset;
+      const restored = cached ? { ...reset, history: cached.history, historyTipsToken: cached.historyTipsToken, historyScope: cached.historyScope, historyOrder: cached.historyOrder, historyLoaded: cached.history.length > 0, historyHasMore: cached.historyHasMore, historyHasVersionTags: cached.historyHasVersionTags, selection: cached.selection } : reset;
       return options.location ? { ...restored, ...options.location } : restored;
     });
 
@@ -8702,6 +8711,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   historyOrder={state.historyOrder}
                   history={state.history}
                   historyHasMore={state.historyHasMore}
+                  historyHasVersionTags={state.historyHasVersionTags}
                   onLoadMoreHistory={handleLoadMoreHistory}
                   onRetryHistory={handleRetryHistory}
                   historyLoading={state.historyLoading}
@@ -11848,12 +11858,13 @@ interface HistoryViewProps {
   summary: RepoSummary | null;
   historyScope: CommitHistoryScope;
   historyGrouping: HistoryGrouping;
-  /** The order the rows in `history` are in. Day headings wait for rows in date order. */
+  /** The order the rows in `history` are in. Headings wait for rows in the order they need. */
   historyOrder: CommitHistoryOrder;
   history: GitCommitGraphRow[];
   historyLoading: boolean;
   historyLoadingMore: boolean;
   historyHasMore: boolean;
+  historyHasVersionTags: boolean;
   onLoadMoreHistory: () => void;
   onRetryHistory: () => void;
   historyError: string;
@@ -11901,18 +11912,20 @@ function areHistoryViewPropsEqual(previous: HistoryViewProps, next: HistoryViewP
 
 const NO_KEYS: ReadonlySet<string> = new Set();
 
-/** A set of row keys that starts empty for every repository. */
-function useRepositoryKeySet(repoPath: string): [ReadonlySet<string>, (key: string, included: boolean) => void] {
-  const [state, setState] = useState({ repoPath, keys: NO_KEYS });
-  const setIncluded = useCallback((key: string, included: boolean) => {
-    setState((current) => {
-      const keys = new Set(current.repoPath === repoPath ? current.keys : NO_KEYS);
-      if (included) keys.add(key);
-      else keys.delete(key);
-      return { repoPath, keys };
-    });
+const NO_OPEN_CHOICES: ReadonlyMap<string, boolean> = new Map();
+/** Closed rows can hide most of the history, so filling the list by itself stops here. "Load more commits" goes on. */
+const HISTORY_AUTO_FILL_MAX_COMMITS = 2_000;
+
+/** The groups and merges the user opened or closed in this repository, by row key. */
+function useRepositoryOpenChoices(repoPath: string): [ReadonlyMap<string, boolean>, (key: string, open: boolean) => void] {
+  const [state, setState] = useState({ repoPath, choices: NO_OPEN_CHOICES });
+  const setOpen = useCallback((key: string, open: boolean) => {
+    setState((current) => ({
+      repoPath,
+      choices: new Map(current.repoPath === repoPath ? current.choices : NO_OPEN_CHOICES).set(key, open)
+    }));
   }, [repoPath]);
-  return [state.repoPath === repoPath ? state.keys : NO_KEYS, setIncluded];
+  return [state.repoPath === repoPath ? state.choices : NO_OPEN_CHOICES, setOpen];
 }
 
 const HistoryView = memo(function HistoryView({
@@ -11925,6 +11938,7 @@ const HistoryView = memo(function HistoryView({
   historyLoading,
   historyLoadingMore,
   historyHasMore,
+  historyHasVersionTags,
   onLoadMoreHistory,
   onRetryHistory,
   historyError,
@@ -11963,41 +11977,52 @@ const HistoryView = memo(function HistoryView({
   const [rowHeight, setRowHeight] = usePersistentHistoryRowHeight();
   const rowHeightPixels = HISTORY_ROW_HEIGHTS[rowHeight];
   const compactRows = rowHeight === "compact";
-  const grouped = historyGrouping === "day" && historyOrder === "date";
+  // The choice is shared by every repository, so one without version tags shows a plain list.
+  const activeGrouping: HistoryGrouping = historyOrder !== getHistoryOrder(historyGrouping)
+    || (historyGrouping === "release" && !historyHasVersionTags) ? "none" : historyGrouping;
+  const grouped = activeGrouping !== "none";
   const historyRepoPath = summary?.repoPath ?? "";
   const mainBranchRefs = useMemo(
     () => graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined,
     [graphMainBranch, graphMainRemote]
   );
   const [foldMerges, setFoldMerges] = usePersistentFoldMerges();
-  const merges = useMemo(() => foldMerges ? buildHistoryMerges(history, mainBranchRefs) : null, [foldMerges, history, mainBranchRefs]);
-  // Merges start folded, except one that holds the checked-out commit. The set holds those that differ from that.
-  const [toggledMerges, setMergeToggled] = useRepositoryKeySet(historyRepoPath);
+  const releases = useMemo(() => activeGrouping === "release" ? readHistoryReleases(history) : null, [activeGrouping, history]);
+  const merges = useMemo(
+    () => foldMerges ? buildHistoryMerges(releases?.history ?? history, mainBranchRefs, releases?.releaseOf) : null,
+    [foldMerges, history, mainBranchRefs, releases]
+  );
+  const orderedHistory = merges?.history ?? releases?.history ?? history;
+  const historyGroups = useMemo(
+    () => releases ? buildHistoryReleaseGroups(orderedHistory, releases.releaseOf)
+      : activeGrouping === "day" ? buildHistoryDays(orderedHistory, merges?.mergeOf)
+        : null,
+    [activeGrouping, merges, orderedHistory, releases]
+  );
+  const [openChoices, setRowOpen] = useRepositoryOpenChoices(historyRepoPath);
+  // Days start open. So does the newest group of releases, which is the unreleased work when there is any.
+  const closedGroups = useMemo(() => new Set(historyGroups?.flatMap((group, index) => (
+    openChoices.get(group.key) ?? (group.kind === "day" || index === 0) ? [] : [group.key]
+  ))), [historyGroups, openChoices]);
+  // Merges start folded, except one that holds the checked-out commit.
   const headMerge = currentHeadHash ? merges?.mergeOf.get(currentHeadHash) : undefined;
-  const openMerges = useMemo(() => {
-    const open = new Set(toggledMerges);
-    if (headMerge !== undefined && !open.delete(headMerge)) open.add(headMerge);
-    return open;
-  }, [headMerge, toggledMerges]);
-  const setMergeOpen = useCallback((hash: string, open: boolean) => setMergeToggled(hash, open !== (hash === headMerge)), [headMerge, setMergeToggled]);
-  const [closedDays, setDayClosed] = useRepositoryKeySet(historyRepoPath);
-  const setDayOpen = useCallback((key: string, open: boolean) => setDayClosed(key, !open), [setDayClosed]);
-  const orderedHistory = merges?.history ?? history;
-  const historyDays = useMemo(() => grouped ? buildHistoryDays(orderedHistory, merges?.mergeOf) : null, [grouped, merges, orderedHistory]);
-  // A commit opened from elsewhere, such as a parent link, must not stay hidden in a closed day
-  // or a folded merge. Neither must the selected commit when folding is switched on.
+  const openMerges = useMemo(() => new Set(merges
+    ? [...merges.byHash.keys()].filter((hash) => openChoices.get(hash) ?? hash === headMerge)
+    : []), [headMerge, merges, openChoices]);
+  // A commit opened from elsewhere, such as a parent link, must not stay hidden in a closed group
+  // or a folded merge. Neither must the selected commit when the view options change.
   // This runs during render so the list first sees the new selection together with its row.
-  const [revealed, setRevealed] = useState({ hash: selectedCommitHash, foldMerges });
-  if (revealed.hash !== selectedCommitHash || revealed.foldMerges !== foldMerges) {
-    setRevealed({ hash: selectedCommitHash, foldMerges });
+  const [revealed, setRevealed] = useState({ hash: selectedCommitHash, foldMerges, activeGrouping });
+  if (revealed.hash !== selectedCommitHash || revealed.foldMerges !== foldMerges || revealed.activeGrouping !== activeGrouping) {
+    setRevealed({ hash: selectedCommitHash, foldMerges, activeGrouping });
     const foldedMerge = selectedCommitHash ? merges?.mergeOf.get(selectedCommitHash) : undefined;
-    if (foldedMerge !== undefined && !openMerges.has(foldedMerge)) setMergeOpen(foldedMerge, true);
-    const closedDay = closedDays.size > 0
-      ? historyDays?.find((day) => closedDays.has(day.key) && day.commits.some((commit) => commit.hash === selectedCommitHash))
+    if (foldedMerge !== undefined && !openMerges.has(foldedMerge)) setRowOpen(foldedMerge, true);
+    const closedGroup = closedGroups.size > 0
+      ? historyGroups?.find((group) => closedGroups.has(group.key) && group.commits.some((commit) => commit.hash === selectedCommitHash))
       : undefined;
-    if (closedDay) setDayOpen(closedDay.key, true);
+    if (closedGroup) setRowOpen(closedGroup.key, true);
   }
-  const listRows = useMemo(() => buildHistoryListRows(orderedHistory, historyDays, closedDays, merges, openMerges), [orderedHistory, historyDays, closedDays, merges, openMerges]);
+  const listRows = useMemo(() => buildHistoryListRows(orderedHistory, historyGroups, closedGroups, merges, openMerges), [orderedHistory, historyGroups, closedGroups, merges, openMerges]);
   const graphLayout = useMemo(
     () => buildCommitGraphLayout(buildHistoryGraphRows(listRows, mainBranchRefs), mainBranchRefs, rowHeightPixels),
     [listRows, mainBranchRefs, rowHeightPixels]
@@ -12005,15 +12030,15 @@ const HistoryView = memo(function HistoryView({
   const foldedMerges = useMemo(() => merges
     ? new Set(listRows.flatMap((row) => row.kind === "commit" && row.merge && !row.mergeOpen ? [row.key] : []))
     : NO_KEYS, [listRows, merges]);
-  // Folding can leave too few rows to scroll, and only scrolling loads more history.
+  // Closed groups and folded merges can leave too few rows to scroll, and only scrolling loads more history.
   const historyListRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const viewportHeight = historyListRef.current?.clientHeight ?? 0;
-    if (active && foldMerges && historyHasMore && !historyLoading && !historyError
+    if (active && (foldMerges || grouped) && history.length < HISTORY_AUTO_FILL_MAX_COMMITS
+      && historyHasMore && !historyLoading && !historyError
       && viewportHeight > 0 && listRows.length * rowHeightPixels <= viewportHeight) onLoadMoreHistory();
-  }, [active, foldMerges, historyError, historyHasMore, historyLoading, listRows.length, onLoadMoreHistory, rowHeightPixels]);
+  }, [active, foldMerges, grouped, history.length, historyError, historyHasMore, historyLoading, listRows.length, onLoadMoreHistory, rowHeightPixels]);
   const today = getLocalDate(new Date());
-  const lastDayKey = historyHasMore ? historyDays?.at(-1)?.key : undefined;
   const associations = useMemo(() => createCommitAssociationMap(insights), [insights]);
   const columnLayout = usePersistentColumnLayout("githead.column-layout.history", HISTORY_COLUMNS);
   const columnVisibility = columnLayout.layout.visibility;
@@ -12055,7 +12080,7 @@ const HistoryView = memo(function HistoryView({
       merge={merge}
       mergeOpen={mergeOpen}
       mergeCount={merge ? formatHistoryMergeCount(merge, historyHasMore) : ""}
-      onMergeOpenChange={setMergeOpen}
+      onMergeOpenChange={setRowOpen}
       compact={compactRows}
       selected={commit.hash === selectedCommitHash}
       tagsEnabled={tagsEnabled}
@@ -12108,10 +12133,16 @@ const HistoryView = memo(function HistoryView({
               </DropdownMenuRadioGroup>
               <DropdownMenuSeparator />
               <DropdownMenuLabel>Group by</DropdownMenuLabel>
-              <DropdownMenuRadioGroup value={historyGrouping} onValueChange={(value) => onHistoryGroupingChange(value === "day" ? "day" : "none")}>
+              <DropdownMenuRadioGroup value={historyGrouping} onValueChange={(value) => onHistoryGroupingChange(toHistoryGrouping(value))}>
                 {HISTORY_GROUPING_OPTIONS.map((option) => (
-                  <DropdownMenuRadioItem key={option.value} value={option.value} onSelect={(event) => event.preventDefault()}>
+                  <DropdownMenuRadioItem
+                    key={option.value}
+                    value={option.value}
+                    disabled={option.value === "release" && !historyHasVersionTags}
+                    onSelect={(event) => event.preventDefault()}
+                  >
                     {option.label}
+                    {option.value === "release" && !historyHasVersionTags ? <span className="ml-auto text-xs">No version tags</span> : null}
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
@@ -12177,14 +12208,15 @@ const HistoryView = memo(function HistoryView({
                   visibleEndRow={range.end}
                 />
               ) : null}
-              renderItem={(row, index, virtualRowProps) => row.kind === "day" ? (
-                <HistoryDayRow
-                  day={row.day}
+              renderItem={(row, index, virtualRowProps) => row.kind === "group" ? (
+                <HistoryGroupRow
+                  group={row.group}
                   open={row.open}
-                  label={formatHistoryDay(row.day.date, today)}
-                  partial={row.key === lastDayKey}
+                  label={formatHistoryGroupLabel(row.group, today)}
+                  summary={formatHistoryGroupSummary(row.group, today)}
+                  count={formatHistoryGroupCount(row.group, historyHasMore)}
                   graphWidth={graphVisible ? graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH : null}
-                  onOpenChange={setDayOpen}
+                  onOpenChange={setRowOpen}
                   virtualRowProps={virtualRowProps}
                 />
               ) : renderCommitRow(row, index, virtualRowProps)}
@@ -13228,7 +13260,7 @@ const COMMIT_GRAPH_DOT_RADIUS = 4.5;
 const COMMIT_GRAPH_SELECTION_RADIUS = 7;
 const COMMIT_GRAPH_BLOCK_SIZE = 11;
 
-/** A closed day or a folded merge: a filled square that stands for its commits. */
+/** A closed group or a folded merge: a filled square that stands for its commits. */
 function CommitGraphBlock({ node, testId }: { node: CommitGraphNode; testId?: string }): ReactNode {
   return (
     <rect
@@ -13311,9 +13343,9 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
         ))}
       </g>
       <g className="commit-graph-nodes">
-        {visibleNodes.map((node) => isHistoryDayKey(node.hash) ? (
+        {visibleNodes.map((node) => isHistoryGroupKey(node.hash) ? (
           <g key={node.hash} className={`commit-graph-node lane-${node.lane % COMMIT_GRAPH_COLOR_COUNT}`}>
-            <CommitGraphBlock node={node} testId="commit-graph-day" />
+            <CommitGraphBlock node={node} testId="commit-graph-group" />
           </g>
         ) : (
           <g
@@ -13338,32 +13370,32 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
   );
 });
 
-interface HistoryDayRowProps {
-  day: HistoryDay;
+interface HistoryGroupRowProps {
+  group: HistoryGroup;
   open: boolean;
   label: string;
-  /** More of this day can be on the next page. */
-  partial: boolean;
+  summary: string;
+  count: string;
   /** The width of the lanes that cross this row, or null while the graph is hidden. */
   graphWidth: number | null;
   onOpenChange: (key: string, open: boolean) => void;
   virtualRowProps: VirtualRowProps;
 }
 
-const HistoryDayRow = memo(function HistoryDayRow({
-  day,
+const HistoryGroupRow = memo(function HistoryGroupRow({
+  group,
   open,
   label,
-  partial,
+  summary,
+  count,
   graphWidth,
   onOpenChange,
   virtualRowProps
-}: HistoryDayRowProps): ReactNode {
-  const summary = formatHistoryDaySummary(day);
-  const toggle = (): void => onOpenChange(day.key, !open);
+}: HistoryGroupRowProps): ReactNode {
+  const toggle = (): void => onOpenChange(group.key, !open);
   return (
     <div
-      className={`history-row history-day-row ${open ? "is-open" : ""}`}
+      className={`history-row history-group-row ${open ? "is-open" : ""}`}
       role="treeitem"
       aria-level={1}
       aria-expanded={open}
@@ -13379,23 +13411,24 @@ const HistoryDayRow = memo(function HistoryDayRow({
               : null;
         if (next === null) return;
         event.preventDefault();
-        if (next !== open) onOpenChange(day.key, next);
+        if (next !== open) onOpenChange(group.key, next);
       }}
     >
       {graphWidth === null ? null : <span className="history-graph-cell" style={{ "--history-graph-width": `${graphWidth}px` } as CSSProperties} aria-hidden="true" />}
-      <span className="history-day-content">
-        <span className="history-day-label">{label}</span>
-        {summary ? <span className="history-day-summary">{summary}</span> : null}
+      <span className="history-group-content">
+        <span className="history-group-label">{label}</span>
+        {summary ? <span className="history-group-summary">{summary}</span> : null}
       </span>
-      <span className="history-day-count">{formatHistoryDayCount(day, partial)}</span>
-      <ChevronRight className="history-day-chevron" aria-hidden="true" />
+      <span className="history-group-count">{count}</span>
+      <ChevronRight className="history-group-chevron" aria-hidden="true" />
     </div>
   );
 }, (previous, next) => (
-  previous.day === next.day
+  previous.group === next.group
   && previous.open === next.open
   && previous.label === next.label
-  && previous.partial === next.partial
+  && previous.summary === next.summary
+  && previous.count === next.count
   && previous.graphWidth === next.graphWidth
   && previous.onOpenChange === next.onOpenChange
   && areVirtualRowPropsEqual(previous.virtualRowProps, next.virtualRowProps)
@@ -15570,6 +15603,7 @@ function resetHistoryState(state: AppState): AppState {
     historyLoadingMore: false,
     historyLoaded: false,
     historyHasMore: false,
+    historyHasVersionTags: false,
     historyError: "",
     selectedCommitHash: null,
     resetCommitDialog: emptyResetCommitDialog,

@@ -6,8 +6,8 @@ import {
   buildHistoryGraphRows,
   buildHistoryListRows,
   formatHistoryDay,
-  formatHistoryDayCount,
-  formatHistoryDaySummary
+  formatHistoryGroupCount,
+  formatHistoryGroupSummary
 } from "./historyGrouping";
 
 /** Local noon, so the tests hold in every time zone. */
@@ -55,10 +55,10 @@ describe("history days", () => {
     expect(formatHistoryDay("2025-12-16", "2026-12-23")).toMatch(/2025/);
     expect(formatHistoryDay("", "2026-12-23")).toBe("Unknown date");
     const [day] = buildHistoryDays([commit("a", 23)]);
-    expect(formatHistoryDayCount(day!, false)).toBe("1 commit");
-    expect(formatHistoryDayCount(day!, true)).toBe("1+ commits");
-    expect(formatHistoryDaySummary({ ...day!, features: 2, fixes: 1 })).toBe("2 features, 1 fix");
-    expect(formatHistoryDaySummary({ ...day!, features: 0, fixes: 0 })).toBe("");
+    expect(formatHistoryGroupCount(day!, false)).toBe("1 commit");
+    expect(formatHistoryGroupCount(day!, true)).toBe("1+ commits");
+    expect(formatHistoryGroupSummary({ ...day!, features: 2, fixes: 1 }, "2026-12-23")).toBe("2 features, 1 fix");
+    expect(formatHistoryGroupSummary({ ...day!, features: 0, fixes: 0 }, "2026-12-23")).toBe("");
   });
 });
 

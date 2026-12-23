@@ -1,5 +1,6 @@
 import { gitSyncArgs } from "./gitSyncConfig";
 import type { GitTagListRequest, GitTagCheckoutRequest, GitCheckoutTag } from "../shared/types";
+import { isVersionTag } from "../shared/versionTag";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { availableParallelism, devNull, tmpdir } from "node:os";
@@ -1244,7 +1245,7 @@ export class GitService {
       if (!beforeFromCache) {
         await this.maybeCacheHistoryTips(request.repoPath, context, before, beforeShallowPath, shallowPathHint, fpBefore);
       }
-      return { rows: [], tipsToken: before.token, tipsChanged: false };
+      return { rows: [], tipsToken: before.token, tipsChanged: false, hasVersionTags: before.hasVersionTags };
     }
 
     if (skip.skip === 0 && beforeFromCache && before.token !== null && repoFingerprint !== null) {
@@ -1253,7 +1254,7 @@ export class GitService {
         // Cached first-page rows were already verified consistent for `before.token`,
         // and `fpBefore` just confirmed the ref store is still in that exact state.
         if (context.paths) this.historyCommitGraph?.noteHistory(request.repoPath, context.paths.commonDir, before.token);
-        return { rows: cachedFirstPage, tipsToken: before.token, tipsChanged: false };
+        return { rows: cachedFirstPage, tipsToken: before.token, tipsChanged: false, hasVersionTags: before.hasVersionTags };
       }
     }
 
@@ -1324,7 +1325,7 @@ export class GitService {
           this.historyPages.setFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit, rows, order);
         }
       }
-      return { rows, tipsToken: before.token, tipsChanged: false };
+      return { rows, tipsToken: before.token, tipsChanged: false, hasVersionTags: before.hasVersionTags };
     }
 
     // History moved while git log ran. A first page is still one consistent
@@ -1332,7 +1333,7 @@ export class GitService {
     this.historyPages.invalidateScope(context.repoKey, scope);
     return expected
       ? { rows: [], tipsToken: afterToken, tipsChanged: true }
-      : { rows, tipsToken: null, tipsChanged: false };
+      : { rows, tipsToken: null, tipsChanged: false, hasVersionTags: before.hasVersionTags };
   }
 
   private async maybeCacheHistoryTips(
@@ -1435,12 +1436,20 @@ export class GitService {
     const refsHash = createHash("sha256");
     let pendingLine = "";
     let hasHistoryRefs = false;
+    let hasVersionTags = false;
     const inspectRefs = (text: string): void => {
       refsHash.update(text);
-      if (hasHistoryRefs) return;
-      const lines = (pendingLine + text).split("\n");
+      if (hasHistoryRefs && hasVersionTags) return;
+      const pendingText = pendingLine + text;
+      // Skip the split for the many branch refs that can precede the tags.
+      if (hasHistoryRefs && !pendingText.includes("refs/tags/")) {
+        pendingLine = pendingText.slice(pendingText.lastIndexOf("\n") + 1);
+        return;
+      }
+      const lines = pendingText.split("\n");
       pendingLine = lines.pop() ?? "";
-      hasHistoryRefs = lines.some(isHistoryTipRefLine);
+      hasHistoryRefs ||= lines.some(isHistoryTipRefLine);
+      hasVersionTags ||= lines.some(isVersionTagRefLine);
     };
     const [headResult, refsResult] = await runEffect(Effect.all([
       this.runGitEffect(repoPath, ["rev-parse", "--path-format=absolute", "--git-path", "shallow", "--verify", "-q", "HEAD"], undefined, undefined, env),
@@ -1459,7 +1468,8 @@ export class GitService {
         }
       })
     ], { concurrency: "unbounded" }));
-    if (!hasHistoryRefs && isHistoryTipRefLine(pendingLine)) hasHistoryRefs = true;
+    hasHistoryRefs ||= isHistoryTipRefLine(pendingLine);
+    hasVersionTags ||= isVersionTagRefLine(pendingLine);
 
     const refsComplete = refsResult.exitCode === 0 && (refsResult.terminationReason ?? "exited") === "exited";
     if (!refsComplete && refsResult.exitCode !== 0) {
@@ -1485,7 +1495,7 @@ export class GitService {
         .digest("hex"))
       : null;
     return {
-      tips: { token, hasHead, hasHistoryRefs },
+      tips: { token, hasHead, hasHistoryRefs, hasVersionTags },
       shallowPath: resolvedShallowPath
     };
   }
@@ -6390,6 +6400,11 @@ type HistoryTips = HistoryTipsSnapshot;
 // knows which revisions to read without waiting for the fingerprint.
 function formatHistoryTipsToken(hasHead: boolean, hasHistoryRefs: boolean, digest: string): string {
   return `${hasHead ? "h" : "-"}${hasHistoryRefs ? "r" : "-"}${digest}`;
+}
+
+function isVersionTagRefLine(line: string): boolean {
+  const prefix = "refs/tags/";
+  return line.startsWith(prefix) && isVersionTag(line.slice(prefix.length).split(" ", 1)[0]!);
 }
 
 function parseHistoryTipsToken(token: string): Pick<HistoryTips, "hasHead" | "hasHistoryRefs"> | null {

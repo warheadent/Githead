@@ -434,7 +434,7 @@ export class LoreService implements VcsService {
     // Lore history has no stable offset to resume from. A null token keeps the
     // renderer on full reads; a later page is reported as moved for the same reason.
     if (request.skip || request.tipsToken !== undefined) return { rows: [], tipsToken: null, tipsChanged: true };
-    return { rows: await this.getCommitHistory(request), tipsToken: null, tipsChanged: false };
+    return { rows: await this.getCommitHistory(request), tipsToken: null, tipsChanged: false, hasVersionTags: false };
   }
 
   async getCommitDetails(request: GitCommitDetailsRequest): Promise<GitCommitDetails> {

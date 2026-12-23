@@ -821,7 +821,7 @@ describe("App", { timeout: 10_000 }, () => {
       parents: [merge, main, topic, base].find((commit) => commit.hash === hash)!.parents
     }));
     const rowNames = () => within(screen.getByRole("tree", { name: "Commit history" })).getAllByRole("treeitem")
-      .map((item) => item.querySelector(".history-day-label, .history-description-text")?.textContent);
+      .map((item) => item.querySelector(".history-group-label, .history-description-text")?.textContent);
 
     try {
       const view = render(<App />);
@@ -846,7 +846,7 @@ describe("App", { timeout: 10_000 }, () => {
       await user.click(yesterday);
       expect(yesterday.getAttribute("aria-expanded")).toBe("false");
       expect(screen.queryByRole("treeitem", { name: /main work/ })).toBeNull();
-      expect(screen.getAllByTestId("commit-graph-day")).toHaveLength(1);
+      expect(screen.getAllByTestId("commit-graph-group")).toHaveLength(1);
 
       // The keyboard opens and closes a focused day.
       yesterday.focus();
@@ -875,6 +875,70 @@ describe("App", { timeout: 10_000 }, () => {
       await screen.findByRole("listbox", { name: "Commit history" });
       expect(githead.getCommitHistory).toHaveBeenLastCalledWith(expect.objectContaining({ order: "topology" }));
       expect(screen.getAllByRole("option").map((item) => item.dataset.commitHash)).toEqual([merge, topic, main, base].map((commit) => commit.hash));
+    } finally {
+      window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);
+    }
+  });
+
+  it("groups history by release, starts older releases closed, and opens the one a commit shipped in", async () => {
+    const user = userEvent.setup();
+    const now = new Date();
+    const row = (hash: string, parents: string[], subject: string, tag?: string) => createCommit({
+      hash: hash.repeat(40), shortHash: hash.repeat(7), parents: parents.map((parent) => parent.repeat(40)), subject,
+      refs: tag ? [{ name: tag, kind: "tag" }] : [],
+      committerDate: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 1).toISOString()
+    });
+    const commits = [
+      row("a", ["b"], "feat: unreleased work"),
+      row("b", ["c"], "chore: bump version", "v1.1.0"),
+      row("c", ["d"], "fix: shipped fix"),
+      row("d", [], "feat: first version", "v1.0.0")
+    ];
+    vi.mocked(githead.getCommitHistoryPage).mockImplementation(async () => ({ rows: commits, tipsToken: null, tipsChanged: false, hasVersionTags: true }));
+    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash, {
+      parents: commits.find((commit) => commit.hash === hash)!.parents
+    }));
+    const names = () => screen.getAllByRole("treeitem").map((item) => item.querySelector(".history-group-label")?.textContent ?? item.dataset.commitHash?.[0]);
+
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      await screen.findByRole("option", { name: /unreleased work/ });
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemradio", { name: "Release" }));
+      await user.keyboard("{Escape}");
+      await screen.findByRole("tree", { name: "Commit history" });
+      expect(names()).toEqual(["Not released yet", "a", "v1.1.0", "v1.0.0"]);
+      const release = screen.getByRole("treeitem", { name: /^v1\.1\.0/ });
+      expect(release.textContent).toContain("Yesterday · 1 fix");
+      expect(release.textContent).toContain("2 commits");
+
+      // The parent link leads into a release that is still closed.
+      const details = screen.getByRole("region", { name: "Commit details" });
+      await user.click(await within(details).findByRole("link", { name: "bbbbbbb" }));
+      expect(names()).toEqual(["Not released yet", "a", "v1.1.0", "b", "c", "v1.0.0"]);
+      await user.click(screen.getByRole("treeitem", { name: /^Not released yet/ }));
+      expect(names()).toEqual(["Not released yet", "v1.1.0", "b", "c", "v1.0.0"]);
+    } finally {
+      window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);
+    }
+  });
+
+  it("shows a plain list and disables release grouping without version tags", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem(HISTORY_GROUPING_STORAGE_KEY, "release");
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([createCommit({ subject: "feat: only commit" })]);
+    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash));
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      await screen.findByRole("option", { name: /only commit/ });
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      const release = screen.getByRole("menuitemradio", { name: /Release/ });
+      expect(release.getAttribute("aria-disabled")).toBe("true");
+      expect(release.textContent).toContain("No version tags");
     } finally {
       window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);
     }
@@ -997,10 +1061,10 @@ describe("App", { timeout: 10_000 }, () => {
       await user.click(screen.getByRole("menuitemradio", { name: "Day" }));
       // The old rows stay on screen without headings until the new order arrives.
       expect(screen.queryByText("only commit", { selector: ".history-description-text" })).toBeTruthy();
-      expect(document.querySelector(".history-day-row")).toBeNull();
+      expect(document.querySelector(".history-group-row")).toBeNull();
       await user.click(screen.getByRole("menuitemradio", { name: "None" }));
       await act(async () => finishDateRead?.());
-      expect(document.querySelector(".history-day-row")).toBeNull();
+      expect(document.querySelector(".history-group-row")).toBeNull();
       expect(githead.getCommitHistory).toHaveBeenLastCalledWith(expect.objectContaining({ order: "topology" }));
     } finally {
       window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);

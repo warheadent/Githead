@@ -6327,77 +6327,77 @@ textarea,
   flex: none;
 }
 
-/* Day headings use the commit row height, so the list stays fixed-size. An open day is a quiet rule; a closed one is a bar. */
-.history-day-row {
+/* Day and release headings use the commit row height, so the list stays fixed-size. An open group is a quiet rule; a closed one is a bar. */
+.history-group-row {
   border: 1px solid var(--border);
   /* The border takes 1px of the row padding, so the label lines up with the commits. */
   padding-inline: 3px 7px;
   background: var(--surface);
 }
 
-.history-day-row.is-open {
+.history-group-row.is-open {
   border-color: transparent transparent var(--border);
   border-radius: 0;
   background: transparent;
 }
 
-.history-day-row:hover {
+.history-group-row:hover {
   background: var(--hover);
 }
 
-.history-day-content {
+.history-group-content {
   display: grid;
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.history-day-label,
-.history-day-summary {
+.history-group-label,
+.history-group-summary {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.history-day-label {
+.history-group-label {
   font-size: 13px;
   font-weight: 600;
   line-height: 20px;
 }
 
-.history-day-summary,
-.history-day-count {
+.history-group-summary,
+.history-group-count {
   color: var(--muted-foreground);
   font-size: 12px;
   line-height: 16px;
 }
 
-.history-day-count {
+.history-group-count {
   flex: none;
   font-variant-numeric: tabular-nums;
 }
 
-.history-day-chevron {
+.history-group-chevron {
   flex: none;
   width: 14px;
   height: 14px;
   color: var(--muted-foreground);
 }
 
-.history-day-row.is-open .history-day-chevron {
+.history-group-row.is-open .history-group-chevron {
   transform: rotate(90deg);
 }
 
-.history-list.is-compact .history-day-content {
+.history-list.is-compact .history-group-content {
   display: flex;
   align-items: baseline;
   gap: 8px;
 }
 
-.history-list.is-compact .history-day-label {
+.history-list.is-compact .history-group-label {
   flex: none;
 }
 
-/* A folded merge is a bar like a closed day. The ring is a shadow, so the row keeps its size. */
+/* A folded merge is a bar like a closed group. The ring is a shadow, so the row keeps its size. */
 .history-row.is-folded:not(.is-selected, :hover) {
   background: var(--surface);
 }
@@ -6430,7 +6430,7 @@ textarea,
   line-height: 18px;
 }
 
-/* Takes the place of a day heading's arrow, so both kinds of arrow line up. */
+/* Takes the place of a heading's arrow, so both kinds of arrow line up. */
 .history-merge-slot {
   display: flex;
   flex: none;

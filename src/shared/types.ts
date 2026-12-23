@@ -1090,6 +1090,8 @@ export interface GitCommitHistoryPage {
   /** Identifies the history the rows came from; null when it moved during the read or paging is unsupported. */
   tipsToken: string | null;
   tipsChanged: boolean;
+  /** The repository has a tag that names a version, on any branch. Missing on a page that only reports `tipsChanged`. */
+  hasVersionTags?: boolean;
 }
 
 export interface GitCommitDetailsRequest extends RepositoryReadRequest {

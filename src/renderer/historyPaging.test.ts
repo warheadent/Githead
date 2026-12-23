@@ -29,7 +29,7 @@ describe("history paging", () => {
   it("appends pages and keeps the loaded tail after an unchanged first-page refresh", () => {
     const base = rows(0, 400);
     expect(applyHistoryPage(base, true, { kind: "append", limit: 400, skip: 400, tipsToken: "t" }, { rows: rows(400, 801), tipsToken: "t", tipsChanged: false }))
-      .toEqual({ history: rows(0, 800), hasMore: true, tipsToken: "t" });
+      .toEqual({ history: rows(0, 800), hasMore: true, tipsToken: "t", hasVersionTags: false });
     const refreshedTop = rows(0, 201).map((commit) => ({ ...commit, relativeDate: "later", committerDate: "2026-01-01T00:00:00Z" }));
     const refreshed = applyHistoryPage(base, true, { kind: "refresh", limit: 200, tipsToken: "t" }, { rows: refreshedTop, tipsToken: "t", tipsChanged: false });
     expect(refreshed?.history.slice(0, 200)).toEqual(refreshedTop.slice(0, 200));
