@@ -28,8 +28,9 @@ describe("MotionPresence", () => {
     expect(exiting?.dataset.motionState).toBe("exiting");
     expect(exiting?.hasAttribute("inert")).toBe(true);
     expect(screen.queryByRole("button", { name: "Action" })).toBeNull();
-    await waitFor(() => expect(container.querySelector(".motion-presence")).toBeNull());
-    expect(onExitComplete).toHaveBeenCalledTimes(1);
+    // Motion removes the content first and then calls this, so wait for the later step.
+    await waitFor(() => expect(onExitComplete).toHaveBeenCalledTimes(1));
+    expect(container.querySelector(".motion-presence")).toBeNull();
   });
 
   it("reverses a rapid exit without leaving content inert", () => {

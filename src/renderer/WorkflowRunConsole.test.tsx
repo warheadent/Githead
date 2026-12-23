@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -310,6 +310,22 @@ describe("WorkflowRunConsole", () => {
     await act(() => refreshRun());
     expect(screen.queryByRole("group", { name: "Confirm workflow cancellation" })).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel run" })).toBeTruthy();
+  });
+
+  it("does not cancel the run when a double-click opens the confirmation", async () => {
+    mockDetails(RUNNING);
+    renderConsole({ run: createWorkflowRun(RUNNING) });
+    await screen.findByRole("main", { name: "Workflow jobs" });
+
+    // Browsers count the second click of a double-click even when another button has replaced the first one.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel run" }), { detail: 1 });
+    const confirmation = screen.getByRole("group", { name: "Confirm workflow cancellation" });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel run" }), { detail: 2 });
+    expect(githead.cancelGitHubWorkflowRun).not.toHaveBeenCalled();
+    expect(confirmation.isConnected).toBe(true);
+
+    await act(async () => { fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel run" }), { detail: 1 }); });
+    expect(githead.cancelGitHubWorkflowRun).toHaveBeenCalledTimes(1);
   });
 
   it("closes only the cancel confirmation on the first Escape", async () => {
