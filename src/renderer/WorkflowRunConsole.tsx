@@ -34,6 +34,13 @@ interface MutationState {
   error: string;
 }
 
+interface JobExpansion {
+  /** The run attempt that the expanded jobs belong to. */
+  scope: string;
+  /** Null until the first jobs of this run attempt arrive. */
+  expanded: Set<string> | null;
+}
+
 const IDLE_MUTATION: MutationState = { kind: null, message: "", error: "" };
 
 export function WorkflowRunConsole({
@@ -56,33 +63,23 @@ export function WorkflowRunConsole({
   const repository = useMemo(() => ({ repoPath, githubFullName }), [repoPath, githubFullName]);
   const detail = useGitHubWorkflowRunDetail(repository, run.id, active);
   const current = detail.data ?? run;
-  const [expandedJobs, setExpandedJobs] = useState<Set<string>>(new Set());
+  const jobs = detail.data?.jobs;
+  const jobsScope = JSON.stringify([repoPath, githubFullName, run.id, current.attempt]);
+  const [jobExpansion, setJobExpansion] = useState<JobExpansion>({ scope: jobsScope, expanded: null });
+  // This runs during render so the jobs never appear collapsed before the initial ones expand.
+  if (jobExpansion.scope !== jobsScope || (!jobExpansion.expanded && jobs?.length)) {
+    setJobExpansion({ scope: jobsScope, expanded: jobs?.length ? getInitialExpandedJobs(jobs) : null });
+  }
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const mutationGeneration = useRef(0);
-  const initializedJobs = useRef(false);
 
   useEffect(() => {
     mutationGeneration.current += 1;
-    initializedJobs.current = false;
-    setExpandedJobs(new Set());
     setConfirmCancel(false);
     setMutation(IDLE_MUTATION);
     return () => { mutationGeneration.current += 1; };
   }, [repoPath, githubFullName, run.id]);
-
-  useEffect(() => {
-    initializedJobs.current = false;
-    setExpandedJobs(new Set());
-  }, [current.attempt]);
-
-  useEffect(() => {
-    const jobs = detail.data?.jobs;
-    if (initializedJobs.current || !jobs?.length) return;
-    initializedJobs.current = true;
-    const failed = jobs.filter((job) => isFailed(job)).map((job) => job.id);
-    setExpandedJobs(new Set(failed.length ? failed : [jobs[0]!.id]));
-  }, [detail.data?.jobs, repoPath, githubFullName, run.id, current.attempt]);
 
   const runMutation = async (kind: MutationKind): Promise<void> => {
     const generation = mutationGeneration.current + 1;
@@ -168,7 +165,7 @@ export function WorkflowRunConsole({
               {detail.data.jobs.length ? (
                 <div className="workflow-jobs">
                   {detail.data.jobs.map((job) => {
-                    const expanded = expandedJobs.has(job.id);
+                    const expanded = jobExpansion.expanded?.has(job.id) ?? false;
                     return (
                       <article className="workflow-job" key={job.id} data-expanded={expanded ? "true" : "false"}>
                         <div className="workflow-job-header">
@@ -176,7 +173,7 @@ export function WorkflowRunConsole({
                             type="button"
                             className="workflow-job-toggle"
                             aria-expanded={expanded}
-                            onClick={() => setExpandedJobs((currentJobs) => toggleSetValue(currentJobs, job.id))}
+                            onClick={() => setJobExpansion((value) => ({ ...value, expanded: toggleSetValue(value.expanded ?? new Set(), job.id) }))}
                           >
                             {expanded ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
                             <RunStatusIcon status={job.status} conclusion={job.conclusion} />
@@ -273,6 +270,11 @@ function statusClass(status: string, conclusion: string | null): string {
 
 function isFailed(job: GitHubWorkflowJob): boolean {
   return job.status === "completed" && !["success", "neutral", "skipped"].includes(job.conclusion ?? "");
+}
+
+function getInitialExpandedJobs(jobs: GitHubWorkflowJob[]): Set<string> {
+  const failed = jobs.filter(isFailed);
+  return new Set((failed.length ? failed : jobs.slice(0, 1)).map((job) => job.id));
 }
 
 function formatRunStatus(status: string, conclusion: string | null): string {
