@@ -129,6 +129,21 @@ describe("WorkflowRunConsole", () => {
     expect(screen.getAllByText("New run cancellation requested.")).toHaveLength(2);
   });
 
+  it("shows the initial job expanded without rendering it collapsed first", async () => {
+    const { container, rerenderConsole } = renderConsole();
+    const changes: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => changes.push(...records));
+    observer.observe(container, { attributes: true, attributeFilter: ["aria-expanded"], subtree: true });
+
+    await screen.findByRole("list", { name: "build-linux steps" });
+    rerenderConsole({ run: createWorkflowRun({ id: "2" }) });
+    await screen.findByRole("list", { name: "build-linux steps" });
+
+    changes.push(...observer.takeRecords());
+    observer.disconnect();
+    expect(changes).toHaveLength(0);
+  });
+
   it("keeps all jobs collapsed when details refresh and initializes jobs for the next run", async () => {
     const user = userEvent.setup();
     const { rerenderConsole } = renderConsole();
