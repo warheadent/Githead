@@ -1,4 +1,4 @@
-const MAX_TOTAL_PATCH_CHARS = 100_000;
+const MAX_TOTAL_PATCH_CHARS = 300_000;
 const MAX_COMMIT_PATCH_CHARS = 20_000;
 
 export function collectReleaseEvidence({ currentTag, previousTag, runGit }) {
@@ -7,12 +7,7 @@ export function collectReleaseEvidence({ currentTag, previousTag, runGit }) {
     .split(/\r?\n/)
     .map((hash) => hash.trim())
     .filter(Boolean);
-  const patchLimit = Math.min(
-    MAX_COMMIT_PATCH_CHARS,
-    Math.floor(MAX_TOTAL_PATCH_CHARS / Math.max(hashes.length, 1))
-  );
-
-  return hashes.map((hash) => {
+  const commits = hashes.map((hash) => {
     const metadata = runGit(["show", "-s", "--format=%h%x1f%s%x1f%b", hash]);
     const [shortHash, subject, ...bodyParts] = metadata.split("\x1f");
     const fullPatch = runGit([
@@ -35,9 +30,33 @@ export function collectReleaseEvidence({ currentTag, previousTag, runGit }) {
       subject,
       body: bodyParts.join("\x1f").trim(),
       changedFiles: runGit(["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-M", hash]),
-      ...trimPatch(fullPatch, patchLimit)
+      fullPatch
     };
   });
+  const patchLimit = getPatchLimit(commits.map((commit) => commit.fullPatch.length));
+
+  return commits.map(({ fullPatch, ...commit }) => ({ ...commit, ...trimPatch(fullPatch, patchLimit) }));
+}
+
+/**
+ * Find the per-commit limit that shares the total budget fairly. Commits with
+ * small patches leave their unused share to the larger ones.
+ */
+export function getPatchLimit(patchLengths, totalChars = MAX_TOTAL_PATCH_CHARS, maxCommitChars = MAX_COMMIT_PATCH_CHARS) {
+  const sorted = [...patchLengths].sort((left, right) => left - right);
+  let remainingChars = totalChars;
+
+  for (const [index, length] of sorted.entries()) {
+    const share = Math.floor(remainingChars / (sorted.length - index));
+
+    if (length > share) {
+      return Math.min(maxCommitChars, share);
+    }
+
+    remainingChars -= length;
+  }
+
+  return maxCommitChars;
 }
 
 export function getEvidenceStats(evidence) {

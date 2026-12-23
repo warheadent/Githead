@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
-import { getEvidenceStats, trimPatch } from "./releaseEvidence.mjs";
+import { getEvidenceStats, getPatchLimit, trimPatch } from "./releaseEvidence.mjs";
 
 describe("release evidence", () => {
+  it("shares the patch budget and gives unused space to larger commits", () => {
+    expect(getPatchLimit([10, 10, 500, 500], 220, 1_000)).toBe(100);
+    expect(getPatchLimit([500, 500], 10_000, 200)).toBe(200);
+    expect(getPatchLimit([10, 20], 100, 50)).toBe(50);
+    expect(getPatchLimit([], 100, 50)).toBe(50);
+  });
+
   it("keeps complete file patches when they fit the limit", () => {
     const patch = [
       "diff --git a/a.ts b/a.ts\n+a\n",
