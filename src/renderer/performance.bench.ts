@@ -5,6 +5,7 @@ import type { GitCommitGraphRow, GitStatusFile } from "../shared/types";
 import { appendActivityLogEvent, createActivityLogState, getActivityLogRawText } from "./activityLog";
 import { buildCommitGraphLayout } from "./commitGraph";
 import { buildHistoryDays, buildHistoryGraphRows, buildHistoryListRows } from "./historyGrouping";
+import { buildHistoryMerges } from "./historyMerges";
 import { processDiff } from "./diffProcessing";
 import { processDiffPlain } from "./diffProcessingPlain";
 import { planDiffRender } from "./diffRenderPlan";
@@ -54,6 +55,11 @@ const commits: GitCommitGraphRow[] = Array.from({ length: 10_000 }, (_, index) =
 const datedCommits = commits.map((commit, index) => ({
   ...commit, subject: "fix(ui): example commit", committerDate: new Date(1_767_225_600_000 - index * 4_320_000).toISOString()
 }));
+// Every fifth commit merges a branch of three commits.
+const branchedCommits = commits.map((commit, index) => ({
+  ...commit,
+  parents: index % 5 === 0 ? [String(index + 4), String(index + 1)] : index % 5 === 3 ? [String(index + 2)] : [String(index + 1)]
+}));
 const chunk = "Build output line\n".repeat(64);
 // About the 250 KB diff limit: 10,000 rows in 40 hunks.
 const largeDiffGroups = processDiffPlain({
@@ -89,6 +95,12 @@ describe("repository-sized workloads", () => {
       const days = buildHistoryDays(datedCommits);
       const closed = new Set(days.filter((_, index) => index % 2 === 0).map((day) => day.key));
       buildCommitGraphLayout(buildHistoryGraphRows(buildHistoryListRows(datedCommits, days, closed)));
+    });
+  });
+  test("fold and layout 10,000 commits with 2,000 merges", async ({ bench }) => {
+    await measure(bench, "fold and layout 10,000 commits with 2,000 merges", () => {
+      const merges = buildHistoryMerges(branchedCommits);
+      buildCommitGraphLayout(buildHistoryGraphRows(buildHistoryListRows(merges.history, null, new Set(), merges)));
     });
   });
   test("append 1,000 log chunks in one stream", async ({ bench }) => {

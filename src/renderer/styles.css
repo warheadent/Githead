@@ -6397,7 +6397,76 @@ textarea,
   flex: none;
 }
 
-.commit-graph-day {
+/* A folded merge is a bar like a closed day. The ring is a shadow, so the row keeps its size. */
+.history-row.is-folded:not(.is-selected, :hover) {
+  background: var(--surface);
+}
+
+.history-row.is-folded:not(.is-selected) {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.history-merge-count {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Three facts share a merge's caption, so the authors shorten before the count and the date do. */
+.history-row-caption.is-merge > .history-date {
+  flex: none;
+}
+
+/* A one-line row has no caption, so the bare count sits beside the branch name. */
+.history-merge-badge {
+  flex: none;
+  border-radius: 999px;
+  padding: 0 6px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
+/* Takes the place of a day heading's arrow, so both kinds of arrow line up. */
+.history-merge-slot {
+  display: flex;
+  flex: none;
+  width: 14px;
+  align-self: stretch;
+}
+
+.history-merge-toggle {
+  display: grid;
+  flex: none;
+  width: 30px;
+  margin-inline: -8px;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-md);
+  padding: 0;
+  color: var(--muted-foreground);
+  background: transparent;
+  cursor: pointer;
+}
+
+.history-merge-toggle:hover {
+  color: var(--foreground);
+  background: var(--selected);
+}
+
+.history-merge-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+
+.history-merge-toggle svg.is-open {
+  transform: rotate(90deg);
+}
+
+.commit-graph-block {
   fill: currentColor;
 }
 
