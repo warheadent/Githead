@@ -342,7 +342,7 @@ import {
 } from "./remoteActions";
 import { isGitHubView, isGuestView, type GuestView } from "./workspaceViews";
 import { applyHistoryPage, fullHistoryRead, historyReadRequest, planHistoryRead, type HistoryRead } from "./historyPaging";
-import { buildCommitGraphLayout, COMMIT_GRAPH_COLOR_COUNT, COMMIT_GRAPH_ROW_HEIGHT, type CommitGraphLayout } from "./commitGraph";
+import { buildCommitGraphLayout, COMMIT_GRAPH_COLOR_COUNT, COMMIT_GRAPH_MIN_WIDTH, COMMIT_GRAPH_ROW_HEIGHT, type CommitGraphLayout } from "./commitGraph";
 import { countDiffGroupLineChanges, type DiffLineChangeCounts } from "./diffParser";
 import { parseDiffGroups } from "./diffProcessingPlain";
 import { DiffRows, type DiffHunkAction } from "./DiffRows";
@@ -11918,8 +11918,7 @@ const HistoryView = memo(function HistoryView({
   const graphVisible = columnVisibility.graph;
   const historyStyle = {
     // The list padding (8px) plus the row padding (4px), measured from the list column edge.
-    "--history-graph-offset": "calc(12px)",
-    "--history-graph-width": `${graphLayout.width}px`
+    "--history-graph-offset": "calc(12px)"
   } as CSSProperties;
 
   const list = (
@@ -11989,9 +11988,10 @@ const HistoryView = memo(function HistoryView({
                   visibleEndRow={range.end}
                 />
               ) : null}
-              renderItem={(commit, _index, virtualRowProps) => (
+              renderItem={(commit, index, virtualRowProps) => (
                 <HistoryRow
                   commit={commit}
+                  graphWidth={graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH}
                   selected={commit.hash === selectedCommitHash}
                   tagsEnabled={tagsEnabled}
                   containedInCurrentBranch={containedInCurrentBranch}
@@ -13129,6 +13129,8 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
 
 interface HistoryRowProps {
   commit: GitCommitGraphRow;
+  /** The width of the lanes that cross this row, in pixels. */
+  graphWidth: number;
   selected: boolean;
   tagsEnabled: boolean;
   containedInCurrentBranch: boolean;
@@ -13148,6 +13150,7 @@ interface HistoryRowProps {
 
 const HistoryRow = memo(function HistoryRow({
   commit,
+  graphWidth,
   selected,
   tagsEnabled,
   containedInCurrentBranch,
@@ -13211,7 +13214,7 @@ const HistoryRow = memo(function HistoryRow({
             }
           }}
         >
-          {columnVisibility.graph ? <span className="history-graph-cell" aria-hidden="true" /> : null}
+          {columnVisibility.graph ? <span className="history-graph-cell" style={{ "--history-graph-width": `${graphWidth}px` } as CSSProperties} aria-hidden="true" /> : null}
           <span className="history-row-content">
             <span className="history-description">
               {columnVisibility.references ? <HistoryReferences commit={commit} /> : <HistoryReferences commit={commit} compact />}
@@ -15072,6 +15075,7 @@ function reconcileSelection(state: AppState, followSelection: FileSelection | nu
 
 function areHistoryRowPropsEqual(previous: HistoryRowProps, next: HistoryRowProps): boolean {
   return previous.commit === next.commit
+    && previous.graphWidth === next.graphWidth
     && previous.selected === next.selected
     && previous.tagsEnabled === next.tagsEnabled
     && previous.containedInCurrentBranch === next.containedInCurrentBranch
