@@ -4,6 +4,7 @@ import {
   createFallbackReleaseNotes,
   extractPullRequestNumbers,
   generateReleaseNotesBody,
+  getHighlightLimit,
   normalizeRepositoryUrl,
   parseAndValidateReleaseNotes,
   renderReleaseNotes,
@@ -28,9 +29,9 @@ const evidence = [
 ];
 
 describe("release-note generation contract", () => {
-  it("builds a structured request with aligned rules and dependency-update support", () => {
+  it("builds a structured request with aligned rules", () => {
     const payload = buildReleaseSummaryPayload({
-      model: "anthropic/claude-haiku-5.5",
+      model: "anthropic/claude-sonnet-5.6",
       currentTag: "v1.2.3",
       previousTag: "v1.2.2",
       evidence
@@ -39,17 +40,16 @@ describe("release-note generation contract", () => {
     const systemPrompt = payload.messages[0].content;
     const userPrompt = payload.messages[1].content;
 
-    expect(payload.model).toBe("anthropic/claude-haiku-5.5");
+    expect(payload.model).toBe("anthropic/claude-sonnet-5.6");
     expect(payload).not.toHaveProperty("temperature");
     expect(payload.provider.require_parameters).toBe(true);
-    expect(payload.reasoning.max_tokens).toBeLessThan(payload.max_tokens);
-    expect(payload.max_tokens - payload.reasoning.max_tokens).toBeGreaterThanOrEqual(2_000);
+    expect(payload.reasoning).toEqual({ effort: "medium" });
+    expect(payload.max_tokens).toBe(16_000);
     expect(payload.response_format.type).toBe("json_schema");
     expect(systemPrompt).toContain("Write for Git users");
     expect(systemPrompt).toContain("Represent the complete release range");
-    expect(systemPrompt).toContain("internalChanges");
-    expect(systemPrompt).toContain("dependencyUpdates");
-    expect(systemPrompt).toContain("at most 8 items total");
+    expect(systemPrompt).toContain("They are counted automatically");
+    expect(systemPrompt).toContain("at most 5 highlights");
     expect(systemPrompt).toContain("possessive apostrophes");
     expect(systemPrompt).toContain("should, would, may, might, could");
     expect(systemPrompt).toContain("diff stat");
@@ -57,13 +57,9 @@ describe("release-note generation contract", () => {
     expect(systemPrompt).toContain("pull request links are added automatically");
     expect(payload.response_format.json_schema.schema.required).toEqual([
       "actionRequired",
-      "highlights",
-      "fixes",
-      "internalChanges",
-      "dependencyUpdates"
+      "highlights"
     ]);
     expect(userPrompt).toContain("Good feature item:");
-    expect(userPrompt).toContain("Good dependency item:");
     expect(userPrompt).toContain("--- commit abc1234 ---");
     expect(userPrompt).toContain("--- commit def5678 ---");
   });
@@ -76,10 +72,7 @@ describe("release-note generation contract", () => {
         highlights: [{
           text: "Githead keeps selected diff text active while syntax colors load.",
           evidence: ["abc1234"]
-        }],
-        fixes: [],
-        internalChanges: [],
-        dependencyUpdates: []
+        }]
       }),
       "```"
     ].join("\n");
@@ -94,81 +87,69 @@ describe("release-note generation contract", () => {
     ].join("\n"));
   });
 
-  it("renders clickable PR links from evidence commits and supports dependency updates", () => {
-    const depsEvidence = [
-      {
-        shortHash: "8c891c1",
-        subject: "chore(deps): update dependencies to latest releases (#45)",
-        body: "",
-        changedFiles: "M package.json",
-        patch: ""
-      },
-      ...evidence
+  it("renders clickable PR links and counts the commits that no item cites", () => {
+    const commits = [
+      ...evidence,
+      { shortHash: "aaa0001", subject: "fix(git): handle a rare path (#43)" },
+      { shortHash: "aaa0002", subject: "fix(git): handle another rare path (#44)" },
+      { shortHash: "aaa0003", subject: "chore(deps): update dependencies (#45)" },
+      { shortHash: "aaa0004", subject: "perf(git): trim a small delay (#46)" },
+      { shortHash: "aaa0005", subject: "chore: bump version to 1.2.3" },
+      { shortHash: "aaa0006", subject: "docs: update the guide" }
     ];
     const document = {
       actionRequired: [],
       highlights: [{
         text: "Githead keeps selected diff text active and refreshes commit history when tabs open.",
         evidence: ["def5678", "abc1234"]
-      }],
-      fixes: [],
-      internalChanges: [],
-      dependencyUpdates: [
-        {
-          text: "Githead now runs on Electron 45.5.0 and updates `effect` to 4.1.7 and `@sentry/electron` to 8.5.0.",
-          evidence: ["8c891c1"]
-        },
-        {
-          text: "Build and test tooling move to Vite+ 1.8.0 and jsdom 31.0.1.",
-          evidence: ["8c891c1"]
-        }
-      ]
+      }]
     };
 
-    expect(validateReleaseNotes(document, ["8c891c1", "abc1234", "def5678"])).toEqual([]);
-
     expect(renderReleaseNotes(document, {
-      evidence: depsEvidence,
+      evidence: commits,
       repositoryUrl: "https://github.com/warheadent/Githead.git"
     })).toBe([
       "## Highlights",
       "",
       "- Githead keeps selected diff text active and refreshes commit history when tabs open. ([#41](https://github.com/warheadent/Githead/pull/41), [#42](https://github.com/warheadent/Githead/pull/42))",
       "",
-      "## Dependency updates",
-      "",
-      "- Githead now runs on Electron 45.5.0 and updates `effect` to 4.1.7 and `@sentry/electron` to 8.5.0. ([#45](https://github.com/warheadent/Githead/pull/45))",
-      "- Build and test tooling move to Vite+ 1.8.0 and jsdom 31.0.1. ([#45](https://github.com/warheadent/Githead/pull/45))"
+      "Plus 1 smaller improvement, 2 fixes, and 1 internal change."
     ].join("\n"));
 
-    expect(renderReleaseNotes(document, { evidence: depsEvidence })).toContain(
-      "- Githead now runs on Electron 45.5.0 and updates `effect` to 4.1.7 and `@sentry/electron` to 8.5.0. (#45)"
-    );
+    expect(renderReleaseNotes(document, { evidence })).toContain("when tabs open. (#41, #42)");
 
     const alreadyLinked = {
       actionRequired: [],
-      highlights: [],
-      fixes: [],
-      internalChanges: [],
-      dependencyUpdates: [{
-        text: "Githead now runs on Electron 45.5.0 in pull request #45.",
-        evidence: ["8c891c1"]
-      }]
+      highlights: [{ text: "Githead keeps selected text in pull request #41.", evidence: ["abc1234"] }]
     };
 
-    expect(renderReleaseNotes(alreadyLinked, {
-      evidence: depsEvidence,
-      repositoryUrl: "https://github.com/warheadent/Githead"
-    })).toBe([
-      "## Dependency updates",
-      "",
-      "- Githead now runs on Electron 45.5.0 in pull request #45."
-    ].join("\n"));
+    expect(renderReleaseNotes(alreadyLinked, { evidence: [evidence[0]] })).toBe(
+      "## Highlights\n\n- Githead keeps selected text in pull request #41."
+    );
+  });
+
+  it("shows only counts when a release has no highlights", () => {
+    expect(renderReleaseNotes({ actionRequired: [], highlights: [] }, { evidence: [evidence[1]] }))
+      .toBe("This release contains 1 fix.");
+  });
+
+  it("scales the highlight limit and counts highlights dropped above it", () => {
+    expect([1, 10, 12, 20, 80].map(getHighlightLimit)).toEqual([5, 5, 6, 10, 10]);
+
+    const commits = Array.from({ length: 7 }, (_, index) => ({ shortHash: `feat00${index}`, subject: `feat: add tool ${index}` }));
+    const items = commits.map((commit, index) => ({ text: `Githead adds tool ${index}.`, evidence: [commit.shortHash] }));
+    const body = renderReleaseNotes({ actionRequired: items, highlights: [] }, { evidence: commits });
+    const trimmed = renderReleaseNotes({ actionRequired: [], highlights: items }, { evidence: commits });
+
+    expect(body).toContain("Githead adds tool 6.");
+    expect(trimmed).toContain("Githead adds tool 4.");
+    expect(trimmed).not.toContain("Githead adds tool 5.");
+    expect(trimmed).toContain("Plus 2 smaller improvements.");
   });
 
   it("keeps the prompt's good examples valid under validateReleaseNotes", () => {
     const payload = buildReleaseSummaryPayload({
-      model: "anthropic/claude-haiku-5.5",
+      model: "anthropic/claude-sonnet-5.6",
       currentTag: "v1.2.3",
       previousTag: "v1.2.2",
       evidence
@@ -182,10 +163,7 @@ describe("release-note generation contract", () => {
     expect(goodMatches).toHaveLength(2);
     expect(validateReleaseNotes({
       actionRequired: [],
-      highlights: [{ text: goodMatches[0], evidence: ["abc1234"] }],
-      fixes: [],
-      internalChanges: [],
-      dependencyUpdates: [{ text: goodMatches[1], evidence: ["def5678"] }]
+      highlights: goodMatches.map((text) => ({ text, evidence: ["abc1234"] }))
     }, ["abc1234", "def5678"])).toEqual([]);
   });
 
@@ -202,7 +180,6 @@ describe("release-note generation contract", () => {
         { text: "Githead adds feature seven.", evidence: ["abc1234"] },
         { text: "Githead adds feature eight.", evidence: ["abc1234"] }
       ],
-      fixes: [{ text: "Githead corrects a visible error.", evidence: ["abc1234"] }],
       internalChanges: [],
       dependencyUpdates: []
     };
@@ -213,7 +190,7 @@ describe("release-note generation contract", () => {
       expect.stringContaining("lists abc1234 more than once"),
       expect.stringContaining("duplicates another item"),
       expect.stringContaining("unknown commit: missing"),
-      expect.stringContaining("contains 9 items. The maximum is 8.")
+      expect.stringContaining("contains 8 highlights. The maximum is 5.")
     ]));
   });
 
@@ -223,10 +200,7 @@ describe("release-note generation contract", () => {
       highlights: [{
         text: "Githead's powerful renderers should provide a very long description that contains far too many words for one clear release note sentence about diff stats in the application.",
         evidence: ["abc1234"]
-      }],
-      fixes: [],
-      internalChanges: [],
-      dependencyUpdates: []
+      }]
     };
 
     const errors = validateReleaseNotes(document, ["abc1234"]);
@@ -252,7 +226,7 @@ describe("release-note generation contract", () => {
     expect(normalizeRepositoryUrl("https://github.com")).toBeNull();
   });
 
-  it("creates an accurate fallback from user-visible and dependency conventional commits", () => {
+  it("creates an accurate fallback that lists features and counts the rest", () => {
     const body = createFallbackReleaseNotes([
       { shortHash: "abc1234", subject: "feat(diff): add line wrapping (#41)" },
       { shortHash: "def5678", subject: "fix(history): refresh commits on tab open" },
@@ -266,12 +240,8 @@ describe("release-note generation contract", () => {
 
     expect(body).toContain("## Highlights");
     expect(body).toContain("- Githead now includes line wrapping. ([#41](https://github.com/warheadent/Githead/pull/41))");
-    expect(body).toContain("## Fixes");
-    expect(body).toContain("- This release contains this change: refresh commits on tab open.");
-    expect(body).toContain("## Internal changes");
-    expect(body).toContain("- This release contains this change: unify background task cancellation.");
-    expect(body).toContain("## Dependency updates");
-    expect(body).toContain("- Githead updates dependencies to latest releases. ([#45](https://github.com/warheadent/Githead/pull/45))");
+    expect(body).toContain("Plus 1 fix and 2 internal changes.");
+    expect(body).not.toContain("refresh commits");
     expect(body).not.toContain("coverage");
     expect(body).not.toContain("bump version");
   });
@@ -279,13 +249,10 @@ describe("release-note generation contract", () => {
 
 describe("generateReleaseNotesBody", () => {
   const repositoryUrl = "https://github.com/warheadent/Githead";
-  const payload = { model: "anthropic/claude-haiku-5.5", messages: [{ role: "system", content: "rules" }] };
+  const payload = { model: "anthropic/claude-sonnet-5.6", messages: [{ role: "system", content: "rules" }] };
   const validBody = JSON.stringify({
     actionRequired: [],
-    highlights: [{ text: "Githead keeps selected diff text active while syntax colors load.", evidence: ["abc1234"] }],
-    fixes: [],
-    internalChanges: [],
-    dependencyUpdates: []
+    highlights: [{ text: "Githead keeps selected diff text active while syntax colors load.", evidence: ["abc1234"] }]
   });
 
   it("renders the first valid response", async () => {
@@ -334,5 +301,43 @@ describe("generateReleaseNotesBody", () => {
     expect(requestSummary).toHaveBeenCalledTimes(2);
     expect(requestSummary.mock.calls[1][0].messages.at(-2)).toEqual({ role: "assistant", content: "not json" });
     expect(notes.usedFallback).toBe(true);
+  });
+
+  const bodyWith = (text, hash = "abc1234") => JSON.stringify({ actionRequired: [], highlights: [{ text, evidence: [hash] }] });
+  const longSentence = `Githead ${"really ".repeat(24)}works.`;
+
+  it("publishes the repaired response when only style problems remain", async () => {
+    const requestSummary = vi.fn()
+      .mockResolvedValueOnce({ body: bodyWith(`Githead's ${longSentence}`), serviceTier: "flex" })
+      .mockResolvedValueOnce({ body: bodyWith(longSentence), serviceTier: "default" });
+    const log = vi.fn();
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log });
+
+    expect(notes.usedFallback).toBe(false);
+    expect(notes.serviceTier).toBe("default");
+    expect(notes.body).toContain(`- ${longSentence}`);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Publishing release notes with style problems: highlights[0].text contains a 26-word sentence."));
+  });
+
+  it("publishes the first response when only the repair is unusable", async () => {
+    const requestSummary = vi.fn()
+      .mockResolvedValueOnce({ body: bodyWith(longSentence), serviceTier: "flex" })
+      .mockResolvedValueOnce({ body: bodyWith("Githead adds a feature.", "missing"), serviceTier: "default" });
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log: vi.fn() });
+
+    expect(notes.usedFallback).toBe(false);
+    expect(notes.serviceTier).toBe("flex");
+    expect(notes.body).toContain(longSentence);
+  });
+
+  it("never publishes a response that cites an unknown commit", async () => {
+    const requestSummary = vi.fn().mockResolvedValue({ body: bodyWith("Githead adds a feature.", "missing"), serviceTier: "flex" });
+
+    const notes = await generateReleaseNotesBody({ payload, evidence, repositoryUrl, requestSummary, log: vi.fn() });
+
+    expect(notes.usedFallback).toBe(true);
+    expect(notes.body).not.toContain("Githead adds a feature.");
   });
 });

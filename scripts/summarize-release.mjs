@@ -9,7 +9,7 @@ import {
   normalizeRepositoryUrl
 } from "./releaseNotes.mjs";
 
-const DEFAULT_MODEL = "anthropic/claude-haiku-5.5";
+const DEFAULT_MODEL = "anthropic/claude-sonnet-5.6";
 
 const args = process.argv.slice(2);
 const dryRun = args.includes("--dry-run") || process.env.RELEASE_SUMMARY_DRY_RUN === "1";
