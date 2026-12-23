@@ -1658,7 +1658,8 @@ export class LoreService implements VcsService {
       authorName: revision.authorName,
       authorEmail: revision.authorEmail,
       authorDate: revision.date,
-      relativeDate: relativeDate(revision.date)
+      relativeDate: relativeDate(revision.date),
+      committerDate: revision.date
     };
   }
 

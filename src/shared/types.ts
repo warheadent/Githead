@@ -445,6 +445,13 @@ export type CommitRefKind = "head" | "branch" | "remote" | "tag" | "other";
 
 export type CommitHistoryScope = "current" | "all";
 
+/**
+ * How history lists commits. Both orders put every commit above its parents.
+ * - `topology` keeps the commits of one branch together.
+ * - `date` lists commits by committer date, so the commits of one day are together.
+ */
+export type CommitHistoryOrder = "topology" | "date";
+
 export interface CommitRef {
   name: string;
   kind: CommitRefKind;
@@ -460,6 +467,8 @@ export interface GitCommitGraphRow {
   authorEmail: string;
   authorDate: string;
   relativeDate: string;
+  /** When the commit was created on its branch. A rebase or amend changes it and keeps `authorDate`. */
+  committerDate: string;
 }
 
 export interface GitCommitChangedFile {
@@ -486,7 +495,7 @@ export interface GitCommitDetails {
   files: GitCommitChangedFile[];
 }
 
-export interface GitFileHistoryEntry extends GitCommitGraphRow {
+export interface GitFileHistoryEntry extends Omit<GitCommitGraphRow, "committerDate"> {
   path: string;
   originalPath?: string;
   status: string;
@@ -1061,13 +1070,15 @@ export interface GitCommitHistoryRequest extends RepositoryReadRequest {
   repoPath: string;
   limit?: number;
   scope?: CommitHistoryScope;
+  /** Defaults to `topology`. Lore history is linear, so it ignores the order. */
+  order?: CommitHistoryOrder;
 }
 
 export interface GitCommitHistoryPageRequest extends GitCommitHistoryRequest {
   /** Number of leading rows to skip. Pages after the first must pass `tipsToken`. */
   skip?: number;
   /**
-   * Token from an earlier page of the same scope. When HEAD, refs, or the
+   * Token from an earlier page of the same scope and order. When HEAD, refs, or the
    * shallow boundary no longer match it, the page has no rows and reports
    * `tipsChanged`, so the caller can reload instead of appending stale rows.
    */

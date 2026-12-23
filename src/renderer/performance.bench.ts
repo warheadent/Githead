@@ -4,6 +4,7 @@ import { test, describe, type BaselineData, type Bench } from "vite-plus/test";
 import type { GitCommitGraphRow, GitStatusFile } from "../shared/types";
 import { appendActivityLogEvent, createActivityLogState, getActivityLogRawText } from "./activityLog";
 import { buildCommitGraphLayout } from "./commitGraph";
+import { buildHistoryDays, buildHistoryGraphRows, buildHistoryListRows } from "./historyGrouping";
 import { processDiff } from "./diffProcessing";
 import { processDiffPlain } from "./diffProcessingPlain";
 import { planDiffRender } from "./diffRenderPlan";
@@ -47,7 +48,11 @@ const files: GitStatusFile[] = Array.from({ length: 10_000 }, (_, index) => ({
 const commits: GitCommitGraphRow[] = Array.from({ length: 10_000 }, (_, index) => ({
   hash: String(index), shortHash: String(index), parents: [String(index + 1)], refs: [],
   subject: "Example commit", authorName: "Example", authorEmail: "example@example.com",
-  authorDate: "2026-01-01T00:00:00Z", relativeDate: "1 day ago"
+  authorDate: "2026-01-01T00:00:00Z", relativeDate: "1 day ago", committerDate: "2026-01-01T00:00:00Z"
+}));
+// 20 commits a day, one every 72 minutes.
+const datedCommits = commits.map((commit, index) => ({
+  ...commit, subject: "fix(ui): example commit", committerDate: new Date(1_767_225_600_000 - index * 4_320_000).toISOString()
 }));
 const chunk = "Build output line\n".repeat(64);
 // About the 250 KB diff limit: 10,000 rows in 40 hunks.
@@ -78,6 +83,13 @@ describe("repository-sized workloads", () => {
   });
   test("layout 10,000 linear commits", async ({ bench }) => {
     await measure(bench, "layout 10,000 linear commits", () => { buildCommitGraphLayout(commits); });
+  });
+  test("group and layout 10,000 commits by day", async ({ bench }) => {
+    await measure(bench, "group and layout 10,000 commits by day", () => {
+      const days = buildHistoryDays(datedCommits);
+      const closed = new Set(days.filter((_, index) => index % 2 === 0).map((day) => day.key));
+      buildCommitGraphLayout(buildHistoryGraphRows(buildHistoryListRows(datedCommits, days, closed)));
+    });
   });
   test("append 1,000 log chunks in one stream", async ({ bench }) => {
     await measure(bench, "append 1,000 log chunks in one stream", () => {

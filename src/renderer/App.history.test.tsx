@@ -32,6 +32,7 @@ import {
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCommitGraphLayout, COMMIT_GRAPH_PADDING_X, COMMIT_GRAPH_ROW_HEIGHT } from "./commitGraph";
+import { HISTORY_GROUPING_STORAGE_KEY } from "./historyGrouping";
 import { HISTORY_ROW_HEIGHT_STORAGE_KEY, HISTORY_ROW_HEIGHTS } from "./historyRowHeight";
 import * as columnLayoutModule from "./columnLayout";
 import * as useGitHubHistoryInsightsModule from "./useGitHubHistoryInsights";
@@ -797,6 +798,112 @@ describe("App", { timeout: 10_000 }, () => {
       expect((await screen.findByRole("listbox", { name: "Commit history" })).classList.contains("is-compact")).toBe(true);
     } finally {
       window.localStorage.removeItem(HISTORY_ROW_HEIGHT_STORAGE_KEY);
+    }
+  });
+
+  it("groups history by day in date order, folds a day, and opens it again for a selected commit", async () => {
+    const user = userEvent.setup();
+    const now = new Date();
+    const daysAgo = (days: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - days, 0, 0, 1).toISOString();
+    const row = (hash: string, days: number, parents: string[], subject: string) => createCommit({
+      hash: hash.repeat(40), shortHash: hash.repeat(7), parents: parents.map((parent) => parent.repeat(40)), subject,
+      authorDate: daysAgo(days), committerDate: daysAgo(days)
+    });
+    const merge = row("a", 0, ["c", "b"], "feat: merge the topic");
+    const topic = row("b", 5, ["d"], "fix: topic work");
+    const main = row("c", 1, ["d"], "fix: main work");
+    const base = row("d", 6, [], "chore: base");
+    vi.mocked(githead.getCommitHistory).mockImplementation(async ({ order }) => (
+      order === "date" ? [merge, main, topic, base] : [merge, topic, main, base]
+    ));
+    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash, {
+      parents: [merge, main, topic, base].find((commit) => commit.hash === hash)!.parents
+    }));
+    const rowNames = () => within(screen.getByRole("tree", { name: "Commit history" })).getAllByRole("treeitem")
+      .map((item) => item.querySelector(".history-day-label, .history-description-text")?.textContent);
+
+    try {
+      const view = render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      await screen.findByRole("option", { name: /topic work/ });
+      expect(githead.getCommitHistory).toHaveBeenLastCalledWith(expect.objectContaining({ order: "topology" }));
+
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemradio", { name: "Day" }));
+      await user.keyboard("{Escape}");
+      await screen.findByRole("tree", { name: "Commit history" });
+      expect(githead.getCommitHistory).toHaveBeenLastCalledWith(expect.objectContaining({ order: "date" }));
+      const names = rowNames();
+      expect(names).toHaveLength(8);
+      expect(names.slice(0, 4)).toEqual(["Today", "merge the topic", "Yesterday", "main work"]);
+      expect(screen.getAllByTestId("commit-graph-node")).toHaveLength(4);
+
+      const yesterday = screen.getByRole("treeitem", { name: /^Yesterday/ });
+      expect(yesterday.textContent).toContain("1 fix");
+      expect(yesterday.textContent).toContain("1 commit");
+      await user.click(yesterday);
+      expect(yesterday.getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByRole("treeitem", { name: /main work/ })).toBeNull();
+      expect(screen.getAllByTestId("commit-graph-day")).toHaveLength(1);
+
+      // The keyboard opens and closes a focused day.
+      yesterday.focus();
+      await user.keyboard("{ArrowRight}");
+      expect(yesterday.getAttribute("aria-expanded")).toBe("true");
+      await user.keyboard("{ArrowLeft}");
+      expect(yesterday.getAttribute("aria-expanded")).toBe("false");
+
+      // A parent link in the commit card leads into the closed day.
+      const details = screen.getByRole("region", { name: "Commit details" });
+      await user.click(await within(details).findByRole("link", { name: "ccccccc" }));
+      expect((await screen.findByRole("treeitem", { name: /main work/ })).getAttribute("aria-selected")).toBe("true");
+      // Closing the day of the selected commit is still allowed.
+      await user.click(screen.getByRole("treeitem", { name: /^Yesterday/ }));
+      expect(screen.queryByRole("treeitem", { name: /main work/ })).toBeNull();
+
+      view.unmount();
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      await screen.findByRole("tree", { name: "Commit history" });
+
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemradio", { name: "None" }));
+      await user.keyboard("{Escape}");
+      await screen.findByRole("listbox", { name: "Commit history" });
+      expect(githead.getCommitHistory).toHaveBeenLastCalledWith(expect.objectContaining({ order: "topology" }));
+      expect(screen.getAllByRole("option").map((item) => item.dataset.commitHash)).toEqual([merge, topic, main, base].map((commit) => commit.hash));
+    } finally {
+      window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);
+    }
+  });
+
+  it("keeps the last grouping choice when an earlier read finishes late", async () => {
+    const user = userEvent.setup();
+    const commit = createCommit({ hash: "a".repeat(40), subject: "feat: only commit" });
+    let finishDateRead: (() => void) | undefined;
+    vi.mocked(githead.getCommitHistory).mockImplementation(({ order }) => order === "date"
+      ? new Promise((resolve) => { finishDateRead = () => resolve([commit]); })
+      : Promise.resolve([commit]));
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash));
+
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      await screen.findByRole("option", { name: /only commit/ });
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemradio", { name: "Day" }));
+      // The old rows stay on screen without headings until the new order arrives.
+      expect(screen.queryByText("only commit", { selector: ".history-description-text" })).toBeTruthy();
+      expect(document.querySelector(".history-day-row")).toBeNull();
+      await user.click(screen.getByRole("menuitemradio", { name: "None" }));
+      await act(async () => finishDateRead?.());
+      expect(document.querySelector(".history-day-row")).toBeNull();
+      expect(githead.getCommitHistory).toHaveBeenLastCalledWith(expect.objectContaining({ order: "topology" }));
+    } finally {
+      window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);
     }
   });
 

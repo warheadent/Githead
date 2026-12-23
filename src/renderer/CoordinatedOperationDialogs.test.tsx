@@ -74,7 +74,7 @@ const taggedCommit: GitCommitGraphRow = {
   authorName: "Test User",
   authorEmail: "test@example.com",
   authorDate: "2026-07-26T00:00:00.000Z",
-  relativeDate: "now"
+  relativeDate: "now", committerDate: "2026-01-01T00:00:00Z"
 };
 
 const remote: GitRemoteConfig = {

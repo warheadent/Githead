@@ -11,7 +11,7 @@ const row = (index: number): GitCommitGraphRow => ({
   authorName: "Taylor",
   authorEmail: "taylor@example.test",
   authorDate: "2026-01-01T00:00:00Z",
-  relativeDate: "now"
+  relativeDate: "now", committerDate: "2026-01-01T00:00:00Z"
 });
 const rows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => row(start + index));
 
@@ -30,7 +30,7 @@ describe("history paging", () => {
     const base = rows(0, 400);
     expect(applyHistoryPage(base, true, { kind: "append", limit: 400, skip: 400, tipsToken: "t" }, { rows: rows(400, 801), tipsToken: "t", tipsChanged: false }))
       .toEqual({ history: rows(0, 800), hasMore: true, tipsToken: "t" });
-    const refreshedTop = rows(0, 201).map((commit) => ({ ...commit, relativeDate: "later" }));
+    const refreshedTop = rows(0, 201).map((commit) => ({ ...commit, relativeDate: "later", committerDate: "2026-01-01T00:00:00Z" }));
     const refreshed = applyHistoryPage(base, true, { kind: "refresh", limit: 200, tipsToken: "t" }, { rows: refreshedTop, tipsToken: "t", tipsChanged: false });
     expect(refreshed?.history.slice(0, 200)).toEqual(refreshedTop.slice(0, 200));
     expect(refreshed).toMatchObject({ hasMore: true, tipsToken: "t" });

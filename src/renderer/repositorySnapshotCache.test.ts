@@ -6,7 +6,7 @@ const summary = (repoPath: string, fileCount = 1): RepoSummary => ({
   repoPath, kind: "git", capabilities: {} as RepoSummary["capabilities"], isValid: true, branch: "main", upstream: null, branches: [], hasHead: true, remotes: [], remoteBranches: [], defaultRemoteBranch: null, commitsAheadOfDefaultBranch: null, githubRepository: null, ahead: null, behind: null, files: Array.from({ length: fileCount }, (_, index) => ({ path: `file-${index}`, indexStatus: ".", worktreeStatus: "M", isStaged: false, isUnstaged: true, isConflicted: false })), operationState: null, safeDirectory: null, actionsConfig: {} as RepoSummary["actionsConfig"], validationErrors: []
 });
 
-const snapshot = (repoPath: string, fileCount = 1) => ({ summary: summary(repoPath, fileCount), history: [], historyTipsToken: null, historyHasMore: false, historyScope: "current" as const, selection: fileCount ? { path: "file-0", side: "unstaged" as const, paths: ["file-0"], anchorPath: "file-0" } : null, activeView: "status" as const });
+const snapshot = (repoPath: string, fileCount = 1) => ({ summary: summary(repoPath, fileCount), history: [], historyTipsToken: null, historyHasMore: false, historyScope: "current" as const, historyOrder: "topology" as const, selection: fileCount ? { path: "file-0", side: "unstaged" as const, paths: ["file-0"], anchorPath: "file-0" } : null, activeView: "status" as const });
 
 describe("RepositorySnapshotCache", () => {
   it("normalizes equivalent Repository paths", () => {
@@ -22,10 +22,10 @@ describe("RepositorySnapshotCache", () => {
     expect(cache.get("D:\\Repo")?.stale.has("status")).toBe(true);
   });
 
-  it("preserves the history scope with cached rows", () => {
+  it("preserves the history scope and order with cached rows", () => {
     const cache = new RepositorySnapshotCache();
-    cache.set("D:\\Repo", { ...snapshot("D:\\Repo"), historyScope: "all" });
-    expect(cache.get("D:\\Repo")?.historyScope).toBe("all");
+    cache.set("D:\\Repo", { ...snapshot("D:\\Repo"), historyScope: "all", historyOrder: "date" });
+    expect(cache.get("D:\\Repo")).toMatchObject({ historyScope: "all", historyOrder: "date" });
   });
 
   it("retains selected paths in order and removes files absent from status", () => {
@@ -46,7 +46,7 @@ describe("RepositorySnapshotCache", () => {
     const cache = new RepositorySnapshotCache();
     const commit: GitCommitGraphRow = {
       hash: "a".repeat(40), shortHash: "aaaaaaa", subject: "Commit", authorName: "Author",
-      authorEmail: "author@example.test", authorDate: "2026-09-07", relativeDate: "today", parents: [], refs: []
+      authorEmail: "author@example.test", authorDate: "2026-09-07", relativeDate: "today", committerDate: "2026-09-07", parents: [], refs: []
     };
     cache.set("repo", { ...snapshot("repo"), history: Array.from({ length: 201 }, () => commit) });
     expect(cache.get("repo")?.history).toHaveLength(200);

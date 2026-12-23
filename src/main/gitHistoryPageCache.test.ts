@@ -18,7 +18,8 @@ const makeRow = (index: number, subject = `Commit ${index}`): GitCommitGraphRow 
   authorName: "Taylor",
   authorEmail: "taylor@example.test",
   authorDate: "2026-01-01T00:00:00Z",
-  relativeDate: "now"
+  relativeDate: "now",
+  committerDate: "2026-01-01T00:00:00Z"
 });
 
 const makeRows = (start: number, count: number) => Array.from({ length: count }, (_, offset) => makeRow(start + offset));
@@ -33,6 +34,20 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 }
 
 describe("CommitHistoryPageCache", () => {
+  it("keeps one first page per order and invalidates both with their scope", () => {
+    const cache = new CommitHistoryPageCache();
+    const byDate = makeRows(5, 3);
+    cache.setFirstPage("repo", "current", "token", "fp", 5, makeRows(0, 3));
+    cache.setFirstPage("repo", "current", "token", "fp", 5, byDate, "date");
+    expect(cache.getFirstPage("repo", "current", "token", "fp", 5)).toEqual(makeRows(0, 3));
+    expect(cache.getFirstPage("repo", "current", "token", "fp", 5, "date")).toEqual(byDate);
+
+    cache.invalidateScope("repo", "current");
+    expect(cache.getFirstPage("repo", "current", "token", "fp", 5)).toBeNull();
+    expect(cache.getFirstPage("repo", "current", "token", "fp", 5, "date")).toBeNull();
+    expect(cache.bytes).toBe(0);
+  });
+
   it("caches first-page rows by tipsToken, repoFingerprint, and limit, and invalidates on mismatch", () => {
     const cache = new CommitHistoryPageCache();
     const rows = makeRows(0, 200);

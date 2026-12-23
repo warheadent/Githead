@@ -972,6 +972,7 @@ export function createCommit(overrides: Partial<GitCommitGraphRow> = {}): GitCom
     authorEmail: "taylor@example.test",
     authorDate: "2026-05-26T21:42:20-07:00",
     relativeDate: "2 hours ago",
+    committerDate: overrides.authorDate ?? "2026-05-26T21:42:20-07:00",
     ...overrides
   };
 }
