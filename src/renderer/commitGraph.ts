@@ -50,9 +50,9 @@ interface PendingEdge {
 // Input is newest-first topological order, as returned by git log --topo-order.
 export function buildCommitGraphLayout(
   commits: GitCommitGraphRow[],
-  mainBranchRefs: readonly string[] = ["main", "master", "origin/main", "origin/master"]
+  mainBranchRefs: readonly string[] = ["main", "master", "origin/main", "origin/master"],
+  rowHeight: number = COMMIT_GRAPH_ROW_HEIGHT
 ): CommitGraphLayout {
-  const rowHeight = COMMIT_GRAPH_ROW_HEIGHT;
   // Reserve the main branch before visiting newer feature tips. Its first-parent
   // history then owns lane zero both before and after a feature is merged.
   const mainTip = mainBranchRefs.map((name) => commits.find((commit) => commit.refs.some((ref) => (
@@ -151,7 +151,7 @@ export function buildCommitGraphLayout(
       toLane,
       colorLane: lane,
       continues: !target,
-      path: createEdgePath(from, lane, getLaneX(toLane), target?.y ?? height)
+      path: createEdgePath(from, lane, getLaneX(toLane), target?.y ?? height, rowHeight)
     };
   });
 
@@ -165,9 +165,9 @@ export function buildCommitGraphLayout(
   };
 }
 
-function createEdgePath(from: CommitGraphNode, lane: number, endX: number, endY: number): string {
+function createEdgePath(from: CommitGraphNode, lane: number, endX: number, endY: number, rowHeight: number): string {
   const trackX = getLaneX(lane);
-  const bendHeight = COMMIT_GRAPH_ROW_HEIGHT / 2;
+  const bendHeight = rowHeight / 2;
   const controlOffset = bendHeight / 2;
   let path = `M ${from.x} ${from.y}`;
 

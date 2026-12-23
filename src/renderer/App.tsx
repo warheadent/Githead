@@ -115,6 +115,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
@@ -265,7 +266,7 @@ import { gitHubQueryStore, useGitHubQueries } from "./useGitHubQueries";
 import { GitHubQueryToolbar } from "./GitHubQueryToolbar";
 import { CreateIssueDialog, type CreateIssueDraft } from "./CreateIssueDialog";
 import { RunStatusIcon, WorkflowRunConsole } from "./WorkflowRunConsole";
-import { formatDateTime, formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
+import { formatCompactRelativeUnix, formatDateTime, formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
 import { WorkflowDuration } from "./WorkflowDuration";
 import { DEFAULT_ISSUE_QUERY, DEFAULT_PULL_REQUEST_QUERY, DEFAULT_WORKFLOW_QUERY, filterLoadedWorkflowRuns, sortLoadedWorkflowRuns } from "./githubViewQuery";
 import { useGitHubHistoryInsights } from "./useGitHubHistoryInsights";
@@ -370,6 +371,7 @@ import { StashesView } from "./StashesView";
 import { AnalyticsView } from "./AnalyticsView";
 import { StartupScreen } from "./StartupScreen";
 import { attachCommitGraphHover } from "./commitGraphHover";
+import { HISTORY_ROW_HEIGHT_OPTIONS, HISTORY_ROW_HEIGHTS, usePersistentHistoryRowHeight } from "./historyRowHeight";
 import { VisualEffectsProvider, defaultVisualPreferences, useVisualEffects } from "./VisualEffects";
 import { StartLayout } from "./StartLayout";
 import { useGitStashes } from "./useGitStashes";
@@ -11890,10 +11892,14 @@ const HistoryView = memo(function HistoryView({
   const graphDefaultBranch = getRemoteDefaultBranch(summary);
   const graphMainBranch = graphDefaultBranch?.branch;
   const graphMainRemote = graphDefaultBranch?.name;
+  const [rowHeight, setRowHeight] = usePersistentHistoryRowHeight();
+  const rowHeightPixels = HISTORY_ROW_HEIGHTS[rowHeight];
+  const compactRows = rowHeight === "compact";
   const graphLayout = useMemo(() => buildCommitGraphLayout(
     history,
-    graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined
-  ), [history, graphMainBranch, graphMainRemote]);
+    graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined,
+    rowHeightPixels
+  ), [history, graphMainBranch, graphMainRemote, rowHeightPixels]);
   const associations = useMemo(() => createCommitAssociationMap(insights), [insights]);
   const columnLayout = usePersistentColumnLayout("githead.column-layout.history", HISTORY_COLUMNS);
   const columnVisibility = columnLayout.layout.visibility;
@@ -11939,7 +11945,23 @@ const HistoryView = memo(function HistoryView({
             onChange={onHistoryScopeChange}
           />
         ) : null}
-        <ColumnVisibilityMenu columns={HISTORY_COLUMNS} controller={columnLayout} iconOnly />
+        <ColumnVisibilityMenu
+          columns={HISTORY_COLUMNS}
+          controller={columnLayout}
+          iconOnly
+          options={(
+            <>
+              <DropdownMenuLabel>Row height</DropdownMenuLabel>
+              <DropdownMenuRadioGroup value={rowHeight} onValueChange={(value) => setRowHeight(value === "compact" ? "compact" : "comfortable")}>
+                {HISTORY_ROW_HEIGHT_OPTIONS.map((option) => (
+                  <DropdownMenuRadioItem key={option.value} value={option.value} onSelect={(event) => event.preventDefault()}>
+                    {option.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </>
+          )}
+        />
       </div>
       <div className="history-list-shell">
         {insightsError ? (
@@ -11974,11 +11996,11 @@ const HistoryView = memo(function HistoryView({
             <FixedSizeVirtualList
               items={history}
               itemKey={getHistoryCommitKey}
-              rowHeight={COMMIT_GRAPH_ROW_HEIGHT}
+              rowHeight={rowHeightPixels}
               overscan={6}
               ariaLabel="Commit history"
               selectedKey={selectedCommitHash}
-              className="history-list"
+              className={compactRows ? "history-list is-compact" : "history-list"}
               multiSelectable={false}
               renderOverlay={(range) => graphVisible ? (
                 <CommitGraphSvg
@@ -11992,6 +12014,7 @@ const HistoryView = memo(function HistoryView({
                 <HistoryRow
                   commit={commit}
                   graphWidth={graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH}
+                  compact={compactRows}
                   selected={commit.hash === selectedCommitHash}
                   tagsEnabled={tagsEnabled}
                   containedInCurrentBranch={containedInCurrentBranch}
@@ -13131,6 +13154,8 @@ interface HistoryRowProps {
   commit: GitCommitGraphRow;
   /** The width of the lanes that cross this row, in pixels. */
   graphWidth: number;
+  /** Shows one line instead of the subject over a caption. */
+  compact: boolean;
   selected: boolean;
   tagsEnabled: boolean;
   containedInCurrentBranch: boolean;
@@ -13151,6 +13176,7 @@ interface HistoryRowProps {
 const HistoryRow = memo(function HistoryRow({
   commit,
   graphWidth,
+  compact,
   selected,
   tagsEnabled,
   containedInCurrentBranch,
@@ -13172,7 +13198,7 @@ const HistoryRow = memo(function HistoryRow({
   const expandedChecks = columnVisibility.checks && association;
   const compactPullRequests = association && !columnVisibility.pullRequest;
   const compactChecks = association && !columnVisibility.checks;
-  const showCaption = showAuthor || showDate || expandedPullRequests || expandedChecks;
+  const showCaption = !compact && (showAuthor || showDate || expandedPullRequests || expandedChecks);
   const openCommit = (): void => {
     onSelectCommit(commit.hash);
     onOpenDetail();
@@ -13219,7 +13245,7 @@ const HistoryRow = memo(function HistoryRow({
             <span className="history-description">
               {columnVisibility.references ? <HistoryReferences commit={commit} /> : <HistoryReferences commit={commit} compact />}
               {columnVisibility.description ? (
-                <TooltipTarget content={commit.subject || undefined}>
+                <TooltipTarget content={compact ? <CompactCommitTooltip commit={commit} /> : commit.subject || undefined}>
                   <span className="history-subject-tooltip">
                     <CommitSubject
                       subject={commit.subject}
@@ -13247,7 +13273,24 @@ const HistoryRow = memo(function HistoryRow({
               </span>
             ) : null}
           </span>
-          {columnVisibility.commit || compactPullRequests || compactChecks ? (
+          {compact ? (
+            <span className="history-row-line">
+              {/* The badges vary in width, so they come first and the columns after them stay aligned. */}
+              {association ? (
+                <>
+                  <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} compact={!expandedPullRequests} />
+                  <HistoryCheckState association={association} compact={!expandedChecks} />
+                </>
+              ) : null}
+              {showAuthor ? <span className="history-author">{commit.authorName}</span> : null}
+              {columnVisibility.commit ? <span className="history-hash">{commit.shortHash}</span> : null}
+              {showDate ? (
+                <TooltipTarget content={formatDate(commit.authorDate)}>
+                  <span className="history-age">{formatCompactRelativeUnix(Date.parse(commit.authorDate) / 1_000) || commit.relativeDate}</span>
+                </TooltipTarget>
+              ) : null}
+            </span>
+          ) : columnVisibility.commit || compactPullRequests || compactChecks ? (
             <span className="history-row-trailing">
               {columnVisibility.commit ? (
                 <TooltipTarget content={commit.hash}><span className="history-hash">{commit.shortHash}</span></TooltipTarget>
@@ -13278,6 +13321,16 @@ const HistoryRow = memo(function HistoryRow({
     </ContextMenu>
   );
 }, areHistoryRowPropsEqual);
+
+/** Carries what a one-line row leaves out in a narrow list. */
+function CompactCommitTooltip({ commit }: { commit: GitCommitGraphRow }): ReactNode {
+  return (
+    <span className="history-compact-tooltip">
+      {commit.subject ? <span>{commit.subject}</span> : null}
+      <span>{commit.authorName} · {commit.relativeDate || formatDate(commit.authorDate)} · {commit.shortHash}</span>
+    </span>
+  );
+}
 
 function HistoryReferences({ commit, compact = false, className }: {
   commit: Pick<GitCommitGraphRow, "hash" | "refs">;
@@ -15076,6 +15129,7 @@ function reconcileSelection(state: AppState, followSelection: FileSelection | nu
 function areHistoryRowPropsEqual(previous: HistoryRowProps, next: HistoryRowProps): boolean {
   return previous.commit === next.commit
     && previous.graphWidth === next.graphWidth
+    && previous.compact === next.compact
     && previous.selected === next.selected
     && previous.tagsEnabled === next.tagsEnabled
     && previous.containedInCurrentBranch === next.containedInCurrentBranch

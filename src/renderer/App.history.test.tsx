@@ -32,6 +32,7 @@ import {
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCommitGraphLayout, COMMIT_GRAPH_PADDING_X, COMMIT_GRAPH_ROW_HEIGHT } from "./commitGraph";
+import { HISTORY_ROW_HEIGHT_STORAGE_KEY, HISTORY_ROW_HEIGHTS } from "./historyRowHeight";
 import * as columnLayoutModule from "./columnLayout";
 import * as useGitHubHistoryInsightsModule from "./useGitHubHistoryInsights";
 import * as useRepositoryAnalyticsModule from "./useRepositoryAnalytics";
@@ -751,6 +752,54 @@ describe("App", { timeout: 10_000 }, () => {
     ))).toBe(true);
   });
 
+  it("switches to compact rows, keeps the graph and scroll position aligned, and remembers the choice", async () => {
+    const user = userEvent.setup();
+    const commits = Array.from({ length: 80 }, (_, index) => createCommit({
+      hash: `commit-${index}`,
+      shortHash: `short-${index}`,
+      subject: `fix(ui): history row ${index}`,
+      authorDate: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+      parents: [`commit-${index + 1}`]
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue(commits);
+    const compactHeight = HISTORY_ROW_HEIGHTS.compact;
+
+    try {
+      const view = render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      const list = await screen.findByRole("listbox", { name: "Commit history" });
+      expect(list.classList.contains("is-compact")).toBe(false);
+      fireEvent.scroll(list, { target: { scrollTop: COMMIT_GRAPH_ROW_HEIGHT * 40 } });
+
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      expect(screen.getByRole("menuitemradio", { name: "Comfortable" }).getAttribute("aria-checked")).toBe("true");
+      await user.click(screen.getByRole("menuitemradio", { name: "Compact" }));
+      await user.keyboard("{Escape}");
+
+      expect(list.classList.contains("is-compact")).toBe(true);
+      expect(list.scrollTop).toBe(compactHeight * 40);
+      const row = screen.getByRole("option", { name: /history row 40/ });
+      expect(row.style.top).toBe(`${compactHeight * 40}px`);
+      expect(row.style.height).toBe(`${compactHeight}px`);
+      expect(row.querySelector(".history-row-caption")).toBeNull();
+      expect(within(row).getByText("3d")).toBeTruthy();
+      // The narrow list hides these visually, but the row still names them.
+      expect(within(row).getByText(commits[40]!.authorName)).toBeTruthy();
+      expect(within(row).getByText("short-40")).toBeTruthy();
+      const centers = screen.getAllByTestId("commit-graph-node").map((node) => Number(node.getAttribute("cy")));
+      expect(centers).toContain(compactHeight * 40.5);
+
+      view.unmount();
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      expect((await screen.findByRole("listbox", { name: "Commit history" })).classList.contains("is-compact")).toBe(true);
+    } finally {
+      window.localStorage.removeItem(HISTORY_ROW_HEIGHT_STORAGE_KEY);
+    }
+  });
+
   it("aligns the commit graph after hidden columns", async () => {
     const storageKey = "githead.column-layout.history";
     window.localStorage.setItem(storageKey, JSON.stringify({
@@ -969,7 +1018,7 @@ describe("App", { timeout: 10_000 }, () => {
     await user.click(screen.getByRole("tab", { name: /^History$/ }));
 
     try {
-      await user.click(screen.getByRole("button", { name: "Choose table columns" }));
+      await user.click(screen.getByRole("button", { name: "View options" }));
       await user.click(screen.getByRole("menuitemcheckbox", { name: "Checks" }));
       await user.keyboard("{Escape}");
       expect(await screen.findByText("1/2")).toBeTruthy();

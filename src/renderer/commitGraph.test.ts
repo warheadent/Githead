@@ -281,6 +281,25 @@ describe("commit graph layout", () => {
     expect(layout.rowWidths).toEqual([flat, flat, deep, deep, deep, deep, deep, flat]);
   });
 
+  it("scales rows and bends to the given row height without changing lanes", () => {
+    const commits = [
+      createCommit("merge", ["main", "topic"]),
+      createCommit("main", ["base"]),
+      createCommit("topic", ["base"]),
+      createCommit("base")
+    ];
+    const regular = buildCommitGraphLayout(commits);
+    const compact = buildCommitGraphLayout(commits, undefined, 28);
+
+    expect(compact.height).toBe(4 * 28);
+    expect(compact.nodes.map((node) => node.y)).toEqual([14, 42, 70, 98]);
+    expect(compact.nodes.map((node) => node.lane)).toEqual(regular.nodes.map((node) => node.lane));
+    expect(compact.rowWidths).toEqual(regular.rowWidths);
+    // The merge track finishes its bend on the row boundary, half a row below the merge.
+    expect(compact.edges.find((edge) => edge.id === "merge:topic")?.path)
+      .toBe("M 14 14 C 14 21, 32 21, 32 28 L 32 70");
+  });
+
   it("handles an empty history", () => {
     expect(buildCommitGraphLayout([])).toMatchObject({
       width: COMMIT_GRAPH_MIN_WIDTH, height: 0, nodes: [], edges: []

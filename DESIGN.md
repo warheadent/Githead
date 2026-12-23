@@ -166,7 +166,7 @@ The values in the frontmatter are the **Githead (default) theme in light mode**.
 
 **Key Characteristics:**
 - Twelve user-selectable hue themes (Githead, Tidepool, Ember, Orchid, Evergreen, Rosewood, Miku, Sunbeam, Graphite, Copper, Sakura, Midnight), each in light, dark, or system mode, all built on one set of semantic tokens.
-- A compact desktop density: 13px body text, 32px controls, and 48px two-line list rows.
+- A compact desktop density: 13px body text, 32px controls, and 48px two-line list rows. History can use 28px one-line rows instead.
 - Panels separated by 1px borders and tonal steps, shaded by one light from above: controls are keys, tracks and fields are wells, and the reading surface casts a soft shadow. The shading belongs to the Standard and Full visual-effect levels. Off renders every surface flat.
 - Status colours stay the same across hue themes and are reserved for repository meaning.
 - The user chooses the interface font, code font, and zoom, so every layout has to survive those choices.
@@ -325,7 +325,7 @@ Badges are 18px pills with 12px medium tabular numerals. The `secondary` variant
 - **Error / Disabled:** `aria-invalid` switches the edge and ring to `destructive`. Disabled fields are shown at 50% opacity.
 
 ### List rows
-History and file rows are full-width buttons with 6px corners. History rows are 48px tall with two lines, a subject in body text over a caption, and the commit-graph gutter takes at most 40% of the row. Hover uses `hover`, selection uses `selected`, and focus is an inset 2px ring. Long lists are virtualized. With shading on, a selected row is a lit plate and a hovered row shows the pointer highlight.
+History and file rows are full-width buttons with 6px corners. History rows are 48px tall with two lines, a subject in body text over a caption, and the commit-graph gutter takes at most 40% of the row. The saved Compact row height shows one 28px line instead: the author and SHA move to the tooltip, and return as columns when the list is wide enough. Hover uses `hover`, selection uses `selected`, and focus is an inset 2px ring. Long lists are virtualized. With shading on, a selected row is a lit plate and a hovered row shows the pointer highlight.
 
 ### Dialogs and overlays
 Dialogs use `surface` (`--popover`), 12px corners, 24px padding, and `--shadow-overlay`, and they fade in over 180ms. The header holds a Title, a muted one-line description, and a context line (for example, the repository path with an icon). The footer holds an info note on the left and the confirming button on the right. Popovers use 8px corners and 16px padding, and tooltips use 6px corners, caption text, and a 1px border.

@@ -259,6 +259,53 @@ describe("FixedSizeVirtualList", () => {
     expect(screen.getByText("file-9")).toBeTruthy();
   });
 
+  describe("row height changes", () => {
+    const items = Array.from({ length: 100 }, (_, index) => `file-${index}`);
+    const listAt = (rowHeight: number, selectedKey?: string) => (
+      <FixedSizeVirtualList items={items} itemKey={(item) => item} rowHeight={rowHeight} overscan={2} ariaLabel="Files"
+        selectedKey={selectedKey} className="file-list" renderItem={(item, index, props) => <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>} />
+    );
+
+    it("keeps the top row in place after the browser clamps the shorter list", () => {
+      const view = render(listAt(40));
+      const list = screen.getByRole("listbox", { name: "Files" });
+      // A real scroller cannot scroll past its content: the spacer height minus the 100px viewport.
+      let scrollTop = 0;
+      Object.defineProperty(list, "scrollTop", {
+        configurable: true,
+        get: () => Math.min(scrollTop, Number.parseFloat(list.querySelector<HTMLElement>(".virtual-list-spacer")!.style.height) - 100),
+        set: (value: number) => { scrollTop = value; }
+      });
+      list.scrollTop = 40 * 80;
+      fireEvent.scroll(list);
+
+      view.rerender(listAt(20));
+      expect(list.scrollTop).toBe(20 * 80);
+      expect(screen.getByText("file-80")).toBeTruthy();
+      fireEvent.scroll(list);
+
+      view.rerender(listAt(40));
+      expect(list.scrollTop).toBe(40 * 80);
+    });
+
+    it("keeps a visible selected row in view when the rows grow", () => {
+      const view = render(listAt(20, "file-3"));
+      const list = screen.getByRole("listbox", { name: "Files" });
+      expect(list.scrollTop).toBe(0);
+      view.rerender(listAt(40, "file-3"));
+      expect(list.scrollTop).toBe(60);
+    });
+
+    it("does not scroll back to a selected row that was out of view", () => {
+      const view = render(listAt(20, "file-3"));
+      const list = screen.getByRole("listbox", { name: "Files" });
+      list.scrollTop = 20 * 50;
+      fireEvent.scroll(list);
+      view.rerender(listAt(40, "file-3"));
+      expect(list.scrollTop).toBe(40 * 50);
+    });
+  });
+
   it("moves focus to the listbox before a focused row is unmounted", () => {
     renderList();
     const list = screen.getByRole("listbox", { name: "Files" });
