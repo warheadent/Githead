@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { parseCommitSubject } from "../shared/commitSubject";
 import type { CommitHistoryOrder, GitCommitGraphRow } from "../shared/types";
 import { DEFAULT_MAIN_BRANCH_REFS } from "./commitGraph";
+import type { HistoryMerge, HistoryMerges } from "./historyMerges";
 
 export type HistoryGrouping = "none" | "day";
 
@@ -52,7 +53,16 @@ export interface HistoryDay {
 }
 
 export type HistoryListRow =
-  | { kind: "commit"; key: string; commit: GitCommitGraphRow }
+  | {
+    kind: "commit";
+    key: string;
+    commit: GitCommitGraphRow;
+    /** The commits this merge brought in, while merges are folded. */
+    merge: HistoryMerge | null;
+    mergeOpen: boolean;
+    /** The commit is listed under an open merge. */
+    nested: boolean;
+  }
   | { kind: "day"; key: string; day: HistoryDay; open: boolean };
 
 export function isHistoryDayKey(key: string): boolean {
@@ -71,14 +81,18 @@ export function getLocalDate(value: Date): string {
 /**
  * Splits history in date order into the local days its commits were created on.
  * A commit made on a clock that ran ahead can hold back its older parents, so a
- * day can appear twice; the second one gets its own key.
+ * day can appear twice; the second one gets its own key. Commits in `mergeOf`
+ * follow their merge and count towards the day it landed.
  */
-export function buildHistoryDays(history: readonly GitCommitGraphRow[]): HistoryDay[] {
+export function buildHistoryDays(
+  history: readonly GitCommitGraphRow[],
+  mergeOf?: ReadonlyMap<string, string>
+): HistoryDay[] {
   const days: HistoryDay[] = [];
   const seen = new Map<string, number>();
   let current: HistoryDay | undefined;
   for (const commit of history) {
-    const date = getLocalDate(new Date(commit.committerDate));
+    const date = current && mergeOf?.has(commit.hash) ? current.date : getLocalDate(new Date(commit.committerDate));
     if (!current || current.date !== date) {
       const count = (seen.get(date) ?? 0) + 1;
       seen.set(date, count);
@@ -96,49 +110,70 @@ export function buildHistoryDays(history: readonly GitCommitGraphRow[]): History
 export function buildHistoryListRows(
   history: readonly GitCommitGraphRow[],
   days: readonly HistoryDay[] | null,
-  closedDays: ReadonlySet<string>
+  closedDays: ReadonlySet<string>,
+  merges: HistoryMerges | null = null,
+  openMerges: ReadonlySet<string> = new Set()
 ): HistoryListRow[] {
-  const toRow = (commit: GitCommitGraphRow): HistoryListRow => ({ kind: "commit", key: commit.hash, commit });
-  if (!days) return history.map(toRow);
+  const toRows = (commits: readonly GitCommitGraphRow[]): HistoryListRow[] => commits.flatMap((commit): HistoryListRow[] => {
+    const mergeHash = merges?.mergeOf.get(commit.hash);
+    if (mergeHash !== undefined && !openMerges.has(mergeHash)) return [];
+    return [{
+      kind: "commit",
+      key: commit.hash,
+      commit,
+      merge: merges?.byHash.get(commit.hash) ?? null,
+      mergeOpen: openMerges.has(commit.hash),
+      nested: mergeHash !== undefined
+    }];
+  });
+  if (!days) return toRows(history);
   return days.flatMap((day) => {
     const open = !closedDays.has(day.key);
     const heading: HistoryListRow = { kind: "day", key: day.key, day, open };
-    return open ? [heading, ...day.commits.map(toRow)] : [heading];
+    return open ? [heading, ...toRows(day.commits)] : [heading];
   });
 }
 
 /**
  * The commit graph's input, with one entry per list row. An open heading is a
  * row without a commit. A closed day is one node that stands for its commits:
- * it takes their references and every parent that lies outside the day.
+ * it takes their references and every parent that lies outside the day. A
+ * folded merge keeps its first parent and the links its commits still need.
  */
 export function buildHistoryGraphRows(
   rows: readonly HistoryListRow[],
   mainBranchRefs: readonly string[] = DEFAULT_MAIN_BRANCH_REFS
 ): (GitCommitGraphRow | null)[] {
-  const closedDayByHash = new Map<string, string>();
+  // The node that stands for a hidden commit.
+  const nodeByHash = new Map<string, string>();
   for (const row of rows) {
-    if (row.kind === "day" && !row.open) for (const commit of row.day.commits) closedDayByHash.set(commit.hash, row.key);
+    if (row.kind === "day") {
+      if (!row.open) for (const commit of row.day.commits) nodeByHash.set(commit.hash, row.key);
+    } else if (row.merge && !row.mergeOpen) {
+      for (const commit of row.merge.commits) nodeByHash.set(commit.hash, row.key);
+    }
   }
-  if (closedDayByHash.size === 0) return rows.map((row) => row.kind === "commit" ? row.commit : null);
+  if (nodeByHash.size === 0) return rows.map((row) => row.kind === "commit" ? row.commit : null);
 
   const mainChain = getMainChain(rows, mainBranchRefs);
   return rows.map((row) => {
     if (row.kind === "commit") {
-      return row.commit.parents.some((parent) => closedDayByHash.has(parent))
-        ? { ...row.commit, parents: [...new Set(row.commit.parents.map((parent) => closedDayByHash.get(parent) ?? parent))] }
+      const folded = row.merge !== null && !row.mergeOpen;
+      const parents = folded ? [...row.commit.parents.slice(0, 1), ...row.merge!.links] : row.commit.parents;
+      return folded || parents.some((parent) => nodeByHash.has(parent))
+        ? { ...row.commit, parents: [...new Set(parents.map((parent) => nodeByHash.get(parent) ?? parent))] }
         : row.commit;
     }
     if (row.open) return null;
     const outside = row.day.commits.flatMap((commit) => commit.parents)
-      .filter((parent) => closedDayByHash.get(parent) !== row.key);
+      .filter((parent) => nodeByHash.get(parent) !== row.key);
     // The first parent keeps the node's lane, so the main branch goes first to stay a straight line.
     const parents = [...outside.filter((parent) => mainChain.has(parent)), ...outside.filter((parent) => !mainChain.has(parent))];
     return {
       ...row.day.commits[0]!,
       hash: row.key,
       refs: row.day.commits.flatMap((commit) => commit.refs),
-      parents: [...new Set(parents.map((parent) => closedDayByHash.get(parent) ?? parent))]
+      parents: [...new Set(parents.map((parent) => nodeByHash.get(parent) ?? parent))]
     };
   });
 }

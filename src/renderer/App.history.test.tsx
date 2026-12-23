@@ -33,6 +33,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCommitGraphLayout, COMMIT_GRAPH_PADDING_X, COMMIT_GRAPH_ROW_HEIGHT } from "./commitGraph";
 import { HISTORY_GROUPING_STORAGE_KEY } from "./historyGrouping";
+import { HISTORY_FOLD_MERGES_STORAGE_KEY } from "./historyMerges";
 import { HISTORY_ROW_HEIGHT_STORAGE_KEY, HISTORY_ROW_HEIGHTS } from "./historyRowHeight";
 import * as columnLayoutModule from "./columnLayout";
 import * as useGitHubHistoryInsightsModule from "./useGitHubHistoryInsights";
@@ -876,6 +877,105 @@ describe("App", { timeout: 10_000 }, () => {
       expect(screen.getAllByRole("option").map((item) => item.dataset.commitHash)).toEqual([merge, topic, main, base].map((commit) => commit.hash));
     } finally {
       window.localStorage.removeItem(HISTORY_GROUPING_STORAGE_KEY);
+    }
+  });
+
+  it("folds merged branches, opens one without selecting it, and reveals a selected commit", async () => {
+    const user = userEvent.setup();
+    const row = (hash: string, parents: string[], subject: string, authorName: string, refs: GitCommitGraphRow["refs"] = []) => createCommit({
+      hash: hash.repeat(40), shortHash: hash.repeat(7), parents: parents.map((parent) => parent.repeat(40)), subject, authorName, refs
+    });
+    const commits = [
+      row("a", ["d", "b"], "Merge branch 'feat/board'", "Ines", [{ name: "main", kind: "branch" }]),
+      row("b", ["c"], "fix: board fix", "Mara"),
+      row("c", ["e"], "feat: board page", "Tomas"),
+      row("d", ["e"], "fix: direct fix", "Jo"),
+      row("e", [], "chore: base", "Jo")
+    ];
+    vi.mocked(githead.getCommitHistory).mockResolvedValue(commits);
+    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash, {
+      parents: commits.find((commit) => commit.hash === hash)!.parents
+    }));
+    const hashes = () => screen.getAllByRole("treeitem").map((item) => item.dataset.commitHash?.[0]).join("");
+    const setFoldMerges = async () => {
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Fold merges" }));
+      await user.keyboard("{Escape}");
+    };
+
+    try {
+      const view = render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      // The selected commit stays in view when folding is switched on.
+      await user.click(await screen.findByRole("option", { name: /board fix/ }));
+      await setFoldMerges();
+      expect(hashes()).toBe("abcde");
+
+      const merge = screen.getByRole("treeitem", { name: /feat\/board/ });
+      expect(merge.getAttribute("aria-expanded")).toBe("true");
+      expect(merge.textContent).toContain("2 commits");
+      expect(merge.textContent).toContain("Mara, Tomas");
+      await user.click(within(merge).getByRole("button", { name: "Hide 2 commits" }));
+      expect(hashes()).toBe("ade");
+      expect(merge.getAttribute("aria-expanded")).toBe("false");
+      // The arrow leaves the selection alone.
+      expect(merge.getAttribute("aria-selected")).toBe("false");
+      expect(screen.getAllByTestId("commit-graph-folded-merge")).toHaveLength(1);
+      expect(screen.getAllByTestId("commit-graph-node")).toHaveLength(2);
+
+      merge.focus();
+      await user.keyboard("{ArrowRight}");
+      expect(hashes()).toBe("abcde");
+      expect(screen.getByRole("treeitem", { name: /board fix/ }).getAttribute("aria-level")).toBe("2");
+      await user.keyboard("{ArrowLeft}");
+      expect(hashes()).toBe("ade");
+
+      // Selecting the merge shows its details without opening it. Its parent link leads into the branch.
+      await user.click(merge);
+      expect(merge.getAttribute("aria-selected")).toBe("true");
+      expect(hashes()).toBe("ade");
+      const details = screen.getByRole("region", { name: "Commit details" });
+      await user.click(await within(details).findByRole("link", { name: "bbbbbbb" }));
+      expect(hashes()).toBe("abcde");
+      expect(screen.getByRole("treeitem", { name: /board fix/ }).getAttribute("aria-selected")).toBe("true");
+
+      view.unmount();
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      await screen.findByRole("tree", { name: "Commit history" });
+      expect(hashes()).toBe("ade");
+      await setFoldMerges();
+      expect(await screen.findAllByRole("option")).toHaveLength(5);
+    } finally {
+      window.localStorage.removeItem(HISTORY_FOLD_MERGES_STORAGE_KEY);
+    }
+  });
+
+  it("starts a merge open when it holds the current branch", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem(HISTORY_FOLD_MERGES_STORAGE_KEY, "true");
+    const row = (hash: string, parents: string[], subject: string, refs: GitCommitGraphRow["refs"] = []) => createCommit({
+      hash: hash.repeat(40), parents: parents.map((parent) => parent.repeat(40)), subject, refs
+    });
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([
+      row("a", ["c", "b"], "Merge branch 'feat/board'", [{ name: "origin/main", kind: "remote" }]),
+      row("b", ["c"], "fix: checked out here", [{ name: "main", kind: "branch" }, { name: "HEAD", kind: "head" }]),
+      row("c", [], "chore: base")
+    ]);
+    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash));
+
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: "History" }));
+      const merge = await screen.findByRole("treeitem", { name: /feat\/board/ });
+      expect(screen.getByRole("treeitem", { name: /checked out here/ })).toBeTruthy();
+      await user.click(within(merge).getByRole("button", { name: "Hide 1 commit" }));
+      expect(screen.queryByRole("treeitem", { name: /checked out here/ })).toBeNull();
+    } finally {
+      window.localStorage.removeItem(HISTORY_FOLD_MERGES_STORAGE_KEY);
     }
   });
 

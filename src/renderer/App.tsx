@@ -113,6 +113,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -344,7 +345,7 @@ import {
 } from "./remoteActions";
 import { isGitHubView, isGuestView, type GuestView } from "./workspaceViews";
 import { applyHistoryPage, fullHistoryRead, historyReadRequest, planHistoryRead, type HistoryRead } from "./historyPaging";
-import { buildCommitGraphLayout, COMMIT_GRAPH_COLOR_COUNT, COMMIT_GRAPH_MIN_WIDTH, COMMIT_GRAPH_ROW_HEIGHT, type CommitGraphLayout } from "./commitGraph";
+import { buildCommitGraphLayout, COMMIT_GRAPH_COLOR_COUNT, COMMIT_GRAPH_MIN_WIDTH, COMMIT_GRAPH_ROW_HEIGHT, type CommitGraphLayout, type CommitGraphNode } from "./commitGraph";
 import { countDiffGroupLineChanges, type DiffLineChangeCounts } from "./diffParser";
 import { parseDiffGroups } from "./diffProcessingPlain";
 import { DiffRows, type DiffHunkAction } from "./DiffRows";
@@ -386,8 +387,10 @@ import {
   isHistoryDayKey,
   usePersistentHistoryGrouping,
   type HistoryDay,
-  type HistoryGrouping
+  type HistoryGrouping,
+  type HistoryListRow
 } from "./historyGrouping";
+import { buildHistoryMerges, formatHistoryMergeAuthors, formatHistoryMergeCount, usePersistentFoldMerges, type HistoryMerge } from "./historyMerges";
 import { HISTORY_ROW_HEIGHT_OPTIONS, HISTORY_ROW_HEIGHTS, usePersistentHistoryRowHeight } from "./historyRowHeight";
 import { VisualEffectsProvider, defaultVisualPreferences, useVisualEffects } from "./VisualEffects";
 import { StartLayout } from "./StartLayout";
@@ -11896,9 +11899,24 @@ function areHistoryViewPropsEqual(previous: HistoryViewProps, next: HistoryViewP
   return true;
 }
 
-const NO_CLOSED_DAYS: ReadonlySet<string> = new Set();
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+/** A set of row keys that starts empty for every repository. */
+function useRepositoryKeySet(repoPath: string): [ReadonlySet<string>, (key: string, included: boolean) => void] {
+  const [state, setState] = useState({ repoPath, keys: NO_KEYS });
+  const setIncluded = useCallback((key: string, included: boolean) => {
+    setState((current) => {
+      const keys = new Set(current.repoPath === repoPath ? current.keys : NO_KEYS);
+      if (included) keys.add(key);
+      else keys.delete(key);
+      return { repoPath, keys };
+    });
+  }, [repoPath]);
+  return [state.repoPath === repoPath ? state.keys : NO_KEYS, setIncluded];
+}
 
 const HistoryView = memo(function HistoryView({
+  active,
   summary,
   historyScope,
   historyGrouping,
@@ -11947,32 +11965,53 @@ const HistoryView = memo(function HistoryView({
   const compactRows = rowHeight === "compact";
   const grouped = historyGrouping === "day" && historyOrder === "date";
   const historyRepoPath = summary?.repoPath ?? "";
-  const [closedDaysState, setClosedDaysState] = useState({ repoPath: historyRepoPath, keys: NO_CLOSED_DAYS });
-  const closedDays = closedDaysState.repoPath === historyRepoPath ? closedDaysState.keys : NO_CLOSED_DAYS;
-  const setDayOpen = useCallback((key: string, open: boolean) => {
-    setClosedDaysState((current) => {
-      const keys = new Set(current.repoPath === historyRepoPath ? current.keys : NO_CLOSED_DAYS);
-      if (open) keys.delete(key);
-      else keys.add(key);
-      return { repoPath: historyRepoPath, keys };
-    });
-  }, [historyRepoPath]);
-  const historyDays = useMemo(() => grouped ? buildHistoryDays(history) : null, [grouped, history]);
-  // A commit opened from elsewhere, such as a parent link, must not stay hidden in a closed day.
+  const mainBranchRefs = useMemo(
+    () => graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined,
+    [graphMainBranch, graphMainRemote]
+  );
+  const [foldMerges, setFoldMerges] = usePersistentFoldMerges();
+  const merges = useMemo(() => foldMerges ? buildHistoryMerges(history, mainBranchRefs) : null, [foldMerges, history, mainBranchRefs]);
+  // Merges start folded, except one that holds the checked-out commit. The set holds those that differ from that.
+  const [toggledMerges, setMergeToggled] = useRepositoryKeySet(historyRepoPath);
+  const headMerge = currentHeadHash ? merges?.mergeOf.get(currentHeadHash) : undefined;
+  const openMerges = useMemo(() => {
+    const open = new Set(toggledMerges);
+    if (headMerge !== undefined && !open.delete(headMerge)) open.add(headMerge);
+    return open;
+  }, [headMerge, toggledMerges]);
+  const setMergeOpen = useCallback((hash: string, open: boolean) => setMergeToggled(hash, open !== (hash === headMerge)), [headMerge, setMergeToggled]);
+  const [closedDays, setDayClosed] = useRepositoryKeySet(historyRepoPath);
+  const setDayOpen = useCallback((key: string, open: boolean) => setDayClosed(key, !open), [setDayClosed]);
+  const orderedHistory = merges?.history ?? history;
+  const historyDays = useMemo(() => grouped ? buildHistoryDays(orderedHistory, merges?.mergeOf) : null, [grouped, merges, orderedHistory]);
+  // A commit opened from elsewhere, such as a parent link, must not stay hidden in a closed day
+  // or a folded merge. Neither must the selected commit when folding is switched on.
   // This runs during render so the list first sees the new selection together with its row.
-  const [revealedCommitHash, setRevealedCommitHash] = useState(selectedCommitHash);
-  if (revealedCommitHash !== selectedCommitHash) {
-    setRevealedCommitHash(selectedCommitHash);
+  const [revealed, setRevealed] = useState({ hash: selectedCommitHash, foldMerges });
+  if (revealed.hash !== selectedCommitHash || revealed.foldMerges !== foldMerges) {
+    setRevealed({ hash: selectedCommitHash, foldMerges });
+    const foldedMerge = selectedCommitHash ? merges?.mergeOf.get(selectedCommitHash) : undefined;
+    if (foldedMerge !== undefined && !openMerges.has(foldedMerge)) setMergeOpen(foldedMerge, true);
     const closedDay = closedDays.size > 0
       ? historyDays?.find((day) => closedDays.has(day.key) && day.commits.some((commit) => commit.hash === selectedCommitHash))
       : undefined;
     if (closedDay) setDayOpen(closedDay.key, true);
   }
-  const listRows = useMemo(() => buildHistoryListRows(history, historyDays, closedDays), [history, historyDays, closedDays]);
-  const graphLayout = useMemo(() => {
-    const mainBranchRefs = graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined;
-    return buildCommitGraphLayout(buildHistoryGraphRows(listRows, mainBranchRefs), mainBranchRefs, rowHeightPixels);
-  }, [listRows, graphMainBranch, graphMainRemote, rowHeightPixels]);
+  const listRows = useMemo(() => buildHistoryListRows(orderedHistory, historyDays, closedDays, merges, openMerges), [orderedHistory, historyDays, closedDays, merges, openMerges]);
+  const graphLayout = useMemo(
+    () => buildCommitGraphLayout(buildHistoryGraphRows(listRows, mainBranchRefs), mainBranchRefs, rowHeightPixels),
+    [listRows, mainBranchRefs, rowHeightPixels]
+  );
+  const foldedMerges = useMemo(() => merges
+    ? new Set(listRows.flatMap((row) => row.kind === "commit" && row.merge && !row.mergeOpen ? [row.key] : []))
+    : NO_KEYS, [listRows, merges]);
+  // Folding can leave too few rows to scroll, and only scrolling loads more history.
+  const historyListRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const viewportHeight = historyListRef.current?.clientHeight ?? 0;
+    if (active && foldMerges && historyHasMore && !historyLoading && !historyError
+      && viewportHeight > 0 && listRows.length * rowHeightPixels <= viewportHeight) onLoadMoreHistory();
+  }, [active, foldMerges, historyError, historyHasMore, historyLoading, listRows.length, onLoadMoreHistory, rowHeightPixels]);
   const today = getLocalDate(new Date());
   const lastDayKey = historyHasMore ? historyDays?.at(-1)?.key : undefined;
   const associations = useMemo(() => createCommitAssociationMap(insights), [insights]);
@@ -12002,11 +12041,21 @@ const HistoryView = memo(function HistoryView({
     "--history-graph-offset": "calc(12px)"
   } as CSSProperties;
 
-  const renderCommitRow = (commit: GitCommitGraphRow, index: number, virtualRowProps: VirtualRowProps): ReactNode => (
+  const treeList = grouped || foldMerges;
+  const renderCommitRow = (
+    { commit, merge, mergeOpen, nested }: Extract<HistoryListRow, { kind: "commit" }>,
+    index: number,
+    virtualRowProps: VirtualRowProps
+  ): ReactNode => (
     <HistoryRow
       commit={commit}
       graphWidth={graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH}
-      grouped={grouped}
+      treeLevel={treeList ? 1 + Number(grouped) + Number(nested) : null}
+      foldable={foldMerges}
+      merge={merge}
+      mergeOpen={mergeOpen}
+      mergeCount={merge ? formatHistoryMergeCount(merge, historyHasMore) : ""}
+      onMergeOpenChange={setMergeOpen}
       compact={compactRows}
       selected={commit.hash === selectedCommitHash}
       tagsEnabled={tagsEnabled}
@@ -12066,6 +12115,14 @@ const HistoryView = memo(function HistoryView({
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuCheckboxItem
+                checked={foldMerges}
+                onCheckedChange={(checked) => setFoldMerges(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Fold merges
+              </DropdownMenuCheckboxItem>
             </>
           )}
         />
@@ -12103,7 +12160,8 @@ const HistoryView = memo(function HistoryView({
             <FixedSizeVirtualList
               items={listRows}
               itemKey={getHistoryListRowKey}
-              role={grouped ? "tree" : "listbox"}
+              role={treeList ? "tree" : "listbox"}
+              listRef={historyListRef}
               rowHeight={rowHeightPixels}
               overscan={6}
               ariaLabel="Commit history"
@@ -12113,6 +12171,7 @@ const HistoryView = memo(function HistoryView({
               renderOverlay={(range) => graphVisible ? (
                 <CommitGraphSvg
                   layout={graphLayout}
+                  foldedMerges={foldedMerges}
                   selectedCommitHash={selectedCommitHash}
                   visibleStartRow={range.start}
                   visibleEndRow={range.end}
@@ -12128,7 +12187,7 @@ const HistoryView = memo(function HistoryView({
                   onOpenChange={setDayOpen}
                   virtualRowProps={virtualRowProps}
                 />
-              ) : renderCommitRow(row.commit, index, virtualRowProps)}
+              ) : renderCommitRow(row, index, virtualRowProps)}
             />
             {historyHasMore ? (
               <div className="history-load-more">
@@ -13167,16 +13226,33 @@ function GitHubListFooter({ label, nextPage, loading, error, disabled, onLoadMor
 /** Nodes are hollow rings in the lane colour; the selected node is filled and ringed. */
 const COMMIT_GRAPH_DOT_RADIUS = 4.5;
 const COMMIT_GRAPH_SELECTION_RADIUS = 7;
-/** A closed day is a filled square that stands for its commits. */
-const COMMIT_GRAPH_DAY_SIZE = 11;
+const COMMIT_GRAPH_BLOCK_SIZE = 11;
+
+/** A closed day or a folded merge: a filled square that stands for its commits. */
+function CommitGraphBlock({ node, testId }: { node: CommitGraphNode; testId?: string }): ReactNode {
+  return (
+    <rect
+      data-testid={testId}
+      className="commit-graph-block"
+      x={node.x - COMMIT_GRAPH_BLOCK_SIZE / 2}
+      y={node.y - COMMIT_GRAPH_BLOCK_SIZE / 2}
+      width={COMMIT_GRAPH_BLOCK_SIZE}
+      height={COMMIT_GRAPH_BLOCK_SIZE}
+      rx={3}
+    />
+  );
+}
 
 const CommitGraphSvg = memo(function CommitGraphSvg({
   layout,
+  foldedMerges,
   selectedCommitHash,
   visibleStartRow,
   visibleEndRow
 }: {
   layout: CommitGraphLayout;
+  /** Merges drawn as a square, because their commits are hidden. */
+  foldedMerges: ReadonlySet<string>;
   selectedCommitHash: string | null;
   visibleStartRow: number;
   visibleEndRow: number;
@@ -13236,16 +13312,9 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
       </g>
       <g className="commit-graph-nodes">
         {visibleNodes.map((node) => isHistoryDayKey(node.hash) ? (
-          <rect
-            key={node.hash}
-            data-testid="commit-graph-day"
-            className={`commit-graph-node commit-graph-day lane-${node.lane % COMMIT_GRAPH_COLOR_COUNT}`}
-            x={node.x - COMMIT_GRAPH_DAY_SIZE / 2}
-            y={node.y - COMMIT_GRAPH_DAY_SIZE / 2}
-            width={COMMIT_GRAPH_DAY_SIZE}
-            height={COMMIT_GRAPH_DAY_SIZE}
-            rx={3}
-          />
+          <g key={node.hash} className={`commit-graph-node lane-${node.lane % COMMIT_GRAPH_COLOR_COUNT}`}>
+            <CommitGraphBlock node={node} testId="commit-graph-day" />
+          </g>
         ) : (
           <g
             key={node.hash}
@@ -13253,10 +13322,14 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
             className={`commit-graph-node lane-${node.lane % COMMIT_GRAPH_COLOR_COUNT} ${node.isMerge ? "is-merge" : ""} ${node.hash === selectedCommitHash ? "is-selected" : ""}`}
           >
             {node.hash === selectedCommitHash ? <circle className="commit-graph-selection" cx={node.x} cy={node.y} r={COMMIT_GRAPH_SELECTION_RADIUS} /> : null}
-            <circle data-testid="commit-graph-node" className="commit-graph-dot" cx={node.x} cy={node.y} r={COMMIT_GRAPH_DOT_RADIUS} />
+            {foldedMerges.has(node.hash)
+              ? <CommitGraphBlock node={node} testId="commit-graph-folded-merge" />
+              : <circle data-testid="commit-graph-node" className="commit-graph-dot" cx={node.x} cy={node.y} r={COMMIT_GRAPH_DOT_RADIUS} />}
             {hoverEnabled ? <g className="commit-graph-glow">
               {node.hash === selectedCommitHash ? <circle className="commit-graph-selection" cx={node.x} cy={node.y} r={COMMIT_GRAPH_SELECTION_RADIUS} /> : null}
-              <circle className="commit-graph-dot" cx={node.x} cy={node.y} r={COMMIT_GRAPH_DOT_RADIUS} />
+              {foldedMerges.has(node.hash)
+                ? <CommitGraphBlock node={node} />
+                : <circle className="commit-graph-dot" cx={node.x} cy={node.y} r={COMMIT_GRAPH_DOT_RADIUS} />}
             </g> : null}
           </g>
         ))}
@@ -13334,8 +13407,15 @@ interface HistoryRowProps {
   graphWidth: number;
   /** Shows one line instead of the subject over a caption. */
   compact: boolean;
-  /** The row is under a day heading, so the list is a tree. */
-  grouped: boolean;
+  /** The row's depth while headings or merges make the list a tree, or null in a flat list. */
+  treeLevel: number | null;
+  /** Merges can fold, so every row leaves room for the arrow and the columns stay aligned. */
+  foldable: boolean;
+  /** The commits this merge brought in, or null for a row that cannot fold. */
+  merge: HistoryMerge | null;
+  mergeOpen: boolean;
+  mergeCount: string;
+  onMergeOpenChange: (hash: string, open: boolean) => void;
   selected: boolean;
   tagsEnabled: boolean;
   containedInCurrentBranch: boolean;
@@ -13357,7 +13437,12 @@ const HistoryRow = memo(function HistoryRow({
   commit,
   graphWidth,
   compact,
-  grouped,
+  treeLevel,
+  foldable,
+  merge,
+  mergeOpen,
+  mergeCount,
+  onMergeOpenChange,
   selected,
   tagsEnabled,
   containedInCurrentBranch,
@@ -13379,7 +13464,7 @@ const HistoryRow = memo(function HistoryRow({
   const expandedChecks = columnVisibility.checks && association;
   const compactPullRequests = association && !columnVisibility.pullRequest;
   const compactChecks = association && !columnVisibility.checks;
-  const showCaption = !compact && (showAuthor || showDate || expandedPullRequests || expandedChecks);
+  const showCaption = !compact && (merge || showAuthor || showDate || expandedPullRequests || expandedChecks);
   const openCommit = (): void => {
     onSelectCommit(commit.hash);
     onOpenDetail();
@@ -13395,9 +13480,10 @@ const HistoryRow = memo(function HistoryRow({
         }}
       >
         <div
-          className={`history-row ${selected ? "is-selected" : ""}`}
-          role={grouped ? "treeitem" : "option"}
-          aria-level={grouped ? 2 : undefined}
+          className={`history-row ${selected ? "is-selected" : ""} ${merge && !mergeOpen ? "is-folded" : ""}`}
+          role={treeLevel === null ? "option" : "treeitem"}
+          aria-level={treeLevel ?? undefined}
+          aria-expanded={merge ? mergeOpen : undefined}
           tabIndex={0}
           aria-selected={selected}
           data-commit-hash={commit.hash}
@@ -13419,6 +13505,12 @@ const HistoryRow = memo(function HistoryRow({
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               openCommit();
+              return;
+            }
+            if (merge && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+              event.preventDefault();
+              const open = event.key === "ArrowRight";
+              if (open !== mergeOpen) onMergeOpenChange(commit.hash, open);
             }
           }}
         >
@@ -13440,10 +13532,20 @@ const HistoryRow = memo(function HistoryRow({
                   </span>
                 </TooltipTarget>
               ) : null}
+              {merge && compact ? (
+                <span className="history-merge-badge" title={mergeCount}>
+                  <span aria-hidden="true">{mergeCount.split(" ")[0]}</span>
+                  <span className="sr-only">{mergeCount}</span>
+                </span>
+              ) : null}
             </span>
             {showCaption ? (
-              <span className="history-row-caption">
-                {showAuthor ? <TooltipTarget content={commit.authorEmail}><span className="history-author">{commit.authorName}</span></TooltipTarget> : null}
+              <span className={merge ? "history-row-caption is-merge" : "history-row-caption"}>
+                {merge ? <span className="history-merge-count">{mergeCount}</span> : null}
+                {merge && (showAuthor || showDate) ? <span className="history-caption-separator" aria-hidden="true">·</span> : null}
+                {!showAuthor ? null : merge ? (
+                  <TooltipTarget content={merge.authors.join(", ")}><span className="history-author">{formatHistoryMergeAuthors(merge)}</span></TooltipTarget>
+                ) : <TooltipTarget content={commit.authorEmail}><span className="history-author">{commit.authorName}</span></TooltipTarget>}
                 {showAuthor && showDate ? <span className="history-caption-separator" aria-hidden="true">·</span> : null}
                 {showDate ? (
                   <TooltipTarget content={formatDate(commit.authorDate)}>
@@ -13482,6 +13584,25 @@ const HistoryRow = memo(function HistoryRow({
                   {compactPullRequests ? <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} compact /> : null}
                   {compactChecks ? <HistoryCheckState association={association} compact /> : null}
                 </span>
+              ) : null}
+            </span>
+          ) : null}
+          {foldable ? (
+            <span className="history-merge-slot">
+              {merge ? (
+                // The arrow keys on the row do the same, so the button stays out of the Tab order.
+                <button
+                  type="button"
+                  className="history-merge-toggle"
+                  tabIndex={-1}
+                  aria-label={`${mergeOpen ? "Hide" : "Show"} ${mergeCount}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onMergeOpenChange(commit.hash, !mergeOpen);
+                  }}
+                >
+                  <ChevronRight className={mergeOpen ? "is-open" : undefined} aria-hidden="true" />
+                </button>
               ) : null}
             </span>
           ) : null}
@@ -15312,7 +15433,12 @@ function areHistoryRowPropsEqual(previous: HistoryRowProps, next: HistoryRowProp
   return previous.commit === next.commit
     && previous.graphWidth === next.graphWidth
     && previous.compact === next.compact
-    && previous.grouped === next.grouped
+    && previous.treeLevel === next.treeLevel
+    && previous.foldable === next.foldable
+    && previous.merge === next.merge
+    && previous.mergeOpen === next.mergeOpen
+    && previous.mergeCount === next.mergeCount
+    && previous.onMergeOpenChange === next.onMergeOpenChange
     && previous.selected === next.selected
     && previous.tagsEnabled === next.tagsEnabled
     && previous.containedInCurrentBranch === next.containedInCurrentBranch
