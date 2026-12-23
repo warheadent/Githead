@@ -13,7 +13,7 @@ Githead is in early development. Use standard backups and repository safeguards 
 - **Status and staging:** View staged, unstaged, and conflicted files. Stage complete files or individual diff hunks.
 - **Diffs and previews:** View text and image diffs. Preview GitHub-flavored Markdown, tables, and Mermaid diagrams. Play MP4 videos in Changes and History. Select **Download preview** to get a missing video from Git LFS.
 - **Commits:** Create commits, revert commits, reset branches, and manage tags.
-- **History:** View the commit graph and commit details. Follow file history through renames and view line attribution.
+- **History:** View the commit graph and commit details. Choose comfortable or compact rows. Follow file history through renames and view line attribution.
 - **Branches:** Create, switch, rename, publish, and remove local Git branches. Push a branch to a selected remote branch.
 - **Worktrees:** Group linked Git worktrees. Create worktrees and remove clean worktrees that are not active.
 - **Remotes:** Add, rename, edit, inspect, and remove Git remotes.

@@ -6,6 +6,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 
@@ -126,13 +127,16 @@ export function ColumnVisibilityMenu<Id extends string>({
   columns,
   controller,
   buttonSize = "xs",
-  iconOnly = false
+  iconOnly = false,
+  options
 }: {
   columns: readonly ColumnDefinition<Id>[];
   controller: PersistentColumnLayout<Id>;
   buttonSize?: "xs" | "sm";
   /** Shows a ghost icon button with a tooltip instead of the outlined "Columns" button. */
   iconOnly?: boolean;
+  /** Menu items for other view settings, shown above the columns. The icon button is then named "View options". */
+  options?: ReactNode;
 }): ReactNode {
   return (
     <DropdownMenu>
@@ -142,8 +146,8 @@ export function ColumnVisibilityMenu<Id extends string>({
             type="button"
             variant="ghost"
             size={buttonSize === "xs" ? "icon-xs" : "icon-sm"}
-            aria-label="Choose table columns"
-            tooltip="Choose columns"
+            aria-label={options ? "View options" : "Choose table columns"}
+            tooltip={options ? "View options" : "Choose columns"}
           >
             <Columns3 aria-hidden="true" />
           </TooltipButton>
@@ -155,6 +159,12 @@ export function ColumnVisibilityMenu<Id extends string>({
         )}
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-44">
+        {options ? (
+          <>
+            {options}
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
         <DropdownMenuLabel>Show columns</DropdownMenuLabel>
         {columns.map((column) => (
           <DropdownMenuCheckboxItem

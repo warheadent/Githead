@@ -196,6 +196,9 @@ export function FixedSizeVirtualList<T>({
   const spacerRef = useRef<HTMLDivElement>(null);
   const embeddedOffsetRef = useRef(0);
   const previousSelectedKeyRef = useRef<string | null | undefined>(undefined);
+  const previousRowHeightRef = useRef(rowHeight);
+  // The browser clamps scrollTop as soon as the rows shrink, so a row height change reads the last scroll from here.
+  const lastScrollTopRef = useRef(0);
   const embedded = scrollContainer !== undefined;
   const boundedOverscan = Math.max(0, overscan);
   const [visibleRange, setVisibleRange] = useState<VisibleRange>(() =>
@@ -301,12 +304,30 @@ export function FixedSizeVirtualList<T>({
     updateVisibleRange(nextRange);
   });
 
+  /** Keeps the top row in place when the rows change height, and a selected row that was in view stays in view. */
+  const keepPlaceOnRowHeightChange = useEffectEvent((frame: Readonly<ScrollFrame>, previousRowHeight: number) => {
+    const { scroller, offset } = frame;
+    const previousTop = lastScrollTopRef.current;
+    scroller.scrollTop = Math.max(0, offset + (previousTop - offset) * (rowHeight / previousRowHeight));
+    const selectedIndex = selectedKey ? items.findIndex((item) => itemKey(item) === selectedKey) : -1;
+    if (selectedIndex !== -1) {
+      const previousCenter = offset + (selectedIndex + 0.5) * previousRowHeight;
+      if (previousCenter >= previousTop && previousCenter <= previousTop + scroller.clientHeight) {
+        revealRow(frame, selectedIndex, rowHeight, 0);
+      }
+    }
+    lastScrollTopRef.current = scroller.scrollTop;
+  });
+
   useLayoutEffect(() => {
     if (!embedded) {
       const scroller = scrollerRef.current;
       if (!scroller) return;
       const offset = spacerRef.current ? getSpacerOffset(scroller, spacerRef.current, items.length * rowHeight, 0) : 0;
       embeddedOffsetRef.current = offset;
+      const previousRowHeight = previousRowHeightRef.current;
+      previousRowHeightRef.current = rowHeight;
+      if (previousRowHeight !== rowHeight) keepPlaceOnRowHeightChange({ scroller, offset }, previousRowHeight);
       const paddingBottom = Number.parseFloat(window.getComputedStyle(scroller).paddingBottom);
       const bottomInset = Number.isFinite(paddingBottom) ? paddingBottom : 0;
       const maxScrollTop = Math.max(0, offset + items.length * rowHeight + bottomInset - scroller.clientHeight);
@@ -468,6 +489,7 @@ export function FixedSizeVirtualList<T>({
 
   const handleScroll = (event: UIEvent<HTMLDivElement>): void => {
     const scroller = event.currentTarget;
+    lastScrollTopRef.current = scroller.scrollTop;
     const nextRange = getVisibleRange(
       items.length,
       scroller.scrollTop - embeddedOffsetRef.current,
