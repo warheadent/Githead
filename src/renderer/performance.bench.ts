@@ -4,8 +4,9 @@ import { test, describe, type BaselineData, type Bench } from "vite-plus/test";
 import type { GitCommitGraphRow, GitStatusFile } from "../shared/types";
 import { appendActivityLogEvent, createActivityLogState, getActivityLogRawText } from "./activityLog";
 import { buildCommitGraphLayout } from "./commitGraph";
-import { buildHistoryDays, buildHistoryGraphRows, buildHistoryListRows } from "./historyGrouping";
+import { buildHistoryDays, buildHistoryGraphRows, buildHistoryListRows, buildHistoryReleaseGroups } from "./historyGrouping";
 import { buildHistoryMerges } from "./historyMerges";
+import { readHistoryReleases } from "./historyReleases";
 import { processDiff } from "./diffProcessing";
 import { processDiffPlain } from "./diffProcessingPlain";
 import { planDiffRender } from "./diffRenderPlan";
@@ -60,6 +61,9 @@ const branchedCommits = commits.map((commit, index) => ({
   ...commit,
   parents: index % 5 === 0 ? [String(index + 4), String(index + 1)] : index % 5 === 3 ? [String(index + 2)] : [String(index + 1)]
 }));
+const releasedCommits = branchedCommits.map((commit, index) => index % 50 === 0
+  ? { ...commit, refs: [{ name: `v1.${10_000 - index}.0`, kind: "tag" as const }] }
+  : commit);
 const chunk = "Build output line\n".repeat(64);
 // About the 250 KB diff limit: 10,000 rows in 40 hunks.
 const largeDiffGroups = processDiffPlain({
@@ -95,6 +99,13 @@ describe("repository-sized workloads", () => {
       const days = buildHistoryDays(datedCommits);
       const closed = new Set(days.filter((_, index) => index % 2 === 0).map((day) => day.key));
       buildCommitGraphLayout(buildHistoryGraphRows(buildHistoryListRows(datedCommits, days, closed)));
+    });
+  });
+  test("group and layout 10,000 commits by release", async ({ bench }) => {
+    await measure(bench, "group and layout 10,000 commits by release", () => {
+      const releases = readHistoryReleases(releasedCommits);
+      const groups = buildHistoryReleaseGroups(releases.history, releases.releaseOf);
+      buildCommitGraphLayout(buildHistoryGraphRows(buildHistoryListRows(releases.history, groups, new Set())));
     });
   });
   test("fold and layout 10,000 commits with 2,000 merges", async ({ bench }) => {

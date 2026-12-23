@@ -25,6 +25,7 @@ export interface AppliedHistoryPage {
   history: GitCommitGraphRow[];
   hasMore: boolean;
   tipsToken: string | null;
+  hasVersionTags: boolean;
 }
 
 export function planHistoryRead(history: readonly GitCommitGraphRow[], tipsToken: string | null, loadMore: boolean): HistoryRead {
@@ -56,12 +57,13 @@ export function applyHistoryPage(
   if (page.tipsChanged) return null;
   const rows = page.rows.slice(0, read.limit);
   const pageHasMore = page.rows.length > read.limit;
-  if (read.kind === "full") return { history: rows, hasMore: pageHasMore, tipsToken: page.tipsToken };
+  const hasVersionTags = page.hasVersionTags ?? false;
+  if (read.kind === "full") return { history: rows, hasMore: pageHasMore, tipsToken: page.tipsToken, hasVersionTags };
   if (page.tipsToken !== read.tipsToken) return null;
-  if (read.kind === "append") return { history: [...base, ...rows], hasMore: pageHasMore, tipsToken: page.tipsToken };
-  if (base.length <= read.limit) return { history: rows, hasMore: pageHasMore, tipsToken: page.tipsToken };
+  if (read.kind === "append") return { history: [...base, ...rows], hasMore: pageHasMore, tipsToken: page.tipsToken, hasVersionTags };
+  if (base.length <= read.limit) return { history: rows, hasMore: pageHasMore, tipsToken: page.tipsToken, hasVersionTags };
   // Unchanged tips produce the same listing, so the first page must match the
   // loaded prefix exactly. Anything else means the token missed a change.
   if (!pageHasMore || rows.some((row, index) => row.hash !== base[index]?.hash)) return null;
-  return { history: [...rows, ...base.slice(read.limit)], hasMore: baseHasMore, tipsToken: page.tipsToken };
+  return { history: [...rows, ...base.slice(read.limit)], hasMore: baseHasMore, tipsToken: page.tipsToken, hasVersionTags };
 }

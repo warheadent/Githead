@@ -53,10 +53,13 @@ export interface HistoryMerges {
  *
  * Rows must list children before parents. The result keeps that, so a commit
  * that a row further down still builds on stays where it was, outside the merge.
+ * So does a commit in another group than the merge: a hotfix that was released
+ * before it was merged back stays under its own release.
  */
 export function buildHistoryMerges(
   history: readonly GitCommitGraphRow[],
-  mainBranchRefs: readonly string[] = DEFAULT_MAIN_BRANCH_REFS
+  mainBranchRefs: readonly string[] = DEFAULT_MAIN_BRANCH_REFS,
+  groupOf?: ReadonlyMap<string, unknown>
 ): HistoryMerges {
   const rowByHash = new Map(history.map((commit, row) => [commit.hash, row]));
   const childrenByHash = new Map<string, string[]>();
@@ -123,7 +126,8 @@ export function buildHistoryMerges(
     const commits: GitCommitGraphRow[] = [];
     const left = new Set<string>();
     for (const candidate of broughtIn) {
-      if (childrenByHash.get(candidate.hash)!.every((child) => placed.has(child))) {
+      if (groupOf?.get(candidate.hash) === groupOf?.get(commit.hash)
+        && childrenByHash.get(candidate.hash)!.every((child) => placed.has(child))) {
         place(candidate);
         commits.push(candidate);
         mergeOf.set(candidate.hash, commit.hash);

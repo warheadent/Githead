@@ -32,6 +32,7 @@ export interface HistoryTipsSnapshot {
   token: string | null;
   hasHead: boolean;
   hasHistoryRefs: boolean;
+  hasVersionTags: boolean;
 }
 
 export interface CachedHistoryTips {

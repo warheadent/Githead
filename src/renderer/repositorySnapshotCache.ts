@@ -13,6 +13,7 @@ export interface RepositorySnapshot {
   /** Still valid for the retained prefix: later pages resume after it. */
   historyTipsToken: string | null;
   historyHasMore: boolean;
+  historyHasVersionTags: boolean;
   historyScope: CommitHistoryScope;
   historyOrder: CommitHistoryOrder;
   selection: SnapshotSelection | null;
@@ -46,6 +47,7 @@ export class RepositorySnapshotCache {
       history,
       historyTipsToken: snapshot.historyTipsToken,
       historyHasMore: snapshot.historyHasMore || snapshot.history.length > history.length,
+      historyHasVersionTags: snapshot.historyHasVersionTags,
       historyScope: snapshot.historyScope,
       historyOrder: snapshot.historyOrder,
       selection,

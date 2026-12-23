@@ -3,14 +3,16 @@ import { parseCommitSubject } from "../shared/commitSubject";
 import type { CommitHistoryOrder, GitCommitGraphRow } from "../shared/types";
 import { DEFAULT_MAIN_BRANCH_REFS } from "./commitGraph";
 import type { HistoryMerge, HistoryMerges } from "./historyMerges";
+import type { HistoryRelease } from "./historyReleases";
 
-export type HistoryGrouping = "none" | "day";
+export type HistoryGrouping = "none" | "day" | "release";
 
 export const HISTORY_GROUPING_STORAGE_KEY = "githead.history.group-by";
 
 export const HISTORY_GROUPING_OPTIONS = [
   { value: "none", label: "None" },
-  { value: "day", label: "Day" }
+  { value: "day", label: "Day" },
+  { value: "release", label: "Release" }
 ] as const satisfies readonly { value: HistoryGrouping; label: string }[];
 
 /** Day headings need date order. In topological order the days of parallel branches would repeat. */
@@ -18,9 +20,13 @@ export function getHistoryOrder(grouping: HistoryGrouping): CommitHistoryOrder {
   return grouping === "day" ? "date" : "topology";
 }
 
+export function toHistoryGrouping(value: string | null): HistoryGrouping {
+  return value === "day" || value === "release" ? value : "none";
+}
+
 function readStoredGrouping(): HistoryGrouping {
   try {
-    return window.localStorage.getItem(HISTORY_GROUPING_STORAGE_KEY) === "day" ? "day" : "none";
+    return toHistoryGrouping(window.localStorage.getItem(HISTORY_GROUPING_STORAGE_KEY));
   } catch {
     return "none";
   }
@@ -41,15 +47,22 @@ export function usePersistentHistoryGrouping(): [HistoryGrouping, (grouping: His
 }
 
 const DAY_KEY_PREFIX = "day:";
+const RELEASE_KEY_PREFIX = "release:";
 
-export interface HistoryDay {
+/** The commits under one heading: a day or a release. */
+export interface HistoryGroup {
+  kind: "day" | "release";
   /** Unique in the list, and stable while more history loads below it. */
   key: string;
-  /** The local calendar day as YYYY-MM-DD, or "" when the date cannot be read. */
+  /** The release's version tag, or "" for a day and for unreleased commits. */
+  name: string;
+  /** The local calendar day as YYYY-MM-DD, or "" when there is none or it cannot be read. */
   date: string;
   commits: GitCommitGraphRow[];
   features: number;
   fixes: number;
+  /** The group reaches the last loaded row or an unloaded parent, so more of it can be on the next page. */
+  openEnded: boolean;
 }
 
 export type HistoryListRow =
@@ -63,10 +76,10 @@ export type HistoryListRow =
     /** The commit is listed under an open merge. */
     nested: boolean;
   }
-  | { kind: "day"; key: string; day: HistoryDay; open: boolean };
+  | { kind: "group"; key: string; group: HistoryGroup; open: boolean };
 
-export function isHistoryDayKey(key: string): boolean {
-  return key.startsWith(DAY_KEY_PREFIX);
+export function isHistoryGroupKey(key: string): boolean {
+  return key.startsWith(DAY_KEY_PREFIX) || key.startsWith(RELEASE_KEY_PREFIX);
 }
 
 export function getHistoryListRowKey(row: HistoryListRow): string {
@@ -87,30 +100,62 @@ export function getLocalDate(value: Date): string {
 export function buildHistoryDays(
   history: readonly GitCommitGraphRow[],
   mergeOf?: ReadonlyMap<string, string>
-): HistoryDay[] {
-  const days: HistoryDay[] = [];
+): HistoryGroup[] {
+  const days: HistoryGroup[] = [];
   const seen = new Map<string, number>();
-  let current: HistoryDay | undefined;
+  let current: HistoryGroup | undefined;
   for (const commit of history) {
     const date = current && mergeOf?.has(commit.hash) ? current.date : getLocalDate(new Date(commit.committerDate));
     if (!current || current.date !== date) {
       const count = (seen.get(date) ?? 0) + 1;
       seen.set(date, count);
-      current = { key: `${DAY_KEY_PREFIX}${date}${count > 1 ? `#${count}` : ""}`, date, commits: [], features: 0, fixes: 0 };
+      current = createGroup("day", `${date}${count > 1 ? `#${count}` : ""}`, "", date);
       days.push(current);
     }
-    current.commits.push(commit);
-    const type = parseCommitSubject(commit.subject)?.type;
-    if (type === "feat") current.features += 1;
-    else if (type === "fix") current.fixes += 1;
+    addCommit(current, commit);
   }
+  const last = days.at(-1);
+  if (last) last.openEnded = true;
   return days;
+}
+
+/** Splits history that `readHistoryReleases` put in order. Folding merges must keep each release together. */
+export function buildHistoryReleaseGroups(
+  history: readonly GitCommitGraphRow[],
+  releaseOf: ReadonlyMap<string, HistoryRelease>
+): HistoryGroup[] {
+  const groups: HistoryGroup[] = [];
+  const loaded = new Set(history.map((commit) => commit.hash));
+  let currentRelease: HistoryRelease | undefined;
+  for (const commit of history) {
+    const release = releaseOf.get(commit.hash)!;
+    if (release !== currentRelease) {
+      currentRelease = release;
+      groups.push(createGroup("release", release.name, release.name, release.name ? getLocalDate(new Date(release.committerDate)) : ""));
+    }
+    const group = groups.at(-1)!;
+    addCommit(group, commit);
+    if (commit.parents.some((parent) => !loaded.has(parent))) group.openEnded = true;
+  }
+  return groups;
+}
+
+function createGroup(kind: HistoryGroup["kind"], id: string, name: string, date: string): HistoryGroup {
+  const prefix = kind === "day" ? DAY_KEY_PREFIX : RELEASE_KEY_PREFIX;
+  return { kind, key: `${prefix}${id}`, name, date, commits: [], features: 0, fixes: 0, openEnded: false };
+}
+
+function addCommit(group: HistoryGroup, commit: GitCommitGraphRow): void {
+  group.commits.push(commit);
+  const type = parseCommitSubject(commit.subject)?.type;
+  if (type === "feat") group.features += 1;
+  else if (type === "fix") group.fixes += 1;
 }
 
 export function buildHistoryListRows(
   history: readonly GitCommitGraphRow[],
-  days: readonly HistoryDay[] | null,
-  closedDays: ReadonlySet<string>,
+  groups: readonly HistoryGroup[] | null,
+  closedGroups: ReadonlySet<string>,
   merges: HistoryMerges | null = null,
   openMerges: ReadonlySet<string> = new Set()
 ): HistoryListRow[] {
@@ -126,18 +171,18 @@ export function buildHistoryListRows(
       nested: mergeHash !== undefined
     }];
   });
-  if (!days) return toRows(history);
-  return days.flatMap((day) => {
-    const open = !closedDays.has(day.key);
-    const heading: HistoryListRow = { kind: "day", key: day.key, day, open };
-    return open ? [heading, ...toRows(day.commits)] : [heading];
+  if (!groups) return toRows(history);
+  return groups.flatMap((group) => {
+    const open = !closedGroups.has(group.key);
+    const heading: HistoryListRow = { kind: "group", key: group.key, group, open };
+    return open ? [heading, ...toRows(group.commits)] : [heading];
   });
 }
 
 /**
  * The commit graph's input, with one entry per list row. An open heading is a
- * row without a commit. A closed day is one node that stands for its commits:
- * it takes their references and every parent that lies outside the day. A
+ * row without a commit. A closed group is one node that stands for its commits:
+ * it takes their references and every parent that lies outside the group. A
  * folded merge keeps its first parent and the links its commits still need.
  */
 export function buildHistoryGraphRows(
@@ -147,8 +192,8 @@ export function buildHistoryGraphRows(
   // The node that stands for a hidden commit.
   const nodeByHash = new Map<string, string>();
   for (const row of rows) {
-    if (row.kind === "day") {
-      if (!row.open) for (const commit of row.day.commits) nodeByHash.set(commit.hash, row.key);
+    if (row.kind === "group") {
+      if (!row.open) for (const commit of row.group.commits) nodeByHash.set(commit.hash, row.key);
     } else if (row.merge && !row.mergeOpen) {
       for (const commit of row.merge.commits) nodeByHash.set(commit.hash, row.key);
     }
@@ -165,14 +210,14 @@ export function buildHistoryGraphRows(
         : row.commit;
     }
     if (row.open) return null;
-    const outside = row.day.commits.flatMap((commit) => commit.parents)
+    const outside = row.group.commits.flatMap((commit) => commit.parents)
       .filter((parent) => nodeByHash.get(parent) !== row.key);
     // The first parent keeps the node's lane, so the main branch goes first to stay a straight line.
     const parents = [...outside.filter((parent) => mainChain.has(parent)), ...outside.filter((parent) => !mainChain.has(parent))];
     return {
-      ...row.day.commits[0]!,
+      ...row.group.commits[0]!,
       hash: row.key,
-      refs: row.day.commits.flatMap((commit) => commit.refs),
+      refs: row.group.commits.flatMap((commit) => commit.refs),
       parents: [...new Set(parents.map((parent) => nodeByHash.get(parent) ?? parent))]
     };
   });
@@ -183,7 +228,7 @@ function getMainChain(rows: readonly HistoryListRow[], mainBranchRefs: readonly 
   const byHash = new Map<string, GitCommitGraphRow>();
   for (const row of rows) {
     if (row.kind === "commit") byHash.set(row.commit.hash, row.commit);
-    else for (const commit of row.day.commits) byHash.set(commit.hash, commit);
+    else for (const commit of row.group.commits) byHash.set(commit.hash, commit);
   }
   const commits = [...byHash.values()];
   const tip = mainBranchRefs.map((name) => commits.find((commit) => commit.refs.some((ref) => (
@@ -213,15 +258,24 @@ function parseLocalDate(date: string): Date | null {
   return year && month && day ? new Date(year, month - 1, day) : null;
 }
 
-/** Counts a day's commits. `partial` marks the last loaded day, which can continue on the next page. */
-export function formatHistoryDayCount(day: HistoryDay, partial: boolean): string {
-  const count = day.commits.length;
+/** Counts a group's commits. The "+" says that more can be on the next page. */
+export function formatHistoryGroupCount(group: HistoryGroup, historyHasMore: boolean): string {
+  const count = group.commits.length;
+  const partial = group.openEnded && historyHasMore;
   return `${count}${partial ? "+" : ""} ${count === 1 && !partial ? "commit" : "commits"}`;
 }
 
-export function formatHistoryDaySummary({ features, fixes }: HistoryDay): string {
-  return [
+/** A group's heading, for example "Yesterday" or "v1.2.0". */
+export function formatHistoryGroupLabel(group: HistoryGroup, today: string): string {
+  if (group.kind === "day") return formatHistoryDay(group.date, today);
+  return group.name || "Not released yet";
+}
+
+/** What a group holds, for example "2 features, 1 fix". A release starts with its day. */
+export function formatHistoryGroupSummary({ kind, date, features, fixes }: HistoryGroup, today: string): string {
+  const changes = [
     features ? `${features} ${features === 1 ? "feature" : "features"}` : "",
     fixes ? `${fixes} ${fixes === 1 ? "fix" : "fixes"}` : ""
   ].filter(Boolean).join(", ");
+  return [kind === "release" && date ? formatHistoryDay(date, today) : "", changes].filter(Boolean).join(" · ");
 }
