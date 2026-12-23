@@ -11,6 +11,7 @@ import { classifyGitOperationError } from "./gitOperationFailure";
 import { isGitIndexLockError } from "../shared/gitIndexLock";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 import type {
+  CommitHistoryOrder,
   CommitHistoryScope,
   CommitRef,
   GitBranch,
@@ -1100,6 +1101,7 @@ export class GitService {
     }
 
     const scope = request.scope === "all" ? "all" : "current";
+    const order = request.order === "date" ? "date" : "topology";
     const noLazyFetchEnv = scope === "all" ? { ...process.env, GIT_NO_LAZY_FETCH: "1" } : undefined;
     const headResult = await this.runGit(request.repoPath, [
       "rev-parse",
@@ -1128,11 +1130,11 @@ export class GitService {
     }
 
     const limit = sanitizeHistoryLimit(request.limit, 200, 0xFFFFFFFF);
-    return this.readCommitHistoryRows(request.repoPath, scope, headResult.exitCode === 0, limit, 0, noLazyFetchEnv);
+    return this.readCommitHistoryRows(request.repoPath, scope, order, headResult.exitCode === 0, limit, 0, noLazyFetchEnv);
   }
 
   /**
-   * Reads one page of the same topological listing `getCommitHistory` returns.
+   * Reads one page of the same listing `getCommitHistory` returns.
    * Every page is checked against the HEAD, ref, and shallow state the caller's
    * first page saw, so appended pages always continue that exact listing.
    */
@@ -1144,6 +1146,7 @@ export class GitService {
     let context = contextResult;
 
     const scope = request.scope === "all" ? "all" : "current";
+    const order = request.order === "date" ? "date" : "topology";
     const noLazyFetchEnv = scope === "all" ? { ...process.env, GIT_NO_LAZY_FETCH: "1" } : undefined;
     const limit = sanitizeHistoryLimit(request.limit, 200, 0xFFFFFFFF);
     const skip = sanitizeHistorySkip(request.skip);
@@ -1209,7 +1212,7 @@ export class GitService {
       const [tips, read] = await Promise.allSettled([
         this.readHistoryTips(request.repoPath, context, noLazyFetchEnv),
         hasRows(expected)
-          ? this.readCommitHistoryRows(request.repoPath, scope, expected.hasHead, limit, skip.skip, noLazyFetchEnv, context)
+          ? this.readCommitHistoryRows(request.repoPath, scope, order, expected.hasHead, limit, skip.skip, noLazyFetchEnv, context)
           : Promise.resolve([])
       ]);
       if (tips.status === "rejected") throw tips.reason;
@@ -1245,7 +1248,7 @@ export class GitService {
     }
 
     if (skip.skip === 0 && beforeFromCache && before.token !== null && repoFingerprint !== null) {
-      const cachedFirstPage = this.historyPages.getFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit);
+      const cachedFirstPage = this.historyPages.getFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit, order);
       if (cachedFirstPage !== null) {
         // Cached first-page rows were already verified consistent for `before.token`,
         // and `fpBefore` just confirmed the ref store is still in that exact state.
@@ -1257,6 +1260,7 @@ export class GitService {
     const rows = prefetchedRows ?? await this.readCommitHistoryRows(
       request.repoPath,
       scope,
+      order,
       before.hasHead,
       limit,
       skip.skip,
@@ -1317,7 +1321,7 @@ export class GitService {
       if (skip.skip === 0 && before.token !== null && repoFingerprint !== null) {
         const repoFingerprintAfter = await this.readFingerprint(context);
         if (repoFingerprintAfter === repoFingerprint) {
-          this.historyPages.setFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit, rows);
+          this.historyPages.setFirstPage(context.repoKey, scope, before.token, repoFingerprint, limit, rows, order);
         }
       }
       return { rows, tipsToken: before.token, tipsChanged: false };
@@ -1359,6 +1363,7 @@ export class GitService {
   private async readCommitHistoryRows(
     repoPath: string,
     scope: CommitHistoryScope,
+    order: CommitHistoryOrder,
     hasHead: boolean,
     limit: number,
     skip: number,
@@ -1375,13 +1380,13 @@ export class GitService {
       : [];
     const args = [
       "log",
-      "--topo-order",
+      order === "date" ? "--date-order" : "--topo-order",
       "--parents",
       ...(skip > 0 ? [`--skip=${skip}`] : []),
       `--max-count=${limit}`,
       "--date=iso-strict",
       "--decorate=full",
-      "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1e",
+      "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1f%cI%x1e",
       ...revisions
     ];
     const failed = (output: ProcessResult) => output.exitCode !== 0 || output.exceededLimit === true
@@ -6425,7 +6430,8 @@ function parseCommitHistoryLine(line: string): GitCommitGraphRow | null {
     authorEmail = "",
     authorDate = "",
     relativeDate = "",
-    rawParents = ""
+    rawParents = "",
+    committerDate = authorDate
   ] = fields;
 
   if (!hash) {
@@ -6441,7 +6447,8 @@ function parseCommitHistoryLine(line: string): GitCommitGraphRow | null {
     authorName,
     authorEmail,
     authorDate,
-    relativeDate
+    relativeDate,
+    committerDate
   };
 }
 

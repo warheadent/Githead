@@ -47,17 +47,20 @@ interface PendingEdge {
   lane: number;
 }
 
-// Input is newest-first topological order, as returned by git log --topo-order.
+export const DEFAULT_MAIN_BRANCH_REFS: readonly string[] = ["main", "master", "origin/main", "origin/master"];
+
+// Input lists children before their parents, as git log --topo-order and --date-order do.
+// A null entry is a row without a commit, such as a day heading. Tracks run through it.
 export function buildCommitGraphLayout(
-  commits: GitCommitGraphRow[],
-  mainBranchRefs: readonly string[] = ["main", "master", "origin/main", "origin/master"],
+  commits: readonly (GitCommitGraphRow | null)[],
+  mainBranchRefs: readonly string[] = DEFAULT_MAIN_BRANCH_REFS,
   rowHeight: number = COMMIT_GRAPH_ROW_HEIGHT
 ): CommitGraphLayout {
   // Reserve the main branch before visiting newer feature tips. Its first-parent
   // history then owns lane zero both before and after a feature is merged.
-  const mainTip = mainBranchRefs.map((name) => commits.find((commit) => commit.refs.some((ref) => (
+  const mainTip = mainBranchRefs.map((name) => commits.find((commit) => commit?.refs.some((ref) => (
     (ref.kind === "branch" || ref.kind === "remote") && ref.name === name
-  )))).find((commit) => commit !== undefined);
+  )))).find((commit) => commit != null);
   const activeLanes: Array<string | null> = mainTip ? [mainTip.hash] : [];
   // Last row an edge riding each lane still needs, so the lane is not reused before it.
   const laneHoldRows: number[] = [];
@@ -73,6 +76,10 @@ export function buildCommitGraphLayout(
   commits.forEach((commit, row) => {
     // Tracks that end on this row still cross its top half, so count them before they are released.
     const incomingLaneCount = activeLanes.length;
+    if (!commit) {
+      rowWidths.push(getGraphWidth(incomingLaneCount - 1));
+      return;
+    }
     for (let index = 0; index < activeLanes.length; index += 1) {
       if (activeLanes[index] === HELD_LANE && laneHoldRows[index]! <= row) activeLanes[index] = null;
     }
@@ -185,18 +192,18 @@ function createEdgePath(from: CommitGraphNode, lane: number, endX: number, endY:
   return path;
 }
 
-// Splits the loaded rows into first-parent chains. Children precede parents in
-// topological order, so the first child to reach a commit claims it. Two commits
+// Splits the loaded rows into first-parent chains. Children precede parents, so the first child to reach a commit claims it. Two commits
 // share a chain only when the older one is a first-parent ancestor of the newer.
-function indexFirstParentChains(commits: GitCommitGraphRow[]): {
+function indexFirstParentChains(commits: readonly (GitCommitGraphRow | null)[]): {
   rowByHash: Map<string, number>;
   chainByHash: Map<string, number>;
 } {
   const rowByHash = new Map<string, number>();
-  commits.forEach((commit, row) => rowByHash.set(commit.hash, row));
+  commits.forEach((commit, row) => { if (commit) rowByHash.set(commit.hash, row); });
   const chainByHash = new Map<string, number>();
   let nextChain = 0;
   for (const commit of commits) {
+    if (!commit) continue;
     let chain = chainByHash.get(commit.hash);
     if (chain === undefined) {
       chain = nextChain;

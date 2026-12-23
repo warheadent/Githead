@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { BigIntStats, Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
+import type { CommitHistoryOrder, CommitHistoryScope, GitCommitGraphRow } from "../shared/types";
 import { mapWithConcurrency } from "./asyncMap";
 import { estimateRetainedBytes, type RepoReadPaths } from "./immutableReadCache";
 import { getRepoPathKey } from "./repoPath";
@@ -12,7 +12,7 @@ import { getRepoPathKey } from "./repoPath";
  * across all repositories and scopes.
  */
 export const HISTORY_PAGE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-/** Maximum number of `(repo, scope)` first-page snapshots retained simultaneously. */
+/** Maximum number of `(repo, scope, order)` first-page snapshots retained simultaneously. */
 export const HISTORY_PAGE_CACHE_MAX_SESSIONS = 8;
 /** Lifetime before cached first-page snapshots expire so relative dates stay fresh. */
 export const HISTORY_PAGE_CACHE_IDLE_TTL_MS = 60_000;
@@ -70,7 +70,7 @@ export interface CommitHistoryPageCacheOptions {
  * - Maps a cheap filesystem ref-store fingerprint to the last verified
  *   `HistoryTipsSnapshot` so unchanged pages skip spawning `rev-parse` and
  *   streaming `for-each-ref`.
- * - Caches the first page (`skip === 0`) per `(repo, scope)` keyed by
+ * - Caches the first page (`skip === 0`) per `(repo, scope, order)` keyed by
  *   `(tipsToken, repoFingerprint, limit)` with a bounded byte budget and TTL
  *   so unchanged refreshes serve in 0 Git spawns while leaving multi-page
  *   sizing owned solely by the renderer's `historyPaging`.
@@ -154,11 +154,12 @@ export class CommitHistoryPageCache {
     scope: CommitHistoryScope,
     tipsToken: string,
     repoFingerprint: string,
-    limit: number
+    limit: number,
+    order: CommitHistoryOrder = "topology"
   ): GitCommitGraphRow[] | null {
     const now = this.now();
     this.pruneExpired(now);
-    const key = sessionKey(repoKey, scope);
+    const key = sessionKey(repoKey, scope, order);
     const entry = this.firstPages.get(key);
     if (!entry) return null;
     if (
@@ -181,11 +182,12 @@ export class CommitHistoryPageCache {
     tipsToken: string,
     repoFingerprint: string,
     limit: number,
-    rows: readonly GitCommitGraphRow[]
+    rows: readonly GitCommitGraphRow[],
+    order: CommitHistoryOrder = "topology"
   ): void {
     const now = this.now();
     this.pruneExpired(now);
-    const key = sessionKey(repoKey, scope);
+    const key = sessionKey(repoKey, scope, order);
     const bytes = estimateRetainedBytes(rows);
     this.deleteFirstPage(key);
     if (bytes > this.maxBytes) return;
@@ -211,7 +213,8 @@ export class CommitHistoryPageCache {
   }
 
   invalidateScope(repoKey: string, scope: CommitHistoryScope): void {
-    this.deleteFirstPage(sessionKey(repoKey, scope));
+    this.deleteFirstPage(sessionKey(repoKey, scope, "topology"));
+    this.deleteFirstPage(sessionKey(repoKey, scope, "date"));
   }
 
   invalidateRepo(repoKey: string): void {
@@ -264,8 +267,8 @@ export class CommitHistoryPageCache {
   }
 }
 
-function sessionKey(repoKey: string, scope: CommitHistoryScope): string {
-  return `${repoKey}\0${scope}`;
+function sessionKey(repoKey: string, scope: CommitHistoryScope, order: CommitHistoryOrder): string {
+  return `${repoKey}\0${scope}\0${order}`;
 }
 
 /**

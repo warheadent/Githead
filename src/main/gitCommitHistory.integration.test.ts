@@ -131,6 +131,29 @@ describe("commit history pages with real Git", () => {
     }, 30_000);
   }
 
+  it("pages through date order with every commit above its parents", async () => {
+    const topology = await readSingle("all");
+    const single = (await service.getCommitHistoryPage({ repoPath: repo, scope: "all", order: "date", limit: 100_000 })).rows;
+    const first = await service.getCommitHistoryPage({ repoPath: repo, scope: "all", order: "date", limit: 37 });
+    const rows = [...first.rows];
+    while (rows.length < single.length) {
+      const page = await service.getCommitHistoryPage({ repoPath: repo, scope: "all", order: "date", limit: 37, skip: rows.length, tipsToken: first.tipsToken! });
+      expect(page.tipsChanged).toBe(false);
+      expect(page.rows.length).toBeGreaterThan(0);
+      rows.push(...page.rows);
+    }
+
+    expect(rows).toEqual(single);
+    expect(single.map((row) => row.hash)).not.toEqual(topology.map((row) => row.hash));
+    expect(single.map((row) => row.hash).sort()).toEqual(topology.map((row) => row.hash).sort());
+    const rowByHash = new Map(single.map((row, index) => [row.hash, index]));
+    single.forEach((row, index) => row.parents.forEach((parent) => expect(rowByHash.get(parent)).toBeGreaterThan(index)));
+    const times = single.map((row) => Date.parse(row.committerDate));
+    expect(times).toEqual([...times].sort((left, right) => right - left));
+    // The first page of one order must not answer for the other.
+    await expect(service.getCommitHistoryPage({ repoPath: repo, scope: "all", limit: 37 })).resolves.toMatchObject({ rows: topology.slice(0, 37) });
+  }, 30_000);
+
   // The common directory exactly as the service sees it. Git for Windows
   // reports the long path even when the repository was opened through an
   // 8.3 short name such as the runner's C:\Users\RUNNER~1\AppData\Local\Temp.

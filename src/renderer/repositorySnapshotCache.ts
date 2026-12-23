@@ -1,4 +1,4 @@
-import type { CommitHistoryScope, GitCommitGraphRow, RepoSummary } from "../shared/types";
+import type { CommitHistoryOrder, CommitHistoryScope, GitCommitGraphRow, RepoSummary } from "../shared/types";
 
 export const REPOSITORY_SNAPSHOT_MAX_ENTRIES = 4;
 export const REPOSITORY_SNAPSHOT_MAX_FILES_PER_ENTRY = 10_000;
@@ -14,6 +14,7 @@ export interface RepositorySnapshot {
   historyTipsToken: string | null;
   historyHasMore: boolean;
   historyScope: CommitHistoryScope;
+  historyOrder: CommitHistoryOrder;
   selection: SnapshotSelection | null;
   activeView: "status" | "history";
   stale: ReadonlySet<SnapshotSection>;
@@ -46,6 +47,7 @@ export class RepositorySnapshotCache {
       historyTipsToken: snapshot.historyTipsToken,
       historyHasMore: snapshot.historyHasMore || snapshot.history.length > history.length,
       historyScope: snapshot.historyScope,
+      historyOrder: snapshot.historyOrder,
       selection,
       activeView: snapshot.activeView,
       stale: new Set<SnapshotSection>(["identity", "status", "metadata"]),

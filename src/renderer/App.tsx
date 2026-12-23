@@ -163,6 +163,7 @@ import type {
   AppSettings,
   AppUiFont,
   AppUpdateState,
+  CommitHistoryOrder,
   CommitHistoryScope,
   CommitPlanValidationRequest,
   CommitPlanValidationResult,
@@ -371,6 +372,22 @@ import { StashesView } from "./StashesView";
 import { AnalyticsView } from "./AnalyticsView";
 import { StartupScreen } from "./StartupScreen";
 import { attachCommitGraphHover } from "./commitGraphHover";
+import {
+  buildHistoryDays,
+  buildHistoryGraphRows,
+  buildHistoryListRows,
+  formatHistoryDay,
+  formatHistoryDayCount,
+  formatHistoryDaySummary,
+  getHistoryListRowKey,
+  getHistoryOrder,
+  getLocalDate,
+  HISTORY_GROUPING_OPTIONS,
+  isHistoryDayKey,
+  usePersistentHistoryGrouping,
+  type HistoryDay,
+  type HistoryGrouping
+} from "./historyGrouping";
 import { HISTORY_ROW_HEIGHT_OPTIONS, HISTORY_ROW_HEIGHTS, usePersistentHistoryRowHeight } from "./historyRowHeight";
 import { VisualEffectsProvider, defaultVisualPreferences, useVisualEffects } from "./VisualEffects";
 import { StartLayout } from "./StartLayout";
@@ -562,6 +579,8 @@ interface AppState {
   /** The view in the single guest slot of the view switch. It stays while Changes or History is active. */
   guestView: GuestView | null;
   historyScope: CommitHistoryScope;
+  /** The order the loaded `history` rows are in. It lags the grouping choice until the rows are read again. */
+  historyOrder: CommitHistoryOrder;
   history: GitCommitGraphRow[];
   /** Identifies the listing `history` came from, so later pages can extend it. */
   historyTipsToken: string | null;
@@ -1004,6 +1023,7 @@ const initialState: AppState = {
   activeView: "status",
   guestView: null,
   historyScope: "current",
+  historyOrder: "topology",
   history: [],
   historyTipsToken: null,
   historyLoading: false,
@@ -1045,6 +1065,8 @@ const initialWindowState: AppWindowState = {
 
 export function App({ initialAppSettings = null }: { initialAppSettings?: AppSettings | null } = {}): ReactNode {
   const [state, setState] = useState<AppState>(() => ({ ...initialState, appSettings: initialAppSettings }));
+  const [historyGrouping, setHistoryGrouping] = usePersistentHistoryGrouping();
+  const historyGroupingRef = useRef(historyGrouping);
   const [activityLogStore] = useState(() => new ActivityLogStore());
   const [operationProgressStore] = useState(() => new OperationProgressStore());
   const activityLogAttention = useSyncExternalStore(
@@ -1636,7 +1658,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     if (loadMore && (current.historyLoading || !current.historyHasMore)) return false;
 
-    if (current.historyLoaded && !force) {
+    const order = getHistoryOrder(historyGroupingRef.current);
+    const orderChanged = current.historyOrder !== order;
+    if (current.historyLoaded && !force && !orderChanged) {
       return true;
     }
 
@@ -1646,7 +1670,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const baseHasMore = current.historyHasMore;
     // Extend or refresh the loaded rows only while the listing they came from
     // is unchanged. Otherwise reread the full prefix so graph order stays exact.
-    let read = planHistoryRead(baseHistory, current.historyTipsToken, loadMore);
+    let read = orderChanged
+      ? fullHistoryRead(baseHistory.length, loadMore)
+      : planHistoryRead(baseHistory, current.historyTipsToken, loadMore);
     const repoRequestId = requestIds.current.repo;
 
     preloadedHistoryRequestId.current = null;
@@ -1666,6 +1692,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath,
         ...historyReadRequest(nextRead),
         scope,
+        order,
         requestId: repositoryReadRequestId("history", requestId)
       });
       let page = await readPage(read);
@@ -1700,6 +1727,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (selectionChanged && latest.selectedCommitHash) invalidateCommitDetailReads();
       updateState(selectionChanged ? {
         history,
+        historyOrder: order,
         historyTipsToken: applied.tipsToken,
         historyHasMore: applied.hasMore,
         historyLoaded: true,
@@ -1714,6 +1742,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         commitFileDiffError: ""
       } : {
         history,
+        historyOrder: order,
         historyTipsToken: applied.tipsToken,
         historyHasMore: applied.hasMore,
         historyLoaded: true,
@@ -1826,6 +1855,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     });
     void loadCommitHistory(false);
   }, [ensureTrustedRepo, invalidateCommitDetailReads, loadCommitHistory, updateState]);
+
+  const changeHistoryGrouping = useCallback((grouping: HistoryGrouping): void => {
+    setHistoryGrouping(grouping);
+    historyGroupingRef.current = grouping;
+    // The rows stay on screen in their old order until the new listing replaces them.
+    // Forcing the read also cancels one still running for the previous choice.
+    if (stateRef.current.summary?.isValid) void loadCommitHistory(true);
+  }, [loadCommitHistory, setHistoryGrouping]);
 
   const loadSelectedDiff = useCallback(async (selectionOverride?: FileSelection): Promise<void> => {
     const selection = selectionOverride ?? stateRef.current.selection;
@@ -2480,6 +2517,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         historyTipsToken: leaving.historyTipsToken,
         historyHasMore: leaving.historyHasMore,
         historyScope: leaving.historyScope,
+        historyOrder: leaving.historyOrder,
         selection: leaving.selection,
         activeView: leaving.activeView === "history" ? "history" : "status"
       });
@@ -2595,7 +2633,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       diffLoading: false,
       diffChanged: false
       }));
-      const restored = cached ? { ...reset, history: cached.history, historyTipsToken: cached.historyTipsToken, historyScope: cached.historyScope, historyLoaded: cached.history.length > 0, historyHasMore: cached.historyHasMore, selection: cached.selection } : reset;
+      const restored = cached ? { ...reset, history: cached.history, historyTipsToken: cached.historyTipsToken, historyScope: cached.historyScope, historyOrder: cached.historyOrder, historyLoaded: cached.history.length > 0, historyHasMore: cached.historyHasMore, selection: cached.selection } : reset;
       return options.location ? { ...restored, ...options.location } : restored;
     });
 
@@ -8657,6 +8695,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   active={state.activeView === "history"}
                   summary={state.summary}
                   historyScope={state.historyScope}
+                  historyGrouping={historyGrouping}
+                  historyOrder={state.historyOrder}
                   history={state.history}
                   historyHasMore={state.historyHasMore}
                   onLoadMoreHistory={handleLoadMoreHistory}
@@ -8681,6 +8721,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   onRetryInsights={historyInsights.retry}
                   onOpenExternalUrl={openExternalUrl}
                   onHistoryScopeChange={changeHistoryScope}
+                  onHistoryGroupingChange={changeHistoryGrouping}
                   onSelectCommit={selectCommit}
                   onSelectCommitFile={selectCommitFile}
                   onCopyCommit={copyCommitShaToClipboard}
@@ -11803,6 +11844,9 @@ interface HistoryViewProps {
   active: boolean;
   summary: RepoSummary | null;
   historyScope: CommitHistoryScope;
+  historyGrouping: HistoryGrouping;
+  /** The order the rows in `history` are in. Day headings wait for rows in date order. */
+  historyOrder: CommitHistoryOrder;
   history: GitCommitGraphRow[];
   historyLoading: boolean;
   historyLoadingMore: boolean;
@@ -11829,6 +11873,7 @@ interface HistoryViewProps {
   onRetryInsights: () => void;
   onOpenExternalUrl: (url: string) => void;
   onHistoryScopeChange: (scope: CommitHistoryScope) => void;
+  onHistoryGroupingChange: (grouping: HistoryGrouping) => void;
   onSelectCommit: (hash: string) => void;
   onSelectCommitFile: (filePath: string) => void;
   onCopyCommit: (commit: Pick<GitCommitGraphRow, "hash">) => Promise<void>;
@@ -11851,9 +11896,13 @@ function areHistoryViewPropsEqual(previous: HistoryViewProps, next: HistoryViewP
   return true;
 }
 
+const NO_CLOSED_DAYS: ReadonlySet<string> = new Set();
+
 const HistoryView = memo(function HistoryView({
   summary,
   historyScope,
+  historyGrouping,
+  historyOrder,
   history,
   historyLoading,
   historyLoadingMore,
@@ -11880,6 +11929,7 @@ const HistoryView = memo(function HistoryView({
   onRetryInsights,
   onOpenExternalUrl,
   onHistoryScopeChange,
+  onHistoryGroupingChange,
   onSelectCommit,
   onSelectCommitFile,
   onCommitContextAction,
@@ -11895,11 +11945,36 @@ const HistoryView = memo(function HistoryView({
   const [rowHeight, setRowHeight] = usePersistentHistoryRowHeight();
   const rowHeightPixels = HISTORY_ROW_HEIGHTS[rowHeight];
   const compactRows = rowHeight === "compact";
-  const graphLayout = useMemo(() => buildCommitGraphLayout(
-    history,
-    graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined,
-    rowHeightPixels
-  ), [history, graphMainBranch, graphMainRemote, rowHeightPixels]);
+  const grouped = historyGrouping === "day" && historyOrder === "date";
+  const historyRepoPath = summary?.repoPath ?? "";
+  const [closedDaysState, setClosedDaysState] = useState({ repoPath: historyRepoPath, keys: NO_CLOSED_DAYS });
+  const closedDays = closedDaysState.repoPath === historyRepoPath ? closedDaysState.keys : NO_CLOSED_DAYS;
+  const setDayOpen = useCallback((key: string, open: boolean) => {
+    setClosedDaysState((current) => {
+      const keys = new Set(current.repoPath === historyRepoPath ? current.keys : NO_CLOSED_DAYS);
+      if (open) keys.delete(key);
+      else keys.add(key);
+      return { repoPath: historyRepoPath, keys };
+    });
+  }, [historyRepoPath]);
+  const historyDays = useMemo(() => grouped ? buildHistoryDays(history) : null, [grouped, history]);
+  // A commit opened from elsewhere, such as a parent link, must not stay hidden in a closed day.
+  // This runs during render so the list first sees the new selection together with its row.
+  const [revealedCommitHash, setRevealedCommitHash] = useState(selectedCommitHash);
+  if (revealedCommitHash !== selectedCommitHash) {
+    setRevealedCommitHash(selectedCommitHash);
+    const closedDay = closedDays.size > 0
+      ? historyDays?.find((day) => closedDays.has(day.key) && day.commits.some((commit) => commit.hash === selectedCommitHash))
+      : undefined;
+    if (closedDay) setDayOpen(closedDay.key, true);
+  }
+  const listRows = useMemo(() => buildHistoryListRows(history, historyDays, closedDays), [history, historyDays, closedDays]);
+  const graphLayout = useMemo(() => {
+    const mainBranchRefs = graphMainBranch && graphMainRemote ? [graphMainBranch, graphMainRemote] : undefined;
+    return buildCommitGraphLayout(buildHistoryGraphRows(listRows, mainBranchRefs), mainBranchRefs, rowHeightPixels);
+  }, [listRows, graphMainBranch, graphMainRemote, rowHeightPixels]);
+  const today = getLocalDate(new Date());
+  const lastDayKey = historyHasMore ? historyDays?.at(-1)?.key : undefined;
   const associations = useMemo(() => createCommitAssociationMap(insights), [insights]);
   const columnLayout = usePersistentColumnLayout("githead.column-layout.history", HISTORY_COLUMNS);
   const columnVisibility = columnLayout.layout.visibility;
@@ -11926,6 +12001,29 @@ const HistoryView = memo(function HistoryView({
     // The list padding (8px) plus the row padding (4px), measured from the list column edge.
     "--history-graph-offset": "calc(12px)"
   } as CSSProperties;
+
+  const renderCommitRow = (commit: GitCommitGraphRow, index: number, virtualRowProps: VirtualRowProps): ReactNode => (
+    <HistoryRow
+      commit={commit}
+      graphWidth={graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH}
+      grouped={grouped}
+      compact={compactRows}
+      selected={commit.hash === selectedCommitHash}
+      tagsEnabled={tagsEnabled}
+      containedInCurrentBranch={containedInCurrentBranch}
+      allowCherryPickingContainedCommits={allowCherryPickingContainedCommits}
+      isHead={commit.hash === currentHeadHash}
+      amendDisabled={disabled}
+      amendDisabledReason={amendDisabledReason}
+      {...(associations.get(commit.hash) ? { association: associations.get(commit.hash)! } : {})}
+      onOpenExternalUrl={onOpenExternalUrl}
+      onSelectCommit={onSelectCommit}
+      onOpenDetail={openDetail}
+      onCommitContextAction={onCommitContextAction}
+      columnVisibility={columnVisibility}
+      virtualRowProps={virtualRowProps}
+    />
+  );
 
   const list = (
     <section style={historyStyle} className="history-list-column grid h-full min-h-0 grid-rows-[auto_minmax(0,1fr)]" aria-label="Commit list" onScrollCapture={(event) => {
@@ -11954,6 +12052,15 @@ const HistoryView = memo(function HistoryView({
               <DropdownMenuLabel>Row height</DropdownMenuLabel>
               <DropdownMenuRadioGroup value={rowHeight} onValueChange={(value) => setRowHeight(value === "compact" ? "compact" : "comfortable")}>
                 {HISTORY_ROW_HEIGHT_OPTIONS.map((option) => (
+                  <DropdownMenuRadioItem key={option.value} value={option.value} onSelect={(event) => event.preventDefault()}>
+                    {option.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>Group by</DropdownMenuLabel>
+              <DropdownMenuRadioGroup value={historyGrouping} onValueChange={(value) => onHistoryGroupingChange(value === "day" ? "day" : "none")}>
+                {HISTORY_GROUPING_OPTIONS.map((option) => (
                   <DropdownMenuRadioItem key={option.value} value={option.value} onSelect={(event) => event.preventDefault()}>
                     {option.label}
                   </DropdownMenuRadioItem>
@@ -11994,8 +12101,9 @@ const HistoryView = memo(function HistoryView({
               </div>
             ) : null}
             <FixedSizeVirtualList
-              items={history}
-              itemKey={getHistoryCommitKey}
+              items={listRows}
+              itemKey={getHistoryListRowKey}
+              role={grouped ? "tree" : "listbox"}
               rowHeight={rowHeightPixels}
               overscan={6}
               ariaLabel="Commit history"
@@ -12010,27 +12118,17 @@ const HistoryView = memo(function HistoryView({
                   visibleEndRow={range.end}
                 />
               ) : null}
-              renderItem={(commit, index, virtualRowProps) => (
-                <HistoryRow
-                  commit={commit}
-                  graphWidth={graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH}
-                  compact={compactRows}
-                  selected={commit.hash === selectedCommitHash}
-                  tagsEnabled={tagsEnabled}
-                  containedInCurrentBranch={containedInCurrentBranch}
-                  allowCherryPickingContainedCommits={allowCherryPickingContainedCommits}
-                  isHead={commit.hash === currentHeadHash}
-                  amendDisabled={disabled}
-                  amendDisabledReason={amendDisabledReason}
-                  {...(associations.get(commit.hash) ? { association: associations.get(commit.hash)! } : {})}
-                  onOpenExternalUrl={onOpenExternalUrl}
-                  onSelectCommit={onSelectCommit}
-                  onOpenDetail={openDetail}
-                  onCommitContextAction={onCommitContextAction}
-                  columnVisibility={columnVisibility}
+              renderItem={(row, index, virtualRowProps) => row.kind === "day" ? (
+                <HistoryDayRow
+                  day={row.day}
+                  open={row.open}
+                  label={formatHistoryDay(row.day.date, today)}
+                  partial={row.key === lastDayKey}
+                  graphWidth={graphVisible ? graphLayout.rowWidths[index] ?? COMMIT_GRAPH_MIN_WIDTH : null}
+                  onOpenChange={setDayOpen}
                   virtualRowProps={virtualRowProps}
                 />
-              )}
+              ) : renderCommitRow(row.commit, index, virtualRowProps)}
             />
             {historyHasMore ? (
               <div className="history-load-more">
@@ -12163,7 +12261,8 @@ function createCommitRowFromDetails(details: GitCommitDetails): GitCommitGraphRo
     authorName: details.authorName,
     authorEmail: details.authorEmail,
     authorDate: details.authorDate,
-    relativeDate: ""
+    relativeDate: "",
+    committerDate: details.authorDate
   };
 }
 
@@ -13068,6 +13167,8 @@ function GitHubListFooter({ label, nextPage, loading, error, disabled, onLoadMor
 /** Nodes are hollow rings in the lane colour; the selected node is filled and ringed. */
 const COMMIT_GRAPH_DOT_RADIUS = 4.5;
 const COMMIT_GRAPH_SELECTION_RADIUS = 7;
+/** A closed day is a filled square that stands for its commits. */
+const COMMIT_GRAPH_DAY_SIZE = 11;
 
 const CommitGraphSvg = memo(function CommitGraphSvg({
   layout,
@@ -13090,6 +13191,9 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
   }, [hoverEnabled, layout, visibleStartRow, visibleEndRow]);
   const visibleEdges = useMemo(() => layout.edges.filter((edge) => (
     edge.fromRow < visibleEndRow && edge.toRow >= visibleStartRow
+  )), [layout, visibleEndRow, visibleStartRow]);
+  const visibleNodes = useMemo(() => layout.nodes.filter((node) => (
+    node.row >= visibleStartRow && node.row < visibleEndRow
   )), [layout, visibleEndRow, visibleStartRow]);
   const top = visibleStartRow * layout.rowHeight;
   const height = (visibleEndRow - visibleStartRow) * layout.rowHeight;
@@ -13131,7 +13235,18 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
         ))}
       </g>
       <g className="commit-graph-nodes">
-        {layout.nodes.slice(visibleStartRow, visibleEndRow).map((node) => (
+        {visibleNodes.map((node) => isHistoryDayKey(node.hash) ? (
+          <rect
+            key={node.hash}
+            data-testid="commit-graph-day"
+            className={`commit-graph-node commit-graph-day lane-${node.lane % COMMIT_GRAPH_COLOR_COUNT}`}
+            x={node.x - COMMIT_GRAPH_DAY_SIZE / 2}
+            y={node.y - COMMIT_GRAPH_DAY_SIZE / 2}
+            width={COMMIT_GRAPH_DAY_SIZE}
+            height={COMMIT_GRAPH_DAY_SIZE}
+            rx={3}
+          />
+        ) : (
           <g
             key={node.hash}
             data-graph-hash={node.hash}
@@ -13150,12 +13265,77 @@ const CommitGraphSvg = memo(function CommitGraphSvg({
   );
 });
 
+interface HistoryDayRowProps {
+  day: HistoryDay;
+  open: boolean;
+  label: string;
+  /** More of this day can be on the next page. */
+  partial: boolean;
+  /** The width of the lanes that cross this row, or null while the graph is hidden. */
+  graphWidth: number | null;
+  onOpenChange: (key: string, open: boolean) => void;
+  virtualRowProps: VirtualRowProps;
+}
+
+const HistoryDayRow = memo(function HistoryDayRow({
+  day,
+  open,
+  label,
+  partial,
+  graphWidth,
+  onOpenChange,
+  virtualRowProps
+}: HistoryDayRowProps): ReactNode {
+  const summary = formatHistoryDaySummary(day);
+  const toggle = (): void => onOpenChange(day.key, !open);
+  return (
+    <div
+      className={`history-row history-day-row ${open ? "is-open" : ""}`}
+      role="treeitem"
+      aria-level={1}
+      aria-expanded={open}
+      aria-selected={false}
+      tabIndex={0}
+      data-virtual-index={virtualRowProps["aria-posinset"] - 1}
+      {...virtualRowProps}
+      onClick={toggle}
+      onKeyDown={(event) => {
+        const next = event.key === "Enter" || event.key === " " ? !open
+          : event.key === "ArrowRight" ? true
+            : event.key === "ArrowLeft" ? false
+              : null;
+        if (next === null) return;
+        event.preventDefault();
+        if (next !== open) onOpenChange(day.key, next);
+      }}
+    >
+      {graphWidth === null ? null : <span className="history-graph-cell" style={{ "--history-graph-width": `${graphWidth}px` } as CSSProperties} aria-hidden="true" />}
+      <span className="history-day-content">
+        <span className="history-day-label">{label}</span>
+        {summary ? <span className="history-day-summary">{summary}</span> : null}
+      </span>
+      <span className="history-day-count">{formatHistoryDayCount(day, partial)}</span>
+      <ChevronRight className="history-day-chevron" aria-hidden="true" />
+    </div>
+  );
+}, (previous, next) => (
+  previous.day === next.day
+  && previous.open === next.open
+  && previous.label === next.label
+  && previous.partial === next.partial
+  && previous.graphWidth === next.graphWidth
+  && previous.onOpenChange === next.onOpenChange
+  && areVirtualRowPropsEqual(previous.virtualRowProps, next.virtualRowProps)
+));
+
 interface HistoryRowProps {
   commit: GitCommitGraphRow;
   /** The width of the lanes that cross this row, in pixels. */
   graphWidth: number;
   /** Shows one line instead of the subject over a caption. */
   compact: boolean;
+  /** The row is under a day heading, so the list is a tree. */
+  grouped: boolean;
   selected: boolean;
   tagsEnabled: boolean;
   containedInCurrentBranch: boolean;
@@ -13177,6 +13357,7 @@ const HistoryRow = memo(function HistoryRow({
   commit,
   graphWidth,
   compact,
+  grouped,
   selected,
   tagsEnabled,
   containedInCurrentBranch,
@@ -13215,7 +13396,8 @@ const HistoryRow = memo(function HistoryRow({
       >
         <div
           className={`history-row ${selected ? "is-selected" : ""}`}
-          role="option"
+          role={grouped ? "treeitem" : "option"}
+          aria-level={grouped ? 2 : undefined}
           tabIndex={0}
           aria-selected={selected}
           data-commit-hash={commit.hash}
@@ -15130,6 +15312,7 @@ function areHistoryRowPropsEqual(previous: HistoryRowProps, next: HistoryRowProp
   return previous.commit === next.commit
     && previous.graphWidth === next.graphWidth
     && previous.compact === next.compact
+    && previous.grouped === next.grouped
     && previous.selected === next.selected
     && previous.tagsEnabled === next.tagsEnabled
     && previous.containedInCurrentBranch === next.containedInCurrentBranch
@@ -15192,6 +15375,7 @@ function areCommitHistoryRowsEqual(left: GitCommitGraphRow, right: GitCommitGrap
     && left.authorEmail === right.authorEmail
     && left.authorDate === right.authorDate
     && left.relativeDate === right.relativeDate
+    && left.committerDate === right.committerDate
     && areStringArraysEqual(left.parents, right.parents)
     && left.refs.length === right.refs.length
     && left.refs.every((ref, index) => ref.name === right.refs[index]?.name && ref.kind === right.refs[index]?.kind);
@@ -15383,10 +15567,6 @@ function shouldOfferPublishAfterFailedPush(result: GitRunResult, summary: RepoSu
 }
 
 const EMPTY_STATUS_FILE_TREE_ROWS: StatusFileTreeRow[] = [];
-
-function getHistoryCommitKey(commit: GitCommitGraphRow): string {
-  return commit.hash;
-}
 
 function isFileOnSide(file: GitStatusFile, side: GitDiffSide): boolean {
   return side === "staged" ? file.isStaged : file.isUnstaged;

@@ -2920,7 +2920,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).not.toContain("--branches");
     expect(runner.calls.at(-1)?.args).not.toContain("--remotes");
     expect(runner.calls.at(-1)?.args).not.toContain("--tags");
-    expect(runner.calls.at(-1)?.args).toContain("--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1e");
+    expect(runner.calls.at(-1)?.args).toContain("--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1f%cI%x1e");
     expect(history).toEqual([
       expect.objectContaining({
         hash: oid,

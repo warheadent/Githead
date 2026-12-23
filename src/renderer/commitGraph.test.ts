@@ -300,6 +300,25 @@ describe("commit graph layout", () => {
       .toBe("M 14 14 C 14 21, 32 21, 32 28 L 32 70");
   });
 
+  it("runs tracks through rows without a commit", () => {
+    const layout = buildCommitGraphLayout([
+      null,
+      createCommit("merge", ["main", "topic"]),
+      null,
+      createCommit("topic", ["base"]),
+      createCommit("main", ["base"]),
+      null,
+      createCommit("base")
+    ]);
+
+    expect(layout.nodes.map((node) => [node.hash, node.row, node.lane])).toEqual([["merge", 1, 0], ["topic", 3, 1], ["main", 4, 0], ["base", 6, 0]]);
+    expect(layout.height).toBe(7 * COMMIT_GRAPH_ROW_HEIGHT);
+    expect(layout.edges.find((edge) => edge.id === "merge:topic")).toMatchObject({ fromRow: 1, toRow: 3 });
+    const flat = COMMIT_GRAPH_MIN_WIDTH;
+    const two = COMMIT_GRAPH_PADDING_X * 2 + COMMIT_GRAPH_LANE_WIDTH;
+    expect(layout.rowWidths).toEqual([flat, two, two, two, two, two, two]);
+  });
+
   it("handles an empty history", () => {
     expect(buildCommitGraphLayout([])).toMatchObject({
       width: COMMIT_GRAPH_MIN_WIDTH, height: 0, nodes: [], edges: []
@@ -382,6 +401,7 @@ function createCommit(hash: string, parents: string[] = []): GitCommitGraphRow {
     authorName: "Taylor Bombay",
     authorEmail: "taylor@example.test",
     authorDate: "2026-05-26T21:42:20-07:00",
-    relativeDate: "2 hours ago"
+    relativeDate: "2 hours ago",
+    committerDate: "2026-05-26T21:42:20-07:00"
   };
 }
