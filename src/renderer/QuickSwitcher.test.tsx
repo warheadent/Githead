@@ -166,6 +166,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("QuickSwitcher pull requests", () => {
+  const pullRequest = (number: number, state: string, draft = false) => ({
+    number, title: `PR ${number}`, state, draft, url: `https://github.com/acme/githead/pull/${number}`,
+    baseRepositoryFullName: "acme/githead", headRepositoryFullName: "acme/githead", headBranch: "release", headSha: ""
+  });
+
+  it.each([
+    ["open", false, "open"], ["open", true, "draft"], ["merged", false, "merged"], ["closed", true, "closed"]
+  ])("shows a %s pull request (draft: %s) as %s", async (state, draft, expected) => {
+    const sections = buildQuickSwitcherSections("branches", createInput());
+    render(<TooltipProvider><QuickSwitcher mode="branches" sections={sections} query="" onQueryChange={vi.fn()} onSelect={vi.fn()} onClose={vi.fn()}
+      onModeChange={vi.fn()} branchPullRequests={new Map([["remote:origin/release", [pullRequest(7, state, draft), pullRequest(5, "closed")]]])} /></TooltipProvider>);
+    const row = screen.getByRole("option", { name: new RegExp(`pull request #7 ${expected}, pull request #5 closed$`) });
+    const chip = row.querySelector(".quick-switcher-option-pr");
+    expect(chip?.querySelector("[data-pr-state]")?.getAttribute("data-pr-state")).toBe(expected);
+    expect(chip?.textContent).toBe("#7+1");
+    expect(document.querySelectorAll(".quick-switcher-option-pr")).toHaveLength(1);
+    fireEvent.pointerMove(chip!);
+    expect((await screen.findByRole("tooltip")).textContent).toBe(`#7PR 7 ${expected}#5PR 5 closed`);
+  });
+});
+
 describe("QuickSwitcher", () => {
   it("names the dialog, the search field and the one results listbox, and labels each section group", () => {
     renderSwitcher();
