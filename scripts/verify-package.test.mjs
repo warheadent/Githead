@@ -11,10 +11,10 @@ const VALID_ENTRIES = [
   "dist/main/main/main.js",
   "dist/main/main/preload.js",
   "dist/main/main/process-host.js",
+  "dist/main/main/third-party-licenses.md",
   "dist/renderer/index.html",
   "resources/icon.png",
   "resources/icon.ico",
-  "node_modules/@sentry/electron/package.json",
   "node_modules/electron-updater/package.json",
   "package.json"
 ];
@@ -30,16 +30,18 @@ describe("package verification", () => {
     );
   });
 
-  it("rejects application source maps and renderer-only dependencies", () => {
+  it("rejects application source maps and bundled dependencies", () => {
     const errors = inspectAsarEntries([
       ...VALID_ENTRIES,
       "dist/renderer/assets/index.js.map",
-      "node_modules/pele/package.json"
+      "node_modules/pele/package.json",
+      "node_modules/@sentry/electron/package.json"
     ]);
 
     expect(errors).toEqual([
       "Packaged source maps: dist/renderer/assets/index.js.map",
-      "Packaged renderer-only dependency: pele"
+      "Packaged a dependency that is already bundled: @sentry/electron",
+      "Packaged a dependency that is already bundled: pele"
     ]);
   });
 
