@@ -50,8 +50,14 @@ afterEach(async () => {
 
 describe("staged diff sample with real Git", () => {
   it("matches the whole diff for many small files", async () => {
-    await Promise.all(Array.from({ length: 1_200 }, (_, i) => write(`src/dir${i % 20}/file${i}.ts`, `export const v${i} = ${i};\n`)));
-    git("add", "-A");
+    // Two commands instead of 1,200 file writes, which take over 15 s on Windows CI.
+    const files = Array.from({ length: 1_200 }, (_, i) => {
+      const content = `export const v${i} = ${i};\n`;
+      return `M 100644 inline src/dir${i % 20}/file${i}.ts\ndata ${content.length}\n${content}\n`;
+    });
+    const commit = `commit refs/heads/many\ncommitter Githead <githead@example.com> 0 +0000\ndata 0\nfrom ${git("rev-parse", "HEAD").trim()}\n`;
+    execFileSync("git", ["-C", repo, "fast-import", "--quiet"], { input: commit + files.join("") });
+    git("read-tree", "refs/heads/many");
     const { whole, sample } = await expectSampleMatches();
     expect(whole.match(/^diff --git /gm)).toHaveLength(1_200);
     expect(sample.warning).not.toBe("");
@@ -144,13 +150,17 @@ describe("staged diff sample with real Git", () => {
     git("add", "large.txt");
     const runner = new CancellableProcessRunner(new NodeProcessRunner());
     const controller = new AbortController();
-    let received = 0;
-    const result = await runner.runWithSignal(controller.signal, () => new GitService(runner).streamStagedDiff(repo, (text) => {
-      received += text.length;
+    const childProcesses = () => process.getActiveResourcesInfo().filter((resource) => resource === "ProcessWrap").length;
+    const before = childProcesses();
+    let during = 0;
+    // Git still has most of the diff to write when the first chunk arrives, so it cannot have finished.
+    const result = await runner.runWithSignal(controller.signal, () => new GitService(runner).streamStagedDiff(repo, () => {
+      during ||= childProcesses();
       controller.abort();
     }));
     expect(result.exitCode).toBe(-1);
     expect(result.stderr).toContain("cancelled");
-    expect(received).toBeLessThan(30_000_000);
+    expect(during).toBeGreaterThan(before);
+    expect(childProcesses()).toBe(before);
   });
 });

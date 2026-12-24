@@ -3777,7 +3777,7 @@ export class GitService {
 
   /**
    * Delivers the same text as `getStagedDiff` in chunks, without buffering it.
-   * The result's stdout is empty.
+   * The result's stdout is empty. The text is only complete when the exit code is 0.
    */
   async streamStagedDiff(repoPath: string, onText: (text: string) => void): Promise<GitOperationResult> {
     const validation = await this.validateRepo(repoPath);
@@ -3791,7 +3791,10 @@ export class GitService {
         if (stream === "stdout") onText(text);
       }
     });
-    return createProcessOperationResult(repoPath, result);
+    // A stopped command reports whatever exit code the platform gives it: 1
+    // after taskkill on Windows, or 0 when Git ended just before the signal.
+    const interrupted = (result.terminationReason ?? "exited") !== "exited";
+    return createProcessOperationResult(repoPath, interrupted ? { ...result, exitCode: -1 } : result);
   }
 
   /**

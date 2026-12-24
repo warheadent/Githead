@@ -297,6 +297,24 @@ describe("CommitMessageService", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("never sends a cancelled, partly read staged diff to the provider", async () => {
+    for (const exitCode of [-1, 0, 1]) {
+      const { service, calls, gitService } = createService({ diff: "unused" });
+      const controller = new AbortController();
+      Object.assign(gitService, {
+        getStagedChangesFingerprint: async () => "one",
+        streamStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+          onText("diff --git a/a b/a\n+partial");
+          controller.abort();
+          return { repoPath, exitCode, stdout: "", stderr: "" };
+        }
+      });
+      await expect(service.generateCommitMessage({ repoPath: "D:\\Repo" }, controller.signal))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
   it("passes cancellation to reasoning capability lookup", async () => {
     const controller = new AbortController();
     let receivedSignal: AbortSignal | undefined;
