@@ -20,6 +20,12 @@ interface RunnerCall {
   options?: ProcessRunOptions;
 }
 
+/** The calls of an action itself, without the read that records its result as a remote check. */
+function actionCalls(runner: FakeRunner): RunnerCall[] {
+  const last = runner.calls.at(-1);
+  return last?.args.includes("symbolic-ref") ? runner.calls.slice(0, -1) : runner.calls;
+}
+
 class FakeRunner implements ProcessRunner {
   readonly calls: RunnerCall[] = [];
 
@@ -835,7 +841,7 @@ describe("GitService", () => {
     });
 
     expect(result.exitCode).toBe(0);
-    expect(runner.calls.at(-1)).toMatchObject({
+    expect(actionCalls(runner).at(-1)).toMatchObject({
       command: "git",
       args: ["-C", "D:\\Repo", "-c", "fetch.prune=true", "fetch", "--all"],
       options: expect.objectContaining({
@@ -865,7 +871,7 @@ describe("GitService", () => {
     expect(result.exitCode).toBe(0);
     expect(result.pullRecovery).toBeUndefined();
     expect(runner.calls.map((call) => call.args)).toContainEqual(["-C", "D:\\Repo", "pull", "--ff-only"]);
-    expect(runner.calls.slice(-2).map((call) => call.args)).toEqual([
+    expect(actionCalls(runner).slice(-2).map((call) => call.args)).toEqual([
       ["-C", "D:\\Repo", "update-ref", "-d", "refs/githead/pull-base/feature/recovery"],
       ["-C", "D:\\Repo", "update-ref", "-d", "refs/githead/pull-head/feature/recovery"]
     ]);
@@ -1040,7 +1046,7 @@ describe("GitService", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("branch pushed\ntags pushed\n");
-    expect(runner.calls.slice(-2)).toMatchObject([
+    expect(actionCalls(runner).slice(-2)).toMatchObject([
       {
         command: "git",
         args: [
@@ -1116,7 +1122,7 @@ describe("GitService", () => {
         tagOutcome: "included-with-branch"
       }
     });
-    expect(runner.calls.at(-1)?.args).toEqual([
+    expect(actionCalls(runner).at(-1)?.args).toEqual([
       "-C", "D:\\Repo", "push", "--follow-tags", "origin"
     ]);
   });
@@ -1138,7 +1144,7 @@ describe("GitService", () => {
       tagPushBehavior: "none",
       tagOutcome: "not-requested"
     });
-    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "push", "origin"]);
+    expect(actionCalls(runner).at(-1)?.args).toEqual(["-C", "D:\\Repo", "push", "origin"]);
   });
 
   it("rejects an option-like configured ordinary push remote", async () => {
@@ -1223,7 +1229,7 @@ describe("GitService", () => {
     const result = await operation;
 
     expect(result.push?.tagPushBehavior).toBe("all");
-    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "push", "origin", "--tags"]);
+    expect(actionCalls(runner).at(-1)?.args).toEqual(["-C", "D:\\Repo", "push", "origin", "--tags"]);
   });
 
   it("reports a tag-phase timeout as partial success and keeps phase output distinct", async () => {
@@ -1286,7 +1292,7 @@ describe("GitService", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("branch pushed\ntags pushed\n");
-    expect(runner.calls.slice(1)).toMatchObject([
+    expect(actionCalls(runner).slice(1)).toMatchObject([
       { args: ["-C", "D:\\Repo", "branch", "--show-current"] },
       { args: ["-C", "D:\\Repo", "remote"] },
       { args: ["-C", "D:\\Repo", "check-ref-format", "--branch", "release/candidate"] },
@@ -1320,7 +1326,7 @@ describe("GitService", () => {
 
       expect(result.exitCode).toBe(0);
       expect(result.push?.remoteName).toBe("upstream");
-      expect(runner.calls.at(-1)?.args).toEqual(expectedArgs);
+      expect(actionCalls(runner).at(-1)?.args).toEqual(expectedArgs);
     }
   });
 
@@ -1730,7 +1736,7 @@ describe("GitService", () => {
         action: "fetch"
       });
 
-      expect(runner.calls.at(-1)?.options?.env).toMatchObject({
+      expect(actionCalls(runner).at(-1)?.options?.env).toMatchObject({
         FORCE_COLOR: "1",
         TERM: "xterm-256color",
         COLORTERM: "truecolor"
