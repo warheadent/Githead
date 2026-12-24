@@ -659,6 +659,40 @@ describe("App", { timeout: 10_000 }, () => {
       }
     });
 
+    it("reads each repository's sync status once at launch and adds linked worktrees after the group scan", async () => {
+      const linked = "D:\\Work\\Linked";
+      const worktree = { head: null, branch: "main", isBare: false, isDetached: false, locked: false, lockReason: null, prunable: false, prunableReason: null };
+      const all = [repoPath, ...otherRepos];
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(...all));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths).map((group) =>
+        group.id === otherRepos[0]
+          ? { ...group, worktrees: [{ ...worktree, path: group.id, isMain: true }, { ...worktree, path: linked, branch: "topic", isMain: false }] }
+          : group));
+      vi.mocked(githead.getRepoSyncStatuses).mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
+      render(<App />);
+      await flushRendererAsync();
+      await waitForRepositoryWorkspace();
+      expect(syncRequests()).toEqual([all, [linked]]);
+    });
+
+    it("retries only the repositories the launch-time sync pass could not read", async () => {
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, ...otherRepos));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths));
+      let finish: (statuses: ReturnType<typeof createRepoSyncStatus>[]) => void = () => {};
+      vi.mocked(githead.getRepoSyncStatuses)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+        .mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
+      render(<App />);
+      await flushRendererAsync();
+      await waitForRepositoryWorkspace();
+      expect(syncRequests()).toHaveLength(1);
+      await act(async () => {
+        finish([createRepoSyncStatus({ repoPath }), createRepoSyncStatus({ repoPath: otherRepos[0]! })]);
+      });
+      await flushRendererAsync();
+      expect(syncRequests().slice(1)).toEqual([[otherRepos[1]]]);
+    });
+
     it("does not probe other recent repositories when the active repository's refs change", async () => {
       await renderWithRecents();
       const groupScans = groupRequests().length;
