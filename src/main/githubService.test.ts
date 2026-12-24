@@ -692,6 +692,57 @@ describe("GitHubService", () => {
   });
 });
 
+describe("GitHubService branch pull requests", () => {
+  const node = (number: number, state = "OPEN") => ({
+    number, title: `PR ${number}`, state, isDraft: false, url: `https://github.com/openai/githead/pull/${number}`,
+    headRefName: "feat/a", headRefOid: "a".repeat(40),
+    baseRepository: { nameWithOwner: "openai/githead" }, headRepository: { nameWithOwner: "openai/githead" }
+  });
+  const payload = (repositoryData: Record<string, unknown>, errors?: unknown[]) => ({ data: { repository: repositoryData }, ...(errors ? { errors } : {}) });
+
+  it("passes branch names as variables and reads every state", async () => {
+    const client = new FakeClient([payload({ branch0: { nodes: [node(2), node(1, "MERGED")] }, branch1: { nodes: [] } })]);
+    const result = await new GitHubService(provider(repository), client).getBranchPullRequests({ repoPath: "/repo", branches: ["feat/a", 'b"){x', "feat/a"] });
+    expect(result).toMatchObject({ ok: true, data: [
+      { branch: "feat/a", pullRequests: [{ number: 2, state: "open" }, { number: 1, state: "merged" }] },
+      { branch: 'b"){x', pullRequests: [] }
+    ] });
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0]?.request?.body).toMatchObject({
+      query: expect.not.stringContaining("{x"), variables: { branch0: "feat/a", branch1: 'b"){x' }
+    });
+  });
+
+  it("batches branches and rejects oversized requests", async () => {
+    const names = Array.from({ length: 45 }, (_, index) => `b${index}`);
+    const empty = payload(Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`branch${index}`, { nodes: [] }])));
+    const client = new FakeClient([empty, empty, empty]);
+    const service = new GitHubService(provider(repository), client);
+    const result = await service.getBranchPullRequests({ repoPath: "/repo", branches: names });
+    expect(result.ok && result.data.map((entry) => entry.branch)).toEqual(names);
+    expect(client.calls).toHaveLength(3);
+    expect(await service.getBranchPullRequests({ repoPath: "/repo", branches: [...names, ...names.map((name) => `x${name}`)] })).toMatchObject({ ok: false });
+  });
+
+  it("caches for a minute, per account, and leaves failed branches unknown", async () => {
+    let now = 1_000;
+    const both = payload({ branch0: { nodes: [node(1)] }, branch1: null }, [{ message: "timeout" }]);
+    const one = payload({ branch0: { nodes: [node(3)] } });
+    const client = new FakeClient([both, one, one, one]);
+    const service = new GitHubService(provider(repository), client, () => now);
+    const first = await service.getBranchPullRequests({ repoPath: "/repo", branches: ["a", "b"] });
+    expect(first.ok && first.data.map((entry) => entry.branch)).toEqual(["a"]);
+    await service.getBranchPullRequests({ repoPath: "/repo", branches: ["a", "b"] });
+    expect(client.calls[1]?.request?.body).toMatchObject({ variables: { branch0: "b" } });
+    now += 61_000;
+    await service.getBranchPullRequests({ repoPath: "/repo", branches: ["a"] });
+    expect(client.calls).toHaveLength(3);
+    client.generation += 1;
+    await service.getBranchPullRequests({ repoPath: "/repo", branches: ["a"] });
+    expect(client.calls).toHaveLength(4);
+  });
+});
+
 describe("GitHubService history insights cache", () => {
   const sha = (index: number) => index.toString(16).padStart(40, "0");
   const range = (count: number, offset = 1) => Array.from({ length: count }, (_, index) => sha(index + offset));

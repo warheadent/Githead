@@ -76,6 +76,7 @@ import type {
   GitHubItemCommentRequest,
   GitHubIssueDetailRequest,
   GitHubIssuesRequest,
+  GitHubBranchPullRequestsRequest,
   GitHubHistoryInsightsRequest,
   GitHubConnectionRequest,
   GitHubDeviceFlowPollRequest,
@@ -218,6 +219,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.commentOnGitHubItem, request) as ReturnType<GitheadApi["commentOnGitHubItem"]>,
   mergeGitHubPullRequest: (request: CoordinatedRequest<GitHubPullRequestMergeRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.mergeGitHubPullRequest, request) as ReturnType<GitheadApi["mergeGitHubPullRequest"]>,
+  getGitHubBranchPullRequests: (request: GitHubBranchPullRequestsRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getGitHubBranchPullRequests, request) as ReturnType<GitheadApi["getGitHubBranchPullRequests"]>,
   getGitHubHistoryInsights: (request: GitHubHistoryInsightsRequest) =>
     ipcRenderer.invoke(IPC_CHANNELS.getGitHubHistoryInsights, request) as ReturnType<GitheadApi["getGitHubHistoryInsights"]>,
   createGitHubPullRequest: (request: CoordinatedRequest<CreatePullRequestRequest>) =>

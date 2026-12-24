@@ -439,6 +439,24 @@ describe("App", { timeout: 10_000 }, () => {
     expect(screen.queryByRole("button", { name: "Create pull request…" })).toBeNull();
   });
 
+  it("shows pull request states in the branch list", async () => {
+    setupPrFlow();
+    vi.mocked(githead.getGitHubBranchPullRequests).mockResolvedValue({
+      ok: true,
+      data: [{ branch: "feature/templates", pullRequests: [{
+        number: 42, title: "Add templates", state: "merged", draft: false, url: "https://github.com/openai/githead/pull/42",
+        baseRepositoryFullName: "openai/githead", headRepositoryFullName: "openai/githead", headBranch: "feature/templates", headSha: "abc"
+      }] }],
+      rateLimit: null
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    expect(githead.getGitHubBranchPullRequests).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Switch branch" }));
+    expect(await screen.findByRole("option", { name: /feature\/templates.*pull request #42 merged/ })).toBeTruthy();
+  });
+
   it("drops the previous branch pull request after a branch switch outside History", async () => {
     setupPrFlow();
     vi.mocked(githead.getGitHubHistoryInsights).mockResolvedValue({

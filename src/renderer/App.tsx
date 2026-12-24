@@ -272,6 +272,7 @@ import { RunStatusIcon, WorkflowRunConsole } from "./WorkflowRunConsole";
 import { formatCompactRelativeUnix, formatDateTime, formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
 import { WorkflowDuration } from "./WorkflowDuration";
 import { DEFAULT_ISSUE_QUERY, DEFAULT_PULL_REQUEST_QUERY, DEFAULT_WORKFLOW_QUERY, filterLoadedWorkflowRuns, sortLoadedWorkflowRuns } from "./githubViewQuery";
+import { useBranchPullRequests } from "./useBranchPullRequests";
 import { useGitHubHistoryInsights } from "./useGitHubHistoryInsights";
 import {
   ColumnVisibilityMenu,
@@ -9541,6 +9542,13 @@ function AppQuickSwitcher({
     () => buildQuickSwitcherSections(mode, { ...sectionInput, searching }),
     [mode, searching, sectionInput]
   );
+  const [visibleItems, setVisibleItems] = useState<readonly QuickSwitcherItem[]>([]);
+  const branchPullRequests = useBranchPullRequests({
+    repoPath: sectionInput.repoPath,
+    summary: sectionInput.summary,
+    items: visibleItems,
+    enabled: mode === "branches"
+  });
 
   return (
     <QuickSwitcher
@@ -9554,6 +9562,8 @@ function AppQuickSwitcher({
       renderItemContextMenu={renderItemContextMenu}
       recentBranches={recentBranches}
       branchFetch={branchFetch}
+      branchPullRequests={branchPullRequests}
+      onVisibleItemsChange={setVisibleItems}
       restoreFocus={restoreFocus}
       upstreamError={upstreamError}
     />
