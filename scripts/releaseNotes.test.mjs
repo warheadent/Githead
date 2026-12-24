@@ -31,7 +31,7 @@ const evidence = [
 describe("release-note generation contract", () => {
   it("builds a structured request with aligned rules", () => {
     const payload = buildReleaseSummaryPayload({
-      model: "anthropic/claude-sonnet-5.6",
+      model: "anthropic/claude-opus-5.6",
       currentTag: "v1.2.3",
       previousTag: "v1.2.2",
       evidence
@@ -40,10 +40,10 @@ describe("release-note generation contract", () => {
     const systemPrompt = payload.messages[0].content;
     const userPrompt = payload.messages[1].content;
 
-    expect(payload.model).toBe("anthropic/claude-sonnet-5.6");
+    expect(payload.model).toBe("anthropic/claude-opus-5.6");
     expect(payload).not.toHaveProperty("temperature");
     expect(payload.provider.require_parameters).toBe(true);
-    expect(payload.reasoning).toEqual({ effort: "medium" });
+    expect(payload.reasoning).toEqual({ effort: "low" });
     expect(payload.max_tokens).toBe(16_000);
     expect(payload.response_format.type).toBe("json_schema");
     expect(systemPrompt).toContain("Write for Git users");
@@ -149,7 +149,7 @@ describe("release-note generation contract", () => {
 
   it("keeps the prompt's good examples valid under validateReleaseNotes", () => {
     const payload = buildReleaseSummaryPayload({
-      model: "anthropic/claude-sonnet-5.6",
+      model: "anthropic/claude-opus-5.6",
       currentTag: "v1.2.3",
       previousTag: "v1.2.2",
       evidence
@@ -249,7 +249,7 @@ describe("release-note generation contract", () => {
 
 describe("generateReleaseNotesBody", () => {
   const repositoryUrl = "https://github.com/warheadent/Githead";
-  const payload = { model: "anthropic/claude-sonnet-5.6", messages: [{ role: "system", content: "rules" }] };
+  const payload = { model: "anthropic/claude-opus-5.6", messages: [{ role: "system", content: "rules" }] };
   const validBody = JSON.stringify({
     actionRequired: [],
     highlights: [{ text: "Githead keeps selected diff text active while syntax colors load.", evidence: ["abc1234"] }]
