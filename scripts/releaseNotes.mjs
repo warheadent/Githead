@@ -48,11 +48,11 @@ export function getHighlightLimit(commitCount) {
 export function buildReleaseSummaryPayload({ model, currentTag, previousTag, evidence }) {
   return {
     model,
-    // Sonnet 5.6 always reasons and accepts an effort level, not a token budget.
+    // Opus 5.6 always reasons and accepts an effort level, not a token budget.
     // Reasoning counts toward this cap, so leave ample room for the JSON after it.
     max_tokens: 16_000,
     reasoning: {
-      effort: "medium"
+      effort: "low"
     },
     provider: {
       require_parameters: true
