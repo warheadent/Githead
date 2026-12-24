@@ -312,6 +312,50 @@ describe("GitHubService", () => {
   });
 
   it.each([
+    { name: "one commit", status: "ahead", aheadBy: 1, behindBy: 0 },
+    { name: "diverged", status: "diverged", aheadBy: 60, behindBy: 4 },
+    { name: "behind with no commits", status: "behind", aheadBy: 0, behindBy: 7 }
+  ])("reads the branch relationship without downloading file patches: $name", async ({ status, aheadBy, behindBy }) => {
+    const base = "b".repeat(40);
+    const head = "a".repeat(40);
+    const comparePath = `/repos/openai/githead/compare/${base}...${head}`;
+    // Larger than the client's response cache limit, as in a pull request with hundreds of files.
+    const files = [{ filename: "src/large.ts", patch: "x".repeat(1_100_000) }];
+    const requests: Array<{ url: URL; status: number }> = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      let payload: unknown = [];
+      if (url.pathname.endsWith("/pulls/24")) payload = { number: 24, state: "open", head: { sha: head }, base: { sha: base } };
+      if (url.pathname.endsWith("/check-runs")) payload = { check_runs: [] };
+      if (url.pathname === comparePath) {
+        // GitHub pages the commits and includes the files on the first page only.
+        const page = Number(url.searchParams.get("page") ?? 1);
+        const perPage = Number(url.searchParams.get("per_page") ?? 250);
+        const commits = Array.from({ length: aheadBy }, (_, index) => ({ sha: String(index) })).slice((page - 1) * perPage, page * perPage);
+        payload = { status, ahead_by: aheadBy, behind_by: behindBy, total_commits: aheadBy, commits, ...(page === 1 ? { files } : {}) };
+      }
+      const etag = `"${url.pathname}${url.search}"`;
+      const unchanged = new Headers(init?.headers).get("If-None-Match") === etag;
+      requests.push({ url, status: unchanged ? 304 : 200 });
+      return unchanged ? new Response(null, { status: 304 }) : Response.json(payload, { headers: { ETag: etag } });
+    });
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: { GITHUB_TOKEN: "token" } });
+    const service = new GitHubService(provider(repository), client);
+    const expected = { ok: true, data: { branchRelationship: status, aheadBy, behindBy } };
+
+    expect(await service.getPullRequestDetail({ repoPath: "/repo", number: 24 })).toMatchObject(expected);
+    const compare = requests.filter(({ url }) => url.pathname === comparePath);
+    expect(compare).toHaveLength(1);
+    expect(Object.fromEntries(compare[0]!.url.searchParams)).toEqual({ per_page: "1", page: "2" });
+
+    // The refresh must revalidate every resource instead of downloading it again.
+    requests.length = 0;
+    expect(await service.getPullRequestDetail({ repoPath: "/repo", number: 24 })).toMatchObject(expected);
+    expect(requests).toHaveLength(8);
+    expect(requests.filter((request) => request.status !== 304)).toEqual([]);
+  });
+
+  it.each([
     { decision: "APPROVED", reviewStatus: "approved", canMerge: true },
     { decision: "CHANGES_REQUESTED", reviewStatus: "changesRequested", canMerge: false },
     { decision: "DISMISSED", reviewStatus: "none", canMerge: true }
