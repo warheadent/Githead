@@ -1,8 +1,49 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdirSync, renameSync, rmSync, type FSWatcher } from "node:fs";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { AsyncRecursiveWatcher } from "./asyncRecursiveWatcher";
+
+const fsState = vi.hoisted(() => ({
+  open: new Set<unknown>(),
+  watchError: null as ((absolutePath: string) => string | null) | null,
+  lstats: 0,
+  activeLstats: 0,
+  maxActiveLstats: 0
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const watch = (target: string, ...rest: unknown[]) => {
+    const code = fsState.watchError?.(target);
+    if (code) throw Object.assign(new Error(code), { code });
+    const watcher = (actual.watch as (...args: unknown[]) => FSWatcher)(target, ...rest);
+    fsState.open.add(watcher);
+    const close = watcher.close.bind(watcher);
+    watcher.close = () => {
+      fsState.open.delete(watcher);
+      close();
+    };
+    return watcher;
+  };
+  return { ...actual, default: { ...actual, watch }, watch };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const countedLstat = async (target: string) => {
+    fsState.lstats += 1;
+    fsState.activeLstats += 1;
+    fsState.maxActiveLstats = Math.max(fsState.maxActiveLstats, fsState.activeLstats);
+    try {
+      return await actual.lstat(target);
+    } finally {
+      fsState.activeLstats -= 1;
+    }
+  };
+  return { ...actual, default: { ...actual, lstat: countedLstat }, lstat: countedLstat };
+});
 
 // Exercises real inotify watches; the watcher is only used on Linux.
 const describeLinux = process.platform === "linux" ? describe : describe.skip;
@@ -16,10 +57,13 @@ describeLinux("AsyncRecursiveWatcher", () => {
     root = await mkdtemp(path.join(tmpdir(), "githead-async-watch-"));
     watcher = null;
     events = [];
+    Object.assign(fsState, { watchError: null, lstats: 0, activeLstats: 0, maxActiveLstats: 0 });
+    fsState.open.clear();
   });
 
   afterEach(async () => {
     watcher?.close();
+    expect(fsState.open.size).toBe(0);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -160,5 +204,165 @@ describeLinux("AsyncRecursiveWatcher", () => {
     await writeFile(path.join(root, "a/file.txt"), "x");
     await settle();
     expect(events).toEqual([]);
+  });
+
+  function watchedPaths(target: AsyncRecursiveWatcher): string[] {
+    return [...(target as unknown as { watchers: Map<string, unknown> }).watchers.keys()].sort();
+  }
+
+  async function waitForPaths(target: AsyncRecursiveWatcher, expected: string[]): Promise<void> {
+    await vi.waitFor(() => expect(watchedPaths(target)).toEqual([...expected].sort()), { timeout: 3_000 });
+    expect(fsState.open.size).toBe(expected.length);
+  }
+
+  async function expectReported(relativePath: string): Promise<void> {
+    events = [];
+    await writeFile(path.join(root, relativePath), "edit");
+    await waitForEvent((filename) => filename === relativePath);
+  }
+
+  it("forgets a subtree without scanning the other watched directories", async () => {
+    await Promise.all(["a/x/deep", "a/y", "ab/x", "a-b"].map((dir) => mkdir(path.join(root, dir), { recursive: true })));
+    const created = start();
+    await created.ready;
+    const { watchers } = created as unknown as { watchers: Map<string, FSWatcher> };
+    const fullScan = () => {
+      throw new Error("Scanned every watched directory");
+    };
+    const scans = { [Symbol.iterator]: fullScan, entries: fullScan, keys: fullScan, forEach: fullScan };
+    Object.assign(watchers, scans);
+    created.prune("a");
+    for (const key of [...Object.keys(scans), Symbol.iterator]) Reflect.deleteProperty(watchers, key);
+
+    expect(watchedPaths(created)).toEqual(["", "a-b", "ab", "ab/x"]);
+    expect(fsState.open.size).toBe(4);
+    const { children } = created as unknown as { children: Map<string, Set<string>> };
+    expect([...children.keys()].sort()).toEqual(["", "ab"]);
+    await expectReported("ab/x/file.txt");
+  });
+
+  it("checks a bounded number of entries at a time while a large tree is deleted", async () => {
+    const directories = Array.from({ length: 300 }, (_, index) => `gone/p${index % 10}/d${index}`);
+    await Promise.all(directories.map((dir) => mkdir(path.join(root, dir), { recursive: true })));
+    await mkdir(path.join(root, "kept"));
+    const created = start();
+    await created.ready;
+    await rm(path.join(root, "gone"), { recursive: true });
+    await waitForPaths(created, ["", "kept"]);
+    expect(fsState.lstats).toBeGreaterThan(0);
+    expect(fsState.maxActiveLstats).toBeLessThanOrEqual(8);
+    await expectReported("kept/file.txt");
+  });
+
+  it("watches a path again when it is deleted and recreated at once", async () => {
+    await mkdir(path.join(root, "a/x"), { recursive: true });
+    const created = start();
+    await created.ready;
+    // Synchronous, so the watcher only sees the events once the new directory exists.
+    rmSync(path.join(root, "a"), { recursive: true });
+    mkdirSync(path.join(root, "a/x"), { recursive: true });
+    await settle();
+    await waitForPaths(created, ["", "a", "a/x"]);
+    await expectReported("a/file.txt");
+    await expectReported("a/x/file.txt");
+  });
+
+  it("follows directories renamed within, out of, and into the tree", async () => {
+    const outside = await mkdtemp(path.join(tmpdir(), "githead-async-watch-outside-"));
+    try {
+      await mkdir(path.join(root, "a/x"), { recursive: true });
+      await mkdir(path.join(root, "ab/y"), { recursive: true });
+      const created = start();
+      await created.ready;
+
+      await rename(path.join(root, "a"), path.join(root, "c"));
+      await waitForPaths(created, ["", "ab", "ab/y", "c", "c/x"]);
+      await expectReported("c/x/file.txt");
+
+      await rename(path.join(root, "c"), path.join(outside, "c"));
+      await waitForPaths(created, ["", "ab", "ab/y"]);
+      events = [];
+      await writeFile(path.join(outside, "c/x/file.txt"), "outside");
+      await settle();
+      expect(events).toEqual([]);
+
+      await rename(path.join(outside, "c"), path.join(root, "ab/c"));
+      await waitForPaths(created, ["", "ab", "ab/c", "ab/c/x", "ab/y"]);
+      await expectReported("ab/c/x/file.txt");
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("follows two directories that swap names", async () => {
+    await mkdir(path.join(root, "a/x"), { recursive: true });
+    await mkdir(path.join(root, "b/y"), { recursive: true });
+    const created = start();
+    await created.ready;
+    renameSync(path.join(root, "a"), path.join(root, "t"));
+    renameSync(path.join(root, "b"), path.join(root, "a"));
+    renameSync(path.join(root, "t"), path.join(root, "b"));
+    await settle();
+    await waitForPaths(created, ["", "a", "a/y", "b", "b/x"]);
+    await expectReported("a/y/file.txt");
+    await expectReported("b/x/file.txt");
+  });
+
+  it("forgets nested directories whichever removal is handled first", async () => {
+    await mkdir(path.join(root, "a/b/c"), { recursive: true });
+    await mkdir(path.join(root, "a/d"), { recursive: true });
+    const created = start();
+    await created.ready;
+    created.prune("a/b/c");
+    created.prune("a/b");
+    expect(watchedPaths(created)).toEqual(["", "a", "a/d"]);
+    created.prune("a");
+    created.prune("a/d");
+    expect(watchedPaths(created)).toEqual([""]);
+    expect(fsState.open.size).toBe(1);
+  });
+
+  it("settles without leaking watches when a tree is deleted during the initial walk", async () => {
+    const directories = Array.from({ length: 200 }, (_, index) => `gone/p${index % 10}/d${index}`);
+    await Promise.all(directories.map((dir) => mkdir(path.join(root, dir), { recursive: true })));
+    await mkdir(path.join(root, "kept"));
+    const created = start();
+    await vi.waitFor(() => expect(created.watchedDirectoryCount).toBeGreaterThan(5), { interval: 1 });
+    await rm(path.join(root, "gone"), { recursive: true });
+    await created.ready;
+    await waitForPaths(created, ["", "kept"]);
+  });
+
+  it("drops queued checks and closes every watch when closed during a delete storm", async () => {
+    const directories = Array.from({ length: 300 }, (_, index) => `gone/d${index}`);
+    await Promise.all(directories.map((dir) => mkdir(path.join(root, dir), { recursive: true })));
+    const created = start();
+    await created.ready;
+    const removal = rm(path.join(root, "gone"), { recursive: true });
+    await waitForEvent((filename) => filename !== null);
+    created.close();
+    const checks = fsState.lstats;
+    events = [];
+    await removal;
+    await settle();
+    expect(events).toEqual([]);
+    expect(fsState.lstats).toBe(checks);
+    expect(fsState.open.size).toBe(0);
+  });
+
+  it("reports a watch limit error and keeps the watches it has", async () => {
+    await mkdir(path.join(root, "a"));
+    const created = new AsyncRecursiveWatcher(root, {}, (eventType, filename) => events.push([eventType, filename]));
+    watcher = created;
+    const errors: Array<string | undefined> = [];
+    created.on("error", (error: NodeJS.ErrnoException) => errors.push(error.code));
+    await created.ready;
+    fsState.watchError = (absolutePath) => (absolutePath.endsWith("full") ? "ENOSPC" : null);
+    await mkdir(path.join(root, "full"));
+    await vi.waitFor(() => expect(errors).toEqual(["ENOSPC"]));
+    expect(watchedPaths(created)).toEqual(["", "a"]);
+    await expectReported("a/file.txt");
+    await rm(path.join(root, "a"), { recursive: true });
+    await waitForPaths(created, [""]);
   });
 });
