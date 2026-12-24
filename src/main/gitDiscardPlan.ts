@@ -40,7 +40,8 @@ export interface BulkDiscardPlan {
 
 export interface GitRecordParser<T> {
   push(text: string): void;
-  finish(): T;
+  /** Null when the output ended inside a record. */
+  finish(): T | null;
 }
 
 /**
@@ -60,7 +61,7 @@ function isSelected(selected: ReadonlySet<string>, filePath: string): boolean {
   return false;
 }
 
-function createNulParser<T>(token: (text: string) => void, result: () => T): GitRecordParser<T> {
+function createNulParser<T>(token: (text: string) => void, result: () => T | null): GitRecordParser<T> {
   let pending = "";
   return {
     push(text) {
@@ -69,8 +70,7 @@ function createNulParser<T>(token: (text: string) => void, result: () => T): Git
       for (const value of tokens) token(value);
     },
     finish() {
-      if (pending) throw new Error("Git returned an incomplete file list.");
-      return result();
+      return pending ? null : result();
     }
   };
 }
@@ -103,10 +103,31 @@ export function createDiscardDiffParser(selected: ReadonlySet<string>): GitRecor
       listing.statuses.set(token, header.slice(header.lastIndexOf(" ") + 1));
     }
     header = null;
-  }, () => {
-    if (header !== null) throw new Error("Git returned an incomplete file list.");
-    return listing;
-  });
+  }, () => header === null ? listing : null);
+}
+
+/** Joins the tokens of `--raw -z --no-renames` output into the records above. */
+export function pairRawDiffRecords(tokens: readonly string[]): string[] {
+  return tokens.flatMap((token, index) => index % 2 ? [] : [`${token}\0${tokens[index + 1] ?? ""}`]);
+}
+
+/** Counts the names in streamed `--name-only -z` output that are not selected. */
+export function createUnselectedCounter(selected: ReadonlySet<string>): GitRecordParser<number> {
+  let count = 0;
+  return createNulParser((filePath) => {
+    if (!isSelected(selected, filePath)) count += 1;
+  }, () => count);
+}
+
+/**
+ * Before Git 2.30, `checkout-index --stdin` exits 0 even when it could not
+ * write a file, from `git version` output. An unknown version counts as old.
+ */
+export function checkoutIndexReportsErrors(versionOutput: string): boolean {
+  const match = /^git version (\d+)\.(\d+)/.exec(versionOutput);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return major > 2 || (major === 2 && Number(match[2]) >= 30);
 }
 
 /**
@@ -140,18 +161,19 @@ export function parseHasFilters(output: string, paths: readonly string[]): boole
  * does not run the `post-checkout` hook. One file is therefore left for a
  * closing `git restore`, which runs the hook after all files are written.
  *
- * Two kinds of selections go to one `git restore` whole. A long-running filter
+ * Without `direct`, one `git restore` writes the whole selection: for a Git
+ * version whose `checkout-index` hides errors, and for filters. A long-running filter
  * such as Git LFS can batch its work only there, and a failing required filter
- * stops Git partway, which must leave the same files behind. An attributes
- * file changes how the files after it are written.
+ * stops Git partway, which must leave the same files behind. So does a selection
+ * with an attributes file, which changes how the files after it are written.
  */
-export function planBulkDiscard(paths: readonly string[], listing: DiscardListing, hasFilters: boolean): BulkDiscardPlan | null {
+export function planBulkDiscard(paths: readonly string[], listing: DiscardListing, direct: boolean): BulkDiscardPlan | null {
   const { index, diff } = listing;
   if (paths.length === 0 || index.plain.size !== paths.length) return null;
   for (const filePath of paths) {
     if (!index.plain.has(filePath) || !/^[MDT]$/.test(diff.statuses.get(filePath) ?? "")) return null;
   }
-  if (hasFilters || paths.some((filePath) => /(?:^|\/)\.gitattributes$/i.test(filePath))) return { direct: [], restore: [...paths] };
+  if (!direct || paths.some((filePath) => /(?:^|\/)\.gitattributes$/i.test(filePath))) return { direct: [], restore: [...paths] };
   // Index order, in which `git restore` writes files.
   const ordered = [...index.plain];
   return { direct: ordered.slice(0, -1), restore: ordered.slice(-1) };
