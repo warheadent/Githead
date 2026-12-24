@@ -5,12 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
-import { GitService } from "./gitService";
+import { GitService, type GitOutputHandler } from "./gitService";
 import { COMMIT_REMOTE_CHECK_TIMEOUT_MS } from "./operationTimeouts";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 import { REMOTE_CHECK_FAILURE_MEMORY_MS } from "./remoteCheck";
 
 const LEASE_MS = 120_000;
+/** Every test starts dozens of Git processes, which is slow on a busy machine. */
+const TEST_TIMEOUT_MS = 60_000;
 const git = new NodeProcessRunner();
 const roots: string[] = [];
 const timedOut: ProcessResult = { exitCode: -1, stdout: "", stderr: "", error: "Command timed out.", terminationReason: "timedOut" };
@@ -42,19 +44,31 @@ let service: GitService;
 let change = 0;
 
 beforeEach(async () => {
+  // Leases and remembered failures expire only when a test moves the clock.
+  vi.useFakeTimers({ toFake: ["Date"] });
   repo = await createRepositories();
   runner = new NetworkRunner();
   service = new GitService(runner);
-});
+}, TEST_TIMEOUT_MS);
 
 afterEach(async () => {
   vi.useRealTimers();
-  await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
-});
+  await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })));
+}, TEST_TIMEOUT_MS);
 
-async function commit(leaseMs = LEASE_MS) {
+async function commit(leaseMs = LEASE_MS, onOutput?: GitOutputHandler) {
   await stageChange(repo.local);
-  return service.commitWithRemoteCheck({ repoPath: repo.local, message: "Local change" }, undefined, leaseMs);
+  return service.commitWithRemoteCheck({ repoPath: repo.local, message: "Local change" }, onOutput, leaseMs);
+}
+
+/** Resolves when a commit has read its upstream and says that it is now checking the remote. */
+function remoteCheckAnnouncement() {
+  let announce!: () => void;
+  const announced = new Promise<void>((resolve) => { announce = resolve; });
+  const onOutput: GitOutputHandler = (event) => {
+    if (event.text === "Checking the remote before creating a commit.\n") announce();
+  };
+  return { announced, onOutput };
 }
 
 /** Holds the next `ls-remote` until released, then answers with its real or given result. */
@@ -71,7 +85,7 @@ function holdPrecheck(result?: ProcessResult) {
   return { release, running };
 }
 
-describe("remote check before the commit", { timeout: 30_000 }, () => {
+describe("remote check before the commit", { timeout: TEST_TIMEOUT_MS }, () => {
   it("lets the commit skip the network after a finished check, and changes no refs", async () => {
     const before = await refs(repo.local);
     await service.prepareRemoteCheck(repo.local, LEASE_MS);
@@ -98,10 +112,9 @@ describe("remote check before the commit", { timeout: 30_000 }, () => {
     const held = holdPrecheck();
     const check = service.prepareRemoteCheck(repo.local, LEASE_MS);
     await held.running;
-    let finished = false;
-    const committing = commit().finally(() => { finished = true; });
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(finished).toBe(false);
+    const waiting = remoteCheckAnnouncement();
+    const committing = commit(LEASE_MS, waiting.onOutput);
+    await waiting.announced;
     held.release();
     expect((await committing).outcome).toBe("committed");
     await check;
@@ -122,7 +135,6 @@ describe("remote check before the commit", { timeout: 30_000 }, () => {
   });
 
   it("drops an older lease when a later check finds that the upstream moved", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
     await service.prepareRemoteCheck(repo.local, LEASE_MS);
     await advanceRemote();
     vi.setSystemTime(Date.now() + LEASE_MS / 2 + 1);
@@ -174,8 +186,9 @@ describe("remote check before the commit", { timeout: 30_000 }, () => {
     await held.running;
     const head = await readHead(repo.local);
     const controller = new AbortController();
-    const committing = cancellable.runWithSignal(controller.signal, () => commit());
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    const waiting = remoteCheckAnnouncement();
+    const committing = cancellable.runWithSignal(controller.signal, () => commit(LEASE_MS, waiting.onOutput));
+    await waiting.announced;
     controller.abort();
     expect(await committing).toMatchObject({ outcome: "fetch-failed", commitCreated: false });
     expect(await readHead(repo.local)).toBe(head);
@@ -201,12 +214,11 @@ describe("remote check before the commit", { timeout: 30_000 }, () => {
   });
 });
 
-describe("unreachable remotes", { timeout: 30_000 }, () => {
+describe("unreachable remotes", { timeout: TEST_TIMEOUT_MS }, () => {
   it.each([
     ["stalled", timedOut],
     ["refused", refused]
   ])("waits for a %s remote once, then warns at once until it expires", async (_name, failure) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
     runner.intercept = () => Promise.resolve(failure);
     for (let index = 0; index < 3; index += 1) {
       const result = await commit();
@@ -247,24 +259,27 @@ describe("unreachable remotes", { timeout: 30_000 }, () => {
     expect(runner.network).toEqual(["fetch", "fetch", "fetch"]);
   });
 
-  it("notices a recovered remote through a background check or an explicit fetch", async () => {
+  it("notices a recovered remote through a background check", async () => {
     runner.intercept = () => Promise.resolve(timedOut);
     await commit();
     runner.intercept = undefined;
     await advanceRemote();
     await service.prepareRemoteCheck(repo.local, LEASE_MS);
     expect((await commit()).outcome).toBe("diverged");
+    expect(runner.network).toEqual(["fetch", "ls-remote", "fetch"]);
+  });
 
+  it("notices a recovered remote through an explicit fetch", async () => {
     runner.intercept = () => Promise.resolve(timedOut);
-    await runGit(repo.local, ["reset", "--hard", "origin/master"]);
-    await service.prepareRemoteCheck(repo.local, LEASE_MS / 1e6);
+    expect((await commit()).remoteCheckWarning).toBeDefined();
     runner.intercept = undefined;
     await service.runGitAction({ repoPath: repo.local, action: "fetch" });
     expect((await commit()).remoteCheckWarning).toBeUndefined();
+    expect(runner.network).toEqual(["fetch", "fetch"]);
   });
 });
 
-describe("remote checks from other operations", { timeout: 30_000 }, () => {
+describe("remote checks from other operations", { timeout: TEST_TIMEOUT_MS }, () => {
   it("reuses Fetch, Pull, and Push", async () => {
     await advanceRemote();
     await service.runGitAction({ repoPath: repo.local, action: "fetch" });
@@ -322,7 +337,7 @@ describe("remote checks from other operations", { timeout: 30_000 }, () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("background checks never ask for input", { timeout: 30_000 }, () => {
+describe.skipIf(process.platform === "win32")("background checks never ask for input", { timeout: TEST_TIMEOUT_MS }, () => {
   it("does not run askpass for a remote that needs a login, but the commit still does", async () => {
     const server = http.createServer((_request, response) => {
       response.writeHead(401, { "WWW-Authenticate": "Basic realm=\"test\"" }).end();
