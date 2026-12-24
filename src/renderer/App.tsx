@@ -12065,6 +12065,7 @@ const HistoryView = memo(function HistoryView({
   const containedInCurrentBranch = historyScope === "current";
   const showHistoryScope = summary?.isValid && summary.kind === "git";
   const graphVisible = columnVisibility.graph;
+  const annotationsVisible = columnVisibility.pullRequest || columnVisibility.checks;
   const historyStyle = {
     // The list padding (8px) plus the row padding (4px), measured from the list column edge.
     "--history-graph-offset": "calc(12px)"
@@ -12163,7 +12164,7 @@ const HistoryView = memo(function HistoryView({
         />
       </div>
       <div className="history-list-shell">
-        {insightsError ? (
+        {!annotationsVisible ? null : insightsError ? (
           <div className="history-insights-error" role="status">
             <span>GitHub annotations unavailable.</span>
             <Button type="button" variant="ghost" size="sm" onClick={onRetryInsights}>Retry</Button>
@@ -12341,7 +12342,8 @@ const HISTORY_COLUMNS = [
   { id: "date", label: "Date", defaultWidth: 112, minWidth: 90 },
   { id: "author", label: "Author", defaultWidth: 150, minWidth: 90 },
   { id: "commit", label: "Commit", defaultWidth: 80, minWidth: 72 },
-  { id: "references", label: "References", defaultWidth: 220, minWidth: 120, defaultVisible: false },
+  // Before version 3, a hidden References column still showed one label, so those layouts start with it visible.
+  { id: "references", label: "References", defaultWidth: 220, minWidth: 120, visibilitySinceVersion: 3 },
   { id: "pullRequest", label: "Pull request", defaultWidth: 120, minWidth: 92, defaultVisible: false },
   { id: "checks", label: "Checks", defaultWidth: 110, minWidth: 82, defaultVisible: false }
 ] as const satisfies readonly ColumnDefinition<HistoryColumnId>[];
@@ -13497,11 +13499,9 @@ const HistoryRow = memo(function HistoryRow({
 }: HistoryRowProps): ReactNode {
   const showAuthor = columnVisibility.author;
   const showDate = columnVisibility.date;
-  const expandedPullRequests = columnVisibility.pullRequest && association && association.pullRequests.length > 0;
-  const expandedChecks = columnVisibility.checks && association;
-  const compactPullRequests = association && !columnVisibility.pullRequest;
-  const compactChecks = association && !columnVisibility.checks;
-  const showCaption = !compact && (merge || showAuthor || showDate || expandedPullRequests || expandedChecks);
+  const showPullRequests = columnVisibility.pullRequest && association && association.pullRequests.length > 0;
+  const showChecks = columnVisibility.checks && association && association.checkState !== "unknown";
+  const showCaption = !compact && (merge || showAuthor || showDate || showPullRequests || showChecks);
   const openCommit = (): void => {
     onSelectCommit(commit.hash);
     onOpenDetail();
@@ -13554,7 +13554,7 @@ const HistoryRow = memo(function HistoryRow({
           {columnVisibility.graph ? <span className="history-graph-cell" style={{ "--history-graph-width": `${graphWidth}px` } as CSSProperties} aria-hidden="true" /> : null}
           <span className="history-row-content">
             <span className="history-description">
-              {columnVisibility.references ? <HistoryReferences commit={commit} /> : <HistoryReferences commit={commit} compact />}
+              {columnVisibility.references ? <HistoryReferences commit={commit} compact /> : null}
               {columnVisibility.description ? (
                 <TooltipTarget content={compact ? <CompactCommitTooltip commit={commit} /> : commit.subject || undefined}>
                   <span className="history-subject-tooltip">
@@ -13564,6 +13564,7 @@ const HistoryRow = memo(function HistoryRow({
                       scopeClassName="history-scope"
                       descriptionClassName="history-description-text"
                       summarize
+                      showPullRequest={columnVisibility.pullRequest}
                       linkedPullRequests={association?.pullRequests}
                     />
                   </span>
@@ -13589,20 +13590,16 @@ const HistoryRow = memo(function HistoryRow({
                     <span className="history-date">{commit.relativeDate || formatDate(commit.authorDate)}</span>
                   </TooltipTarget>
                 ) : null}
-                {expandedPullRequests ? <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} /> : null}
-                {expandedChecks ? <HistoryCheckState association={association} /> : null}
+                {showPullRequests ? <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} /> : null}
+                {showChecks ? <HistoryCheckState association={association} /> : null}
               </span>
             ) : null}
           </span>
           {compact ? (
             <span className="history-row-line">
               {/* The badges vary in width, so they come first and the columns after them stay aligned. */}
-              {association ? (
-                <>
-                  <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} compact={!expandedPullRequests} />
-                  <HistoryCheckState association={association} compact={!expandedChecks} />
-                </>
-              ) : null}
+              {showPullRequests ? <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} /> : null}
+              {showChecks ? <HistoryCheckState association={association} /> : null}
               {showAuthor ? <span className="history-author">{commit.authorName}</span> : null}
               {columnVisibility.commit ? <span className="history-hash">{commit.shortHash}</span> : null}
               {showDate ? (
@@ -13611,17 +13608,9 @@ const HistoryRow = memo(function HistoryRow({
                 </TooltipTarget>
               ) : null}
             </span>
-          ) : columnVisibility.commit || compactPullRequests || compactChecks ? (
+          ) : columnVisibility.commit ? (
             <span className="history-row-trailing">
-              {columnVisibility.commit ? (
-                <TooltipTarget content={commit.hash}><span className="history-hash">{commit.shortHash}</span></TooltipTarget>
-              ) : null}
-              {compactPullRequests || compactChecks ? (
-                <span className="history-github-badges">
-                  {compactPullRequests ? <HistoryPullRequests association={association} onOpenExternalUrl={onOpenExternalUrl} compact /> : null}
-                  {compactChecks ? <HistoryCheckState association={association} compact /> : null}
-                </span>
-              ) : null}
+              <TooltipTarget content={commit.hash}><span className="history-hash">{commit.shortHash}</span></TooltipTarget>
             </span>
           ) : null}
           {foldable ? (
@@ -13708,14 +13697,11 @@ function HistoryReferences({ commit, compact = false, className }: {
 
 function HistoryPullRequests({
   association,
-  onOpenExternalUrl,
-  compact = false
+  onOpenExternalUrl
 }: {
   association: GitHubCommitAssociation;
   onOpenExternalUrl: (url: string) => void;
-  compact?: boolean;
 }): ReactNode {
-  const prefix = compact ? "#" : "PR #";
   if (association.pullRequests.length === 0) return null;
   if (association.pullRequests.length === 1) {
     const pullRequest = association.pullRequests[0]!;
@@ -13724,7 +13710,7 @@ function HistoryPullRequests({
         event.stopPropagation();
         onOpenExternalUrl(pullRequest.url);
       }}>
-        {prefix}{pullRequest.number}
+        PR #{pullRequest.number}
       </button>
     );
   }
@@ -13732,7 +13718,7 @@ function HistoryPullRequests({
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button type="button" className="history-github-badge" aria-label={`${association.pullRequests.length} associated pull requests`} onClick={(event) => event.stopPropagation()}>
-          {prefix}{association.pullRequests[0]!.number} +{association.pullRequests.length - 1}
+          PR #{association.pullRequests[0]!.number} +{association.pullRequests.length - 1}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent onClick={(event) => event.stopPropagation()}>
@@ -13746,16 +13732,16 @@ function HistoryPullRequests({
   );
 }
 
-function HistoryCheckState({ association, compact = false }: { association: GitHubCommitAssociation; compact?: boolean }): ReactNode {
+function HistoryCheckState({ association }: { association: GitHubCommitAssociation }): ReactNode {
   if (association.checkState === "unknown") return null;
 
   const stateLabel = formatCheckStateLabel(association.checkState);
   const counts = association.checkCounts;
   const label = counts ? `${stateLabel}: ${counts.passed} of ${counts.total} passed` : stateLabel;
   return (
-    <span className={compact ? undefined : "history-check-column"} title={label}>
+    <span className="history-check-column" title={label}>
       <span className={`history-check-state is-${association.checkState}`} aria-label={label} role="img" />
-      {!compact ? <span className="truncate">{counts ? `${counts.passed}/${counts.total}` : stateLabel}</span> : null}
+      <span className="truncate">{counts ? `${counts.passed}/${counts.total}` : stateLabel}</span>
     </span>
   );
 }
@@ -13771,6 +13757,7 @@ function CommitSubject({
   descriptionClassName,
   showType = true,
   summarize = false,
+  showPullRequest = true,
   linkedPullRequests
 }: {
   subject: string;
@@ -13780,12 +13767,14 @@ function CommitSubject({
   showType?: boolean;
   /** Shortens merge boilerplate and squash suffixes for one-line rows; the caller shows the full subject on hover. */
   summarize?: boolean;
+  /** Shows the pull request number that `summarize` takes out of the subject. */
+  showPullRequest?: boolean;
   /** Pull requests the row already links. The row badge names the first, so the subject skips only that number. */
   linkedPullRequests?: ReadonlyArray<{ number: number }> | undefined;
 }): ReactNode {
   const displaySubject = subject || "(no subject)";
   const pullRequestChip = (pullRequest: number | null): ReactNode => (
-    pullRequest !== null && linkedPullRequests?.[0]?.number !== pullRequest
+    showPullRequest && pullRequest !== null && linkedPullRequests?.[0]?.number !== pullRequest
       ? <span className="history-subject-pr">#{pullRequest}</span>
       : null
   );

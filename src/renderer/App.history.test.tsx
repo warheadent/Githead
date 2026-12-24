@@ -695,24 +695,153 @@ describe("App", { timeout: 10_000 }, () => {
       subject: [pullRequestMerge, branchMerge, squash].find((commit) => commit.hash === hash)!.subject
     }));
 
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("tab", { name: /^History$/ }));
+    window.localStorage.setItem("githead.column-layout.history", JSON.stringify({ version: 2, visibility: { pullRequest: true } }));
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: /^History$/ }));
 
-    const pullRequestRow = await screen.findByRole("option", { name: /feat\/ui-collection-review/ });
-    expect(within(pullRequestRow).getByText("Merge").className).toContain("commit-type-badge");
-    expect(within(pullRequestRow).getByText("#677").className).toContain("history-subject-pr");
-    expect(within(pullRequestRow).queryByText(/Merge pull request/)).toBeNull();
-    const branchRow = screen.getByRole("option", { name: /feat\/ui-binding/ });
-    expect(within(branchRow).getByText("feat/ui-binding", { exact: false }).className).toContain("history-description-text");
-    expect(within(branchRow).getByText("→ feat/ui-settings").className).toContain("history-merge-target");
-    const squashRow = screen.getByRole("option", { name: /port screens to Vellum/ });
-    expect(within(squashRow).getByText("port screens to Vellum")).toBeTruthy();
-    expect(within(squashRow).getByText("#733").className).toContain("history-subject-pr");
+      const pullRequestRow = await screen.findByRole("option", { name: /feat\/ui-collection-review/ });
+      expect(within(pullRequestRow).getByText("Merge").className).toContain("commit-type-badge");
+      expect(within(pullRequestRow).getByText("#677").className).toContain("history-subject-pr");
+      expect(within(pullRequestRow).queryByText(/Merge pull request/)).toBeNull();
+      const branchRow = screen.getByRole("option", { name: /feat\/ui-binding/ });
+      expect(within(branchRow).getByText("feat/ui-binding", { exact: false }).className).toContain("history-description-text");
+      expect(within(branchRow).getByText("→ feat/ui-settings").className).toContain("history-merge-target");
+      const squashRow = screen.getByRole("option", { name: /port screens to Vellum/ });
+      expect(within(squashRow).getByText("port screens to Vellum")).toBeTruthy();
+      expect(within(squashRow).getByText("#733").className).toContain("history-subject-pr");
 
-    await user.click(pullRequestRow);
-    const detailsPanel = screen.getByRole("region", { name: "Commit details" });
-    await within(detailsPanel).findByRole("heading", { name: "Merge pull request #677 from octo/feat/ui-collection-review" });
+      await user.click(pullRequestRow);
+      const detailsPanel = screen.getByRole("region", { name: "Commit details" });
+      await within(detailsPanel).findByRole("heading", { name: "Merge pull request #677 from octo/feat/ui-collection-review" });
+    } finally {
+      window.localStorage.removeItem("githead.column-layout.history");
+    }
+  });
+
+  it.each(["comfortable", "compact"])("shows pull requests and checks in %s rows only while their columns are checked", async (rowHeight) => {
+    const user = userEvent.setup();
+    const commit = createCommit({ hash: "a".repeat(40), subject: "feat: column visibility (#733)" });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      githubRepository: { owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead" }
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
+    vi.mocked(githead.getGitHubHistoryInsights).mockResolvedValue({
+      ok: true,
+      data: { currentBranchPullRequests: [], unavailableCommitShas: [], commits: [{
+        commitSha: commit.hash,
+        pullRequests: [{
+          number: 733,
+          title: "Column visibility",
+          state: "closed",
+          draft: false,
+          url: "https://github.com/openai/githead/pull/733",
+          baseRepositoryFullName: "openai/githead",
+          headRepositoryFullName: "openai/githead",
+          headBranch: "feat/columns",
+          headSha: "b".repeat(40)
+        }],
+        checkState: "success",
+        checkCounts: { passed: 2, total: 2 }
+      }] },
+      rateLimit: null
+    });
+
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: /^History$/ }));
+      const row = await screen.findByRole("option", { name: /column visibility/ });
+      const toggle = async (name: string): Promise<void> => {
+        await user.click(screen.getByRole("button", { name: "View options" }));
+        await user.click(screen.getByRole("menuitemcheckbox", { name }));
+        await user.keyboard("{Escape}");
+      };
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemradio", { name: new RegExp(rowHeight, "i") }));
+      await user.keyboard("{Escape}");
+
+      // Checked columns prove that the GitHub data has arrived before the hidden state is tested.
+      await toggle("Pull request");
+      await toggle("Checks");
+      expect(await within(row).findByRole("button", { name: "Open pull request 733" })).toBeTruthy();
+      expect(within(row).getByText("2/2")).toBeTruthy();
+
+      await toggle("Pull request");
+      expect(row.textContent).not.toContain("#733");
+      expect(within(row).getByText("2/2")).toBeTruthy();
+
+      await toggle("Checks");
+      expect(within(row).queryByRole("img", { name: /^Checks/ })).toBeNull();
+      expect(row.textContent).toContain("column visibility");
+    } finally {
+      window.localStorage.removeItem("githead.column-layout.history");
+      window.localStorage.removeItem(HISTORY_ROW_HEIGHT_STORAGE_KEY);
+    }
+  });
+
+  it.each(["comfortable", "compact"])("hides references in %s rows and remembers the choice after upgrading a saved layout", async (rowHeight) => {
+    const storageKey = "githead.column-layout.history";
+    window.localStorage.setItem(storageKey, JSON.stringify({ version: 2, visibility: { references: false } }));
+    window.localStorage.setItem(HISTORY_ROW_HEIGHT_STORAGE_KEY, rowHeight);
+    const user = userEvent.setup();
+    const commit = createCommit({
+      hash: "a".repeat(40),
+      subject: "feat: labelled commit",
+      refs: [{ name: "main", kind: "branch" }, { name: "v1.2.3", kind: "tag" }]
+    });
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash));
+
+    try {
+      const { unmount } = render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: /^History$/ }));
+      const row = await screen.findByRole("option", { name: /labelled commit/ });
+      expect(within(row).getByText("main")).toBeTruthy();
+
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "References" }));
+      await user.keyboard("{Escape}");
+      expect(row.querySelector(".history-refs")).toBeNull();
+
+      unmount();
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: /^History$/ }));
+      const reopenedRow = await screen.findByRole("option", { name: /labelled commit/ });
+      expect(reopenedRow.querySelector(".history-refs")).toBeNull();
+    } finally {
+      window.localStorage.removeItem(storageKey);
+      window.localStorage.removeItem(HISTORY_ROW_HEIGHT_STORAGE_KEY);
+    }
+  });
+
+  it("reports unavailable GitHub annotations only while a column shows them", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      githubRepository: { owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead" }
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([createCommit({ hash: "a".repeat(40), subject: "feat: offline commit" })]);
+    vi.mocked(githead.getGitHubHistoryInsights).mockResolvedValue({
+      ok: false,
+      error: { kind: "offline", message: "Offline", retryable: true, retryAfterAt: null, outcomeUnknown: false, source: "combined", rateLimit: null }
+    });
+
+    try {
+      render(<App />);
+      await waitForRepositoryWorkspace();
+      await user.click(screen.getByRole("tab", { name: /^History$/ }));
+      await screen.findByRole("option", { name: /offline commit/ });
+      await user.click(screen.getByRole("button", { name: "View options" }));
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Checks" }));
+      expect(await screen.findByText("GitHub annotations unavailable.")).toBeTruthy();
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Checks" }));
+      expect(screen.queryByText("GitHub annotations unavailable.")).toBeNull();
+    } finally {
+      window.localStorage.removeItem("githead.column-layout.history");
+    }
   });
 
   it("keeps graph geometry aligned with virtual rows while scrolling and selecting", async () => {
