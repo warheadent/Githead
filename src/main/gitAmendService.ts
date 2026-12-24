@@ -16,6 +16,7 @@ import type {
   GitRepositoryOperationState
 } from "../shared/types";
 import { createGitAmendCommandPlan, normalizeCommitMessage } from "./gitAmendPlan";
+import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
 import type { ProcessOutput, ProcessResult, ProcessRunner } from "./processRunner";
 
@@ -61,7 +62,8 @@ interface CompletionVerification {
 export class GitAmendService {
   constructor(
     private readonly runner: ProcessRunner,
-    private readonly recovery: GitOperationRecoveryService
+    private readonly recovery: GitOperationRecoveryService,
+    private readonly commitGraph?: HistoryCommitGraphSidecar
   ) {}
 
   async preview(request: GitAmendPreviewRequest): Promise<GitAmendPreviewResult> {
@@ -350,7 +352,7 @@ export class GitAmendService {
       this.runGit(repoPath, ["diff", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--"]),
       this.recovery.detect(repoPath),
       this.runGit(repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
-      readPublication ? this.readPublishedRefs(repoPath, headMetadata) : []
+      readPublication ? this.readPublishedRefs(repoPath, commonDir, headMetadata) : []
     ]);
     if (indexTree.exitCode !== 0) {
       throw new Error(processMessage(indexTree, "The index contains unresolved entries and cannot be amended."));
@@ -394,9 +396,9 @@ export class GitAmendService {
    * That command walks history once per ref, which takes seconds with thousands of refs.
    * One walk finds every remote commit that descends from HEAD, so only ref tips are compared.
    * `rev-list HEAD --not --remotes` is not a safe shortcut: with skewed commit dates it can
-   * report a published HEAD as unpublished.
+   * report a published HEAD as unpublished. The graph History keeps speeds up the walk when it exists.
    */
-  private async readPublishedRefs(repoPath: string, headMetadata: Promise<HeadMetadata>): Promise<string[]> {
+  private async readPublishedRefs(repoPath: string, commonDir: string, headMetadata: Promise<HeadMetadata>): Promise<string[]> {
     const [head, listing] = await Promise.all([
       headMetadata,
       this.runGit(repoPath, ["for-each-ref", "--format=%(objecttype) %(objectname) %(refname:short)", "refs/remotes"])
@@ -410,9 +412,11 @@ export class GitAmendService {
     if (listing.exitCode === 0 && refs.every((ref) => ref.type === "commit")) {
       // Walk from the tips just listed, so a fetch between the two commands cannot hide a ref.
       const tips = [...new Set(refs.map((ref) => ref.oid))];
-      const descendants = await this.runGit(repoPath, ["rev-list", "--ancestry-path", "--stdin"], {
-        stdin: `^${head.oid}\n${tips.join("\n")}\n`
+      const walk = (env?: NodeJS.ProcessEnv) => this.runGit(repoPath, ["rev-list", "--ancestry-path", "--stdin"], {
+        stdin: `^${head.oid}\n${tips.join("\n")}\n`,
+        ...(env ? { env } : {})
       });
+      const descendants = this.commitGraph ? await this.commitGraph.read(commonDir, undefined, walk) : await walk();
       if (descendants.exitCode === 0) {
         const containing = new Set(descendants.stdout.split(/\r?\n/)).add(head.oid);
         return refs.filter((ref) => containing.has(ref.oid)).map((ref) => ref.name);

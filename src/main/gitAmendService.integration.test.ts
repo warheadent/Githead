@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import type { GitAmendPreview } from "../shared/types";
+import { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { GitService } from "./gitService";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { NodeProcessRunner, type ProcessResult } from "./processRunner";
@@ -310,6 +312,76 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       // The cheaper check gets this wrong, which is why Githead does not use it.
       expect((await repo.run(["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"])).stdout.trim()).toBe(head);
       expect(await ready(repo, "history", "message-only")).toMatchObject({ publication: "published", publishedRefs: ["origin/main"] });
+    });
+  });
+
+  it("finds the same published refs when History's commit-graph is absent, sound, stale, or damaged", async () => {
+    await withRepo(async (repo) => {
+      await repo.run(["config", "maintenance.auto", "false"]);
+      for (let index = 0; index < 6; index += 1) await repo.run(["commit", "--allow-empty", "-m", `c${index}`]);
+      await repo.run(["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+      await repo.run(["update-ref", "refs/remotes/origin/old", "HEAD~4"]);
+      const rootDir = path.join(repo.path, ".git", "test-sidecars");
+      const inner = new NodeProcessRunner();
+      let graphWalks = 0;
+      const createService = () => {
+        const sidecar = new HistoryCommitGraphSidecar({ rootDir, runner: inner, minCommits: 1 });
+        const service = new GitService({
+          run: (command, args, options) => {
+            if (args.includes("--ancestry-path") && options?.env?.GIT_ALTERNATE_OBJECT_DIRECTORIES) graphWalks += 1;
+            return inner.run(command, args, options);
+          }
+        }, undefined, { historyCommitGraph: sidecar });
+        return { service, sidecar };
+      };
+      const tip = await repo.oid("HEAD");
+      const check = async (service: GitService) => {
+        graphWalks = 0;
+        for (const revision of [tip, `${tip}~1`, `${tip}~2`, `${tip}~4`, `${tip}~6`]) {
+          await repo.run(["update-ref", "HEAD", revision]);
+          const expected = (await repo.run(["for-each-ref", "--format=%(refname:short)", "--contains=HEAD", "refs/remotes"])).stdout.split(/\r?\n/).filter(Boolean);
+          const preview = await ready({ ...repo, service }, "history", "message-only");
+          expect(preview.publishedRefs).toEqual(expected);
+          expect(preview.publication === "published").toBe(expected.length > 0);
+        }
+        await repo.run(["update-ref", "HEAD", tip]);
+        return graphWalks;
+      };
+
+      const { service, sidecar } = createService();
+      expect(await check(service)).toBe(0);
+      await sidecar.whenIdle();
+      // Amend uses a graph that exists but never asks for one.
+      await expect(fs.stat(rootDir)).rejects.toThrow();
+
+      await service.getCommitHistoryPage({ repoPath: repo.path, scope: "all", limit: 5 });
+      await sidecar.whenIdle();
+      const commonDir = (await repo.run(["rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout.trim();
+      const graphPath = path.join(await sidecar.objectDir(commonDir), "info", "commit-graph");
+      const graph = await fs.readFile(graphPath);
+      expect(await check(service)).toBe(5);
+
+      // Stale: the remote moves to commits the graph does not cover.
+      const later = (await repo.run(["commit-tree", `${tip}^{tree}`, "-p", tip, "-m", "later"])).stdout.trim();
+      await repo.run(["update-ref", "refs/remotes/origin/later", later]);
+      expect(await check(service)).toBe(5);
+
+      const commitData = Array.from({ length: graph[6]! }, (_, index) => 8 + index * 12)
+        .find((entry) => graph.toString("latin1", entry, entry + 4) === "CDAT")!;
+      const damaged = Buffer.from(graph);
+      const start = Number(graph.readBigUInt64BE(commitData + 4));
+      const end = Number(graph.readBigUInt64BE(commitData + 16));
+      // Parent positions that do not exist.
+      for (let offset = start; offset < end; offset += 36) damaged.writeUInt32BE(0x007f_ffff, offset + 20);
+      const body = damaged.subarray(0, damaged.length - 20);
+      const resigned = Buffer.concat([body, createHash("sha1").update(body).digest()]);
+      for (const [contents, walks] of [[damaged, 0], [graph.subarray(0, graph.length >> 1), 0], [resigned, 1]] as const) {
+        await fs.rm(graphPath, { force: true });
+        await fs.writeFile(graphPath, contents);
+        // A bad checksum is never passed to Git; a graph Git rejects is tried once, then dropped.
+        expect(await check(createService().service)).toBe(walks);
+        await expect(fs.stat(graphPath)).rejects.toThrow();
+      }
     });
   });
 
