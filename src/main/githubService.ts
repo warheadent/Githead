@@ -818,10 +818,14 @@ export class GitHubService {
         throw new Error(payload.errors?.map((error) => error.message).filter(Boolean).join(" ") || "GitHub pull requests are unavailable.");
       }
       batch.forEach((branch, index) => {
-        const connection = nodes[`branch${index}`];
+        const open = nodes[`open${index}`];
+        const recent = nodes[`recent${index}`];
         // A partial GraphQL error blanks single branches; leave those unknown instead of reporting no pull requests.
-        if (!isRecord(connection) || !Array.isArray(connection.nodes)) return;
-        const pullRequests = connection.nodes.flatMap((node) => parsePullRequestAssociation(node, repository));
+        if (!isRecord(open) || !Array.isArray(open.nodes) || !isRecord(recent) || !Array.isArray(recent.nodes)) return;
+        const byNumber = new Map([...recent.nodes, ...open.nodes]
+          .flatMap((node) => parsePullRequestAssociation(node, repository))
+          .map((pullRequest) => [pullRequest.number, pullRequest]));
+        const pullRequests = [...byNumber.values()].sort((left, right) => right.number - left.number);
         resolved.set(branch, pullRequests);
         cached.set(branch, pullRequests);
       });
@@ -1056,16 +1060,23 @@ function getNextPage(headers: Headers, currentPage: number, rawItemCount: number
   return null;
 }
 
+/**
+ * GitHub filters by head branch name but not by head repository, so forks' pull requests from a common name such as
+ * "main" share the page. Each selection reads GitHub's largest page, and open pull requests have their own, so neither
+ * forks nor older closed pull requests crowd out an open one.
+ */
 function createBranchPullRequestsQuery(repository: GitHubRepository, branches: string[]): { query: string; variables: Record<string, string> } {
   const declarations = ["$owner:String!", "$name:String!", ...branches.map((_, index) => `$branch${index}:String!`)].join(",");
   const selections = branches.map((_, index) => `
-    branch${index}: pullRequests(headRefName:$branch${index},first:10,orderBy:{field:CREATED_AT,direction:DESC}) { nodes {
+    open${index}: pullRequests(headRefName:$branch${index},states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}) { ...Nodes }
+    recent${index}: pullRequests(headRefName:$branch${index},first:100,orderBy:{field:CREATED_AT,direction:DESC}) { ...Nodes }`).join("\n");
+  return {
+    query: `query GitheadBranchPullRequests(${declarations}) { repository(owner:$owner,name:$name) { ${selections} } }
+    fragment Nodes on PullRequestConnection { nodes {
       number title state isDraft url headRefName headRefOid
       baseRepository { nameWithOwner }
       headRepository { nameWithOwner }
-    } }`).join("\n");
-  return {
-    query: `query GitheadBranchPullRequests(${declarations}) { repository(owner:$owner,name:$name) { ${selections} } }`,
+    } }`,
     variables: Object.fromEntries([["owner", repository.owner], ["name", repository.name], ...branches.map((branch, index) => [`branch${index}`, branch])])
   };
 }

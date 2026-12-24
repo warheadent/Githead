@@ -700,11 +700,11 @@ describe("GitHubService branch pull requests", () => {
   });
   const payload = (repositoryData: Record<string, unknown>, errors?: unknown[]) => ({ data: { repository: repositoryData }, ...(errors ? { errors } : {}) });
 
-  it("passes branch names as variables and reads every state", async () => {
-    const client = new FakeClient([payload({ branch0: { nodes: [node(2), node(1, "MERGED")] }, branch1: { nodes: [] } })]);
+  it("passes branch names as variables and merges open pull requests missing from the recent page", async () => {
+    const client = new FakeClient([payload({ open0: { nodes: [node(2)] }, recent0: { nodes: [node(3, "CLOSED"), node(1, "MERGED")] }, open1: { nodes: [] }, recent1: { nodes: [] } })]);
     const result = await new GitHubService(provider(repository), client).getBranchPullRequests({ repoPath: "/repo", branches: ["feat/a", 'b"){x', "feat/a"] });
     expect(result).toMatchObject({ ok: true, data: [
-      { branch: "feat/a", pullRequests: [{ number: 2, state: "open" }, { number: 1, state: "merged" }] },
+      { branch: "feat/a", pullRequests: [{ number: 3, state: "closed" }, { number: 2, state: "open" }, { number: 1, state: "merged" }] },
       { branch: 'b"){x', pullRequests: [] }
     ] });
     expect(client.calls).toHaveLength(1);
@@ -715,7 +715,7 @@ describe("GitHubService branch pull requests", () => {
 
   it("batches branches and rejects oversized requests", async () => {
     const names = Array.from({ length: 45 }, (_, index) => `b${index}`);
-    const empty = payload(Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`branch${index}`, { nodes: [] }])));
+    const empty = payload(Object.fromEntries(Array.from({ length: 20 }, (_, index) => [[`open${index}`, { nodes: [] }], [`recent${index}`, { nodes: [] }]]).flat()));
     const client = new FakeClient([empty, empty, empty]);
     const service = new GitHubService(provider(repository), client);
     const result = await service.getBranchPullRequests({ repoPath: "/repo", branches: names });
@@ -726,8 +726,8 @@ describe("GitHubService branch pull requests", () => {
 
   it("caches for a minute, per account, and leaves failed branches unknown", async () => {
     let now = 1_000;
-    const both = payload({ branch0: { nodes: [node(1)] }, branch1: null }, [{ message: "timeout" }]);
-    const one = payload({ branch0: { nodes: [node(3)] } });
+    const both = payload({ open0: { nodes: [node(1)] }, recent0: { nodes: [node(1)] }, open1: null, recent1: { nodes: [] } }, [{ message: "timeout" }]);
+    const one = payload({ open0: { nodes: [] }, recent0: { nodes: [node(3)] } });
     const client = new FakeClient([both, one, one, one]);
     const service = new GitHubService(provider(repository), client, () => now);
     const first = await service.getBranchPullRequests({ repoPath: "/repo", branches: ["a", "b"] });
