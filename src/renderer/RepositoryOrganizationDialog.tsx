@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Folder,
+  FolderInput,
   Info,
   List,
   MoreHorizontal,
@@ -26,7 +27,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
+import {
+  ContextMenuItem,
+  ContextMenuRadioGroup,
+  ContextMenuRadioItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+} from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -40,15 +49,19 @@ import {
   repositoryPreference,
   type RepositoryOrganization,
   type RepositoryPreference,
+  type RepositoryProject,
 } from "./repositoryOrganization";
 
 export function RepositoryOrganizationMenu({
   preference,
+  projects,
   onChange,
   onOrganize,
   onRename,
 }: {
   preference: RepositoryPreference;
+  /** The groups offered by "Move to group". Without any, the item is left out. */
+  projects: readonly RepositoryProject[];
   onChange: (patch: Partial<RepositoryPreference>) => void;
   onOrganize: () => void;
   onRename: () => void;
@@ -67,6 +80,24 @@ export function RepositoryOrganizationMenu({
         {preference.hidden ? <Eye /> : <EyeOff />}
         {preference.hidden ? "Show repository" : "Hide repository"}
       </ContextMenuItem>
+      {projects.length ? (
+        <ContextMenuSub>
+          <ContextMenuSubTrigger>
+            <FolderInput />
+            Move to group
+          </ContextMenuSubTrigger>
+          <ContextMenuSubContent className="max-w-72">
+            <ContextMenuRadioGroup value={preference.projectId} onValueChange={(projectId) => onChange({ projectId })}>
+              {projects.map((project) => (
+                <ContextMenuRadioItem key={project.id} value={project.id}>
+                  <span className="truncate">{project.name}</span>
+                </ContextMenuRadioItem>
+              ))}
+              <ContextMenuRadioItem value="">Ungrouped</ContextMenuRadioItem>
+            </ContextMenuRadioGroup>
+          </ContextMenuSubContent>
+        </ContextMenuSub>
+      ) : null}
       <ContextMenuItem onSelect={onOrganize}>
         <Folder />
         Organize repository…

@@ -216,7 +216,8 @@ export function organizeRepositories(
       getRepoPathKey(path) === getRepoPathKey(activePath) ||
       group?.worktrees.some(
         (worktree) => getRepoPathKey(worktree.path) === getRepoPathKey(activePath),
-      );
+      ) ||
+      group?.recentPaths.some((recent) => getRepoPathKey(recent) === getRepoPathKey(activePath));
     if (preference.hidden && !showHidden && !search && !active) continue;
     const project = preference.projectId
       ? bySection.get(`project:${preference.projectId}`)

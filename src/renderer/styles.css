@@ -985,6 +985,58 @@ textarea,
   line-height: 1;
 }
 
+.repo-group-switcher {
+  min-width: 0;
+  height: 32px;
+  flex-shrink: 1;
+  gap: 6px;
+  padding-inline: 4px 6px;
+  color: var(--muted-foreground);
+}
+
+.repo-group-name {
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-group-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--status-modified);
+}
+
+.repo-group-item-detail {
+  margin-left: 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+[data-slot="dropdown-menu-item"] > .repo-recent-vcs-icon {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
+.repo-group-blocked {
+  padding: 0 8px 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* The group leads the path, so it carries the tile. */
+.repository-header-left[data-grouped="true"] .repo-switcher .repo-switcher-tile {
+  display: none;
+}
+
 .branch-pill {
   min-width: 0;
   flex-shrink: 1;
@@ -1622,6 +1674,18 @@ textarea,
   .header-git-actions,
   .app-update-control.is-compact {
     margin-bottom: 8px;
+  }
+}
+
+/* The group is the first part of the path to go; its repositories stay reachable from the quick switcher. */
+@container repository-header-nav (max-width: 380px) {
+  .repo-group-switcher,
+  .repo-group-separator {
+    display: none;
+  }
+
+  .repository-header-left[data-grouped="true"] .repo-switcher .repo-switcher-tile {
+    display: inline-grid;
   }
 }
 
@@ -2670,6 +2734,22 @@ textarea,
   line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
+.quick-switcher-option.quick-switcher-group-heading {
+  gap: 6px;
+  min-height: 28px;
+  margin-top: 4px;
+  padding-block: 4px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+.quick-switcher-group-chevron { width: 14px; height: 14px; flex-shrink: 0; rotate: 90deg; }
+.quick-switcher-group-heading[data-collapsed="true"] .quick-switcher-group-chevron { rotate: 0deg; }
+.quick-switcher-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: 0.02em; }
+.quick-switcher-group-count { font-variant-numeric: tabular-nums; }
+.quick-switcher-option.quick-switcher-group-heading .repo-recent-sync { margin-left: auto; }
+.quick-switcher-option-meta.quick-switcher-option-group { max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-switcher-option {
   display: flex;
   align-items: center;

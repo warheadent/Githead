@@ -34,7 +34,8 @@ import {
   repositoryLabels,
   repositoryName,
   repositoryPreference,
-  type RepositoryOrganization
+  type RepositoryOrganization,
+  type RepositoryProject
 } from "./repositoryOrganization";
 import { rankMatches, scoreReferenceMatch } from "./referenceMatch";
 import { getRepoPathKey } from "./repositorySnapshotCache";
@@ -95,6 +96,20 @@ export interface RepositoryRowPayload {
   syncStatus: RepoSyncStatus | null;
   vcsKind: VcsKind | null;
   hidden: boolean;
+  /** The id of the repository group this repository is filed in, or an empty string. */
+  projectId: string;
+  /** The repository group's name, shown on the row while a query hides the group headings. */
+  groupTag: string;
+}
+
+/** The heading of a repository group in the switcher. Choosing it collapses or expands the group. */
+export interface RepositoryGroupHeadingPayload {
+  projectId: string;
+  collapsed: boolean;
+  count: number;
+  /** Commits ahead and behind summed over the group's repositories and worktrees, shown while the group is collapsed. */
+  ahead: number;
+  behind: number;
 }
 
 export interface RepositoryRepairPayload extends RepositoryRowPayload {
@@ -111,6 +126,7 @@ export interface RepositoryRepairPayload extends RepositoryRowPayload {
 export interface QuickSwitcherPayloads {
   repository: RepositoryRowPayload;
   repair: RepositoryRepairPayload;
+  "repository-group": RepositoryGroupHeadingPayload;
   "add-repository": null;
   "toggle-hidden-repositories": { showHidden: boolean };
   "organize-repositories": null;
@@ -168,7 +184,7 @@ export type QuickSwitcherItem = {
 
 export interface QuickSwitcherSection {
   id: QuickSwitcherSectionId;
-  /** Unique key; equals the id except for upstream groups, which are keyed by remote. */
+  /** Unique key; equals the id except for upstream groups, keyed by remote, and repository groups, keyed by group. */
   key: string;
   /** The visible section heading. */
   label: string;
@@ -240,7 +256,7 @@ const GO_BACK_KBD = "Alt ←";
 const GO_FORWARD_KBD = "Alt →";
 
 /**
- * Builds the Repositories section: saved repositories with pinned ones first and project grouping dropped. A
+ * Builds the repository rows as one flat list: saved repositories with pinned ones first. A
  * repository with more than one worktree lists its worktrees under it. Rows of unavailable repositories repair them.
  */
 export function buildRepositoryItems({
@@ -268,6 +284,7 @@ export function buildRepositoryItems({
   const blockedReason = getOperationBlockedReason({ running, operationState: summary?.operationState ?? null }) ?? undefined;
   const blocked = blockedReason !== undefined;
   const items: QuickSwitcherItem[] = [];
+  const projectNames = new Map(organization.projects.map((project) => [project.id, project.name]));
 
   for (const path of orderedPaths) {
     const key = getRepoPathKey(path);
@@ -276,7 +293,8 @@ export function buildRepositoryItems({
     const group = groupsByPath.get(key) ?? null;
     const anchorPath = group?.anchorPath ?? path;
     const syncStatus = repoSyncStatuses[getRepoPathKey(anchorPath)] ?? null;
-    const projectName = organization.projects.find((project) => project.id === preference.projectId)?.name ?? "";
+    const projectName = projectNames.get(preference.projectId) ?? "";
+    const groupTag = searching ? projectName : "";
     const base: RepositoryRowPayload = {
       path: group?.lastUsedPath ?? path,
       menuPath: anchorPath,
@@ -286,7 +304,9 @@ export function buildRepositoryItems({
       labelDetail: label?.detail ?? "",
       syncStatus,
       vcsKind: group?.kind ?? (syncStatus?.isValid ? syncStatus.kind : null),
-      hidden: preference.hidden
+      hidden: preference.hidden,
+      projectId: projectName ? preference.projectId : "",
+      groupTag
     };
     const keywords = [
       anchorPath,
@@ -378,6 +398,139 @@ export function buildRepositoryItems({
     payload: null
   });
   return items;
+}
+
+/**
+ * The saved repository that holds the open workspace: the repository itself or the anchor of its worktree group. A
+ * repository with an external Git directory is anchored there, so its own folder is only among the recent paths.
+ */
+function isOpenRepository(path: string, group: RepositoryGroup | null, repoPath: string): boolean {
+  return Boolean(repoPath) && (
+    isSamePath(path, repoPath) || Boolean(group?.worktrees.some((worktree) => isSamePath(worktree.path, repoPath)))
+      || Boolean(group?.recentPaths.some((recent) => isSamePath(recent, repoPath)))
+  );
+}
+
+/** The repository group that the open repository, or the repository of the open worktree, is filed in. */
+export function findOpenRepositoryProject({
+  repoPath,
+  repoRecents,
+  repositoryGroups,
+  organization
+}: Pick<RepositoryItemsInput, "repoPath" | "repoRecents" | "repositoryGroups" | "organization">): RepositoryProject | null {
+  if (!repoPath || !organization.projects.length) return null;
+  const group = repositoryGroups.find((candidate) => isOpenRepository(candidate.anchorPath, candidate, repoPath));
+  // A removed repository can stay open and in the last scan, but it is no longer in a group.
+  const anchorPath = group?.anchorPath ?? repoPath;
+  const path = repoRecents.find((candidate) => isSamePath(candidate, anchorPath));
+  if (!path) return null;
+  const { projectId } = repositoryPreference(organization, path);
+  return organization.projects.find((project) => project.id === projectId) ?? null;
+}
+
+export type RepositoryRowItem = Extract<QuickSwitcherItem, { kind: "repository" | "repair" }>;
+
+function isRepositoryRow(item: QuickSwitcherItem): item is RepositoryRowItem {
+  return item.kind === "repository" || item.kind === "repair";
+}
+
+export interface OpenRepositoryGroup {
+  name: string;
+  /** The group's repositories, pinned ones included, without their worktrees. */
+  items: RepositoryRowItem[];
+  /** Another listed repository has commits to pull, as of its last fetch. Matches the counts on the rows. */
+  hasIncoming: boolean;
+}
+
+/** Describes the open repository's group for the header, or returns null when the repository is not in a group. */
+export function buildOpenRepositoryGroup(input: Omit<RepositoryItemsInput, "searching" | "showHidden">): OpenRepositoryGroup | null {
+  const project = findOpenRepositoryProject(input);
+  if (!project) return null;
+  const items = buildRepositoryItems({ ...input, searching: false, showHidden: false })
+    .filter(isRepositoryRow)
+    .filter((item) => !item.payload.worktree && item.payload.projectId === project.id);
+  return {
+    name: project.name,
+    items,
+    hasIncoming: items.some(({ kind, payload }) =>
+      kind === "repository" && Boolean(payload.syncStatus?.isValid && payload.syncStatus.behind > 0)
+        && !isOpenRepository(payload.menuPath, payload.group, input.repoPath))
+  };
+}
+
+/**
+ * Splits the repository rows into Pinned, the open repository's group, the other groups in their saved order and
+ * Ungrouped, followed by the commands that manage repositories. Without groups, or while searching, all rows stay in
+ * one Repositories section. The open repository's group is always expanded, so its heading is not a toggle.
+ */
+function buildRepositorySections(input: RepositoryItemsInput): QuickSwitcherSection[] {
+  const items = buildRepositoryItems(input);
+  const { organization, searching } = input;
+  const section = (key: string, label: string, sectionItems: QuickSwitcherItem[], note?: string): QuickSwitcherSection => ({
+    id: "repositories",
+    key,
+    label,
+    items: sectionItems,
+    ...(note ? { note } : {})
+  });
+  if (searching || !organization.projects.length) return [section("repositories", "Repositories", items)];
+
+  const pinned: RepositoryRowItem[] = [];
+  const ungrouped: RepositoryRowItem[] = [];
+  const byProject = new Map<string, RepositoryRowItem[]>(organization.projects.map((project) => [project.id, []]));
+  const commands: QuickSwitcherItem[] = [];
+  for (const item of items) {
+    if (!isRepositoryRow(item)) {
+      commands.push(item);
+      continue;
+    }
+    // Worktree rows carry their own menu path, so the group anchor decides where they go.
+    const anchorPath = item.payload.group?.anchorPath ?? item.payload.menuPath;
+    if (repositoryPreference(organization, anchorPath).pinned) pinned.push(item);
+    else (byProject.get(item.payload.projectId) ?? ungrouped).push(item);
+  }
+
+  const openProject = findOpenRepositoryProject(input);
+  const projects = openProject
+    ? [openProject, ...organization.projects.filter((project) => project.id !== openProject.id)]
+    : organization.projects;
+  return [
+    section("repositories:pinned", "Pinned", pinned),
+    ...projects.map((project) => {
+      const rows = byProject.get(project.id) ?? [];
+      const key = `repositories:group:${project.id}`;
+      if (!rows.length || project === openProject) return section(key, project.name, rows, "Current group");
+      const heading = buildRepositoryGroupHeading(project, rows);
+      return section(key, project.name, project.collapsed ? [heading] : [heading, ...rows]);
+    }),
+    section("repositories:ungrouped", "Ungrouped", ungrouped),
+    section("repositories:manage", "Manage repositories", commands)
+  ];
+}
+
+function buildRepositoryGroupHeading(project: RepositoryProject, rows: readonly RepositoryRowItem[]): QuickSwitcherItem {
+  const count = rows.filter((row) => !row.payload.worktree).length;
+  // A repository row and its main worktree row share a path and a status, so each path counts once.
+  const statuses = [...new Map(rows.map(({ payload }) => [getRepoPathKey(payload.menuPath), payload.syncStatus])).values()];
+  const sum = (key: "ahead" | "behind"): number =>
+    statuses.reduce((total, status) => total + (status?.isValid ? status[key] : 0), 0);
+  const ahead = sum("ahead");
+  const behind = sum("behind");
+  const label = [
+    `${project.collapsed ? "Expand" : "Collapse"} ${project.name}`,
+    `${count} ${count === 1 ? "repository" : "repositories"}`,
+    project.collapsed && ahead ? formatCommitCountLabel(ahead, "ahead") : "",
+    project.collapsed && behind ? formatCommitCountLabel(behind, "behind") : ""
+  ].filter(Boolean).join(", ");
+  return {
+    id: `repository-group:${project.id}`,
+    section: "repositories",
+    kind: "repository-group",
+    label,
+    title: project.name,
+    keywords: [],
+    payload: { projectId: project.id, collapsed: project.collapsed, count, ahead, behind }
+  };
 }
 
 function buildWorktreeItem(
@@ -900,7 +1053,7 @@ export function buildQuickSwitcherSections(mode: QuickSwitcherMode, input: Quick
   const sections = mode === "branches"
     ? branchSections
     : [
-        section("repositories", "Repositories", buildRepositoryItems(input)),
+        ...buildRepositorySections(input),
         ...branchSections,
         section(
           "repository-actions",

@@ -150,6 +150,7 @@ export function useRepositoryRowActions({
       <>
         <RepositoryOrganizationMenu
           preference={repositoryPreference(organization, path)}
+          projects={organization.projects}
           onChange={(patch) => { changePreference(path, patch); }}
           onOrganize={open(() => setOrganizerQuery(path))}
           onRename={open(() => setRenamePath(path))}
@@ -263,8 +264,8 @@ export function useRepositoryRowActions({
 }
 
 /**
- * The saved repository that a row moves past: the next one up or down among the repositories with the same pinned
- * state, in saved order. A visible repository skips hidden ones, so a move always changes what the user sees.
+ * The saved repository that a row moves past: the next one up or down within the section that lists it, in
+ * saved order: the pinned repositories, or the unpinned ones of the same group. A visible repository skips hidden ones, so a move always changes what the user sees.
  */
 export function getRepositoryMoveTarget(
   repoPaths: readonly string[],
@@ -275,7 +276,9 @@ export function getRepositoryMoveTarget(
   const preference = repositoryPreference(organization, path);
   const peers = repoPaths.filter((candidate) => {
     const candidatePreference = repositoryPreference(organization, candidate);
-    return candidatePreference.pinned === preference.pinned && (preference.hidden || !candidatePreference.hidden);
+    return candidatePreference.pinned === preference.pinned
+      && (preference.pinned || candidatePreference.projectId === preference.projectId)
+      && (preference.hidden || !candidatePreference.hidden);
   });
   const index = peers.findIndex((candidate) => isSamePath(candidate, path));
   if (index < 0) return null;
