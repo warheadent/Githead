@@ -53,9 +53,7 @@ function analyze(specs: CommitSpec[], options: { excludePaths?: boolean; pattern
     excludePaths: options.excludePaths ?? false,
     excludedPathPatterns: options.patterns ?? [],
     tree: emptyTree,
-    packedBytes: null,
-    branches: { base: null, branches: [], truncated: false },
-    tags: []
+    packedBytes: null
   });
 }
 
@@ -133,7 +131,7 @@ describe("buildRepositoryAnalytics", () => {
     const result = buildRepositoryAnalytics({
       inputKey: "test-inputs",
       repoPath: "/repo", headHash: null, branch: null, now: NOW, history: null, excludePaths: false, excludedPathPatterns: [],
-      tree: emptyTree, packedBytes: null, branches: { base: null, branches: [], truncated: false }, tags: []
+      tree: emptyTree, packedBytes: null
     });
     expect(result.people).toEqual([]);
     expect(result.ranges.all.bins).toHaveLength(1);

@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 import { CHANGE_ADDED, CHANGE_LFS, type AnalyticsHistory } from "./gitAnalyticsHistory";
 import { NodeProcessRunner, type ProcessRunner, type ProcessRunOptions } from "./processRunner";
@@ -258,6 +259,229 @@ describe("RepositoryAnalyticsService with real Git", () => {
       await fs.rm(folder, { recursive: true, force: true });
     }
   });
+});
+
+describe("saved analytics snapshot", () => {
+  const appVersion = "1.0.0";
+  const query = (repoPath: string) => ({ repoPath, excludePaths: false, excludedPathPatterns: [] as string[] });
+  const treeReads = (runner: RecordingRunner) => runner.commands.filter((args) => args.includes("ls-tree") || (args.includes("cat-file") && args.includes("--batch"))).length;
+  const driftReads = (runner: RecordingRunner) => runner.commands.filter((args) => args.some((arg) => arg.includes("ahead-behind")));
+  const snapshotFile = async (cacheDirectory: string) => {
+    const names = (await fs.readdir(cacheDirectory)).filter((name) => name.endsWith(".snapshot"));
+    expect(names).toHaveLength(1);
+    return path.join(cacheDirectory, names[0]!);
+  };
+  /** Opens analytics in a new session and checks it against a computation without any cache. */
+  const open = async (request: ReturnType<typeof query>, cacheDirectory: string, now = Date.now(), version = appVersion) => {
+    const runner = new RecordingRunner();
+    const clock = () => now;
+    const result = await new RepositoryAnalyticsService(runner, { cacheDirectory, now: clock, appVersion: version }).getAnalytics(request);
+    expect(result).toEqual(await new RepositoryAnalyticsService(new NodeProcessRunner(), { now: clock }).getAnalytics(request));
+    return { result, runner };
+  };
+  const commit = async (repo: string, git: (...args: string[]) => string, name: string, content: string | Buffer) => {
+    await fs.writeFile(path.join(repo, name), content);
+    git("add", ".");
+    git("commit", "-qm", name);
+  };
+  const seed = async (repo: string, git: (...args: string[]) => string) => {
+    await commit(repo, git, "Hero.uasset", pointer(5_000_000));
+    await commit(repo, git, "notes.md", "a line that is long enough to be checked for a pointer\n".repeat(5));
+    git("branch", "feature");
+    await commit(repo, git, "b.txt", "b\n");
+  };
+
+  it("does not reread the tree or the branch drift in a new session, also on a later day", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      const now = Date.now();
+      const first = await open(query(repo), cacheDirectory, now);
+      expect(treeReads(first.runner)).toBeGreaterThan(0);
+      expect(driftReads(first.runner)).toHaveLength(1);
+      for (const time of [now, now + 86_400_000, now + 40 * 86_400_000]) {
+        const { runner, result } = await open(query(repo), cacheDirectory, time);
+        expect(treeReads(runner)).toBe(0);
+        expect(driftReads(runner)).toHaveLength(0);
+        expect(result.generatedAt).toBe(Math.floor(time / 1000));
+        expect(result.branches.branches).toEqual([expect.objectContaining({ name: "feature", ahead: 0, behind: 1 })]);
+      }
+      const filtered = await open({ ...query(repo), excludePaths: true, excludedPathPatterns: ["*.md"] }, cacheDirectory, now);
+      expect(treeReads(filtered.runner)).toBe(0);
+    });
+  }, 60_000);
+
+  it("matches a fresh computation after every kind of repository change", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      await open(query(repo), cacheDirectory);
+      const steps: Array<[string, () => unknown]> = [
+        ["new commit", () => commit(repo, git, "c.txt", "c\n")],
+        ["amend", async () => { await fs.writeFile(path.join(repo, "c.txt"), "amended\n"); git("commit", "-qa", "--amend", "-m", "Amended"); }],
+        ["branch switch", () => git("switch", "-q", "feature")],
+        ["commit on branch", () => commit(repo, git, "f.txt", "f\n")],
+        ["rebase", () => git("rebase", "-q", "main")],
+        ["new branch", () => git("branch", "other", "main~1")],
+        ["moved branch", () => git("branch", "-f", "other", "main~2")],
+        ["renamed branch", () => git("branch", "-m", "other", "renamed")],
+        ["tag that shadows a branch name", () => git("tag", "renamed")],
+        ["deleted branch", () => git("branch", "-D", "renamed")],
+        ["moved tag", () => git("tag", "-f", "renamed", "main~1")],
+        ["remote default branch", () => {
+          git("update-ref", "refs/remotes/origin/main", "main~1");
+          git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+        }],
+        ["fetched remote branch", () => git("update-ref", "refs/remotes/origin/main", "main")],
+        ["mailmap", () => fs.writeFile(path.join(repo, ".mailmap"), "Mapped <mapped@example.test> <githead@example.test>\n")],
+        ["pointer replaced by content", () => commit(repo, git, "Hero.uasset", Buffer.alloc(300, 1))],
+        ["gitattributes and pointer", async () => {
+          await fs.writeFile(path.join(repo, ".gitattributes"), "*.bin -text\n");
+          await commit(repo, git, "New.bin", pointer(42));
+        }],
+        ["replaced commit", () => git("replace", "main", "main~2")],
+        ["replacement removed", () => git("replace", "-d", git("rev-parse", "main").trim())],
+        ["detached HEAD", () => git("switch", "-q", "--detach", "main~1")],
+        ["orphan branch", () => { git("switch", "-q", "--orphan", "empty"); }]
+      ];
+      for (const [name, change] of steps) {
+        await change();
+        // Replace refs rewrite history that the older history cache already holds, so only the snapshot parts are compared.
+        if (name.startsWith("replace")) {
+          const saved = await new RepositoryAnalyticsService(new NodeProcessRunner(), { cacheDirectory, appVersion }).getAnalytics(query(repo));
+          const fresh = await new RepositoryAnalyticsService(new NodeProcessRunner()).getAnalytics(query(repo));
+          expect({ branches: saved.branches, types: saved.assets.types }, name).toEqual({ branches: fresh.branches, types: fresh.assets.types });
+          continue;
+        }
+        await open(query(repo), cacheDirectory);
+      }
+    });
+  }, 120_000);
+
+  it("reads the drift of only the branches that moved", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      git("branch", "still", "main~1");
+      await open(query(repo), cacheDirectory);
+      git("branch", "-f", "feature", "main~2");
+      const { runner } = await open(query(repo), cacheDirectory);
+      expect(treeReads(runner)).toBe(0);
+      expect(driftReads(runner)).toEqual([expect.arrayContaining(["refs/heads/feature"])]);
+      expect(driftReads(runner)[0]).not.toContain("refs/heads/still");
+    });
+  }, 60_000);
+
+  it("rereads the tree after an app update", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      await open(query(repo), cacheDirectory);
+      expect(treeReads((await open(query(repo), cacheDirectory, Date.now(), "1.0.1")).runner)).toBeGreaterThan(0);
+      expect(treeReads((await open(query(repo), cacheDirectory, Date.now(), "1.0.1")).runner)).toBe(0);
+    });
+  }, 60_000);
+
+  it("ignores damaged, truncated, and foreign files, and repairs them", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      await open(query(repo), cacheDirectory);
+      const file = await snapshotFile(cacheDirectory);
+      const good = await fs.readFile(file, "utf8");
+      const other = path.join(path.dirname(cacheDirectory), "other");
+      const otherCache = path.join(path.dirname(cacheDirectory), "other-cache");
+      git("worktree", "add", "-q", other, "feature");
+      await open(query(other), otherCache);
+      const foreign = await fs.readFile(await snapshotFile(otherCache), "utf8");
+      for (const bad of ["", "{}", good.slice(0, -20), good.replace('"files":3', '"files":4'), "null\nnull", foreign]) {
+        expect(bad).not.toBe(good);
+        await fs.writeFile(file, bad);
+        expect(treeReads((await open(query(repo), cacheDirectory)).runner)).toBeGreaterThan(0);
+        expect(treeReads((await open(query(repo), cacheDirectory)).runner)).toBe(0);
+      }
+    });
+  }, 120_000);
+
+  it("works when the cache folder cannot be written", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      await fs.writeFile(cacheDirectory, "a file, not a folder");
+      await open(query(repo), cacheDirectory);
+      expect(await fs.readFile(cacheDirectory, "utf8")).toBe("a file, not a folder");
+    });
+  }, 30_000);
+
+  it("keeps separate snapshots for worktrees and survives sessions that write at once", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      const other = path.join(path.dirname(repo), "other");
+      git("worktree", "add", "-q", other, "feature");
+      await Promise.all([repo, other, repo, other, repo].map((target) => open(query(target), cacheDirectory)));
+      for (const target of [repo, other]) expect(treeReads((await open(query(target), cacheDirectory)).runner)).toBe(0);
+      expect((await fs.readdir(cacheDirectory)).map((name) => name.slice(name.indexOf("."))).sort()).toEqual([".bin.gz", ".bin.gz", ".snapshot", ".snapshot"]);
+    });
+  }, 60_000);
+
+  it("removes a snapshot without a history file and stores no branch or author names", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      git("branch", "secret-project");
+      await fs.mkdir(cacheDirectory);
+      const orphan = path.join(cacheDirectory, "orphan.snapshot");
+      await fs.writeFile(orphan, "x");
+      await open(query(repo), cacheDirectory);
+      await expect(fs.access(orphan)).rejects.toThrow();
+      const text = await fs.readFile(await snapshotFile(cacheDirectory), "utf8");
+      expect(text).not.toMatch(/secret-project|Githead Test|githead@example/);
+    });
+  }, 30_000);
+
+  it("does not save the drift of a shallow clone", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      git("switch", "-q", "feature");
+      await commit(repo, git, "f.txt", "f\n");
+      git("switch", "-q", "main");
+      const clone = path.join(path.dirname(repo), "clone");
+      git("clone", "-q", "--depth=1", "--no-single-branch", pathToFileURL(repo).href, clone);
+      await open(query(clone), cacheDirectory);
+      const again = await open(query(clone), cacheDirectory);
+      expect(treeReads(again.runner)).toBe(0);
+      expect(driftReads(again.runner)).toHaveLength(1);
+      git("-C", clone, "fetch", "-q", "--unshallow");
+      const full = await new RepositoryAnalyticsService(new NodeProcessRunner(), { cacheDirectory, appVersion }).getAnalytics(query(clone));
+      expect(full.branches.branches).toContainEqual(expect.objectContaining({ name: "origin/feature", ahead: 1, behind: 1 }));
+    });
+  }, 60_000);
+
+  it("does not save a tree with objects missing from a partial clone", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      git("config", "uploadpack.allowFilter", "true");
+      const clone = path.join(path.dirname(repo), "clone");
+      git("clone", "-q", "--no-checkout", "--filter=blob:none", pathToFileURL(repo).href, clone);
+      // Only the newest commit is read, so its blob is all that history needs.
+      git("-C", clone, "show", "HEAD");
+      const service = () => new RepositoryAnalyticsService(new NodeProcessRunner(), { cacheDirectory, appVersion, maxCommits: 1 }).getAnalytics(query(clone));
+      expect((await service()).assets.lfsFiles).toBe(0);
+      git("-C", clone, "checkout", "-q");
+      expect((await service()).assets).toMatchObject({ treeFiles: 3, lfsFiles: 1, lfsBytes: 5_000_000 });
+    });
+  }, 60_000);
+
+  it("uses the current time zone for saved data", async () => {
+    await withRepository(async (repo, git, cacheDirectory) => {
+      await seed(repo, git);
+      const zone = process.env.TZ;
+      try {
+        const starts: number[] = [];
+        for (const next of ["America/Los_Angeles", "Asia/Tokyo"]) {
+          process.env.TZ = next;
+          starts.push((await open(query(repo), cacheDirectory)).result.ranges.d90.from);
+        }
+        expect(starts[0]).not.toBe(starts[1]);
+      } finally {
+        if (zone === undefined) delete process.env.TZ;
+        else process.env.TZ = zone;
+      }
+    });
+  }, 30_000);
 });
 
 describe("fileExtension", () => {
