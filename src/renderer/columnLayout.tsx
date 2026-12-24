@@ -10,7 +10,7 @@ import {
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 
-const STORAGE_VERSION = 2;
+const STORAGE_VERSION = 3;
 
 export interface ColumnDefinition<Id extends string> {
   id: Id;
@@ -19,6 +19,8 @@ export interface ColumnDefinition<Id extends string> {
   minWidth: number;
   maxWidth?: number;
   defaultVisible?: boolean;
+  /** Layouts saved before this storage version use the default visibility instead of the saved one. */
+  visibilitySinceVersion?: number;
 }
 
 export interface ColumnLayout<Id extends string> {
@@ -52,7 +54,9 @@ export function normalizeColumnLayout<Id extends string>(
       ? savedWidth
       : column.defaultWidth;
     widths[column.id] = clampWidth(width, column);
-    const savedVisibility = value?.visibility?.[column.id];
+    const savedVisibility = (value?.version ?? 0) >= (column.visibilitySinceVersion ?? 0)
+      ? value?.visibility?.[column.id]
+      : undefined;
     visibility[column.id] = typeof savedVisibility === "boolean" ? savedVisibility : column.defaultVisible !== false;
   }
   if (ids.length > 0 && !Object.values(visibility).some(Boolean)) {
@@ -75,7 +79,7 @@ function loadLayout<Id extends string>(storageKey: string, columns: readonly Col
     const raw = window.localStorage.getItem(storageKey);
     if (!raw) return normalizeColumnLayout(null, columns);
     const stored = JSON.parse(raw) as Partial<StoredColumnLayout>;
-    return normalizeColumnLayout(stored.version === 1 || stored.version === STORAGE_VERSION ? stored : null, columns);
+    return normalizeColumnLayout(stored.version === 1 || stored.version === 2 || stored.version === STORAGE_VERSION ? stored : null, columns);
   } catch {
     return normalizeColumnLayout(null, columns);
   }

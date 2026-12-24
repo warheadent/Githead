@@ -6555,9 +6555,7 @@ textarea,
 }
 
 .history-description,
-.history-github-badges,
 .commit-reference-list { display: flex; min-width: 0; align-items: center; gap: 5px; }
-.history-github-badges { margin-left: auto; flex: 0 0 auto; }
 .history-github-badge,
 .commit-reference-link { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; background: var(--muted); color: inherit; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
 .history-check-state { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted-foreground); }
@@ -6805,19 +6803,12 @@ textarea,
   --commit-type-color: oklch(0.76 0.13 330);
 }
 
-/* Short SHA on line 1, compact GitHub badges under it on line 2, so line 1 stays for the refs and the subject. */
+/* Short SHA on line 1, level with the subject. */
 .history-row-trailing {
   display: grid;
   flex: none;
   align-self: flex-start;
   grid-template-rows: 20px;
-  grid-auto-rows: auto;
-  row-gap: 2px;
-  justify-items: end;
-}
-
-.history-row-trailing > .history-github-badges {
-  grid-row: 2;
 }
 
 .history-hash {
