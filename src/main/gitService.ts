@@ -302,6 +302,7 @@ const DIFF_TEXT_LIMIT = 250_000;
 // UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
 // count still decodes to more than DIFF_TEXT_LIMIT characters.
 const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
+const STAGED_DIFF_ARGS = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"];
 /** Working-tree files hashed at once for a discard snapshot. */
 const DISCARD_SNAPSHOT_HASH_CONCURRENCY = 8;
 // Keep status pathspec arguments well below CreateProcessW's command-line
@@ -3771,13 +3772,53 @@ export class GitService {
       return this.createOperationFailure(repoPath, validation.validationErrors.join(" "));
     }
 
-    return this.runGitOperation(repoPath, [
+    return this.runGitOperation(repoPath, STAGED_DIFF_ARGS, undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER });
+  }
+
+  /**
+   * Delivers the same text as `getStagedDiff` in chunks, without buffering it.
+   * The result's stdout is empty.
+   */
+  async streamStagedDiff(repoPath: string, onText: (text: string) => void): Promise<GitOperationResult> {
+    const validation = await this.validateRepo(repoPath);
+    if (!validation.isValid) {
+      return this.createOperationFailure(repoPath, validation.validationErrors.join(" "));
+    }
+
+    const result = await this.runner.run("git", ["-C", repoPath, ...STAGED_DIFF_ARGS], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => {
+        if (stream === "stdout") onText(text);
+      }
+    });
+    return createProcessOperationResult(repoPath, result);
+  }
+
+  /**
+   * Identifies the staged changes by path, mode and object ID on both sides,
+   * without reading file contents. Returns null when Git cannot list them.
+   */
+  async getStagedChangesFingerprint(repoPath: string): Promise<string | null> {
+    const hash = createHash("sha256");
+    // Without rename detection every changed path is listed with its own
+    // object IDs. The listing is streamed because it has no size limit.
+    const result = await this.runner.run("git", [
+      "-C",
+      repoPath,
       "diff",
       "--cached",
-      "--no-color",
-      "--no-ext-diff",
-      "--no-textconv"
-    ], undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER });
+      "--raw",
+      "--no-abbrev",
+      "--no-renames",
+      "-z"
+    ], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => {
+        if (stream === "stdout") hash.update(text);
+      }
+    });
+    const complete = result.exitCode === 0 && !result.error && (result.terminationReason ?? "exited") === "exited";
+    return complete ? hash.digest("hex") : null;
   }
 
   async getBranchRangeContext(request: GitBranchRangeRequest): Promise<GitBranchRangeContext> {
@@ -5820,16 +5861,7 @@ export class GitService {
     const result = await this.runGit(repoPath, args, options?.onOutput
       ? (output) => options.onOutput?.(this.createOutputEvent(runId, args.slice(0, 2).join("-"), output.stream, output.text))
       : undefined, input, options?.env, options?.timeoutMs, options?.maxOutputBytes);
-    const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
-    const errorKind = result.exitCode === 0 ? null : classifyGitOperationError(stderr);
-
-    return {
-      repoPath,
-      exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: appendIndexLockGuidance(stderr),
-      ...(errorKind && errorKind !== "process-failure" ? { errorKind } : {})
-    };
+    return createProcessOperationResult(repoPath, result);
   }
 
   private createOperationFailure(repoPath: string, message: string): GitOperationResult {
@@ -6305,6 +6337,19 @@ const INDEX_LOCK_GUIDANCE = [
   "Wait for any Git operation to finish, then retry. If the error continues, use the recovery prompt to check and delete the lock.",
   "Githead will not remove the lock without your confirmation."
 ].join("\n");
+
+function createProcessOperationResult(repoPath: string, result: ProcessResult): GitOperationResult {
+  const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
+  const errorKind = result.exitCode === 0 ? null : classifyGitOperationError(stderr);
+
+  return {
+    repoPath,
+    exitCode: result.exitCode,
+    stdout: result.stdout,
+    stderr: appendIndexLockGuidance(stderr),
+    ...(errorKind && errorKind !== "process-failure" ? { errorKind } : {})
+  };
+}
 
 function appendIndexLockGuidance(stderr: string): string {
   if (!isGitIndexLockError(stderr) || stderr.includes(INDEX_LOCK_GUIDANCE)) {

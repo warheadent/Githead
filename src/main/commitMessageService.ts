@@ -20,14 +20,24 @@ import {
 import {
   createCommitMessageSystemPrompt,
   createCommitMessageUserPrompt,
+  MessageDiffSampler,
   normalizeGeneratedMessage,
-  prepareMessageDiff
+  prepareMessageDiff,
+  type MessageDiff
 } from "./commitMessagePromptBuilder";
 import type { ProcessRunner } from "./processRunner";
 import type { VcsService } from "./vcsService";
 
 /** The VCS backend supplies the selected change diff for the model. */
-type ChangeDiffProvider = Pick<VcsService, "getStagedDiff"> & Partial<Pick<VcsService, "getStashDiff" | "getCommitHistory">>;
+type ChangeDiffProvider = Pick<VcsService, "getStagedDiff"> & Partial<Pick<VcsService, "getStashDiff" | "getCommitHistory" | "streamStagedDiff" | "getStagedChangesFingerprint">>;
+
+interface MessageSource {
+  /** Its stdout can be empty; `diff` holds the text for the prompt. */
+  result: GitOperationResult;
+  diff: MessageDiff;
+  /** Reports whether the staged changes differ from the ones in `diff`. Absent for sources that are not staged changes. */
+  hasChanged?: () => Promise<boolean>;
+}
 
 type Fetch = typeof fetch;
 
@@ -82,25 +92,25 @@ export class CommitMessageService {
 
       const service = await this.resolveService(request.repoPath);
       const target = request.stashSelection ? "stash" : "commit";
-      const [diffResult, recentCommits] = await Promise.all([
+      const [source, recentCommits] = await Promise.all([
         selectedDiff !== undefined
-          ? Promise.resolve({ repoPath: request.repoPath, exitCode: 0, stdout: selectedDiff, stderr: "" })
+          ? createBufferedSource({ repoPath: request.repoPath, exitCode: 0, stdout: selectedDiff, stderr: "" })
           : request.stashSelection
-          ? service.getStashDiff?.(request.repoPath, request.stashSelection)
-            ?? Promise.resolve(createFailure(request.repoPath, "Stash message generation is not available for this repository."))
-          : service.getStagedDiff(request.repoPath),
+          ? Promise.resolve(service.getStashDiff?.(request.repoPath, request.stashSelection)
+            ?? createFailure(request.repoPath, "Stash message generation is not available for this repository.")).then(createBufferedSource)
+          : readStagedSource(service, request.repoPath),
         target === "commit" && settings.sourceControlWritingStyle.mode === "repo_conventions"
           ? service.getCommitHistory?.({ repoPath: request.repoPath, limit: 12, scope: "all" }).catch(() => [])
             ?? Promise.resolve([])
           : Promise.resolve([])
       ]);
       throwIfAborted(signal);
-      if (diffResult.exitCode !== 0) {
-        return diffResult;
+      if (source.result.exitCode !== 0) {
+        return source.result;
       }
 
-      const diff = diffResult.stdout.trim();
-      if (!diff) {
+      const promptDiff = source.diff;
+      if (!promptDiff.text) {
         return createFailure(request.repoPath, target === "stash"
           ? "The selected stash scope has no changes."
           : "Stage changes before generating a commit message.");
@@ -115,7 +125,6 @@ export class CommitMessageService {
       );
       throwIfAborted(signal);
       const systemPrompt = createCommitMessageSystemPrompt(settings.sourceControlWritingStyle, target);
-      const promptDiff = prepareMessageDiff(diff);
       const userPrompt = createCommitMessageUserPrompt(
         settings.commitMessagePrompt,
         promptDiff.text,
@@ -153,8 +162,8 @@ export class CommitMessageService {
         recordAiGenerationRecovery("commit-message", selectedProvider);
       }
 
-      const sourceChanged = target === "commit" && selectedDiff === undefined
-        ? await hasStagedDiffChanged(service, request.repoPath, diff, signal)
+      const sourceChanged = source.hasChanged
+        ? await hasStagedSourceChanged(source.hasChanged, signal)
         : undefined;
 
       return {
@@ -179,17 +188,42 @@ export class CommitMessageService {
   }
 }
 
-async function hasStagedDiffChanged(
-  service: ChangeDiffProvider,
-  repoPath: string,
-  startingDiff: string,
-  signal?: AbortSignal
-): Promise<boolean> {
+function createBufferedSource(result: GitOperationResult): MessageSource {
+  return { result, diff: prepareMessageDiff(result.stdout.trim()) };
+}
+
+async function readStagedSource(service: ChangeDiffProvider, repoPath: string): Promise<MessageSource> {
+  if (!service.streamStagedDiff || !service.getStagedChangesFingerprint) {
+    const source = createBufferedSource(await service.getStagedDiff(repoPath));
+    const startingDiff = source.result.stdout.trim();
+    return {
+      ...source,
+      hasChanged: async () => {
+        const latest = await service.getStagedDiff(repoPath);
+        return latest.exitCode !== 0 || latest.stdout.trim() !== startingDiff;
+      }
+    };
+  }
+
+  // Read the fingerprint first. If the staged changes move between the two
+  // reads, the final check then reports a change instead of missing it.
+  const fingerprint = await service.getStagedChangesFingerprint(repoPath);
+  const sampler = new MessageDiffSampler();
+  const result = await service.streamStagedDiff(repoPath, (text) => sampler.write(text));
+  return {
+    result,
+    diff: sampler.finish(),
+    hasChanged: async () => fingerprint === null
+      || await service.getStagedChangesFingerprint?.(repoPath) !== fingerprint
+  };
+}
+
+async function hasStagedSourceChanged(hasChanged: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
   throwIfAborted(signal);
   try {
-    const latestDiff = await service.getStagedDiff(repoPath);
+    const changed = await hasChanged();
     throwIfAborted(signal);
-    return latestDiff.exitCode !== 0 || latestDiff.stdout.trim() !== startingDiff;
+    return changed;
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? error;
     return true;
