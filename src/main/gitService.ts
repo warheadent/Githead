@@ -2179,10 +2179,12 @@ export class GitService {
     };
   }
 
+  /** `createCommit` replaces the ordinary commit of the index, for example to commit only selected files. */
   async commitAndPush(
     request: GitCommitRequest,
     onOutput?: GitOutputHandler,
-    pushOptions: GitPushExecutionOptions = { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR }
+    pushOptions: GitPushExecutionOptions = { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
+    createCommit: () => Promise<GitOperationResult> = () => this.commitChanges(request)
   ): Promise<GitCommitAndPushResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) {
@@ -2246,7 +2248,7 @@ export class GitService {
     }
 
     onOutput?.(this.createOutputEvent(runId, "commit-and-push", "system", "Remote safety check passed. Creating the commit.\n"));
-    const commitResult = await this.commitChanges(request);
+    const commitResult = await createCommit();
     if (commitResult.exitCode !== 0) {
       return {
         ...createCommitAndPushFailure(request.repoPath, "commit-failed", commitResult.stderr, {
@@ -2587,6 +2589,13 @@ export class GitService {
       filePaths: [...new Set(filePaths)],
       hunkPatch: combineHunkPatches(resolvedHunks)
     };
+  }
+
+  /** Returns null while HEAD is detached. */
+  async getCurrentBranch(repoPath: string): Promise<string | null> {
+    const result = await this.runGit(repoPath, ["branch", "--show-current"]);
+    if (result.exitCode !== 0) throw new Error(result.stderr || "Unable to read the current branch.");
+    return result.stdout.trim() || null;
   }
 
   async getIndexTree(repoPath: string, env?: NodeJS.ProcessEnv): Promise<string> {

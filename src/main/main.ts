@@ -146,7 +146,7 @@ import { AiSettingsService } from "./aiSettingsService";
 import { AiReasoningCapabilityService } from "./aiReasoningCapabilityService";
 import { AppSettingsService, normalizeZoomFactorForSave } from "./appSettingsService";
 import { CommitMessageService } from "./commitMessageService";
-import { QuickCommitService } from "./quickCommitService";
+import { QuickCommitService, type QuickCommitPhase } from "./quickCommitService";
 import { CommitPlanService } from "./commitPlanService";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import {
@@ -1352,8 +1352,14 @@ ipcMain.handle(IPC_CHANNELS.quickCommitFiles, async (event, request: Coordinated
   );
 });
 
+const QUICK_COMMIT_PHASE_TEXT: Record<QuickCommitPhase, string> = {
+  generating: "Generating commit message…\n",
+  committing: "Committing selected files…\n",
+  pushing: "Pushing the branch…\n"
+};
+
 ipcMain.handle(IPC_CHANNELS.generateAndCommit, async (event, request: CoordinatedRequest<GenerateAndCommitRequest>) => {
-  return runTrustedExclusiveRepositoryOperation(
+  const operation = runTrustedExclusiveRepositoryOperation(
     (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       if ((await vcsRouter.resolveKind(request.repoPath)) !== "git") {
         return createOperationFailure(request.repoPath, "Quick Commit is available only for Git repositories.");
@@ -1361,16 +1367,24 @@ ipcMain.handle(IPC_CHANNELS.generateAndCommit, async (event, request: Coordinate
       const settings = await getAppSettingsService().getSettings();
       const leaseDurationMs = requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)
         ? remoteCheckLeaseDurationMs(settings) : undefined;
+      const pushOptions = request.push
+        ? {
+            ...await snapshotGitPushExecutionOptions(() => Promise.resolve(settings), signal),
+            remoteCheckLeaseDurationMs: remoteCheckLeaseDurationMs(settings)
+          }
+        : undefined;
       return new QuickCommitService(gitService, getCommitMessageService()).generateAndCommit(
         request, signal, onOutput, leaseDurationMs,
-        (phase) => onOutput({ runId: request.operationId, action: `quick-commit-${phase}`, stream: "system", text: phase === "generating" ? "Generating commit message…\n" : "Committing selected files…\n", timestamp: new Date().toISOString() }),
-        (warning) => onOutput({ runId: request.operationId, action: "Quick Commit", stream: "stderr", text: `Warning: ${warning}\n`, timestamp: new Date().toISOString() })
+        (phase) => onOutput({ runId: request.operationId, action: `quick-commit-${phase}`, stream: "system", text: QUICK_COMMIT_PHASE_TEXT[phase], timestamp: new Date().toISOString() }),
+        (warning) => onOutput({ runId: request.operationId, action: "Quick Commit", stream: "stderr", text: `Warning: ${warning}\n`, timestamp: new Date().toISOString() }),
+        pushOptions
       );
     }),
     repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true),
     (failure) => failure,
     () => createOperationFailure(request.repoPath, "Another git command is already running for this repository.")
   );
+  return request.push ? forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, operation) : operation;
 });
 
 ipcMain.handle(IPC_CHANNELS.createStash, async (event, request: CoordinatedRequest<GitStashCreateRequest>) => {

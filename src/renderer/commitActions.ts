@@ -1,6 +1,6 @@
-import type { RepoSummary } from "../shared/types";
+import type { DefaultCommitAction, RepoSummary } from "../shared/types";
 
-export type PrimaryCommitAction = "commit" | "quick-commit" | "push";
+export type PrimaryCommitAction = DefaultCommitAction | "push";
 
 export interface AheadBehindCounts {
   ahead: number;
@@ -38,9 +38,9 @@ export function getPullableCommitCount(summary: RepoSummary | null): number {
   return getAheadBehindCounts(summary)?.behind ?? 0;
 }
 
-export function getPrimaryCommitAction(summary: RepoSummary | null, quickCommitByDefault = false): PrimaryCommitAction | null {
-  if (quickCommitByDefault && summary?.kind === "git" && summary.files.length > 0) {
-    return "quick-commit";
+export function getPrimaryCommitAction(summary: RepoSummary | null, defaultCommitAction: DefaultCommitAction = "commit"): PrimaryCommitAction | null {
+  if (defaultCommitAction !== "commit" && summary?.kind === "git" && summary.files.length > 0) {
+    return defaultCommitAction;
   }
   if (hasStagedChanges(summary)) {
     return "commit";

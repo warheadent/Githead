@@ -397,4 +397,87 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["show", "--format=", "--name-only", "HEAD"])).toBe("selected.txt");
     expect(await git(f.repoPath, ["status", "--porcelain"])).toBe("M  other.txt");
   });
+
+  describe("with push", () => {
+    const pushOptions = { tagPushBehavior: "none" as const };
+
+    async function pushFixture() {
+      const f = await fixture();
+      const remote = await fs.mkdtemp(path.join(os.tmpdir(), "githead-quick-commit-remote-"));
+      roots.push(remote);
+      await git(remote, ["init", "--bare"]);
+      await git(f.repoPath, ["remote", "add", "origin", remote]);
+      await git(f.repoPath, ["push", "--set-upstream", "origin", "HEAD"]);
+      const branch = await git(f.repoPath, ["branch", "--show-current"]);
+      const run = (side: "staged" | "unstaged", phases: string[] = []) => f.service.generateAndCommit(
+        { ...f.request, side, push: true }, f.controller.signal, undefined, 0, (phase) => phases.push(phase), undefined, pushOptions
+      );
+      return { ...f, remote, branch, run };
+    }
+
+    /** Publishes a commit from elsewhere, so the local branch is behind the remote. */
+    async function advanceRemote(remote: string, branch: string): Promise<void> {
+      const tree = await git(remote, ["rev-parse", `${branch}^{tree}`]);
+      const commit = await git(remote, ["-c", "user.name=Other", "-c", "user.email=other@example.test", "commit-tree", tree, "-p", branch, "-m", "Remote advance"]);
+      await git(remote, ["update-ref", `refs/heads/${branch}`, commit]);
+    }
+
+    it.each(["staged", "unstaged"] as const)("commits and pushes only the %s selection", async (side) => {
+      const f = await pushFixture();
+      await git(f.repoPath, ["add", side === "staged" ? "." : "other.txt"]);
+      const phases: string[] = [];
+      const result = await f.run(side, phases);
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.commitAndPush?.outcome).toBe("pushed");
+      expect(phases).toEqual(["generating", "committing", "pushing"]);
+      expect(await git(f.remote, ["show", "--format=%s", "--name-only", f.branch])).toBe("Update selected file\n\nselected.txt");
+      expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
+    });
+
+    it("creates no commit and keeps the message when the remote is ahead", async () => {
+      const f = await pushFixture();
+      await advanceRemote(f.remote, f.branch);
+      const head = await git(f.repoPath, ["rev-parse", "HEAD"]);
+      const phases: string[] = [];
+      const result = await f.run("unstaged", phases);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.commitAndPush).toMatchObject({ outcome: "remote-ahead", commitCreated: false });
+      expect(result.generatedMessage).toBe("Update selected file");
+      expect(phases).not.toContain("pushing");
+      expect(await git(f.repoPath, ["rev-parse", "HEAD"])).toBe(head);
+      expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
+    });
+
+    it("does not commit or push another branch checked out during generation", async () => {
+      const f = await pushFixture();
+      await git(f.repoPath, ["branch", "other"]);
+      await git(f.repoPath, ["push", "--set-upstream", "origin", "other"]);
+      const head = await git(f.repoPath, ["rev-parse", "HEAD"]);
+      f.generate.mockImplementation(async () => {
+        await git(f.repoPath, ["switch", "other"]);
+        return { repoPath: f.repoPath, exitCode: 0, stdout: "Update selected file", stderr: "" };
+      });
+      const result = await f.run("unstaged");
+      expect(result.commitAndPush).toMatchObject({ commitCreated: false, stderr: "The current branch changed. No commit was created." });
+      expect(await git(f.repoPath, ["rev-parse", "other"])).toBe(head);
+      expect(await git(f.remote, ["rev-parse", "other"])).toBe(head);
+    });
+
+    it("offers undo when the remote advances between the commit and the push", async () => {
+      const f = await pushFixture();
+      const previousHead = await git(f.repoPath, ["rev-parse", "HEAD"]);
+      const hook = path.join(f.repoPath, ".git", "hooks", "post-commit");
+      await fs.mkdir(path.dirname(hook), { recursive: true });
+      const remote = f.remote.replaceAll("\\", "/");
+      await fs.writeFile(hook, `#!/bin/sh
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
+cd "${remote}" || exit 1
+commit=$(git -c user.name=Other -c user.email=other@example.test commit-tree "${f.branch}^{tree}" -p "${f.branch}" -m "Remote advance")
+git update-ref "refs/heads/${f.branch}" "$commit"
+`, { mode: 0o755 });
+      const result = await f.run("unstaged");
+      expect(result.commitAndPush).toMatchObject({ outcome: "push-failed", commitCreated: true, canUndoCommit: true, previousHeadOid: previousHead });
+      expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Update selected file");
+    });
+  });
 });
