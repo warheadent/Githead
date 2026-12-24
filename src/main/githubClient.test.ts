@@ -330,7 +330,8 @@ describe("DefaultGitHubClient", () => {
 
     const pending = client.requestJson<{ ok: boolean }>(repository, "/deferred", { signal: controller.signal });
     await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
-    const abortRegistration = addListener.mock.calls.find(([event]) => event === "abort");
+    // The first listener only covers the wait for credentials; the last one covers the request.
+    const abortRegistration = addListener.mock.calls.filter(([event]) => event === "abort").at(-1);
     expect(abortRegistration).toBeDefined();
     expect(removeListener).not.toHaveBeenCalledWith("abort", abortRegistration?.[1]);
 

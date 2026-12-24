@@ -4,6 +4,7 @@ import path from "node:path";
 import type { GitHubDeviceFlow, GitHubDeviceFlowPollResult } from "../shared/types";
 import { GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG } from "../shared/githubApp";
 import type { SecretStorage } from "./aiSettingsService";
+import { waitForAbortable } from "./githubClient";
 
 export { GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG };
 
@@ -11,6 +12,14 @@ const DEVICE_CODE_URL = "https://github.com/login/device/code";
 const ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const REFRESH_WINDOW_MS = 5 * 60 * 1_000;
 const MAX_PENDING_DEVICE_FLOWS_PER_OWNER = 8;
+/** How long a caller waits for GitHub before it gets a retryable error. */
+const AUTH_WAIT_TIMEOUT_MS = 10_000;
+/**
+ * How long a token request may stay open. Refresh tokens are single use, so giving up after GitHub
+ * has rotated one signs the user out. The request therefore outlives the callers waiting for it.
+ */
+const TOKEN_REQUEST_TIMEOUT_MS = 60_000;
+const AUTH_TIMEOUT_MESSAGE = "GitHub sign-in request timed out. Check your connection, then try again.";
 
 interface StoredGitHubCredential {
   version: 1;
@@ -51,7 +60,8 @@ interface PendingDeviceFlow {
 export class GitHubAuthService {
   private readonly credentialPath: string;
   private credential: StoredGitHubCredential | null | undefined;
-  private refreshInFlight: Promise<string | null> | undefined;
+  private refreshInFlight: { credential: StoredGitHubCredential; token: Promise<string | null> } | undefined;
+  private storageQueue: Promise<unknown> = Promise.resolve();
   private readonly pendingDeviceFlows = new Map<string, PendingDeviceFlow>();
 
   constructor(
@@ -70,20 +80,17 @@ export class GitHubAuthService {
     if (expiresAt === null || expiresAt - this.now() > REFRESH_WINDOW_MS) {
       return this.decrypt(credential.encryptedAccessToken);
     }
-    if (this.refreshInFlight) return this.refreshInFlight;
-    this.refreshInFlight = this.refreshCredential(credential);
-    try {
-      return await this.refreshInFlight;
-    } finally {
-      this.refreshInFlight = undefined;
-    }
+    const { token } = this.refreshInFlight?.credential === credential
+      ? this.refreshInFlight
+      : this.startRefresh(credential);
+    return withTimeout(AUTH_WAIT_TIMEOUT_MS, () => token);
   }
 
   async beginDeviceFlow(ownerId: number): Promise<GitHubDeviceFlow> {
     this.requireSecureStorage();
     const response = await this.postForm<DeviceCodeResponse>(DEVICE_CODE_URL, {
       client_id: GITHUB_APP_CLIENT_ID
-    });
+    }, AUTH_WAIT_TIMEOUT_MS);
     const deviceCode = response.device_code?.trim();
     const userCode = response.user_code?.trim();
     const verificationUri = response.verification_uri?.trim();
@@ -120,7 +127,7 @@ export class GitHubAuthService {
       client_id: GITHUB_APP_CLIENT_ID,
       device_code: flow.deviceCode,
       grant_type: "urn:ietf:params:oauth:grant-type:device_code"
-    });
+    }, TOKEN_REQUEST_TIMEOUT_MS);
     if (this.pendingDeviceFlows.get(flowId) !== flow) return invalidDeviceFlowResult();
     if (flow.expiresAt <= this.now()) {
       this.deleteDeviceFlow(flowId);
@@ -174,11 +181,25 @@ export class GitHubAuthService {
     for (const flowId of this.pendingDeviceFlows.keys()) this.deleteDeviceFlow(flowId);
     this.credential = null;
     this.refreshInFlight = undefined;
-    try {
-      await fs.unlink(this.credentialPath);
-    } catch (error) {
-      if (!isNodeError(error) || error.code !== "ENOENT") throw error;
-    }
+    await this.enqueueStorage(async () => {
+      // A save that was already being written may have finished since.
+      this.credential = null;
+      try {
+        await fs.unlink(this.credentialPath);
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== "ENOENT") throw error;
+      }
+    });
+  }
+
+  private startRefresh(credential: StoredGitHubCredential): { token: Promise<string | null> } {
+    const refresh = { credential, token: this.refreshCredential(credential) };
+    this.refreshInFlight = refresh;
+    const clear = () => {
+      if (this.refreshInFlight === refresh) this.refreshInFlight = undefined;
+    };
+    refresh.token.then(clear, clear);
+    return refresh;
   }
 
   private async refreshCredential(credential: StoredGitHubCredential): Promise<string | null> {
@@ -191,15 +212,15 @@ export class GitHubAuthService {
       client_id: GITHUB_APP_CLIENT_ID,
       grant_type: "refresh_token",
       refresh_token: this.decrypt(encryptedRefreshToken)
-    });
-    if (!response.access_token?.trim()) {
-      return null;
-    }
-    await this.saveTokenResponse(response);
-    return response.access_token.trim();
+    }, TOKEN_REQUEST_TIMEOUT_MS);
+    const accessToken = response.access_token?.trim();
+    if (accessToken && await this.saveTokenResponse(response, credential)) return accessToken;
+    // After a sign-out or a new connection, this result belongs to a credential no longer in use.
+    return this.credential === credential ? null : this.getToken();
   }
 
-  private async saveTokenResponse(response: TokenResponse): Promise<void> {
+  /** With `replaces`, saves only while that credential is still the active one. */
+  private async saveTokenResponse(response: TokenResponse, replaces?: StoredGitHubCredential): Promise<boolean> {
     this.requireSecureStorage();
     const accessToken = response.access_token?.trim();
     if (!accessToken) throw new Error("GitHub did not return an access token.");
@@ -213,22 +234,37 @@ export class GitHubAuthService {
         refreshTokenExpiresAt: durationToTimestamp(this.now(), response.refresh_token_expires_in)
       } : {})
     };
-    await fs.mkdir(path.dirname(this.credentialPath), { recursive: true });
-    await fs.writeFile(this.credentialPath, `${JSON.stringify(credential, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    this.credential = credential;
+    return this.enqueueStorage(async () => {
+      const superseded = () => replaces !== undefined && this.credential !== replaces;
+      if (superseded()) return false;
+      await fs.mkdir(path.dirname(this.credentialPath), { recursive: true });
+      await fs.writeFile(this.credentialPath, `${JSON.stringify(credential, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      // A sign-out during the write has queued the file's removal.
+      if (superseded()) return false;
+      this.credential = credential;
+      return true;
+    });
+  }
+
+  /** Runs credential file changes one at a time, so a sign-out cannot be undone by a slower write. */
+  private enqueueStorage<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.storageQueue.then(operation);
+    this.storageQueue = result.catch(() => undefined);
+    return result;
   }
 
   private async readCredential(): Promise<StoredGitHubCredential | null> {
     if (this.credential !== undefined) return this.credential;
+    let stored: StoredGitHubCredential | null = null;
     try {
       const parsed = JSON.parse(await fs.readFile(this.credentialPath, "utf8")) as Partial<StoredGitHubCredential>;
-      this.credential = parsed.version === 1 && typeof parsed.encryptedAccessToken === "string"
-        ? parsed as StoredGitHubCredential
-        : null;
+      if (parsed.version === 1 && typeof parsed.encryptedAccessToken === "string") stored = parsed as StoredGitHubCredential;
     } catch (error) {
       if (!isNodeError(error) || error.code !== "ENOENT") throw error;
-      this.credential = null;
     }
+    // Another caller may have loaded, replaced, or removed the credential during the read. Everyone
+    // must share one object, because a refresh is matched to its credential by identity.
+    if (this.credential === undefined) this.credential = stored;
     return this.credential;
   }
 
@@ -266,18 +302,32 @@ export class GitHubAuthService {
     this.pendingDeviceFlows.delete(flowId);
   }
 
-  private async postForm<T>(url: string, values: Record<string, string>): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: new URLSearchParams(values).toString()
+  private postForm<T>(url: string, values: Record<string, string>, timeoutMs: number): Promise<T> {
+    return withTimeout(timeoutMs, async (signal) => {
+      const response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams(values).toString(),
+        signal
+      });
+      const payload = await response.json() as T;
+      if (!response.ok) throw new Error(`GitHub authentication failed with status ${response.status}.`);
+      return payload;
     });
-    const payload = await response.json() as T;
-    if (!response.ok) throw new Error(`GitHub authentication failed with status ${response.status}.`);
-    return payload;
+  }
+}
+
+/** Stops waiting after `timeoutMs`. Work that ignores the signal carries on in the background. */
+async function withTimeout<T>(timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(AUTH_TIMEOUT_MESSAGE)), timeoutMs);
+  try {
+    return await waitForAbortable(run(controller.signal), controller.signal);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
