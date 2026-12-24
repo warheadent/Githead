@@ -16,6 +16,7 @@ import { TooltipTarget } from "@/components/ui/tooltip";
 import type { GitRemoteConfig } from "../shared/types";
 import { EmptyState } from "./EmptyState";
 import { LoadingState } from "./LoadingState";
+import { MotionCollapse } from "./motion";
 
 type RemoteDialogMode =
   | { kind: "list" }
@@ -276,7 +277,9 @@ export function RemoteManagementDialog({
                 </>
               ) : null}
 
-              {error ? <p id="remote-error" className="dialog-error" role="alert">{error}</p> : null}
+              <MotionCollapse present={Boolean(error)}>
+                <p id="remote-error" className="dialog-error" role="alert">{error}</p>
+              </MotionCollapse>
             </div>
 
             <div className="grid gap-4 border-t px-6 py-4">

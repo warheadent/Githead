@@ -74,6 +74,7 @@ import { ListDetailLayout } from "./ListDetailLayout";
 import { LoadingState } from "./LoadingState";
 import { useGitHubWorkflowAnalytics, useRepositoryAnalytics } from "./useRepositoryAnalytics";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
+import { MotionCollapse } from "./motion";
 
 export type AnalyticsSection = "activity" | "code" | "assets" | "branches" | "ci";
 
@@ -1091,7 +1092,9 @@ function ExcludedPathsDialog({ open, repoPath, onOpenChange, onSaved }: {
           <p className="text-xs text-muted-foreground">
             Uses <code>.gitignore</code> style: <code>Plugins/</code> matches that folder at any depth, <code>Content/*/</code> matches each folder inside Content, and <code>!Content/Game/</code> includes a folder again. Later lines win.
           </p>
-          {error ? <p className="text-sm text-destructive" role="alert">{error}</p> : null}
+          <MotionCollapse present={Boolean(error)}>
+            <p className="text-sm text-destructive" role="alert">{error}</p>
+          </MotionCollapse>
         </div>
         <DialogFooter className="sm:justify-between">
           <Button type="button" variant="ghost" disabled={loading || saving} onClick={() => setText(DEFAULT_ANALYTICS_EXCLUDED_PATHS.join("\n"))}>Restore defaults</Button>

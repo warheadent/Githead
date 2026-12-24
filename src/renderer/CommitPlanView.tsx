@@ -28,7 +28,7 @@ import type {
 import { EmptyState } from "./EmptyState";
 import { getFileStatusVisuals } from "./fileStatusVisuals";
 import { FileStatusChip } from "./FileStatusChip";
-import { MotionList, MotionSwap } from "./motion";
+import { MotionCollapse, MotionList, MotionSwap } from "./motion";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
 
 interface CommitPlanViewProps {
@@ -337,19 +337,29 @@ function CommitPlanEditor({
         </Button>
       </header>
 
-      {blockedByStagedFiles ? (
-        <div className="commit-plan-notice" role="alert">
-          Unstage the {stagedCount} staged {stagedCount === 1 ? "file" : "files"} before you use Commit plan.
-        </div>
-      ) : !supported ? (
-        <div className="commit-plan-notice">Commit plan is available only for Git repositories.</div>
-      ) : validating ? (
-        <div className="commit-plan-notice" role="status">Checking whether the commit plan is still current...</div>
-      ) : null}
-      {validationError ? <div className="commit-plan-error" role="alert">{validationError}</div> : null}
-      {saveFailed ? <div className="commit-plan-notice" role="status">This draft could not be saved. Keep this window open to retain your edits.</div> : null}
-      {selectedPaths.length > MAX_COMMIT_PLAN_PATHS ? <div className="commit-plan-notice" role="alert">Select up to {MAX_COMMIT_PLAN_PATHS} files for a commit plan.</div> : null}
-      {error ? <div className="commit-plan-error" role="alert">{error}</div> : null}
+      <MotionCollapse present={blockedByStagedFiles || !supported || validating}>
+        {blockedByStagedFiles ? (
+          <div className="commit-plan-notice" role="alert">
+            Unstage the {stagedCount} staged {stagedCount === 1 ? "file" : "files"} before you use Commit plan.
+          </div>
+        ) : !supported ? (
+          <div className="commit-plan-notice">Commit plan is available only for Git repositories.</div>
+        ) : (
+          <div className="commit-plan-notice" role="status">Checking whether the commit plan is still current...</div>
+        )}
+      </MotionCollapse>
+      <MotionCollapse present={Boolean(validationError)}>
+        <div className="commit-plan-error" role="alert">{validationError}</div>
+      </MotionCollapse>
+      <MotionCollapse present={Boolean(saveFailed)}>
+        <div className="commit-plan-notice" role="status">This draft could not be saved. Keep this window open to retain your edits.</div>
+      </MotionCollapse>
+      <MotionCollapse present={Boolean(selectedPaths.length > MAX_COMMIT_PLAN_PATHS)}>
+        <div className="commit-plan-notice" role="alert">Select up to {MAX_COMMIT_PLAN_PATHS} files for a commit plan.</div>
+      </MotionCollapse>
+      <MotionCollapse present={Boolean(error)}>
+        <div className="commit-plan-error" role="alert">{error}</div>
+      </MotionCollapse>
 
       <div data-workspace-scroll-key="commit-plan" className="commit-plan-scroll">
         {nothingToPlan ? (

@@ -8,12 +8,14 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
+  DialogPresence,
   DialogTitle
 } from "@/components/ui/dialog";
 import type { GitWorktree, RepositoryGroup } from "../shared/types";
 import { RepositoryAliasDialog, RepositoryOrganizationDialog, RepositoryOrganizationMenu } from "./RepositoryOrganizationDialog";
 import { repositoryPreference, type RepositoryOrganization, type RepositoryPreference } from "./repositoryOrganization";
 import { getRepoPathKey } from "./repositorySnapshotCache";
+import { MotionCollapse } from "./motion";
 
 export type RepositoryRecoveryResult =
   | { status: "success" }
@@ -191,8 +193,12 @@ export function useRepositoryRowActions({
 
   const dialogs = (
     <>
-      {renamePath !== null ? <RepositoryAliasDialog key={renamePath} path={renamePath} alias={repositoryPreference(organization, renamePath).alias} onClose={() => setRenamePath(null)} onSave={(alias) => changePreference(renamePath, { alias })} /> : null}
-      {organizerQuery !== null ? <RepositoryOrganizationDialog organization={organization} paths={repoPaths} initialQuery={organizerQuery} onClose={() => setOrganizerQuery(null)} onSave={(draft) => updateOrganization((current) => ({ ...draft, expandedWorktrees: current.expandedWorktrees }))} /> : null}
+      <DialogPresence>
+        {renamePath !== null ? <RepositoryAliasDialog key={renamePath} path={renamePath} alias={repositoryPreference(organization, renamePath).alias} onClose={() => setRenamePath(null)} onSave={(alias) => changePreference(renamePath, { alias })} /> : null}
+      </DialogPresence>
+      <DialogPresence>
+        {organizerQuery !== null ? <RepositoryOrganizationDialog organization={organization} paths={repoPaths} initialQuery={organizerQuery} onClose={() => setOrganizerQuery(null)} onSave={(draft) => updateOrganization((current) => ({ ...draft, expandedWorktrees: current.expandedWorktrees }))} /> : null}
+      </DialogPresence>
       <Dialog open={Boolean(removeTarget)} onOpenChange={(open) => { if (!open) setRemoveTarget(null); }}>
         <DialogContent className="sm:max-w-[440px]">
           <DialogHeader>
@@ -227,34 +233,38 @@ export function useRepositoryRowActions({
           </DialogHeader>
           <p className="dialog-code-block">{recoveryTarget?.repoPath}</p>
           <p className="dialog-notice" data-tone="danger"><CircleAlert aria-hidden="true" /><span>{recoveryTarget?.reason}</span></p>
-          {recoveryError ? <p className="dialog-error" role="alert">{recoveryError}</p> : null}
-          <DialogFooter className="min-w-0 sm:flex-wrap">
-            <Button type="button" variant="outline" disabled={recoveryRunning} onClick={() => {
-              setRecoveryTarget(null);
-              setRecoveryError("");
-            }}>Cancel</Button>
-            <Button type="button" variant="destructive" disabled={recoveryRunning} onClick={() => {
-              if (!recoveryTarget) return;
-              onRemove(recoveryTarget.repoPath);
-              setRecoveryTarget(null);
-              setRecoveryError("");
-            }}><Trash2 />Remove repository</Button>
-            <Button type="button" disabled={recoveryRunning} onClick={() => {
-              if (!recoveryTarget) return;
-              setRecoveryRunning(true);
-              setRecoveryError("");
-              void onRecover(recoveryTarget.repoPath).then((result) => {
-                if (result.status === "success") {
-                  setRecoveryTarget(null);
-                } else if (result.status === "error") {
-                  setRecoveryError(result.message);
-                }
-              }).finally(() => setRecoveryRunning(false));
-            }}>
-              {recoveryRunning ? <Loader2 className="animate-spin" /> : <FolderOpen />}
-              {recoveryRunning ? "Checking location" : "Choose new location"}
-            </Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(recoveryError)} className="pb-4">
+              <p className="dialog-error" role="alert">{recoveryError}</p>
+            </MotionCollapse>
+            <DialogFooter className="min-w-0 sm:flex-wrap">
+              <Button type="button" variant="outline" disabled={recoveryRunning} onClick={() => {
+                setRecoveryTarget(null);
+                setRecoveryError("");
+              }}>Cancel</Button>
+              <Button type="button" variant="destructive" disabled={recoveryRunning} onClick={() => {
+                if (!recoveryTarget) return;
+                onRemove(recoveryTarget.repoPath);
+                setRecoveryTarget(null);
+                setRecoveryError("");
+              }}><Trash2 />Remove repository</Button>
+              <Button type="button" disabled={recoveryRunning} onClick={() => {
+                if (!recoveryTarget) return;
+                setRecoveryRunning(true);
+                setRecoveryError("");
+                void onRecover(recoveryTarget.repoPath).then((result) => {
+                  if (result.status === "success") {
+                    setRecoveryTarget(null);
+                  } else if (result.status === "error") {
+                    setRecoveryError(result.message);
+                  }
+                }).finally(() => setRecoveryRunning(false));
+              }}>
+                {recoveryRunning ? <Loader2 className="animate-spin" /> : <FolderOpen />}
+                {recoveryRunning ? "Checking location" : "Choose new location"}
+              </Button>
+            </DialogFooter>
+          </div>
         </DialogContent>
       </Dialog>
     </>

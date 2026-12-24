@@ -82,6 +82,7 @@ import { WindowControls } from "./WindowControls";
 import { WorkflowDuration } from "./WorkflowDuration";
 import { WORKSPACE_VIEW_ICONS, WORKSPACE_VIEW_LABELS, type GuestView } from "./workspaceViews";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
+import { MotionCollapse, MotionPresence } from "./motion";
 
 /** Where the quick switcher opens: every section, or only branch content. */
 export type RepositoryHeaderSwitcherMode = "all" | "branches";
@@ -261,13 +262,16 @@ export const RepositoryHeader = memo(function RepositoryHeader({
           {invalid ? null : (
             <>
               <div className="header-git-actions" role="group" aria-label="Git actions">
-                {cancellable ? (
-                  <HeaderCancelButton
-                    label={cancelStatus === "canceling" ? cancelingLabel : cancelStatus === "error" ? `Retry ${cancelLabel}` : cancelLabel}
-                    canceling={cancelStatus === "canceling"}
-                    onCancel={onCancel}
-                  />
-                ) : <span className="header-cancel-slot" aria-hidden="true" />}
+                {/* Cancel is the first item of a right-aligned row, so it fades out without moving its neighbours. */}
+                <div className="header-cancel-slot">
+                  <MotionPresence present={cancellable} className="header-cancel-presence" initial={false}>
+                    <HeaderCancelButton
+                      label={cancelStatus === "canceling" ? cancelingLabel : cancelStatus === "error" ? `Retry ${cancelLabel}` : cancelLabel}
+                      canceling={cancelStatus === "canceling"}
+                      onCancel={onCancel}
+                    />
+                  </MotionPresence>
+                </div>
                 <RepositoryActionsButton
                   summary={summary}
                   runs={configuredActionRuns}
@@ -550,7 +554,7 @@ function ViewSwitch({
     : showGuestCount ? `${guestLabel} ${guestCount}` : guestLabel;
   const listRef = useRef<HTMLDivElement>(null);
   // The guest whose close button had focus when it was pressed. Its segment and the button
-  // unmount together, so focus moves to the tab that is active once the guest is gone.
+  // leave together, so focus moves to the tab that is active once the guest is gone.
   const closingGuestRef = useRef<GuestView | null>(null);
 
   const closeGuest = useCallback((event: { currentTarget: HTMLButtonElement }): void => {
@@ -563,7 +567,9 @@ function ViewSwitch({
     if (!closing || guestView === closing) return;
     closingGuestRef.current = null;
     // Another control may have taken focus in the meantime; only recover focus that was dropped.
-    if (guestView !== null || (document.activeElement && document.activeElement !== document.body)) return;
+    // The close button is inert while it animates out, so focus that is still on it counts as dropped.
+    const focused = document.activeElement;
+    if (guestView !== null || (focused && focused !== document.body && !focused.closest("[inert]"))) return;
     focusActiveViewTab(listRef.current);
   }, [guestView]);
 
@@ -583,9 +589,9 @@ function ViewSwitch({
           <HistoryIcon className="view-switch-icon" aria-hidden="true" />
           <span className="view-switch-label">{WORKSPACE_VIEW_LABELS.history}</span>
         </TabsTrigger>
-        {guestView ? (
+        <MotionCollapse present={guestView !== null} axis="width">
           <TabsTrigger
-            value={guestView}
+            value={guestView ?? ""}
             className="view-switch-tab view-switch-guest"
             aria-label={guestAriaLabel}
             data-attention={isActivityGuest ? activityAttention : undefined}
@@ -597,9 +603,9 @@ function ViewSwitch({
               <span className="header-attention-dot" data-attention={activityAttention} aria-hidden="true" />
             ) : null}
           </TabsTrigger>
-        ) : null}
+        </MotionCollapse>
       </TabsList>
-      {guestView ? (
+      <MotionPresence present={guestView !== null} className="view-switch-close-presence" initial={false}>
         <TooltipButton
           type="button"
           variant="ghost"
@@ -611,7 +617,7 @@ function ViewSwitch({
         >
           <X />
         </TooltipButton>
-      ) : null}
+      </MotionPresence>
       <DropdownMenu>
         <Tooltip>
           <TooltipTrigger asChild>

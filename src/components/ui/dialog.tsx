@@ -7,11 +7,92 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 
+interface DialogPresenceValue {
+  open: boolean
+  /** Called while a dialog's content is mounted. Returns the matching unmount callback. */
+  trackContent: () => () => void
+}
+
+const DialogPresenceContext = React.createContext<DialogPresenceValue | null>(null)
+const DialogClosingContext = React.createContext(false)
+
+/**
+ * Lets a conditionally mounted dialog play its exit animation. Pass the dialog or null, as in
+ * `<DialogPresence>{target ? <TargetDialog /> : null}</DialogPresence>`. The last dialog stays mounted, closed, until
+ * Radix removes its content. Each opening mounts a fresh dialog, so no state carries over.
+ */
+function DialogPresence({ children }: { children: React.ReactElement | null | undefined | false }) {
+  const open = Boolean(children)
+  const [presence, setPresence] = React.useState({ open, exiting: false, session: 0 })
+  if (presence.open !== open) {
+    setPresence({ open, exiting: !open, session: presence.session + (open ? 1 : 0) })
+  }
+
+  const openRef = React.useRef(open)
+  const lastChildren = React.useRef(children)
+  const contentCount = React.useRef(0)
+  const finishExit = React.useCallback(() => {
+    setPresence((current) => current.exiting ? { ...current, exiting: false } : current)
+  }, [])
+
+  React.useLayoutEffect(() => {
+    openRef.current = open
+    if (open) lastChildren.current = children
+    // Nothing to animate, for example when the dialog closes before its code has loaded.
+    else if (contentCount.current === 0) finishExit()
+  }, [children, finishExit, open])
+
+  const trackContent = React.useCallback(() => {
+    contentCount.current += 1
+    return () => {
+      contentCount.current -= 1
+      if (contentCount.current === 0 && !openRef.current) finishExit()
+    }
+  }, [finishExit])
+  const value = React.useMemo(() => ({ open, trackContent }), [open, trackContent])
+
+  return (
+    <DialogPresenceContext value={value}>
+      <React.Fragment key={presence.session}>
+        {open ? children : presence.exiting ? lastChildren.current : null}
+      </React.Fragment>
+    </DialogPresenceContext>
+  )
+}
+
 function Dialog({
+  open,
+  onOpenChange,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Root>) {
-  return <DialogPrimitive.Root data-slot="dialog" {...props} />
+  const presence = React.useContext(DialogPresenceContext)
+  const removed = presence !== null && !presence.open
+  const resolvedOpen = removed ? false : open
+  return (
+    <DialogClosingContext value={resolvedOpen === false}>
+      <DialogPrimitive.Root
+        data-slot="dialog"
+        {...(resolvedOpen === undefined ? {} : { open: resolvedOpen })}
+        {...(onOpenChange && !removed ? { onOpenChange } : {})}
+        {...props}
+      />
+    </DialogClosingContext>
+  )
 }
+
+function DialogContentTracker() {
+  const trackContent = React.useContext(DialogPresenceContext)?.trackContent
+  React.useLayoutEffect(() => trackContent?.(), [trackContent])
+  return null
+}
+
+/** Callers often clear a dialog's data as they close it, so a closing dialog keeps its last open content. */
+const DialogFrozenContent = React.memo(
+  function DialogFrozenContent({ children }: { closing: boolean; children: React.ReactNode }) {
+    return children
+  },
+  (_previous, next) => next.closing
+)
 
 function DialogPortal({
   ...props
@@ -47,6 +128,7 @@ function DialogContent({
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
 }) {
+  const closing = React.useContext(DialogClosingContext)
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay />
@@ -56,9 +138,12 @@ function DialogContent({
           "fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100vh-2rem)] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] select-none gap-4 overflow-y-auto rounded-xl bg-popover p-6 text-popover-foreground shadow-(--shadow-overlay) duration-[180ms] ease-(--ease-out) outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-w-lg",
           className
         )}
+        // The frozen actions of a closing dialog must not run again.
+        inert={closing}
         {...props}
       >
-        {children}
+        <DialogContentTracker />
+        <DialogFrozenContent closing={closing}>{children}</DialogFrozenContent>
         {showCloseButton && (
           <DialogPrimitive.Close
             data-slot="dialog-close"
@@ -144,6 +229,7 @@ export {
   DialogHeader,
   DialogOverlay,
   DialogPortal,
+  DialogPresence,
   DialogTitle,
   DialogTrigger,
 }

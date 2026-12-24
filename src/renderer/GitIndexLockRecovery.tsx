@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogPresence, DialogTitle } from "@/components/ui/dialog";
 import type { GitIndexLockInspection, GitOperationResult } from "../shared/types";
 import { isGitIndexLockError } from "../shared/gitIndexLock";
+import { MotionCollapse } from "./motion";
 
 interface Props {
   repoPath: string;
@@ -24,7 +25,9 @@ export function GitIndexLockRecovery({ repoPath, operationResult, actionResult, 
     if (lockFailure) setFailure(lockFailure);
   }, [operationResult, actionResult, repoPath, busy]);
 
-  return failure ? <IndexLockDialog repoPath={repoPath} busy={busy} onClose={() => setFailure(null)} onRemove={onRemove} /> : null;
+  return <DialogPresence>
+    {failure ? <IndexLockDialog repoPath={repoPath} busy={busy} onClose={() => setFailure(null)} onRemove={onRemove} /> : null}
+  </DialogPresence>;
 }
 
 function IndexLockDialog({ repoPath, busy, onClose, onRemove }: Pick<Props, "repoPath" | "busy" | "onRemove"> & { onClose: () => void }) {
@@ -93,8 +96,12 @@ function IndexLockDialog({ repoPath, busy, onClose, onRemove }: Pick<Props, "rep
           <span>No Git operation is running for this repository.</span>
         </label>
       </> : null}
-      {error ? <p role="alert" className="dialog-error">{error}</p> : null}
-      <p className="text-sm text-muted-foreground">Only the lock file will be deleted. Your staged changes will be kept. Retry the failed action after recovery.</p>
+      <div className="min-w-0">
+        <MotionCollapse present={Boolean(error)} className="pb-4">
+          <p role="alert" className="dialog-error">{error}</p>
+        </MotionCollapse>
+        <p className="text-sm text-muted-foreground">Only the lock file will be deleted. Your staged changes will be kept. Retry the failed action after recovery.</p>
+      </div>
       <DialogFooter>
         <Button variant="outline" disabled={deleting} onClick={onClose}>Cancel</Button>
         <Button variant="outline" disabled={checking || deleting || busy} onClick={() => setRevision((value) => value + 1)}>Check again</Button>

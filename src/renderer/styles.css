@@ -1139,12 +1139,22 @@ textarea,
   white-space: nowrap;
 }
 
-.view-switch[data-guest="true"] .view-switch-guest {
+.view-switch-guest {
   padding-right: 26px;
 }
 
+/* The guest tab opens and closes in width, and still shrinks with the other tabs. */
+.view-switch-list > .motion-collapse,
+.view-switch-list > .motion-collapse > div {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
+  align-items: center;
+}
+
 /* Centred with insets, not a transform: the button primitive drops transforms under reduced motion. */
-.view-switch-close {
+.view-switch-close-presence {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -1153,6 +1163,12 @@ textarea,
   width: 18px;
   height: 18px;
   margin-block: auto;
+}
+
+.view-switch-close {
+  display: flex;
+  width: 18px;
+  height: 18px;
   border-radius: var(--radius-sm);
 }
 
@@ -1190,10 +1206,11 @@ textarea,
  * only where Cancel is icon-only; wider headers have room for Cancel to grow into.
  */
 .header-cancel-slot {
-  display: none;
-  width: 32px;
-  height: 32px;
   flex: none;
+}
+
+.header-cancel-slot:empty {
+  display: none;
 }
 
 .repo-actions-button {
@@ -1510,8 +1527,11 @@ textarea,
     padding-inline: 0;
   }
 
-  .header-cancel-slot {
+  .header-cancel-slot,
+  .header-cancel-slot:empty {
     display: block;
+    width: 32px;
+    height: 32px;
   }
 
   .header-cancel-label {
@@ -1662,7 +1682,7 @@ textarea,
   }
 
   /* The second row wraps instead of centring, so it does not hold Cancel's place. */
-  .header-cancel-slot {
+  .header-cancel-slot:empty {
     display: none;
   }
 
@@ -2004,8 +2024,11 @@ textarea,
 }
 
 /* Raised specificity: the shared .dialog-error rule comes later in this file. */
-.operation-banner-details > .operation-banner-error {
+.operation-banner-details > .motion-collapse {
   flex-basis: 100%;
+}
+
+.operation-banner-details .operation-banner-error {
   margin: 0;
   font-size: 0.75rem;
 }
@@ -3013,7 +3036,6 @@ textarea,
 .repo-composer-source { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-size: 14px; }
 .repo-composer-body { padding: 16px; min-height: 0; overflow: auto; }
 .repo-composer-body > .repo-omnibox-notice { padding-inline: 0; }
-.repo-composer-body > .setup-error { margin-top: 8px; }
 .repo-composer-identity { display: flex; gap: 12px; margin-bottom: 16px; }
 .repo-composer-identity .repo-omnibox-avatar { width: 32px; height: 32px; border-radius: var(--radius-md); font-size: 12px; }
 .repo-composer-identity .repo-omnibox-avatar svg { width: 16px; height: 16px; }
@@ -9556,6 +9578,9 @@ textarea,
   position: absolute;
   right: 16px;
   bottom: 16px;
+}
+
+.activity-log-jump > button {
   box-shadow: var(--shadow-overlay);
 }
 
@@ -9791,6 +9816,13 @@ textarea,
 
 .clone-check-message-swap:empty {
   display: none;
+}
+
+/* flow-root keeps the content's margins inside the box, so they collapse with it. */
+.motion-collapse {
+  display: flow-root;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .motion-swap-outgoing {
@@ -10316,7 +10348,8 @@ textarea,
 
     /* The active segment is a raised key. The file layout toggle keeps its flat selected fill. */
     [data-slot="segmented"]:not(.status-file-view-mode) > [data-slot="segmented-item"][data-state="active"],
-    [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"] > [data-slot="tabs-trigger"][data-state="active"] {
+    [data-slot="tabs-list"][data-variant="default"][data-orientation="horizontal"] > [data-slot="tabs-trigger"][data-state="active"],
+    .view-switch-list > .motion-collapse [data-slot="tabs-trigger"][data-state="active"] {
       background-image: var(--pool, none), var(--key-face);
       box-shadow: var(--shadow-key);
     }

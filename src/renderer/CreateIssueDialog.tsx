@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import type { GitHubIssueTemplate, GitHubIssueTemplateField, GitHubIssueTemplates } from "../shared/types";
 import { initialIssueFormAnswers, serializeIssueForm, validateIssueForm, type GitHubIssueFormAnswers } from "./githubIssueForm";
+import { MotionCollapse } from "./motion";
 
 const BasicMarkdown = lazy(() => import("./BasicMarkdown.js").then((module) => ({ default: module.BasicMarkdown })));
 
@@ -164,7 +165,9 @@ export function CreateIssueDialog(props: Props): ReactNode {
         </div> : null}
 
         <div className="grid min-h-5 gap-2">
-          {visibleError ? <p className="dialog-error" role="alert">{visibleError}</p> : null}
+          <MotionCollapse present={Boolean(visibleError)}>
+            <p className="dialog-error" role="alert">{visibleError}</p>
+          </MotionCollapse>
           {props.outcomeUnknown && !props.unknownOutcomeReviewed ? <Button type="button" variant="outline" className="w-fit" onClick={props.onReviewUnknownOutcome}><ExternalLink />Open issues</Button> : null}
         </div>
         <DialogFooter>

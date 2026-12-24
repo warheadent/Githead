@@ -183,6 +183,9 @@ afterEach(() => {
   for (const key of Object.keys(window.localStorage)) {
     if (key.startsWith("githead:commit-plan:") || key.startsWith("githead:pull-request:") || key === "githead:repository-organization:v1") window.localStorage.removeItem(key);
   }
+  // jsdom drives animation frames with setInterval. Dropping a faked interval while a frame is pending would stop every
+  // later frame in the file, so let the pending frames run first.
+  if (vi.isFakeTimers()) vi.advanceTimersByTime(1_000);
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();

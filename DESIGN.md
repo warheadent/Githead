@@ -342,6 +342,7 @@ The repository switcher shows a 22px inverted tile (foreground fill, background 
 - **Do** use tabular numerals for counts and wrap or truncate with `min-width: 0` and ellipsis rather than fixed widths.
 - **Do** give every interactive element the 2px `ring` focus outline and keep it visible under `forced-colors`.
 - **Do** keep motion between 120 and 180ms with `--ease-out`, and provide a reduced-motion path for each animation.
+- **Do** animate elements out as well as in. Wrap in-flow notices and bars in `MotionCollapse`, floating controls in `MotionPresence`, and conditionally mounted dialogs in `DialogPresence`.
 - **Do** use Lucide icons at 16px with a visible label or tooltip.
 - **Do** build depth from the shading tokens (`--shadow-key`, `--shadow-well`, `--shadow-panel`), keep it inside the "Light and shading" layer, and check the result with Visual effects Off.
 

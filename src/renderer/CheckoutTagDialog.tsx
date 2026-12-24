@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ReferencePicker } from "./ReferencePicker";
+import { MotionCollapse } from "./motion";
 import type { GitCheckoutTag, GitRemote, GitTagCheckoutRequest } from "../shared/types";
 
 export function CheckoutTagDialog({ repoPath, remotes, busy, progress, onClose, onCheckout }: {
@@ -95,11 +96,15 @@ export function CheckoutTagDialog({ repoPath, remotes, busy, progress, onClose, 
         {createBranch ? <div className="grid gap-2"><Label htmlFor="checkout-tag-branch">New branch name</Label><Input id="checkout-tag-branch" value={branchName} disabled={saving} onChange={(event) => setBranchName(event.target.value)} placeholder="release-fix" /></div>
           : <p className="text-sm text-muted-foreground">View this version without being on a branch. Create a branch when you’re ready to make commits.</p>}
         {progress}
-        {error ? <p role="alert" className="dialog-error">{error}</p> : null}
-        <DialogFooter>
-          <Button type="button" variant="outline" disabled={saving && !busy} onClick={onClose}>{busy ? "Cancel checkout" : "Cancel"}</Button>
-          <Button type="submit" disabled={saving || loading || !selected || (createBranch && !branchName.trim())}>{saving ? <Loader2 className="animate-spin" /> : createBranch ? <GitBranch /> : <Tag />}{createBranch ? "Create branch from tag" : "Check out tag"}</Button>
-        </DialogFooter>
+        <div className="min-w-0">
+          <MotionCollapse present={Boolean(error)} className="pb-5">
+            <p role="alert" className="dialog-error">{error}</p>
+          </MotionCollapse>
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={saving && !busy} onClick={onClose}>{busy ? "Cancel checkout" : "Cancel"}</Button>
+            <Button type="submit" disabled={saving || loading || !selected || (createBranch && !branchName.trim())}>{saving ? <Loader2 className="animate-spin" /> : createBranch ? <GitBranch /> : <Tag />}{createBranch ? "Create branch from tag" : "Check out tag"}</Button>
+          </DialogFooter>
+        </div>
       </form>
     </DialogContent>
   </Dialog>;

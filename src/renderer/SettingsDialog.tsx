@@ -60,6 +60,7 @@ import { getAiProviderLabel, getCliStatusMessage, isCliProvider } from "../share
 import { GitIdentityFields } from "./GitIdentityFields";
 import { AiGenerationSettingsFields } from "./AiGenerationSettingsFields";
 import { SettingsCard, SettingsCategoryLayout, SettingsDialogFrame, SettingsPanel } from "./SettingsCategoryLayout";
+import { MotionCollapse } from "./motion";
 export { GitIdentityFields } from "./GitIdentityFields";
 
 export interface SettingsDraft {
@@ -610,24 +611,28 @@ function GitHubIntegrationSettings({
       <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline"><dt className="text-muted-foreground">Credential source</dt><dd className="font-medium">{formatGitHubSource(connection?.source ?? "anonymous")}</dd></div>
     </dl>
 
-    {resetAt ? <p className="dialog-notice" data-tone="warning" role="status"><Clock aria-hidden="true" /><span>GitHub expects access to resume {formatSettingsTimestamp(resetAt)}. Cached results remain visible.</span></p> : null}
-    {error ? <p className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><span>{error}</span></p> : null}
-
-    {deviceFlow ? <div className="dialog-notice" data-tone="info" role="status">
-      <div className="grid gap-3">
-        <div><p className="text-sm font-medium">Enter this code on GitHub</p><p className="mt-1 font-mono text-2xl font-semibold tracking-[0.2em] selectable-text">{deviceFlow.userCode}</p></div>
-        <p className="text-sm text-muted-foreground">Githead is waiting for authorization. This code expires {formatSettingsTimestamp(deviceFlow.expiresAt)}.</p>
-        <Button type="button" variant="outline" className="w-fit" disabled={disabled} onClick={() => void window.githead.openExternalUrl({ url: deviceFlow.verificationUri })}><ExternalLink />Open GitHub</Button>
+    <div className="min-w-0">
+      <MotionCollapse present={Boolean(resetAt)} className="pb-4">
+        <p className="dialog-notice" data-tone="warning" role="status"><Clock aria-hidden="true" /><span>GitHub expects access to resume {resetAt ? formatSettingsTimestamp(resetAt) : ""}. Cached results remain visible.</span></p>
+      </MotionCollapse>
+      <MotionCollapse present={Boolean(error)} className="pb-4">
+        <p className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><span>{error}</span></p>
+      </MotionCollapse>
+      <MotionCollapse present={deviceFlow !== null} className="pb-4">{deviceFlow ? <div className="dialog-notice" data-tone="info" role="status">
+        <div className="grid gap-3">
+          <div><p className="text-sm font-medium">Enter this code on GitHub</p><p className="mt-1 font-mono text-2xl font-semibold tracking-[0.2em] selectable-text">{deviceFlow.userCode}</p></div>
+          <p className="text-sm text-muted-foreground">Githead is waiting for authorization. This code expires {formatSettingsTimestamp(deviceFlow.expiresAt)}.</p>
+          <Button type="button" variant="outline" className="w-fit" disabled={disabled} onClick={() => void window.githead.openExternalUrl({ url: deviceFlow.verificationUri })}><ExternalLink />Open GitHub</Button>
+        </div>
+      </div> : null}</MotionCollapse>
+      <div className="flex flex-wrap gap-2">
+        {requiresConnection ? <Button type="button" disabled={disabled || connecting} onClick={onConnect}>{connecting ? <Loader2 className="animate-spin" /> : <GitFork />}{connecting ? "Waiting for GitHub…" : "Connect GitHub"}</Button> : null}
+        {status === "offline" || status === "rateLimited" || status === "unauthorized" ? <Button type="button" variant="outline" disabled={disabled || loading} onClick={onRetry}><RefreshCw />Retry</Button> : null}
+        {status === "unauthorized" || authenticated ? <Button type="button" variant="outline" disabled={disabled} onClick={onReviewAccess}><ExternalLink />Review access</Button> : null}
+        <Button type="button" variant="outline" disabled={disabled} onClick={onManageRemotes}>Manage remotes</Button>
+        {repository ? <Button type="button" variant="outline" disabled={disabled} onClick={onOpenRepository}><ExternalLink />Open repository</Button> : null}
+        {connection?.source === "githubApp" && status !== "anonymous" ? <Button type="button" variant="ghost" disabled={disabled || connecting} onClick={onDisconnect}>Disconnect</Button> : null}
       </div>
-    </div> : null}
-
-    <div className="flex flex-wrap gap-2">
-      {requiresConnection ? <Button type="button" disabled={disabled || connecting} onClick={onConnect}>{connecting ? <Loader2 className="animate-spin" /> : <GitFork />}{connecting ? "Waiting for GitHub…" : "Connect GitHub"}</Button> : null}
-      {status === "offline" || status === "rateLimited" || status === "unauthorized" ? <Button type="button" variant="outline" disabled={disabled || loading} onClick={onRetry}><RefreshCw />Retry</Button> : null}
-      {status === "unauthorized" || authenticated ? <Button type="button" variant="outline" disabled={disabled} onClick={onReviewAccess}><ExternalLink />Review access</Button> : null}
-      <Button type="button" variant="outline" disabled={disabled} onClick={onManageRemotes}>Manage remotes</Button>
-      {repository ? <Button type="button" variant="outline" disabled={disabled} onClick={onOpenRepository}><ExternalLink />Open repository</Button> : null}
-      {connection?.source === "githubApp" && status !== "anonymous" ? <Button type="button" variant="ghost" disabled={disabled || connecting} onClick={onDisconnect}>Disconnect</Button> : null}
     </div>
 
     <div className="grid gap-1 text-caption text-muted-foreground">

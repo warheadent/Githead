@@ -114,6 +114,52 @@ export function MotionPresence({
   );
 }
 
+interface MotionCollapseProps {
+  present: boolean;
+  children: ReactNode;
+  /** The size that collapses. Defaults to height. */
+  axis?: "height" | "width";
+  /**
+   * Styles the content inside the collapsing box. Put the space between the content and its neighbour here as padding,
+   * so that it collapses too: a grid or flex gap would remain until the end and then disappear in one step.
+   */
+  className?: string;
+}
+
+/**
+ * Opens and closes in-flow content, such as a notice, so that its neighbours glide instead of jumping. Closing content
+ * keeps its last text. Content that is present on the first render does not animate. Reduced motion only fades.
+ */
+export function MotionCollapse({ present, children, axis = "height", className }: MotionCollapseProps): ReactNode {
+  return (
+    <AnimatePresence initial={false}>
+      {present ? <CollapseItem key="collapse" axis={axis} {...(className ? { className } : {})}>{children}</CollapseItem> : null}
+    </AnimatePresence>
+  );
+}
+
+function CollapseItem({ children, axis = "height", className }: Omit<MotionCollapseProps, "present">): ReactNode {
+  const isPresent = useIsPresent();
+  const { reduceMotion } = useVisualEffects();
+  const hidden = reduceMotion ? { opacity: 0 }
+    : axis === "width" ? { opacity: 0, width: 0, overflow: "hidden" } : { opacity: 0, height: 0, overflow: "hidden" };
+  return (
+    <motion.div
+      className="motion-collapse"
+      data-motion-state={isPresent ? "entered" : "exiting"}
+      aria-hidden={isPresent ? undefined : true}
+      inert={!isPresent}
+      initial={hidden}
+      // Clip only while the size changes, so focus rings and shadows stay whole.
+      animate={{ opacity: 1, ...(axis === "width" ? { width: "auto" } : { height: "auto" }), transitionEnd: { overflow: "visible" } }}
+      exit={hidden}
+      transition={{ duration: 0.18, ease: EASE_OUT }}
+    >
+      <div className={className}>{children}</div>
+    </motion.div>
+  );
+}
+
 interface MotionSwapItem {
   key: Key;
   content: ReactNode;

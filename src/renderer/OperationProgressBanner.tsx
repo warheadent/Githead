@@ -2,6 +2,7 @@ import { Loader2 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { OperationBanner } from "./OperationBanner";
 import type { OperationProgressStore } from "./operationProgressStore";
+import { MotionCollapse } from "./motion";
 
 /** Operations that finish sooner never show the banner, so quick checkouts do not flash. */
 export const PROGRESS_BANNER_DELAY_MS = 400;
@@ -23,15 +24,18 @@ export interface OperationProgressBannerProps {
 /** Shows what a running checkout is doing. Mount it with the operation ID as its key. */
 export function OperationProgressBanner({ operationId, title, canceling, store, className }: OperationProgressBannerProps): ReactNode {
   const latest = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const progress = latest?.operationId === operationId ? latest : null;
+  // The store clears when the operation ends. The banner keeps the last progress while it animates out.
+  const [progress, setProgress] = useState(latest?.operationId === operationId ? latest : null);
+  if (latest) {
+    const current = latest.operationId === operationId ? latest : null;
+    if (current !== progress) setProgress(current);
+  }
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setVisible(true), PROGRESS_BANNER_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, []);
-
-  if (!visible) return null;
 
   const phase = progress ? PHASE_LABELS[progress.phase] ?? progress.phase : "";
   const description = canceling
@@ -41,29 +45,31 @@ export function OperationProgressBanner({ operationId, title, canceling, store, 
       : "Preparing files…";
 
   return (
-    <OperationBanner
-      ariaLabel="Checkout progress"
-      tone="info"
-      icon={<Loader2 className="animate-spin motion-reduce:animate-none" />}
-      title={title}
-      description={description}
-      busy
-      {...(className ? { className } : {})}
-    >
-      <div
-        className="operation-progress-track"
-        role="progressbar"
-        aria-label={title}
-        aria-valuetext={description}
-        {...(progress ? { "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": progress.percent } : {})}
+    <MotionCollapse present={visible}>
+      <OperationBanner
+        ariaLabel="Checkout progress"
+        tone="info"
+        icon={<Loader2 className="animate-spin motion-reduce:animate-none" />}
+        title={title}
+        description={description}
+        busy
+        {...(className ? { className } : {})}
       >
         <div
-          className="operation-progress-fill"
-          data-indeterminate={progress ? undefined : "true"}
-          style={progress ? { width: `${progress.percent}%` } : undefined}
-        />
-      </div>
-      <span className="operation-progress-percent" aria-hidden="true">{progress ? `${progress.percent}%` : ""}</span>
-    </OperationBanner>
+          className="operation-progress-track"
+          role="progressbar"
+          aria-label={title}
+          aria-valuetext={description}
+          {...(progress ? { "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": progress.percent } : {})}
+        >
+          <div
+            className="operation-progress-fill"
+            data-indeterminate={progress ? undefined : "true"}
+            style={progress ? { width: `${progress.percent}%` } : undefined}
+          />
+        </div>
+        <span className="operation-progress-percent" aria-hidden="true">{progress ? `${progress.percent}%` : ""}</span>
+      </OperationBanner>
+    </MotionCollapse>
   );
 }

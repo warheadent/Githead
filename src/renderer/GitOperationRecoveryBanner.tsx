@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { GitRepositoryOperationAction, GitRepositoryOperationState } from "../shared/types";
 import { OperationBanner } from "./OperationBanner";
+import { MotionCollapse } from "./motion";
 
 export interface GitOperationRecoveryBannerProps {
   state: GitRepositoryOperationState;
@@ -165,7 +166,9 @@ export function GitOperationRecoveryBanner({
             All conflicts are staged. Git is ready to finish the {kindLabel}.
           </span>
         )}
-        {error ? <p className="dialog-error operation-banner-error" role="alert">{error}</p> : null}
+        <MotionCollapse present={Boolean(error)}>
+          <p className="dialog-error operation-banner-error" role="alert">{error}</p>
+        </MotionCollapse>
       </OperationBanner>
 
       <Dialog open={confirmationAction !== null} onOpenChange={(open) => { if (!open && !busy) setConfirmationAction(null); }}>

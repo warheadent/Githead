@@ -22,6 +22,7 @@ import {
   SCRIPT_RUNNER_LABELS
 } from "../shared/scriptActions";
 import { readScriptActionValues, writeScriptActionValues, type ScriptActionValues } from "./scriptActionValues";
+import { MotionCollapse } from "./motion";
 
 /** Choice inputs with this many short options use a segmented control; longer lists use a select. */
 const SEGMENTED_OPTION_LIMIT = 4;
@@ -142,20 +143,23 @@ function ScriptActionPromptForm({
         <pre className="script-action-preview" aria-label="Resolved invocation" aria-live="polite">{invocation}</pre>
       </div>
 
-      {resolution?.error ? <p className="dialog-error" role="alert">{resolution.error}</p> : null}
-
-      <DialogFooter className="items-center sm:justify-between">
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
-          Remember values
-        </label>
-        <div className="flex gap-2">
-          <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>
-          <Button type="submit" disabled={submitted && hasErrors}>
-            <Play /> Run script
-          </Button>
-        </div>
-      </DialogFooter>
+      <div className="min-w-0">
+        <MotionCollapse present={Boolean(resolution?.error)} className="pb-4">
+          <p className="dialog-error" role="alert">{resolution?.error}</p>
+        </MotionCollapse>
+        <DialogFooter className="items-center sm:justify-between">
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
+            Remember values
+          </label>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>
+            <Button type="submit" disabled={submitted && hasErrors}>
+              <Play /> Run script
+            </Button>
+          </div>
+        </DialogFooter>
+      </div>
     </form>
   );
 }

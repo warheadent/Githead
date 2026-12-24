@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Segmented } from "@/components/ui/segmented";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 import { ReferencePicker } from "./ReferencePicker";
+import { MotionCollapse } from "./motion";
 import type { GitBranch, GitRemoteBranch, GitWorktree, GitWorktreeCreateDraft, GitWorktreeRemovalCheck, RepositoryGroup } from "../shared/types";
 
 export function WorktreeCreateDialog({ open, group, branches, remoteBranches, busy, cancelling = false, cancelError = "", onCancel, onOpenChange, onChooseParent, onCreate }: {
@@ -173,7 +174,9 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
                 <details className="min-w-0 text-xs"><summary className="cursor-pointer text-muted-foreground">Show details</summary><pre className="dialog-code-block mt-2 max-h-36 overflow-auto whitespace-pre-wrap">{error.slice(-16_384)}</pre></details>
               </div>
             </div> : null}
-            {cancelError ? <p className="dialog-error" role="alert">{cancelError}</p> : null}
+            <MotionCollapse present={Boolean(cancelError)}>
+              <p className="dialog-error" role="alert">{cancelError}</p>
+            </MotionCollapse>
           </div>
           <DialogFooter className="shrink-0 border-t pt-4"><Button type="button" variant="outline" disabled={cancelling} onClick={() => { if (active) onCancel(); else onOpenChange(false); }}>{cancelling ? "Cancelling..." : active ? "Cancel operation" : "Cancel"}</Button><Button type="submit" disabled={active || !effectiveBranch || !destinationPath.trim()}>{active ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <GitFork />}{active ? "Creating worktree..." : "Create worktree"}</Button></DialogFooter>
         </form>

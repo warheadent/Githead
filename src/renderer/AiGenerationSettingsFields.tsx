@@ -1,4 +1,5 @@
 import { SettingsCard } from "./SettingsCategoryLayout";
+import { MotionCollapse } from "./motion";
 import { RotateCcw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
@@ -129,13 +130,15 @@ function SourceControlWritingStyleField<T extends AiGenerationSettingsDraft>({ d
         <Label htmlFor={selectId}>Writing style</Label>
         <Button type="button" variant="ghost" size="sm" disabled={disabled || isDefault} aria-label="Reset source control writing style to default" onClick={() => onDraftChange({ ...draft, sourceControlWritingStyle: { ...DEFAULT_SOURCE_CONTROL_WRITING_STYLE } })}><RotateCcw />Reset to default</Button>
       </div>
-      <select id={selectId} className="form-select" value={style.mode} disabled={disabled} onChange={(event) => onDraftChange({ ...draft, sourceControlWritingStyle: { ...style, mode: event.target.value as SourceControlWritingStyleMode } })}>
-        {SOURCE_CONTROL_WRITING_STYLE_MODES.map((mode) => <option key={mode} value={mode}>{SOURCE_CONTROL_WRITING_STYLE_OPTIONS[mode].label}</option>)}
-      </select>
-      {style.mode === "custom" ? <div className="grid gap-2 pt-2">
-        <Label htmlFor={instructionsId}>Custom instructions</Label>
-        <Textarea id={instructionsId} className="min-h-28 resize-y field-sizing-fixed" rows={4} placeholder="Keep titles concise. Use short bullet points in descriptions." value={style.customInstructions} disabled={disabled} onChange={(event) => onDraftChange({ ...draft, sourceControlWritingStyle: { ...style, customInstructions: event.target.value } })} />
-      </div> : null}
+      <div>
+        <select id={selectId} className="form-select" value={style.mode} disabled={disabled} onChange={(event) => onDraftChange({ ...draft, sourceControlWritingStyle: { ...style, mode: event.target.value as SourceControlWritingStyleMode } })}>
+          {SOURCE_CONTROL_WRITING_STYLE_MODES.map((mode) => <option key={mode} value={mode}>{SOURCE_CONTROL_WRITING_STYLE_OPTIONS[mode].label}</option>)}
+        </select>
+        <MotionCollapse present={style.mode === "custom"} className="grid gap-2 pt-4">
+          <Label htmlFor={instructionsId}>Custom instructions</Label>
+          <Textarea id={instructionsId} className="min-h-28 resize-y field-sizing-fixed" rows={4} placeholder="Keep titles concise. Use short bullet points in descriptions." value={style.customInstructions} disabled={disabled} onChange={(event) => onDraftChange({ ...draft, sourceControlWritingStyle: { ...style, customInstructions: event.target.value } })} />
+        </MotionCollapse>
+      </div>
     </div>
   </SettingsCard>;
 }
