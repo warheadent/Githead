@@ -1982,7 +1982,8 @@ export class GitService {
     // The first line is empty at the worktree root. In a subdirectory,
     // pathspecs are relative to it, but --index-info paths are not.
     const hooksPath = /^\r?\n(.+?)\r?\n$/u.exec(location.stdout)?.[1];
-    // Exit 1 without output means no hook is configured.
+    // Git 2.54 and later run hooks from config, and every setting for them is
+    // under `hook.`. Exit 1 without output means there are none.
     if (location.exitCode !== 0 || !hooksPath || configured.exitCode !== 1 || configured.stdout) return null;
     const directory = path.resolve(repoPath, hooksPath);
     const exists = async (name: string): Promise<boolean> => (await Promise.all(

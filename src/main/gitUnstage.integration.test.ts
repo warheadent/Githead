@@ -140,6 +140,17 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     return actual;
   }
 
+  /**
+   * Logs what the hook can observe. It logs its folder by file ID, because
+   * Git for Windows can name one folder in two ways: `git restore` enters the
+   * worktree by its long path, while `git hook run` keeps the path it was
+   * given, which may use 8.3 short names.
+   */
+  const writeHook = async (repo: string, name: string, exitCode = 0) => {
+    await fs.mkdir(path.join(repo, ".git", "hooks"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".git", "hooks", name), `#!/bin/sh\n{ echo "${name} $*"; ls -di .; env | grep '^GIT_' | sort; git diff --cached --name-only; } >> .git/hook-log\necho out\necho err >&2\nexit ${exitCode}\n`, { mode: 0o755 });
+  };
+
   it("unstages modifications, additions, deletions, renames, and unusual names through update-index", async () => {
     const odd = process.platform === "win32" ? ["-dash", "ünï [x].txt"] : ["-dash", "*.txt", "tab\tname", "line\nbreak", " lead", "trail ", "quote\"'", "ünï [x].txt", "back\\slash"];
     const result = await expectSameAsBefore({
@@ -321,15 +332,22 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
       paths: ["vendor/lib"],
       setup: (repo) => { git(repo, ["update-index", "--add", "--cacheinfo", `160000,${git(repo, ["rev-parse", "HEAD"]).trim()},vendor/lib`]); }
     }],
-    ["config-based hooks", { setup: (repo) => { git(repo, ["config", "hook.example.event", "post-index-change"]); } }]
+    // Git 2.54 and later run these; older versions ignore the settings.
+    ...["post-index-change", "post-checkout"].map((event): [string, Omit<Scenario, "method">] => [`a config-based ${event} hook`, {
+      setup: (repo) => {
+        git(repo, ["config", "hook.example.command", `echo "${event}" >> .git/hook-log; echo out; echo err >&2; true`]);
+        git(repo, ["config", "hook.example.event", event]);
+      }
+    }]),
+    ["a post-checkout hook disabled by config", {
+      setup: async (repo) => {
+        await writeHook(repo, "post-checkout");
+        git(repo, ["config", "hook.post-checkout.enabled", "false"]);
+      }
+    }]
   ])("unstages %s through git restore", async (_name, scenario) => {
     await expectSameAsBefore({ ...scenario, method: "restore" });
   });
-
-  const writeHook = async (repo: string, name: string, exitCode = 0) => {
-    await fs.mkdir(path.join(repo, ".git", "hooks"), { recursive: true });
-    await fs.writeFile(path.join(repo, ".git", "hooks", name), `#!/bin/sh\n{ echo "${name} $*"; pwd; env | grep '^GIT_' | sort; git diff --cached --name-only; } >> .git/hook-log\necho out\necho err >&2\nexit ${exitCode}\n`, { mode: 0o755 });
-  };
 
   it.each([0, 3])("runs post-checkout once with the same input and result as git restore (exit %s)", async (exitCode) => {
     await expectSameAsBefore({ method: "update-index, hook", setup: (repo) => writeHook(repo, "post-checkout", exitCode) });
