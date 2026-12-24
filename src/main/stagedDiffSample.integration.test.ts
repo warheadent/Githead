@@ -1,12 +1,18 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { MessageDiffSampler, prepareMessageDiff } from "./commitMessagePromptBuilder";
 import { GitService } from "./gitService";
 import { NodeProcessRunner } from "./processRunner";
+
+// Keeps the real spawn, and records each child process so a test can follow the one it means.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 const service = new GitService(new NodeProcessRunner());
 let repo = "";
@@ -150,17 +156,36 @@ describe("staged diff sample with real Git", () => {
     git("add", "large.txt");
     const runner = new CancellableProcessRunner(new NodeProcessRunner());
     const controller = new AbortController();
-    const childProcesses = () => process.getActiveResourcesInfo().filter((resource) => resource === "ProcessWrap").length;
-    const before = childProcesses();
-    let during = 0;
+    // Follow Git itself. On Windows, taskkill is a child process too.
+    const findGitDiff = () => {
+      const calls = vi.mocked(spawn).mock;
+      const index = calls.calls.findIndex(([command, args]) => command === "git" && args.includes(repo) && args.includes("diff"));
+      return calls.results[index]?.value;
+    };
+    const isAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let aliveAtCancel = false;
     // Git still has most of the diff to write when the first chunk arrives, so it cannot have finished.
     const result = await runner.runWithSignal(controller.signal, () => new GitService(runner).streamStagedDiff(repo, () => {
-      during ||= childProcesses();
+      if (controller.signal.aborted) return;
+      const child = findGitDiff();
+      aliveAtCancel = child !== undefined && child.exitCode === null && child.signalCode === null;
       controller.abort();
     }));
     expect(result.exitCode).toBe(-1);
     expect(result.stderr).toContain("cancelled");
-    expect(during).toBeGreaterThan(before);
-    expect(childProcesses()).toBe(before);
+    expect(aliveAtCancel).toBe(true);
+
+    // The runner must not settle before Git's exit event.
+    const gitDiff = findGitDiff();
+    expect(gitDiff?.exitCode ?? gitDiff?.signalCode ?? null).not.toBeNull();
+    // Ask the system as well, with time for it to release the process.
+    await expect.poll(() => isAlive(gitDiff!.pid!), { timeout: 5_000 }).toBe(false);
   });
 });
