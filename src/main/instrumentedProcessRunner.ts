@@ -184,7 +184,7 @@ function reportProcessResult(
 /** Git's own subcommand names. Anything else, such as a user alias, is reported as "other". */
 const GIT_COMMANDS = new Set([
   "add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "check-attr", "check-ignore",
-  "check-mailmap", "check-ref-format", "checkout", "cherry", "cherry-pick", "clean", "clone", "commit", "commit-graph",
+  "check-mailmap", "check-ref-format", "checkout", "checkout-index", "cherry", "cherry-pick", "clean", "clone", "commit", "commit-graph",
   "commit-tree", "config", "count-objects", "describe", "diff", "diff-files", "diff-index", "diff-tree", "fetch",
   "for-each-ref", "format-patch", "fsck", "gc", "grep", "hash-object", "init", "lfs", "log", "ls-files", "ls-remote",
   "ls-tree", "maintenance", "merge", "merge-base", "merge-file", "merge-tree", "mv", "name-rev", "notes", "pull", "push",

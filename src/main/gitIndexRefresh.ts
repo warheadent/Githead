@@ -299,6 +299,9 @@ function rewritesWorkingTree(subcommand: string, rest: readonly string[]): boole
     case "restore":
       // Without --worktree, --staged restores only index entries.
       return !rest.includes("--staged") || rest.includes("--worktree") || rest.includes("-W");
+    case "checkout-index":
+      // --temp and --prefix write copies elsewhere.
+      return !rest.some((argument) => argument === "--temp" || argument.startsWith("--prefix"));
     case "stash":
       return rest[0] === undefined || !READ_ONLY_STASH_ACTIONS.has(rest[0]);
     case "switch":

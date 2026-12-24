@@ -10,6 +10,8 @@ import type { GitDiffSide } from "../shared/types";
  * same-size rewrite that lands within one filesystem timestamp tick.
  */
 export const DIFF_FINGERPRINT_CONTENT_LIMIT_BYTES = 4 * 1024 * 1024;
+/** Files up to this size are read whole instead of streamed when every byte is hashed. */
+const WHOLE_READ_LIMIT_BYTES = 1024 * 1024;
 
 /**
  * Builds a cheap identity for the working-tree diff Githead would display for
@@ -139,7 +141,11 @@ export async function readWorktreeIdentity(
   const statIdentity = `stat:${stats.mode}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}:${stats.ino}:${stats.dev}`;
   // Only regular files are read; opening a FIFO or device could block.
   if (!stats.isFile()) return statIdentity;
-  if (options.fullContent) return `content-sha256:${await hashFile(absolutePath)}`;
+  if (options.fullContent) {
+    // Reading a small file whole skips the stream setup. A file that grew or cannot be read is left to the stream.
+    const content = stats.size <= BigInt(WHOLE_READ_LIMIT_BYTES) ? await readFileUpTo(absolutePath, Number(stats.size)) : null;
+    return `content-sha256:${content ? createHash("sha256").update(content).digest("hex") : await hashFile(absolutePath)}`;
+  }
   if (stats.size > BigInt(DIFF_FINGERPRINT_CONTENT_LIMIT_BYTES)) return statIdentity;
   const content = await readFileUpTo(absolutePath, Number(stats.size));
   return content
