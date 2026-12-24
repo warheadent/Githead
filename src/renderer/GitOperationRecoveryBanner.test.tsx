@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import type { GitRepositoryOperationKind, GitRepositoryOperationState } from "../shared/types";
 import { GitOperationRecoveryBanner } from "./GitOperationRecoveryBanner";
 
@@ -10,24 +11,70 @@ afterEach(() => {
 
 describe("GitOperationRecoveryBanner", () => {
   it.each([
-    ["merge", "Finish this merge", false],
-    ["rebase", "Finish this rebase", true],
-    ["cherry-pick", "Finish this cherry-pick", true],
-    ["revert", "Finish this revert", true]
-  ] as const)("shows a guided recovery journey for %s", (kind, heading, supportsSkip) => {
+    ["merge", "Merging into feature/recovery", false],
+    ["rebase", "Rebasing feature/recovery", true],
+    ["cherry-pick", "Cherry-picking onto feature/recovery", true],
+    ["revert", "Reverting on feature/recovery", true]
+  ] as const)("names the operation and the next step for %s", (kind, heading, supportsSkip) => {
     renderBanner(createOperationState(kind));
 
-    expect(screen.getByText(heading)).toBeTruthy();
-    expect(screen.getByRole("list", { name: "Recovery steps" })).toBeTruthy();
-    expect(screen.getByText("Review and resolve")).toBeTruthy();
-    expect(screen.getByText("Stage resolutions")).toBeTruthy();
-    expect(screen.getByRole("button", { name: new RegExp(`Continue ${kind === "cherry-pick" ? "cherry-pick" : kind}`) })).toHaveProperty("disabled", true);
-    expect(screen.getByText("Stage conflicts to unlock")).toHaveProperty(
-      "title",
-      "Resolve and stage all conflicted files before continuing."
-    );
+    const banner = screen.getByRole("region", { name: /recovery guide/ });
+    expect(screen.getByRole("heading", { name: heading })).toBeTruthy();
+    expect(banner.textContent).toContain("Resolve and stage conflicted file.ts to continue.");
+    expect(screen.getByRole("button", { name: "Resolve conflict" })).toHaveProperty("disabled", false);
+    expect(screen.queryByRole("button", { name: `Continue ${kind}` })).toBeNull();
     expect(Boolean(screen.queryByRole("button", { name: "Skip commit…" }))).toBe(supportsSkip);
-    expect(screen.getByRole("button", { name: new RegExp(`Abort ${kind === "cherry-pick" ? "cherry-pick" : kind}`) })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("button", { name: `Abort ${kind}…` })).toHaveProperty("disabled", false);
+    expect(Boolean(screen.queryByText("Commit 2 of 4"))).toBe(kind === "rebase");
+  });
+
+  it("counts the remaining files and names the next one", () => {
+    const state = createOperationState("merge");
+    state.conflictedPaths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    renderBanner(state);
+
+    expect(screen.getByRole("region").textContent).toContain("Resolve and stage 3 files. Next: a.ts");
+    expect(screen.getByText("a.ts").title).toBe("src/a.ts\nsrc/b.ts\nsrc/c.ts");
+  });
+
+  it("replaces Resolve with Continue when every conflict is staged", () => {
+    const onAction = vi.fn();
+    const state = createOperationState("merge");
+    state.phase = "ready-to-continue";
+    state.hasConflicts = false;
+    state.conflictedPaths = [];
+    state.actions.continue = { supported: true, enabled: true, disabledReason: null, requiresConfirmation: false };
+    renderBanner(state, { onAction });
+
+    expect(screen.getByRole("region").getAttribute("data-tone")).toBe("success");
+    expect(screen.getByText("No conflicts left.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Resolve conflict" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Continue merge" }));
+    expect(onAction).toHaveBeenCalledWith("continue");
+  });
+
+  it("collapses to a pill and reopens, and keeps keyboard focus on the toggle", () => {
+    renderBanner(createOperationState("merge"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    expect(screen.queryByRole("button", { name: "Resolve conflict" })).toBeNull();
+    const pill = screen.getByRole("button", { name: /Merging into feature\/recovery.*1 conflict/ });
+    expect(document.activeElement).toBe(pill);
+
+    fireEvent.click(pill);
+    expect(screen.getByRole("button", { name: "Resolve conflict" })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Collapse" }));
+  });
+
+  it("reopens a collapsed popout when an action fails", () => {
+    const props = { busy: false, cancellable: false, onAction: vi.fn(), onOpenConflict: vi.fn(), onOpenConflictFile: vi.fn(), onCancel: vi.fn() };
+    const state = createOperationState("merge");
+    const { rerender } = render(<GitOperationRecoveryBanner {...props} state={state} error="" />, { wrapper: TooltipProvider });
+    fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
+
+    rerender(<GitOperationRecoveryBanner {...props} state={state} error="Merge failed." />);
+
+    expect(screen.getByRole("alert").textContent).toBe("Merge failed.");
   });
 
   it("opens a conflicted file through the existing diff workflow", () => {
@@ -89,8 +136,9 @@ describe("GitOperationRecoveryBanner", () => {
   it("keeps a detected operation visible with an inline action failure", () => {
     renderBanner(createOperationState("revert"), { error: "Revert failed; the operation is still active." });
 
-    expect(screen.getByText("Finish this revert")).toBeTruthy();
+    expect(screen.getByText("Reverting on feature/recovery")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain("still active");
+    expect(screen.getByRole("region").getAttribute("data-tone")).toBe("danger");
   });
 
   it("offers Skip, Keep empty commit, and Abort for an empty cherry-pick", () => {
@@ -110,7 +158,7 @@ describe("GitOperationRecoveryBanner", () => {
     state.summary = "Cherry-pick paused because the selected changes already exist.";
     renderBanner(state, { onAction });
 
-    expect(screen.getByText("Choose empty result")).toBeTruthy();
+    expect(screen.getByText(/This commit adds no changes/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Skip commit…" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Abort cherry-pick…" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Keep empty commit…" }));
@@ -135,7 +183,8 @@ function renderBanner(
       onOpenConflictFile={vi.fn()}
       onCancel={vi.fn()}
       {...overrides}
-    />
+    />,
+    { wrapper: TooltipProvider }
   );
 }
 

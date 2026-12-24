@@ -309,6 +309,9 @@ Tactile and confident: clearly bounded, quick to respond, and slightly pressed u
 - **Motion:** a 120ms `--ease-out` transition, and a press scales to 0.98 on fine pointers. With shading on, bordered and filled buttons travel 1px down instead and their shading turns inward. Under reduced motion, the press becomes a 0.92 opacity change with no movement.
 - **Disabled:** 50% opacity and no pointer events. When a disabled button needs a reason, wrap it in `TooltipButton` with a `disabledTooltip`.
 
+### Operation popout
+An unfinished merge, rebase, cherry-pick or revert shows a floating card at the bottom right of the workspace, 480px wide, on `popover` with `--shadow-overlay`. It never moves the layout under it, and it collapses to a pill that keeps the operation and its conflict count in view. A failure opens it again. Only the icon carries the tone: ochre when the user has to act, green when the operation can continue, red after an error. The card holds a title, one sentence that says what to do next, and the actions, with abort and skip as ghost buttons on the left and one primary, always the next step, on the right. State each fact once, and do not show later steps as locked buttons.
+
 ### Button group (sync)
 Fetch, Pull, and Push form one outline group with shared 1px internal dividers and a trailing chevron for more options. Pull and Push show ahead and behind counts in muted pill badges. Labels stay the same while an operation runs. With shading on, only the hovered command gets a translucent fill. Pressing it adds an inner shadow and keeps the dividers in place. The menu button keeps its fill while open.
 
