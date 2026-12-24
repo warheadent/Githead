@@ -52,7 +52,7 @@ describe("Repository organization", { timeout: 10_000 }, () => {
     await user.click(dialog.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Organize repositories" })).toBeNull());
 
-    // Projects stay in the saved organization; the switcher lists pinned repositories first and leaves hidden ones out.
+    // The switcher lists pinned repositories first and leaves hidden ones out.
     const saved = readRepositoryOrganization();
     expect(saved.projects.map((project) => project.name)).toEqual(["Tools"]);
     expect(repositoryPreference(saved, other)).toMatchObject({ alias: "Builder", projectId: saved.projects[0]!.id });
@@ -184,24 +184,86 @@ describe("Repository organization", { timeout: 10_000 }, () => {
     expect(screen.getByRole("button", { name: "Switch repository: Daily" })).toBeTruthy();
   });
 
-  // The switcher lists repositories in saved order without project sections, so a move steps over the next listed row.
-  it("moves a repository past the next switcher row even when projects group it elsewhere", async () => {
-    window.localStorage.setItem(
-      REPOSITORY_ORGANIZATION_KEY,
-      JSON.stringify({
-        version: 1,
-        projects: [{ id: "tools", name: "Tools" }],
-        repositories: { [repoPath]: { projectId: "tools" }, [third]: { projectId: "tools" } },
-      }),
-    );
+  const toolsOrganization = (): string => JSON.stringify({
+    version: 1,
+    projects: [{ id: "tools", name: "Tools" }, { id: "web", name: "Web" }],
+    repositories: { [repoPath]: { projectId: "tools" }, [third]: { projectId: "tools" } },
+  });
+  const switchLabels = (scope: ReturnType<typeof repositories>) =>
+    scope.queryAllByRole("option", { name: /^Switch to / }).map((option) => option.getAttribute("aria-label"));
+
+  it("lists the open repository's group first and moves a repository within its group", async () => {
+    window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, toolsOrganization());
     const user = userEvent.setup();
     render(<App />);
     await waitForRepositoryWorkspace();
     const row = await repositoryOption(repoPath, user);
-    const rows = repositories().getAllByRole("option", { name: /^Switch to / }).map((option) => option.getAttribute("aria-label"));
-    expect(rows).toEqual([`Switch to ${repoPath}`, `Switch to ${other}`, `Switch to ${third}`]);
+    expect(switchLabels(within(repositories().getByRole("group", { name: "Tools" })))).toEqual([`Switch to ${repoPath}`, `Switch to ${third}`]);
+    expect(switchLabels(within(repositories().getByRole("group", { name: "Ungrouped" })))).toEqual([`Switch to ${other}`]);
     fireEvent.contextMenu(row);
     await user.click(await screen.findByRole("menuitem", { name: "Move down" }));
-    await waitFor(() => expect(githead.reorderRepoRecents).toHaveBeenCalledWith([other, repoPath, third]));
+    await waitFor(() => expect(githead.reorderRepoRecents).toHaveBeenCalledWith([other, third, repoPath]));
+  });
+
+  it("collapses a group from the switcher and keeps it collapsed", async () => {
+    window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, JSON.stringify({
+      version: 1,
+      projects: [{ id: "tools", name: "Tools" }],
+      repositories: { [other]: { projectId: "tools" }, [third]: { projectId: "tools" } },
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await openQuickSwitcher(user);
+    await user.click(repositories().getByRole("option", { name: /^Collapse Tools, 2 repositories/ }));
+    expect(repositories().getByRole("option", { name: /^Expand Tools, 2 repositories/ })).toBeTruthy();
+    expect(switchLabels(repositories())).toEqual([`Switch to ${repoPath}`]);
+    expect(readRepositoryOrganization().projects[0]!.collapsed).toBe(true);
+    // Search ignores collapsed groups and names the group on each row.
+    await user.type(searchBox(), "tools");
+    expect(switchLabels(repositories())).toEqual([`Switch to ${other}, in Tools`, `Switch to ${third}, in Tools`]);
+  });
+
+  it("files a repository in a group from its context menu", async () => {
+    window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, toolsOrganization());
+    const user = userEvent.setup();
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    fireEvent.contextMenu(await repositoryOption(other, user));
+    (await screen.findByRole("menuitem", { name: "Move to group" })).focus();
+    await user.keyboard("{ArrowRight}");
+    await user.click(await screen.findByRole("menuitemradio", { name: "Web" }));
+    expect(repositoryPreference(readRepositoryOrganization(), other).projectId).toBe("web");
+  });
+
+  it("switches to another repository of the group from the header", async () => {
+    window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, toolsOrganization());
+    vi.mocked(githead.getRepoSummary).mockImplementation(async (path) => createSummary({ repoPath: path }));
+    const user = userEvent.setup();
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("button", { name: /^Repository group: Tools/ }));
+    const menu = within(await screen.findByRole("menu"));
+    expect(menu.queryByRole("menuitem", { name: optionPattern(other) })).toBeNull();
+    await user.click(menu.getByRole("menuitem", { name: optionPattern(third) }));
+    await waitFor(() => expect(githead.addRepoRecent).toHaveBeenCalledWith({ repoPath: third }));
+  });
+
+  it("returns focus to the group after Show all repositories opens the switcher", async () => {
+    window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, toolsOrganization());
+    const user = userEvent.setup();
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("button", { name: /^Repository group: Tools/ }));
+    await user.click(await screen.findByRole("menuitem", { name: /^Show all repositories/ }));
+    await screen.findByRole("dialog", { name: "Quick switcher" });
+    await closeQuickSwitcher(user);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Repository group: Tools/ })));
+  });
+
+  it("leaves the group out of the header for an ungrouped repository", async () => {
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    expect(screen.queryByRole("button", { name: /^Repository group/ })).toBeNull();
   });
 });

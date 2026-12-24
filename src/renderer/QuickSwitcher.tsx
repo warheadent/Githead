@@ -1,6 +1,7 @@
 import {
   ArrowUpDown,
   Check,
+  ChevronRight,
   Cloud,
   EyeOff,
   Folder,
@@ -36,7 +37,7 @@ import {
   type QuickSwitcherSection
 } from "./quickSwitcherItems";
 import { formatCompactRelativeUnix, formatShortElapsedMs } from "./relativeTime";
-import { RecentRepositoryVcsIcon, RepoSyncStatusChips } from "./SyncCountChip";
+import { RecentRepositoryVcsIcon, RepoSyncStatusChips, SyncCountChips } from "./SyncCountChip";
 import { WORKSPACE_VIEW_ICONS } from "./workspaceViews";
 
 /** Marks the switcher's dialog so global shortcuts can tell it apart from other dialogs. */
@@ -389,12 +390,21 @@ export function QuickSwitcher({
         <div id={listId} className="quick-switcher-list" role="listbox" aria-label="Quick switcher results">
           {visibleSections.map((section) => {
             const labelId = `${id}-section-${section.key}`;
+            // A collapsible repository group starts with its own heading row.
+            const headingItem = section.items[0]?.kind === "repository-group";
             return (
-              <div key={section.key} className="quick-switcher-section" role="group" aria-labelledby={labelId}>
-                <div className="quick-switcher-section-header">
-                  <div id={labelId} className="quick-switcher-section-label">{section.label}</div>
-                  {section.note ? <span className="quick-switcher-section-note" aria-hidden="true">{section.note}</span> : null}
-                </div>
+              <div
+                key={section.key}
+                className="quick-switcher-section"
+                role="group"
+                {...(headingItem ? { "aria-label": section.label } : { "aria-labelledby": labelId })}
+              >
+                {headingItem ? null : (
+                  <div className="quick-switcher-section-header">
+                    <div id={labelId} className="quick-switcher-section-label">{section.label}</div>
+                    {section.note ? <span className="quick-switcher-section-note" aria-hidden="true">{section.note}</span> : null}
+                  </div>
+                )}
                 {section.items.map((item) => {
                   const row = renderOption({
                     id: optionIds.get(item.id) ?? item.id,
@@ -541,6 +551,28 @@ function renderOption({ id, item, active, queryTokens, onActivate, onChoose }: {
   onActivate: () => void;
   onChoose: () => void;
 }): ReactElement {
+  if (item.kind === "repository-group") {
+    const { collapsed, count, ahead, behind } = item.payload;
+    return (
+      <div
+        id={id}
+        role="option"
+        aria-label={item.label}
+        aria-selected={active}
+        data-kind={item.kind}
+        data-collapsed={collapsed ? "true" : undefined}
+        className="quick-switcher-option quick-switcher-group-heading"
+        onMouseMove={() => { if (!active) onActivate(); }}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onChoose}
+      >
+        <ChevronRight className="quick-switcher-group-chevron" aria-hidden="true" />
+        <span className="quick-switcher-group-name">{item.title}</span>
+        <span className="quick-switcher-group-count">{count}</span>
+        {collapsed ? <SyncCountChips ahead={ahead} behind={behind} /> : null}
+      </div>
+    );
+  }
   const Icon = getItemIcon(item);
   const repository = item.kind === "repository" || item.kind === "repair" ? item.payload : null;
   const branch = item.kind === "branch" ? item.payload.item : null;
@@ -552,12 +584,13 @@ function renderOption({ id, item, active, queryTokens, onActivate, onChoose }: {
   const branchAge = lastCommitAt ? formatCompactRelativeUnix(lastCommitAt) : "";
   const isRemoteBranch = branch?.kind === "remote";
   const isCurrentBranch = Boolean(branch && item.current);
+  const groupTag = repository && !repository.worktree ? repository.groupTag : "";
 
   return (
     <div
       id={id}
       role="option"
-      aria-label={item.label}
+      aria-label={groupTag ? `${item.label}, in ${groupTag}` : item.label}
       aria-selected={active}
       aria-disabled={item.disabled ? "true" : undefined}
       aria-current={item.current || item.selected ? "true" : undefined}
@@ -592,6 +625,7 @@ function renderOption({ id, item, active, queryTokens, onActivate, onChoose }: {
         ) : null}
         {repository?.hidden ? <EyeOff className="quick-switcher-option-hidden" aria-hidden="true" /> : null}
       </span>
+      {groupTag ? <span className="quick-switcher-option-meta quick-switcher-option-group">{groupTag}</span> : null}
       {repository ? <RepoSyncStatusChips status={repository.syncStatus} /> : null}
       {showReason ? <span className="quick-switcher-option-reason">{item.disabledReason}</span> : null}
       {item.meta && !showReason ? <span className="quick-switcher-option-meta">{item.meta}</span> : null}
@@ -649,6 +683,11 @@ function resolveActiveIndex(items: readonly QuickSwitcherItem[], activeId: strin
     if (mode === "branches") {
       const current = items.findIndex((item) => item.current && item.kind === "branch");
       if (current >= 0) return current;
+    }
+    // Enter right after opening must not collapse or expand a leading group, so start on a repository.
+    if (items[0]?.kind === "repository-group") {
+      const repository = items.findIndex((item) => item.kind === "repository" || item.kind === "repair");
+      return repository >= 0 ? repository : Math.max(0, items.findIndex((item) => item.kind !== "repository-group"));
     }
   }
   return 0;

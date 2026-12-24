@@ -320,7 +320,7 @@ import { getOperationBlockedReason } from "./branchOptions";
 import { QuickSwitcher, type QuickSwitcherBranchFetchControl, type QuickSwitcherProps } from "./QuickSwitcher";
 import { readRecentBranches, recordRecentBranch } from "./recentBranches";
 import { focusActiveViewTab, RepositoryHeader, type AddViewOption, type ConfiguredActionCancelTarget } from "./RepositoryHeader";
-import { buildGoToItems, buildQuickSwitcherSections, type QuickSwitcherItem, type QuickSwitcherMode } from "./quickSwitcherItems";
+import { buildGoToItems, buildOpenRepositoryGroup, buildQuickSwitcherSections, type QuickSwitcherItem, type QuickSwitcherMode } from "./quickSwitcherItems";
 import { useAppShortcuts, useZoomShortcuts } from "./useAppShortcuts";
 import {
   moveRepoPath,
@@ -7791,20 +7791,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const navigationRef = useRef(navigation);
   navigationRef.current = navigation;
   const repositoryOrganization = useRepositoryOrganization();
+  const updateRepositoryOrganization = repositoryOrganization.update;
   const workspaceRoute = state.startupStatus === "ready" && Boolean(state.repoPath) && !state.showSetup
     && state.gitExecutableStatus?.available !== false;
+
+  // The switcher and the header's group menu list repositories with their sync status, so they rescan them on demand
+  // when the last scan is not recent.
+  const refreshRepositoryListIfDue = useCallback((): void => {
+    if (isRefreshDue(allRepositoriesRefreshAtRef.current, Date.now(), ALL_REPOSITORIES_SWITCHER_REFRESH_INTERVAL_MS)) {
+      void loadRepositoryGroups();
+    }
+  }, [loadRepositoryGroups]);
 
   /** Opens the switcher in a mode, or changes the mode of the open switcher, with an empty query. */
   const openQuickSwitcher = useCallback((mode: QuickSwitcherMode): void => {
     switcherFocusesViewRef.current = false;
     setQuickSwitcherOpenId((id) => id + 1);
     setQuickSwitcherMode(mode);
-    // The switcher lists every recent repository with its worktrees and sync
-    // status, so it rescans them on demand when the last scan is not recent.
-    if (mode === "all" && isRefreshDue(allRepositoriesRefreshAtRef.current, Date.now(), ALL_REPOSITORIES_SWITCHER_REFRESH_INTERVAL_MS)) {
-      void loadRepositoryGroups();
-    }
-  }, [loadRepositoryGroups]);
+    if (mode === "all") refreshRepositoryListIfDue();
+  }, [refreshRepositoryListIfDue]);
 
   const closeQuickSwitcher = useCallback((): void => {
     setQuickSwitcherMode(null);
@@ -7959,6 +7964,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       setShowHiddenRepositories(item.payload.showHidden);
       return;
     }
+    if (item.kind === "repository-group") {
+      const { projectId, collapsed } = item.payload;
+      updateRepositoryOrganization((current) => ({
+        ...current,
+        projects: current.projects.map((project) => project.id === projectId ? { ...project, collapsed: !collapsed } : project)
+      }));
+      return;
+    }
     if (item.kind === "branch-action" && item.payload.action === "change-upstream") {
       openQuickSwitcher("upstream");
       return;
@@ -8087,7 +8100,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     setBranchUpstream,
     setClonePanelOpen,
     setWorkspaceView,
-    switchBranch
+    switchBranch,
+    updateRepositoryOrganization
   ]);
 
   const quickSwitcherBranchFetch = useMemo((): QuickSwitcherBranchFetchControl | undefined => {
@@ -8151,6 +8165,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     () => getHeaderRepository(state.repoPath, state.repoRecents, state.repositoryGroups, repositoryOrganization.organization),
     [repositoryOrganization.organization, state.repoPath, state.repoRecents, state.repositoryGroups]
   );
+  const headerRepositoryGroup = useMemo(() => buildOpenRepositoryGroup({
+    repoPath: state.repoPath,
+    repoRecents: state.repoRecents,
+    repositoryGroups: state.repositoryGroups,
+    organization: repositoryOrganization.organization,
+    repoSyncStatuses: state.repoSyncStatuses,
+    running,
+    summary: state.summary
+  }), [repositoryOrganization.organization, running, state.repoPath, state.repoRecents, state.repoSyncStatuses, state.repositoryGroups, state.summary]);
   const renderHeaderRepositoryMenuItems = useCallback(
     (): ReactNode => renderSwitcherRepositoryMenuItems(headerRepository.menuPath, headerRepository.menuTarget),
     [headerRepository, renderSwitcherRepositoryMenuItems]
@@ -8411,6 +8434,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         <RepositoryHeader
           repoPath={state.repoPath}
           displayName={headerRepository.displayName}
+          repositoryGroup={headerRepositoryGroup}
+          onOpenRepositoryGroup={refreshRepositoryListIfDue}
+          onSelectGroupRepository={runQuickSwitcherItem}
+          onOrganizeRepositories={openSwitcherRepositoryOrganizer}
           summary={state.summary}
           isMaximized={windowState.isMaximized}
           changesCount={pendingFileCount}

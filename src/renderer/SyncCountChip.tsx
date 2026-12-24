@@ -48,20 +48,24 @@ export function SyncCountChip({
 }
 
 export function RepoSyncStatusChips({ status }: { status: RepoSyncStatus | null }): ReactNode {
-  if (!status?.isValid || (status.ahead <= 0 && status.behind <= 0)) {
+  return status?.isValid ? <SyncCountChips ahead={status.ahead} behind={status.behind} /> : null;
+}
+
+export function SyncCountChips({ ahead, behind }: { ahead: number; behind: number }): ReactNode {
+  if (ahead <= 0 && behind <= 0) {
     return null;
   }
 
   return (
     <span className="repo-recent-sync" aria-hidden="true">
-      {status.ahead > 0 ? (
-        <SyncCountChip className="is-ahead" title={formatCommitCountLabel(status.ahead, "ahead")}>
-          {status.ahead} ↑
+      {ahead > 0 ? (
+        <SyncCountChip className="is-ahead" title={formatCommitCountLabel(ahead, "ahead")}>
+          {ahead} ↑
         </SyncCountChip>
       ) : null}
-      {status.behind > 0 ? (
-        <SyncCountChip className="is-behind" title={formatCommitCountLabel(status.behind, "behind")}>
-          {status.behind} ↓
+      {behind > 0 ? (
+        <SyncCountChip className="is-behind" title={formatCommitCountLabel(behind, "behind")}>
+          {behind} ↓
         </SyncCountChip>
       ) : null}
     </span>

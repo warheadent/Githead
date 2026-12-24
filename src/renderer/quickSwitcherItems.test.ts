@@ -21,6 +21,7 @@ import {
   buildBranchSectionItems,
   buildCommandItems,
   buildGoToItems,
+  buildOpenRepositoryGroup,
   buildQuickSwitcherSections,
   buildRepositoryActionItems,
   buildRepositoryItems,
@@ -197,8 +198,108 @@ const find = (items: readonly QuickSwitcherItem[], label: string | RegExp): Quic
 };
 const sectionSummary = (sections: readonly QuickSwitcherSection[]): Array<[string, string]> => sections.map((section) => [section.id, section.label]);
 
+describe("repository groups", () => {
+  const organization = normalizeRepositoryOrganization({
+    version: 1,
+    projects: [{ id: "web", name: "Web", collapsed: true }, { id: "tools", name: "Tools", collapsed: true }],
+    repositories: {
+      [repoPath.toLowerCase()]: { projectId: "tools" },
+      [pinned.toLowerCase()]: { projectId: "tools", pinned: true },
+      [other.toLowerCase()]: { projectId: "web" },
+      [hidden.toLowerCase()]: { projectId: "web" }
+    }
+  });
+  const input = {
+    repoRecents: [other, repoPath, hidden, pinned],
+    organization,
+    repoSyncStatuses: {
+      [other.toLowerCase()]: createSyncStatus(other, { ahead: 1, behind: 2 }),
+      [hidden.toLowerCase()]: createSyncStatus(hidden, { behind: 3 }),
+      [pinned.toLowerCase()]: createSyncStatus(pinned)
+    }
+  };
+  const repositorySections = (overrides: Partial<QuickSwitcherInput> = {}) =>
+    buildQuickSwitcherSections("all", createInput({ ...input, ...overrides })).filter((section) => section.id === "repositories");
+
+  it("lists Pinned, the open repository's group and the other groups, and totals a collapsed group", () => {
+    const sections = repositorySections();
+    expect(sections.map((section) => [section.label, section.note, labels(section.items)])).toEqual([
+      ["Pinned", undefined, [`Switch to ${pinned}`]],
+      // The open group ignores its collapsed state and has no toggle.
+      ["Tools", "Current group", [`Switch to ${repoPath}`]],
+      ["Web", undefined, ["Expand Web, 2 repositories, 1 commit ahead, 5 commits behind"]],
+      ["Manage repositories", undefined, ["Add or clone repository…", "Organize repositories…"]]
+    ]);
+    expect(new Set(sections.map((section) => section.key)).size).toBe(sections.length);
+  });
+
+  it("uses the group of the repository that owns the open worktree", () => {
+    const group = createGroup({ worktrees: [createWorktree(repoPath, { isMain: true }), createWorktree(linked)] });
+    const sections = repositorySections({ repoPath: linked, repositoryGroups: [group] });
+    expect(sections[1]?.label).toBe("Tools");
+    expect(sections[1]?.items).toHaveLength(3);
+  });
+
+  it("finds the group of a repository whose Git directory is elsewhere", () => {
+    const gitDirectory = "D:\\GitDirs\\Githead";
+    const group = createGroup({
+      anchorPath: gitDirectory,
+      recentPaths: [repoPath],
+      worktrees: [createWorktree(gitDirectory, { isMain: true })]
+    });
+    const header = buildOpenRepositoryGroup(repositoryInput({
+      repoRecents: [gitDirectory],
+      repositoryGroups: [group],
+      organization: normalizeRepositoryOrganization({
+        version: 1,
+        projects: [{ id: "tools", name: "Tools" }],
+        repositories: { [gitDirectory.toLowerCase()]: { projectId: "tools", hidden: true } }
+      })
+    }));
+    expect(header?.name).toBe("Tools");
+    expect(header?.items).toHaveLength(1);
+  });
+
+  it("counts linked worktrees once each in a collapsed group's totals", () => {
+    const group = createGroup({
+      id: other, anchorPath: other, lastUsedPath: other, recentPaths: [other],
+      worktrees: [createWorktree(other, { isMain: true }), createWorktree(linked)]
+    });
+    const sections = repositorySections({
+      repositoryGroups: [group],
+      repoSyncStatuses: { ...input.repoSyncStatuses, [linked.toLowerCase()]: createSyncStatus(linked, { behind: 4 }) }
+    });
+    expect(labels(sections[2]!.items)).toEqual(["Expand Web, 2 repositories, 1 commit ahead, 9 commits behind"]);
+  });
+
+  it("searches one flat list and names each repository's group", () => {
+    const sections = repositorySections({ searching: true });
+    expect(sections.map((section) => section.label)).toEqual(["Repositories"]);
+    expect(find(sections[0]!.items, `Switch to ${pinned}`).payload).toMatchObject({ groupTag: "Tools" });
+    expect(filterQuickSwitcherItems(sections, "tools")[0]?.items).toHaveLength(2);
+    // The spoken ", in Tools" is not searchable, or "in" would match every grouped repository.
+    expect(labels(filterQuickSwitcherItems(sections, "in")[0]?.items ?? [])).not.toContain(`Switch to ${repoPath}`);
+  });
+
+  it("describes the open group for the header, pinned repositories included", () => {
+    const header = buildOpenRepositoryGroup(repositoryInput(input));
+    expect(header).toMatchObject({ name: "Tools", hasIncoming: false });
+    expect(labels(header!.items)).toEqual([`Switch to ${pinned}`, `Switch to ${repoPath}`]);
+
+    const behind = (path: string) => buildOpenRepositoryGroup(repositoryInput({
+      ...input,
+      repoSyncStatuses: { [path.toLowerCase()]: createSyncStatus(path, { behind: 1 }) }
+    }))?.hasIncoming;
+    expect(behind(pinned)).toBe(true);
+    // The Pull button already covers the open repository.
+    expect(behind(repoPath)).toBe(false);
+    expect(buildOpenRepositoryGroup(repositoryInput())).toBeNull();
+    expect(buildOpenRepositoryGroup(repositoryInput({ ...input, repositoryGroups: [createGroup()], repoRecents: [pinned] }))).toBeNull();
+  });
+});
+
 describe("buildRepositoryItems", () => {
-  it("lists pinned repositories first and drops project grouping", () => {
+  it("lists pinned repositories first as one flat list", () => {
     const organization = normalizeRepositoryOrganization({
       version: 1,
       projects: [{ id: "tools", name: "Tools", collapsed: true }],

@@ -11,6 +11,7 @@ import {
   Ellipsis,
   FileCode2,
   GitBranch,
+  List,
   Loader2,
   Play,
   Plus,
@@ -75,7 +76,8 @@ import {
   getRepositoryActionKey,
   shouldPublishInsteadOfPush
 } from "./remoteActions";
-import { SyncCountChip } from "./SyncCountChip";
+import type { OpenRepositoryGroup, RepositoryRowItem } from "./quickSwitcherItems";
+import { RecentRepositoryVcsIcon, RepoSyncStatusChips, SyncCountChip } from "./SyncCountChip";
 import { WindowControls } from "./WindowControls";
 import { WorkflowDuration } from "./WorkflowDuration";
 import { WORKSPACE_VIEW_ICONS, WORKSPACE_VIEW_LABELS, type GuestView } from "./workspaceViews";
@@ -94,6 +96,12 @@ export interface RepositoryHeaderProps {
   repoPath: string;
   /** The repository alias, or its folder name when it has none. */
   displayName: string;
+  /** The open repository's group. Null leaves the group out of the header. */
+  repositoryGroup?: OpenRepositoryGroup | null;
+  /** Runs when the group menu opens, for example to refresh sync counts. */
+  onOpenRepositoryGroup?: () => void;
+  onSelectGroupRepository?: (item: RepositoryRowItem) => void;
+  onOrganizeRepositories?: () => void;
   summary: RepoSummary | null;
   isMaximized: boolean;
   /** Changed file count shown on the Changes segment. */
@@ -151,6 +159,10 @@ export interface RepositoryHeaderProps {
 export const RepositoryHeader = memo(function RepositoryHeader({
   repoPath,
   displayName,
+  repositoryGroup = null,
+  onOpenRepositoryGroup,
+  onSelectGroupRepository,
+  onOrganizeRepositories,
   summary,
   isMaximized,
   changesCount,
@@ -210,7 +222,19 @@ export const RepositoryHeader = memo(function RepositoryHeader({
     <header className="repository-header" data-maximized={isMaximized ? "true" : "false"}>
       {/* The header is the size container; this bar is the layout its container queries change. */}
       <div className="repository-header-bar">
-        <nav className="repository-header-left" aria-label="Workspace navigation">
+        <nav className="repository-header-left" aria-label="Workspace navigation" data-grouped={repositoryGroup ? "true" : undefined}>
+          {repositoryGroup ? (
+            <>
+              <RepositoryGroupMenu
+                group={repositoryGroup}
+                onOpen={onOpenRepositoryGroup}
+                onSelect={onSelectGroupRepository}
+                onShowAll={() => onOpenSwitcher("all")}
+                onOrganize={onOrganizeRepositories}
+              />
+              <span className="header-separator repo-group-separator" aria-hidden="true">/</span>
+            </>
+          ) : null}
           {wrapRepoSwitcher ? wrapRepoSwitcher(repoSwitcher) : repoSwitcher}
           {invalid ? null : (
             <>
@@ -333,6 +357,90 @@ export function RepositoryTile({ className }: { className?: string }): ReactNode
     <span className={cn("repo-switcher-tile", className)} aria-hidden="true">
       <GitBranch />
     </span>
+  );
+}
+
+/** The open repository's group: a menu of the group's repositories, so related ones are two clicks away. */
+function RepositoryGroupMenu({
+  group,
+  onOpen,
+  onSelect,
+  onShowAll,
+  onOrganize
+}: {
+  group: OpenRepositoryGroup;
+  onOpen: (() => void) | undefined;
+  onSelect: ((item: RepositoryRowItem) => void) | undefined;
+  onShowAll: () => void;
+  onOrganize: (() => void) | undefined;
+}): ReactNode {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const showAllRef = useRef(false);
+  // A running operation or an unfinished merge blocks every repository for the same reason.
+  const blockedReason = group.items.every((item) => item.disabled) ? group.items[0]?.disabledReason : undefined;
+  return (
+    <DropdownMenu onOpenChange={(open) => { if (open) onOpen?.(); }}>
+      <DropdownMenuTrigger asChild>
+        <Button
+          ref={triggerRef}
+          type="button"
+          variant="ghost"
+          className="repo-group-switcher"
+          aria-label={`Repository group: ${group.name}${group.hasIncoming ? ", other repositories have commits to pull" : ""}`}
+        >
+          <RepositoryTile />
+          <span className="repo-group-name">{group.name}</span>
+          {group.hasIncoming ? <span className="repo-group-dot" aria-hidden="true" /> : null}
+          <ChevronDown className="repo-switcher-chevron" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="start"
+        className="w-72"
+        onCloseAutoFocus={(event) => {
+          if (!showAllRef.current) return;
+          // The switcher returns focus to the control that had it, so the trigger takes focus before it opens.
+          showAllRef.current = false;
+          event.preventDefault();
+          triggerRef.current?.focus();
+          onShowAll();
+        }}
+      >
+        <DropdownMenuLabel className="truncate">{group.name}</DropdownMenuLabel>
+        {blockedReason ? <p className="repo-group-blocked">{blockedReason}</p> : null}
+        {group.items.map((item) => (
+          <DropdownMenuItem
+            key={item.id}
+            aria-label={item.current ? `${item.label}, current` : item.label}
+            aria-current={item.current ? "true" : undefined}
+            disabled={Boolean(item.disabled)}
+            title={item.detail}
+            onSelect={() => onSelect?.(item)}
+          >
+            {item.kind === "repair" ? <TriangleAlert />
+              : item.payload.vcsKind ? <RecentRepositoryVcsIcon kind={item.payload.vcsKind} /> : <GitBranch />}
+            <span className="min-w-0 flex-1 truncate">
+              {item.title}
+              {item.payload.labelDetail ? <span className="repo-group-item-detail">{item.payload.labelDetail}</span> : null}
+            </span>
+            {item.kind === "repair" || (item.disabled && !blockedReason)
+              ? <span className="repo-group-item-detail">{item.kind === "repair" ? "Unavailable" : "Worktree unavailable"}</span>
+              : <RepoSyncStatusChips status={item.payload.syncStatus} />}
+            {item.current ? <Check aria-hidden="true" /> : null}
+          </DropdownMenuItem>
+        ))}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => { showAllRef.current = true; }}>
+          <List />
+          Show all repositories…
+          <DropdownMenuShortcut>Ctrl K</DropdownMenuShortcut>
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onOrganize?.()}>
+          <SlidersHorizontal />
+          Organize repositories…
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
