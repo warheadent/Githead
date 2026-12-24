@@ -65,8 +65,12 @@ export class GitAmendService {
   ) {}
 
   async preview(request: GitAmendPreviewRequest): Promise<GitAmendPreviewResult> {
+    return this.createPreview(request, true);
+  }
+
+  private async createPreview(request: GitAmendPreviewRequest, readPublication: boolean): Promise<GitAmendPreviewResult> {
     try {
-      const snapshot = await this.readSnapshot(request.repoPath);
+      const snapshot = await this.readSnapshot(request.repoPath, readPublication);
       const defaultMode = selectDefaultMode(request.source, snapshot.hasStagedChanges);
       const mode = request.mode ?? defaultMode;
       if (!isAmendMode(mode)) {
@@ -120,11 +124,12 @@ export class GitAmendService {
     request: GitAmendExecuteRequest,
     onOutput?: (output: ProcessOutput) => void
   ): Promise<GitAmendResult> {
-    const previewResult = await this.preview({
+    // Publication only informs the dialog. It is not part of the snapshot ID, so confirming does not read it.
+    const previewResult = await this.createPreview({
       repoPath: request.repoPath,
       source: request.source,
       mode: request.mode
-    });
+    }, false);
     const preview = previewResult.preview;
     if (!preview) {
       return amendFailure(request.repoPath, previewResult.message, classifyPreviewFailure(previewResult.message));
@@ -323,7 +328,8 @@ export class GitAmendService {
     };
   }
 
-  private async readSnapshot(repoPath: string): Promise<AmendSnapshot> {
+  /** Without `readPublication`, `publication` and `publishedRefs` are placeholders and must not be shown. */
+  private async readSnapshot(repoPath: string, readPublication = false): Promise<AmendSnapshot> {
     const layout = await this.runGit(repoPath, [
       "rev-parse",
       "--path-format=absolute",
@@ -334,16 +340,17 @@ export class GitAmendService {
     const [gitDir = "", commonDir = ""] = layout.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     if (!gitDir || !commonDir) throw new Error("Unable to identify the Git worktree.");
 
-    const [branchResult, head, indexFingerprint, indexTree, stagedResult, stagedCheck, operation, upstreamResult, remoteContains] = await Promise.all([
+    const headMetadata = this.readHeadMetadata(repoPath);
+    const [branchResult, head, indexFingerprint, indexTree, stagedResult, stagedCheck, operation, upstreamResult, publishedRefs] = await Promise.all([
       this.runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
-      this.readHeadMetadata(repoPath),
+      headMetadata,
       this.readIndexFingerprint(repoPath),
       this.runGit(repoPath, ["write-tree"]),
       this.runGit(repoPath, ["diff", "--cached", "--name-status", "-z", "-M", "HEAD", "--"]),
       this.runGit(repoPath, ["diff", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--"]),
       this.recovery.detect(repoPath),
       this.runGit(repoPath, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
-      this.runGit(repoPath, ["for-each-ref", "--format=%(refname:short)", "--contains=HEAD", "refs/remotes"])
+      readPublication ? this.readPublishedRefs(repoPath, headMetadata) : []
     ]);
     if (indexTree.exitCode !== 0) {
       throw new Error(processMessage(indexTree, "The index contains unresolved entries and cannot be amended."));
@@ -353,11 +360,8 @@ export class GitAmendService {
     }
 
     const upstream = upstreamResult.exitCode === 0 ? upstreamResult.stdout.trim() || null : null;
-    const publishedRefs = remoteContains.exitCode === 0
-      ? remoteContains.stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)
-      : [];
     let publication: GitAmendPreview["publication"] = publishedRefs.length > 0 ? "published" : upstream ? "unknown" : "local";
-    if (publication !== "published" && upstream) {
+    if (readPublication && publication !== "published" && upstream) {
       const counts = await this.runGit(repoPath, ["rev-list", "--left-right", "--count", `${upstream}...HEAD`]);
       if (counts.exitCode === 0) {
         const [, aheadText = "0"] = counts.stdout.trim().split(/\s+/);
@@ -383,6 +387,41 @@ export class GitAmendService {
       publishedRefs,
       operation
     };
+  }
+
+  /**
+   * Lists the fetched remote refs that contain HEAD, as `for-each-ref --contains` does.
+   * That command walks history once per ref, which takes seconds with thousands of refs.
+   * One walk finds every remote commit that descends from HEAD, so only ref tips are compared.
+   * `rev-list HEAD --not --remotes` is not a safe shortcut: with skewed commit dates it can
+   * report a published HEAD as unpublished.
+   */
+  private async readPublishedRefs(repoPath: string, headMetadata: Promise<HeadMetadata>): Promise<string[]> {
+    const [head, listing] = await Promise.all([
+      headMetadata,
+      this.runGit(repoPath, ["for-each-ref", "--format=%(objecttype) %(objectname) %(refname:short)", "refs/remotes"])
+    ]);
+    const refs = listing.stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+      const [type = "", oid = "", ...name] = line.split(" ");
+      return { type, oid, name: name.join(" ") };
+    });
+    if (listing.exitCode === 0 && refs.length === 0) return [];
+    // Tags and unreadable objects under refs/remotes are rare; Git resolves those below.
+    if (listing.exitCode === 0 && refs.every((ref) => ref.type === "commit")) {
+      // Walk from the tips just listed, so a fetch between the two commands cannot hide a ref.
+      const tips = [...new Set(refs.map((ref) => ref.oid))];
+      const descendants = await this.runGit(repoPath, ["rev-list", "--ancestry-path", "--stdin"], {
+        stdin: `^${head.oid}\n${tips.join("\n")}\n`
+      });
+      if (descendants.exitCode === 0) {
+        const containing = new Set(descendants.stdout.split(/\r?\n/)).add(head.oid);
+        return refs.filter((ref) => containing.has(ref.oid)).map((ref) => ref.name);
+      }
+    }
+    const contains = await this.runGit(repoPath, ["for-each-ref", "--format=%(refname:short)", `--contains=${head.oid}`, "refs/remotes"]);
+    return contains.exitCode === 0
+      ? contains.stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)
+      : [];
   }
 
   private async readHeadMetadata(repoPath: string): Promise<HeadMetadata> {

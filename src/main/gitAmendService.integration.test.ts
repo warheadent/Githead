@@ -204,6 +204,115 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
     });
   });
 
+  it("reads publication with a fixed number of commands for the dialog and never on confirm", async () => {
+    await withRepo(async (repo) => {
+      const commands: string[][] = [];
+      const inner = new NodeProcessRunner();
+      const service = new GitService({
+        run: (command, args, options) => {
+          commands.push(args.slice(2));
+          return inner.run(command, args, options);
+        }
+      });
+      const publicationReads = () => commands.filter((args) => args.includes("refs/remotes") || args[0] === "rev-list");
+      for (let index = 0; index < 30; index += 1) await repo.run(["update-ref", `refs/remotes/origin/b${index}`, "HEAD"]);
+      await repo.run(["remote", "add", "origin", repo.path]);
+      await repo.run(["config", "branch.main.remote", "origin"]);
+      await repo.run(["config", "branch.main.merge", "refs/heads/b0"]);
+      await repo.run(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+
+      const published = await ready({ ...repo, service }, "history", "message-only");
+      expect(published.publishedRefs).toHaveLength(30);
+      expect(publicationReads()).toHaveLength(2);
+      expect(commands.flat().filter((arg) => arg.startsWith("--contains"))).toEqual([]);
+
+      await repo.write("local.txt", "local\n");
+      await repo.run(["add", "local.txt"]);
+      await repo.run(["commit", "-m", "local"]);
+      commands.length = 0;
+      const local = await ready({ ...repo, service }, "history", "message-only");
+      expect(local).toMatchObject({ publication: "local-ahead", publishedRefs: [] });
+      expect(commands.flat().filter((arg) => arg.startsWith("--contains"))).toEqual([]);
+
+      commands.length = 0;
+      const amended = await service.amendLastCommit({ repoPath: repo.path, source: "history", mode: "message-only", message: "amended", expectedSnapshotId: local.snapshotId });
+      expect(amended.outcome).toBe("completed");
+      expect(publicationReads()).toEqual([]);
+    });
+  });
+
+  it("finds the same published refs as git for-each-ref --contains", async () => {
+    await withRepo(async (repo) => {
+      const commit = async (message: string) => {
+        await repo.run(["commit", "--allow-empty", "-m", message]);
+        return repo.oid("HEAD");
+      };
+      const check = async (label: string, revision: string, service = repo.service, repoPath = repo.path) => {
+        const git = async (...args: string[]) => (await new NodeProcessRunner().run("git", ["-C", repoPath, ...args])).stdout;
+        await git("checkout", "--detach", revision);
+        const expected = (await git("for-each-ref", "--format=%(refname:short)", "--contains=HEAD", "refs/remotes")).split(/\r?\n/).filter(Boolean);
+        const { preview } = await service.getAmendPreview({ repoPath, source: "history", mode: "message-only" });
+        expect({ label, refs: preview?.publishedRefs }).toEqual({ label, refs: expected });
+        expect({ label, published: preview?.publication === "published" }).toEqual({ label, published: expected.length > 0 });
+        return expected;
+      };
+      const root = await repo.oid("HEAD");
+      expect(await check("no remote refs", root)).toEqual([]);
+
+      const second = await commit("second");
+      await repo.run(["checkout", "-b", "side", root]);
+      const side = await commit("side");
+      await repo.run(["merge", "--no-ff", "-m", "merge", second]);
+      const merge = await repo.oid("HEAD");
+      const tip = await commit("tip");
+      const local = await commit("local");
+      await repo.run(["checkout", "--orphan", "unrelated"]);
+      const unrelated = await commit("unrelated");
+      await repo.run(["update-ref", "refs/remotes/origin/main", tip]);
+      await repo.run(["update-ref", "refs/remotes/origin/old", second]);
+      await repo.run(["update-ref", "refs/remotes/fork/unrelated", unrelated]);
+      await repo.run(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+
+      expect(await check("root", root)).toHaveLength(3);
+      expect(await check("behind", second)).toHaveLength(3);
+      expect(await check("merged side", side)).toHaveLength(2);
+      expect(await check("merge", merge)).toHaveLength(2);
+      expect(await check("tip", tip)).toHaveLength(2);
+      expect(await check("unpublished", local)).toEqual([]);
+      expect(await check("unrelated", unrelated)).toEqual(["fork/unrelated"]);
+
+      const shallowPath = path.join(repo.path, "shallow");
+      await repo.run(["branch", "-f", "main", tip]);
+      await repo.run(["clone", "-q", "--depth=2", "--no-single-branch", `file://${repo.path}`, shallowPath]);
+      expect(await check("shallow boundary", merge, repo.service, shallowPath)).not.toEqual([]);
+
+      await repo.run(["tag", "-a", "-m", "annotated", "annotated", tip]);
+      await repo.run(["update-ref", "refs/remotes/origin/tagged", await repo.oid("refs/tags/annotated")]);
+      expect(await check("annotated tag under refs/remotes", merge)).toContain("origin/tagged");
+    });
+  });
+
+  it("warns about a published commit whose date is later than its descendants", async () => {
+    await withRepo(async (repo) => {
+      const tree = await repo.oid("HEAD^{tree}");
+      const runner = new NodeProcessRunner();
+      const commitAt = async (date: string, parent?: string) => {
+        const env = { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
+        const args = ["-C", repo.path, "commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", date];
+        return (await runner.run("git", args, { env })).stdout.trim();
+      };
+      const head = await commitAt("2030-01-01T00:00:00Z");
+      let tip = head;
+      for (let day = 10; day < 20; day += 1) tip = await commitAt(`2020-01-${day}T00:00:00Z`, tip);
+      await repo.run(["update-ref", "refs/remotes/origin/main", tip]);
+      await repo.run(["reset", "--soft", head]);
+
+      // The cheaper check gets this wrong, which is why Githead does not use it.
+      expect((await repo.run(["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"])).stdout.trim()).toBe(head);
+      expect(await ready(repo, "history", "message-only")).toMatchObject({ publication: "published", publishedRefs: ["origin/main"] });
+    });
+  });
+
   it("classifies hook rejection, signing failure, and missing identity", async () => {
     await withRepo(async (repo) => {
       const hooks = (await repo.run(["rev-parse", "--git-path", "hooks"])).stdout.trim();
