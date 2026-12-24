@@ -2,21 +2,25 @@ import type { GenerateAndCommitRequest, GenerateAndCommitResult, GitFileDiff, Gi
 import { resolveQuickCommitFiles } from "../shared/statusFiles";
 import { createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import type { CommitMessageService } from "./commitMessageService";
-import type { GitService, GitOutputHandler } from "./gitService";
+import type { GitPushExecutionOptions, GitService, GitOutputHandler } from "./gitService";
 
 type QuickCommitGit = Pick<
   GitService,
   | "getRepoStatus"
   | "getIndexTree"
+  | "getCurrentBranch"
   | "getCommitPlanDiffs"
   | "quickCommitFiles"
   | "getRepositoryOperationState"
   | "createIndexSnapshot"
   | "disposeIndexSnapshot"
   | "commitIndexSnapshot"
+  | "commitAndPush"
 >;
 
-/** The IPC caller holds the repository operation lock throughout generation and commit. */
+export type QuickCommitPhase = "generating" | "committing" | "pushing";
+
+/** The IPC caller holds the repository operation lock throughout generation, commit, and push. */
 export class QuickCommitService {
   constructor(
     private readonly git: QuickCommitGit,
@@ -28,8 +32,9 @@ export class QuickCommitService {
     signal: AbortSignal,
     onOutput?: GitOutputHandler,
     remoteCheckLeaseDurationMs?: number,
-    onPhase?: (phase: "generating" | "committing") => void,
-    onWarning?: (warning: string) => void
+    onPhase?: (phase: QuickCommitPhase) => void,
+    onWarning?: (warning: string) => void,
+    pushOptions?: GitPushExecutionOptions
   ): Promise<GenerateAndCommitResult> {
     const failure = (stderr: string): GenerateAndCommitResult => ({ repoPath: request.repoPath, exitCode: -1, stdout: "", stderr });
     signal.throwIfAborted();
@@ -40,6 +45,8 @@ export class QuickCommitService {
     if (status.operationState) return failure("Finish the current repository operation before using Quick Commit.");
     const selection = resolveQuickCommitFiles(status.files, request.side, paths);
     if ("error" in selection) return failure(selection.error);
+
+    const expectedBranch = pushOptions ? await this.git.getCurrentBranch(request.repoPath) : undefined;
 
     const generateAndCommit = async (
       selectedPaths: ReadonlySet<string>,
@@ -64,6 +71,36 @@ export class QuickCommitService {
         }
         signal.throwIfAborted();
         onPhase?.("committing");
+        if (pushOptions) {
+          // Git can warn about the staging area although the commit succeeded.
+          let commitWarning = "";
+          const commitAndPush = await this.git.commitAndPush(
+            { repoPath: request.repoPath, message: generatedMessage },
+            onOutput,
+            pushOptions,
+            async () => {
+              // The user can switch branches elsewhere during generation or the remote checks.
+              if (await this.git.getCurrentBranch(request.repoPath) !== expectedBranch) {
+                return failure("The current branch changed. No commit was created.");
+              }
+              const result = await commit(generatedMessage, changes);
+              if (result.exitCode === 0) {
+                commitWarning = result.stderr;
+                onPhase?.("pushing");
+              }
+              return result;
+            }
+          );
+          return {
+            repoPath: request.repoPath,
+            exitCode: commitAndPush.exitCode,
+            stdout: commitAndPush.stdout,
+            stderr: [generated.stderr, commitWarning, commitAndPush.stderr].filter(Boolean).join("\n"),
+            ...(commitAndPush.errorKind ? { errorKind: commitAndPush.errorKind } : {}),
+            generatedMessage,
+            commitAndPush: { ...commitAndPush, stderr: [commitWarning, commitAndPush.stderr].filter(Boolean).join("\n") }
+          };
+        }
         const result = await commit(generatedMessage, changes);
         return { ...result, generatedMessage, stderr: [generated.stderr, result.stderr].filter(Boolean).join("\n") };
       } catch (error) {
@@ -71,6 +108,8 @@ export class QuickCommitService {
       }
     };
 
+    // Commit and push runs its own remote check.
+    const commitLeaseDurationMs = pushOptions ? undefined : remoteCheckLeaseDurationMs;
     if (request.side === "unstaged") {
       // Stage once into a private index. Clean filters such as Git LFS hash
       // and copy every file they stage, so the prompt diff and the commit
@@ -81,7 +120,7 @@ export class QuickCommitService {
       try {
         const diffs = await this.git.getCommitPlanDiffs({ repoPath: request.repoPath, paths, side: "staged", signal, indexFile: snapshot.indexFile });
         return await generateAndCommit(new Set(paths), diffs, (message) =>
-          this.git.commitIndexSnapshot(snapshot, message, onOutput, remoteCheckLeaseDurationMs));
+          this.git.commitIndexSnapshot(snapshot, message, onOutput, commitLeaseDurationMs));
       } finally {
         await this.git.disposeIndexSnapshot(snapshot);
       }
@@ -95,6 +134,6 @@ export class QuickCommitService {
     const tree = await this.git.getIndexTree(request.repoPath);
     const diffs = await this.git.getCommitPlanDiffs({ repoPath: request.repoPath, paths: [...selectedPaths], side: "staged", signal });
     return generateAndCommit(selectedPaths, diffs, (message, changes) =>
-      this.git.quickCommitFiles({ repoPath: request.repoPath, changes, message }, onOutput, remoteCheckLeaseDurationMs, { side: "staged", tree }));
+      this.git.quickCommitFiles({ repoPath: request.repoPath, changes, message }, onOutput, commitLeaseDurationMs, { side: "staged", tree }));
   }
 }

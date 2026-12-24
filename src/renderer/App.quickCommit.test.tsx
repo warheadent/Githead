@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createStatusFile, createSummary, defer, githead, gitOutputCallback, repoPath } from "./AppTestHarness";
 import { App } from "./App";
-import type { GenerateAndCommitResult } from "../shared/types";
+import type { GenerateAndCommitResult, GitBehaviorSettings, GitCommitAndPushResult } from "../shared/types";
 
 function selectFilesFixture() {
   vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
@@ -13,10 +13,12 @@ function selectFilesFixture() {
   ] }));
 }
 
-async function useQuickDefault() {
+async function useGitBehaviors(gitBehaviors: Partial<GitBehaviorSettings>) {
   const settings = await githead.getAppSettings();
-  vi.mocked(githead.getAppSettings).mockResolvedValue({ ...settings, gitBehaviors: { ...settings.gitBehaviors, quickCommitByDefault: true } });
+  vi.mocked(githead.getAppSettings).mockResolvedValue({ ...settings, gitBehaviors: { ...settings.gitBehaviors, ...gitBehaviors } });
 }
+
+const useQuickDefault = () => useGitBehaviors({ defaultCommitAction: "quick-commit" });
 
 describe("File Status Quick Commit", { timeout: 15_000 }, () => {
   it("runs from the compose menu, displays progress, and preserves the manual draft", async () => {
@@ -155,5 +157,182 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     await useQuickDefault();
     render(<App />);
     expect(await within(await screen.findByRole("region", { name: "Commit staged files" })).findByRole("button", { name: "Push 2 commits" })).toBeTruthy();
+  });
+
+  describe("Quick Commit & Push", () => {
+    const pushRequest = { repoPath, side: "unstaged", paths: ["src/selected.ts"], push: true, operationId: expect.any(String) };
+
+    function failedPush(details: Partial<GitCommitAndPushResult>): GenerateAndCommitResult {
+      const failure = { repoPath, exitCode: 1, stdout: "", stderr: "The push failed." };
+      return {
+        ...failure,
+        generatedMessage: "AI message",
+        commitAndPush: {
+          ...failure, outcome: "push-failed", commitCreated: true, branchName: "main", ahead: 0, behind: 0,
+          previousHeadOid: "a".repeat(40), headOid: "b".repeat(40), canUndoCommit: true, ...details
+        }
+      };
+    }
+
+    it("pushes from the main button and shows the push progress", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      const pending = defer<GenerateAndCommitResult>();
+      vi.mocked(githead.generateAndCommit).mockReturnValue(pending.promise);
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      expect(screen.queryByRole("button", { name: "Quick Commit" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Quick Commit & Push" }));
+      await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith(pushRequest));
+      const request = vi.mocked(githead.generateAndCommit).mock.calls[0]![0];
+      act(() => gitOutputCallback?.({ repoPath, runId: request.operationId, action: "quick-commit-pushing", stream: "system", text: "Pushing the branch", timestamp: new Date().toISOString() }));
+      expect(screen.getByRole("button", { name: "Pushing…" }).hasAttribute("disabled")).toBe(true);
+      await act(async () => pending.resolve({ repoPath, exitCode: 0, stdout: "", stderr: "", generatedMessage: "AI message" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("is in the menu beside Quick Commit when Commit is the main button", async () => {
+      selectFilesFixture();
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "More commit actions" }));
+      expect(await screen.findByRole("menuitem", { name: "Quick Commit" })).toBeTruthy();
+      await user.click(screen.getByRole("menuitem", { name: "Quick Commit & Push" }));
+      await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith(pushRequest));
+    });
+
+    it("keeps Commit and a local-only Quick Commit in the menu when it is the main button", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "More commit actions" }));
+      expect(await screen.findByRole("menuitem", { name: "Commit" })).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: "Quick Commit & Push" })).toBeNull();
+      await user.click(screen.getByRole("menuitem", { name: "Quick Commit" }));
+      await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith({ repoPath, side: "unstaged", paths: ["src/selected.ts"], operationId: expect.any(String) }));
+    });
+
+    it.each([
+      { name: "a detached HEAD", summary: { branch: null } },
+      { name: "a branch behind its upstream", summary: { upstream: "origin/main", ahead: 0, behind: 2 } },
+      { name: "a repository without commits", summary: { hasHead: false } },
+      { name: "a repository without remotes", summary: { upstream: null, ahead: null, behind: null, remotes: [] } }
+    ])("is disabled for $name while Quick Commit stays available", async ({ summary }) => {
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+        ...summary, files: [createStatusFile("src/selected.ts", { isUnstaged: true, worktreeStatus: "M" })]
+      }));
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      expect(screen.getByRole("button", { name: "Quick Commit & Push" })).toHaveProperty("disabled", true);
+      await user.click(screen.getByRole("button", { name: "More commit actions" }));
+      expect((await screen.findByRole("menuitem", { name: "Quick Commit" })).getAttribute("data-disabled")).toBeNull();
+    });
+
+    it("clears the earlier alert on retry and the saved message once it commits", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      const retry = defer<GenerateAndCommitResult>();
+      vi.mocked(githead.generateAndCommit)
+        .mockResolvedValueOnce(failedPush({ outcome: "remote-ahead", commitCreated: false, canUndoCommit: false }))
+        .mockReturnValueOnce(retry.promise);
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "Quick Commit & Push" }));
+      await screen.findByRole("alert");
+      await user.click(screen.getByRole("button", { name: /^Quick Commit & Push/ }));
+      await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledTimes(2));
+      expect(screen.queryByRole("alert")).toBeNull();
+      await act(async () => retry.resolve({ repoPath, exitCode: 0, stdout: "", stderr: "", generatedMessage: "AI message" }));
+      expect(screen.queryByRole("status", { name: "Generated commit message suggestion" })).toBeNull();
+    });
+
+    it("keeps the undo for an unpushed commit when a later attempt creates no commit", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      vi.mocked(githead.generateAndCommit)
+        .mockResolvedValueOnce(failedPush({}))
+        .mockResolvedValueOnce({ repoPath, exitCode: 1, stdout: "", stderr: "The AI provider failed." })
+        .mockResolvedValueOnce(failedPush({ outcome: "diverged", commitCreated: false, canUndoCommit: false, stderr: "The branches have diverged." }));
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      for (const attempt of [1, 2, 3]) {
+        await user.click(await screen.findByRole("button", { name: /^Quick Commit & Push/ }));
+        await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledTimes(attempt));
+        expect(await screen.findByRole("button", { name: "Undo commit" })).toBeTruthy();
+      }
+      expect(await screen.findByText("The branches have diverged.", { selector: "[role=alert] p" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Undo commit" })).toBeTruthy();
+    });
+
+    it("keeps the message of a failed attempt after committing other files", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      vi.mocked(githead.generateAndCommit)
+        .mockResolvedValueOnce(failedPush({ outcome: "commit-failed", commitCreated: false, canUndoCommit: false }))
+        .mockResolvedValueOnce({ repoPath, exitCode: 0, stdout: "", stderr: "", generatedMessage: "Other message" });
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "Quick Commit & Push" }));
+      await screen.findByRole("status", { name: "Generated commit message suggestion" });
+      await user.click(screen.getByRole("option", { name: /docs\/other.md/ }));
+      await user.click(screen.getByRole("button", { name: /^Quick Commit & Push/ }));
+      await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      expect(within(screen.getByRole("status", { name: "Generated commit message suggestion" })).getByText("AI message")).toBeTruthy();
+    });
+
+    it("asks to publish a branch without an upstream before generating", async () => {
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+        upstream: null, ahead: null, behind: null,
+        remotes: [{ name: "origin", url: "https://example.test/repo.git", direction: "push" }],
+        files: [createStatusFile("src/selected.ts", { isUnstaged: true, worktreeStatus: "M" })]
+      }));
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "Quick Commit & Push" }));
+      expect(await screen.findByRole("dialog", { name: "Publish branch" })).toBeTruthy();
+      expect(githead.generateAndCommit).not.toHaveBeenCalled();
+    });
+
+    it("offers undo without a retry suggestion when only the push fails", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      vi.mocked(githead.generateAndCommit).mockResolvedValue(failedPush({}));
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "Quick Commit & Push" }));
+      await user.click(await screen.findByRole("button", { name: "Undo commit" }));
+      await waitFor(() => expect(githead.undoCommitAndKeepStaged).toHaveBeenCalledWith({
+        repoPath, branchName: "main", expectedHeadOid: "b".repeat(40), previousHeadOid: "a".repeat(40), operationId: expect.any(String)
+      }));
+      expect(screen.queryByRole("status", { name: "Generated commit message suggestion" })).toBeNull();
+    });
+
+    it("keeps the message and explains the failure when no commit was created", async () => {
+      selectFilesFixture();
+      await useGitBehaviors({ defaultCommitAction: "quick-commit-and-push" });
+      vi.mocked(githead.generateAndCommit).mockResolvedValue(failedPush({
+        outcome: "remote-ahead", commitCreated: false, canUndoCommit: false, stderr: "The remote branch has 1 new commit. No commit was created."
+      }));
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
+      await user.click(screen.getByRole("button", { name: "Quick Commit & Push" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("No commit was created");
+      expect(within(screen.getByRole("status", { name: "Generated commit message suggestion" })).getByText("AI message")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Undo commit" })).toBeNull();
+    });
   });
 });

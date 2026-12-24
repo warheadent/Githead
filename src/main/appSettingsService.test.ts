@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { requiresUpToDateUpstreamBeforeCommit, type AppSettingsSaveRequest } from "../shared/types";
+import { type DefaultCommitAction, requiresUpToDateUpstreamBeforeCommit, type AppSettingsSaveRequest } from "../shared/types";
 import { describe, expect, it } from "vite-plus/test";
 import {
   APP_SETTINGS_VERSION,
@@ -183,16 +183,30 @@ describe("AppSettingsService", () => {
     });
   });
 
-  it("persists and clears Quick Commit as the default across restarts", async () => {
+  it("persists and clears the default commit action across restarts", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
       const settings = await service.getSettings();
-      expect(settings.gitBehaviors.quickCommitByDefault).toBeUndefined();
-      await service.saveSettings({ ...settings, gitBehaviors: { ...settings.gitBehaviors, quickCommitByDefault: true } });
-      expect((await new AppSettingsService(dir).getSettings()).gitBehaviors.quickCommitByDefault).toBe(true);
-      await service.saveSettings({ ...settings, gitBehaviors: { ...settings.gitBehaviors, quickCommitByDefault: false } });
-      expect((await new AppSettingsService(dir).getSettings()).gitBehaviors.quickCommitByDefault).toBeUndefined();
-      await expect(service.saveSettings({ ...settings, gitBehaviors: { ...settings.gitBehaviors, quickCommitByDefault: "true" as unknown as boolean } })).rejects.toThrow("Quick Commit default must be a Boolean value.");
+      const save = (defaultCommitAction: DefaultCommitAction) =>
+        service.saveSettings({ ...settings, gitBehaviors: { ...settings.gitBehaviors, defaultCommitAction } });
+      const reload = async () => (await new AppSettingsService(dir).getSettings()).gitBehaviors.defaultCommitAction;
+      expect(settings.gitBehaviors.defaultCommitAction).toBeUndefined();
+      await save("quick-commit-and-push");
+      expect(await reload()).toBe("quick-commit-and-push");
+      await save("commit");
+      expect(await reload()).toBeUndefined();
+      await expect(save("push" as DefaultCommitAction)).rejects.toThrow("Unknown default commit action.");
+    });
+  });
+
+  it("keeps Quick Commit as the default from the earlier setting until another action is saved", async () => {
+    await withTempDir(async (dir) => {
+      await fs.writeFile(path.join(dir, "app-settings.json"), JSON.stringify({ gitBehaviors: { tagPushBehavior: "all", quickCommitByDefault: true } }), "utf8");
+      const service = new AppSettingsService(dir);
+      const settings = await service.getSettings();
+      expect(settings.gitBehaviors).toEqual({ tagPushBehavior: "all", defaultCommitAction: "quick-commit" });
+      await service.saveSettings({ ...settings, gitBehaviors: { ...settings.gitBehaviors, defaultCommitAction: "commit" } });
+      expect((await new AppSettingsService(dir).getSettings()).gitBehaviors).toEqual({ tagPushBehavior: "all" });
     });
   });
 
@@ -538,7 +552,7 @@ describe("AppSettingsService", () => {
         codeFont: "fira-code",
         statusFileViewMode: "tree",
         wrapDiffLines: true,
-        gitBehaviors: { tagPushBehavior: "none", quickCommitByDefault: true, remoteCheckLeaseSeconds: 0 },
+        gitBehaviors: { tagPushBehavior: "none", defaultCommitAction: "quick-commit", remoteCheckLeaseSeconds: 0 },
         privacy: { shareAnonymousDiagnostics: false }
       });
 
@@ -559,7 +573,7 @@ describe("AppSettingsService", () => {
         codeFont: DEFAULT_CODE_FONT,
         statusFileViewMode: DEFAULT_STATUS_FILE_VIEW_MODE,
         wrapDiffLines: DEFAULT_WRAP_DIFF_LINES,
-        gitBehaviors: { tagPushBehavior: "none", quickCommitByDefault: true, remoteCheckLeaseSeconds: 0 },
+        gitBehaviors: { tagPushBehavior: "none", defaultCommitAction: "quick-commit", remoteCheckLeaseSeconds: 0 },
         privacy: { shareAnonymousDiagnostics: false }
       });
       expect(await fs.readFile(path.join(dir, "app-settings.json"), "utf8")).toBe(`${JSON.stringify({ settingsVersion: APP_SETTINGS_VERSION, ...saved }, null, 2)}\n`);
@@ -573,7 +587,7 @@ describe("AppSettingsService", () => {
         ...await service.getSettings(),
         gitBehaviors: {
           tagPushBehavior: "follow",
-          quickCommitByDefault: false,
+          defaultCommitAction: "commit",
           allowCherryPickingContainedCommits: false,
           requireUpToDateUpstreamBeforeCommit: true,
           remoteCheckLeaseSeconds: 0
@@ -594,7 +608,7 @@ describe("AppSettingsService", () => {
     { name: "null file view", overrides: { statusFileViewMode: null }, message: "Unknown status file view mode." },
     { name: "null line wrap", overrides: { wrapDiffLines: null }, message: "Diff line wrap must be a Boolean value." },
     { name: "null Git behaviors", overrides: { gitBehaviors: null }, message: "Unknown tag push behavior." },
-    { name: "null Quick Commit", overrides: { gitBehaviors: { tagPushBehavior: "all", quickCommitByDefault: null } }, message: "Quick Commit default must be a Boolean value." },
+    { name: "null default commit action", overrides: { gitBehaviors: { tagPushBehavior: "all", defaultCommitAction: null } }, message: "Unknown default commit action." },
     { name: "numeric cherry-pick preference", overrides: { gitBehaviors: { tagPushBehavior: "all", allowCherryPickingContainedCommits: 1 } }, message: "Cherry-pick contained commit behavior must be a Boolean value." },
     { name: "string upstream preference", overrides: { gitBehaviors: { tagPushBehavior: "all", requireUpToDateUpstreamBeforeCommit: "true" } }, message: "Pre-commit upstream behavior must be a Boolean value." },
     { name: "string lease duration", overrides: { gitBehaviors: { tagPushBehavior: "all", remoteCheckLeaseSeconds: "300" } }, message: "Unknown remote check reuse duration." },
@@ -621,7 +635,7 @@ describe("AppSettingsService", () => {
         autoFetchIntervalMinutes: -1,
         gitBehaviors: {
           tagPushBehavior: "none",
-          quickCommitByDefault: "true",
+          defaultCommitAction: "push",
           allowCherryPickingContainedCommits: "true"
         },
         privacy: null
@@ -632,7 +646,7 @@ describe("AppSettingsService", () => {
       delete overrides.reduceMotion;
       await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Auto-fetch interval cannot be negative."));
       delete overrides.autoFetchIntervalMinutes;
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Quick Commit default must be a Boolean value."));
+      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Unknown default commit action."));
       overrides.gitBehaviors = { tagPushBehavior: "none", allowCherryPickingContainedCommits: "true" };
       await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Cherry-pick contained commit behavior must be a Boolean value."));
       delete overrides.gitBehaviors;
