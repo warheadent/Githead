@@ -137,8 +137,8 @@ import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanCha
 import { mapWithConcurrency } from "./asyncMap";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
 import {
-  canMatchDiscardPaths, canTrustCheckoutIndex, createDiscardDiffParser, createDiscardIndexParser, createUnselectedParser,
-  DISCARD_BULK_MIN_PATHS, pairRawDiffRecords, parseHasFilters, planBulkDiscard,
+  areRestoreSettingsValid, canMatchDiscardPaths, canTrustCheckoutIndex, createDiscardDiffParser, createDiscardIndexParser, createUnselectedParser,
+  DISCARD_BULK_MIN_PATHS, pairRawDiffRecords, parseHasFilters, planBulkDiscard, RESTORE_ONLY_CONFIG_PATTERN,
   type BulkDiscardPlan, type DiscardListing, type GitRecordParser
 } from "./gitDiscardPlan";
 import { validateCloneRequest } from "./cloneValidation";
@@ -3935,22 +3935,34 @@ export class GitService {
   }
 
   /**
+   * A planned discard skips the per-path status check, since every selected file is known to be
+   * tracked. That check also refuses a discard whenever `git status` fails: on a damaged HEAD, an
+   * invalid setting, or an original that it reads and `git diff` does not, which depends on settings
+   * such as diff.autoRefreshIndex and core.autocrlf. So one status for the whole repository must
+   * succeed. A failure may be due to an unselected file, and then the per-path check decides.
+   */
+  private async canReadDiscardStatus(repoPath: string): Promise<boolean> {
+    const names = await this.readDiscardRecords(repoPath,
+      ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=no", "--ignore-submodules=all"], createUnselectedParser(new Set()));
+    return names !== null;
+  }
+
+  /**
    * Whether `checkout-index` can write the selected files. Null when even `git restore` needs the
    * per-path checks first.
    */
   private async canCheckOutDiscardDirectly(repoPath: string, paths: string[]): Promise<boolean | null> {
     if (paths.length < DISCARD_BULK_MIN_PATHS || !canMatchDiscardPaths(paths)) return null;
-    const [config, hasFilters, version, head] = await Promise.all([
+    const [config, hasFilters, version, restoreSettings] = await Promise.all([
       this.readStageConfig(repoPath),
       this.readHasFilters(repoPath, paths),
       this.runGit(repoPath, ["version"]),
-      // The status check that a planned discard skips fails when HEAD is damaged, which must stop the
-      // discard. Like status, this compares HEAD's trees with the index. It also fails on a branch
-      // without commits, where the status check runs as usual.
-      this.readDiscardRecords(repoPath, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--"], createUnselectedParser(new Set()))
+      this.runGit(repoPath, ["config", "-z", "--get-regexp", RESTORE_ONLY_CONFIG_PATTERN])
     ]);
-    if (!config || config.sparseCheckout || hasFilters === null || !head) return null;
-    return !hasFilters && version.exitCode === 0 && canTrustCheckoutIndex(version.stdout);
+    if (!config || config.sparseCheckout || hasFilters === null) return null;
+    // Exit 1 means none of these settings is set.
+    const settingsValid = restoreSettings.exitCode === 1 || (restoreSettings.exitCode === 0 && areRestoreSettingsValid(restoreSettings.stdout));
+    return !hasFilters && settingsValid && version.exitCode === 0 && canTrustCheckoutIndex(version.stdout);
   }
 
   async revertFileChanges(request: GitFileChangesRequest): Promise<GitOperationResult> {
@@ -3973,8 +3985,13 @@ export class GitService {
           this.readDiscardListing(request, paths),
           request.side === "unstaged" ? this.canCheckOutDiscardDirectly(request.repoPath, paths) : null
         ]);
-        if (listing && direct !== null) plan = planBulkDiscard(paths, listing, direct);
-        if (await this.createDiscardSnapshot(request, paths, listing) !== request.expectedSnapshot) {
+        const candidate = listing && direct !== null ? planBulkDiscard(paths, listing, direct) : null;
+        const [snapshot, statusReadable] = await Promise.all([
+          this.createDiscardSnapshot(request, paths, listing),
+          candidate ? this.canReadDiscardStatus(request.repoPath) : false
+        ]);
+        if (statusReadable) plan = candidate;
+        if (snapshot !== request.expectedSnapshot) {
           return this.createOperationFailure(request.repoPath, "The selected files changed. Review the files and try discarding again.");
         }
       } catch (error) {

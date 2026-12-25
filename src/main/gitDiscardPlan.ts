@@ -132,6 +132,25 @@ export function canTrustCheckoutIndex(versionOutput: string): boolean {
   return major > 2 || (major === 2 && Number(match[2]) >= 36);
 }
 
+/** The settings that `git restore` checks before it writes and `checkout-index` does not read. */
+export const RESTORE_ONLY_CONFIG_PATTERN = "^(submodule\\.recurse|checkout\\.guess|merge\\.conflictstyle)$";
+
+/**
+ * Whether those settings, from `git config -z --get-regexp` output, are known
+ * to be valid. With an invalid one, `git restore` refuses before it changes a
+ * file, so it must write the whole selection.
+ */
+export function areRestoreSettingsValid(output: string): boolean {
+  return output.split("\0").slice(0, -1).every((entry) => {
+    const newline = entry.indexOf("\n");
+    if (newline < 0) return false;
+    const value = entry.slice(newline + 1);
+    return entry.slice(0, newline).toLowerCase() === "merge.conflictstyle"
+      ? /^(?:merge|z?diff3)$/.test(value)
+      : /^(?:true|false|yes|no|on|off|[01])$/i.test(value);
+  });
+}
+
 /**
  * True when any path has a `filter` attribute, from `git check-attr -z --stdin
  * filter` output (`<path>\0filter\0<value>\0`). Null when the output is not
@@ -164,7 +183,8 @@ export function parseHasFilters(output: string, paths: readonly string[]): boole
  * closing `git restore`, which runs the hook after all files are written.
  *
  * Without `direct`, one `git restore` writes the whole selection: for a Git
- * version whose `checkout-index` is not safe enough, and for filters. A long-running filter
+ * version whose `checkout-index` is not safe enough, for a setting that only
+ * `git restore` rejects, and for filters. A long-running filter
  * such as Git LFS can batch its work only there, and a failing required filter
  * stops Git partway, which must leave the same files behind. So does a selection
  * with an attributes file, which changes how the files after it are written.

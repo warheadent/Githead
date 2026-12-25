@@ -92,13 +92,13 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     await fs.rm(directory, { recursive: true, force: true });
   });
 
-  interface Command { name: string; input: string }
+  interface Command { name: string; args: string[]; input: string }
   const createService = (commands: Command[] = [], intercept?: (args: string[], options: ProcessRunOptions) => ProcessRunOptions, version?: string) => {
     const actual = new NodeProcessRunner();
     const runner: ProcessRunner = {
       run: async (command, args, options) => {
         const name = args.slice(2).find((argument) => !argument.startsWith("-"))!;
-        commands.push({ name, input: options?.stdin?.toString() ?? "" });
+        commands.push({ name, args, input: options?.stdin?.toString() ?? "" });
         if (name === "version" && version !== undefined) return { exitCode: 0, stdout: `${version}\n`, stderr: "" };
         const merged = { ...options, env: { ...env, ...options?.env } };
         return actual.run(command, args, intercept ? intercept(args, merged) : merged);
@@ -152,11 +152,12 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     expect(states[0]!.locked).toBe(false);
     expect(bulkResult!.exitCode, bulkResult!.stderr).toBe(scenario.exitCode ?? 0);
     expect(await fs.readFile(path.join(repos[0], "unselected.txt"), "utf8")).toBe("keep this edit\n");
-    const steps = commands.map(({ name }) => name).filter((name) => ["checkout-index", "restore", "status"].includes(name));
+    const steps = commands.map(({ name, args }) => name === "status" && args.includes("--") ? "status --" : name)
+      .filter((name) => ["checkout-index", "restore", "status --"].includes(name));
     expect([...new Set(steps)]).toEqual({
       bulk: ["checkout-index", "restore"],
       restore: ["restore"],
-      paths: scenario.exitCode === -1 ? ["status"] : ["status", "restore"]
+      paths: scenario.exitCode === -1 ? ["status --"] : ["status --", "restore"]
     }[scenario.method]);
     if (scenario.method === "bulk") expect(commands.at(-1)!.input.split("\0")).toHaveLength(2);
     return { repo: repos[0], result: bulkResult! };
@@ -483,6 +484,65 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     expect(await worktree(repo)).toEqual(before);
   });
 
+  it.each(["bulk", "filter"])("refuses, and keeps every edit, when only git status reads the damaged original (%s)", async (route) => {
+    counter += 1;
+    const repo = path.join(directory, `${counter}-status`);
+    const text = `${"line\n".repeat(200)}`;
+    const crlf = text.replaceAll("\n", "\r\n");
+    await initRepo(repo, { ".gitattributes": "*.up filter=copy\n", "a.txt": text, "b.up": "b\n" });
+    git(repo, ["config", "core.autocrlf", "true"]);
+    git(repo, ["config", "diff.autoRefreshIndex", "false"]);
+    git(repo, ["config", "filter.copy.smudge", "cat"]);
+    // The index records the size of the file with CRLF endings, and the edit keeps that size.
+    await write(repo, "a.txt", crlf);
+    git(repo, ["add", "a.txt"]);
+    await write(repo, "a.txt", crlf.replace("line", "EDIT"));
+    // An edit in the same second as the index write would be compared by every command.
+    await fs.utimes(path.join(repo, "a.txt"), 1, 1);
+    await write(repo, "b.up", "changed\n");
+    const oid = git(repo, ["rev-parse", ":a.txt"]).trim();
+    const object = path.join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2));
+    const content = await fs.readFile(object);
+    await fs.rm(object, { force: true });
+    await fs.writeFile(object, content.subarray(0, content.length - 8));
+    const before = await worktree(repo);
+    const service = createService();
+    const request = { repoPath: repo, paths: ["a.txt", ...route === "filter" ? ["b.up"] : [], ...padding], side: "unstaged" as const };
+    // With this setting `git diff` does not read the original, so the dialog check passes.
+    const expectedSnapshot = await service.getDiscardSnapshot(request);
+    await expect(service.revertFileChanges({ ...request, expectedSnapshot })).rejects.toThrow("corrupt");
+    expect(await worktree(repo)).toEqual(before);
+  });
+
+  it.each<[string, string, string[]]>([
+    ["merge.conflictStyle", "zdiff3", ["checkout-index", "restore"]],
+    ["submodule.recurse", "true", ["checkout-index", "restore"]],
+    ["merge.conflictStyle", "bogus", ["restore"]],
+    ["submodule.recurse", "bogus", ["restore"]],
+    ["checkout.guess", "bogus", ["restore"]]
+  ])("lets git restore check %s=%s before any file changes", async (key, value, expected) => {
+    const repo = await changedRepo();
+    git(repo, ["config", key, value]);
+    const before = await worktree(repo);
+    const commands: Command[] = [];
+    const result = await discard(repo, ["a.txt", ...padding], commands);
+    expect(commands.map(({ name }) => name).filter((name) => name === "checkout-index" || name === "restore")).toEqual(expected);
+    if (value === "bogus") {
+      expect(result.exitCode).toBe(128);
+      expect(await worktree(repo)).toEqual(before);
+    } else {
+      expect(result).toMatchObject({ exitCode: 0 });
+    }
+  });
+
+  it("refuses when git status rejects a setting", async () => {
+    const repo = await changedRepo();
+    git(repo, ["config", "status.showUntrackedFiles", "bogus"]);
+    const before = await worktree(repo);
+    await expect(discard(repo, ["a.txt", ...padding])).rejects.toThrow("bogus");
+    expect(await worktree(repo)).toEqual(before);
+  });
+
   it("still discards when only an unselected file's original is missing", async () => {
     const repo = await changedRepo();
     await damageOriginal(repo, "a.txt");
@@ -686,7 +746,7 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     expect(commands.map(({ name }) => name).sort()).toEqual(["config", "diff", "diff-files", "ls-files"]);
     commands.length = 0;
     expect(await service.revertFileChanges({ ...request, expectedSnapshot })).toMatchObject({ exitCode: 0, stderr: "" });
-    expect(commands.map(({ name }) => name).sort()).toEqual(["check-attr", "checkout-index", "config", "config", "diff", "diff", "diff-files", "ls-files", "restore", "rev-parse", "version"]);
+    expect(commands.map(({ name }) => name).sort()).toEqual(["check-attr", "checkout-index", "config", "config", "config", "diff", "diff-files", "ls-files", "restore", "rev-parse", "status", "version"]);
     expect(commands.at(-1)!.input.split("\0")).toHaveLength(2);
     expect(git(repo, ["status", "--porcelain"])).toBe("");
   });
