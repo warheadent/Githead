@@ -151,7 +151,6 @@ import { readGitFileBlame } from "./gitBlame";
 import { GIT_CONFIG_LIST_ARGS, GIT_INDEX_REFRESH_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
-import { ConfigFileCache, readGitConfigSources, readRepoLocation, readRepoProbeFingerprint, RepoProbeCache, type GitConfigSources, type RepoProbeKind } from "./gitRepoProbeCache";
 import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
@@ -359,11 +358,6 @@ export class GitService {
   private readonly indexRefresh: GitIndexRefreshObserver | undefined;
   /** Successful read validations keyed by normalized repository path. */
   private readonly readContexts = new RepoReadContextCache<Omit<RepoReadContext, "reused">>();
-  /** Last sync status and worktree list per repository, for scans of every saved repository. */
-  private readonly repoProbes = new RepoProbeCache();
-  private readonly configFiles = new ConfigFileCache();
-  /** Read once per process lane, so a foreground read never waits on a background one. */
-  private readonly configSources = new Map<boolean, Promise<GitConfigSources | null>>();
 
   constructor(runner: ProcessRunner, operationRecovery?: GitOperationRecoveryService, options: GitServiceOptions = {}) {
     const indexRefresh = options.indexRefresh;
@@ -624,47 +618,42 @@ export class GitService {
 
   async getRepoSyncStatus(repoPath: string): Promise<RepoSyncStatus> {
     try {
-      const status = await this.readRepoProbe("sync", repoPath, (context) => this.loadRepoSyncStatus(repoPath, context));
-      return { ...status, repoPath };
-    } catch (error) {
-      return createInvalidRepoSyncStatus(repoPath, error instanceof Error ? error.message : "Unable to read repository sync status.");
-    }
-  }
-
-  private async loadRepoSyncStatus(repoPath: string, context: RepoReadContext): Promise<ImmutableLoadResult<RepoSyncStatus>> {
-    // Compare refs only. Unlike git status, this never scans the working tree,
-    // which matters when every recent repository refreshes on window focus.
-    const countsResult = await this.runGit(repoPath, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}", "--"]);
-    let cacheable = true;
-    const counts = countsResult.exitCode === 0 ? parseLeftRightCounts(countsResult.stdout) : null;
-    if (!counts) {
-      // A detached or unborn HEAD, or a branch without an existing upstream,
-      // has nothing to compare, as with status's missing branch.ab line.
-      const upstreamResult = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", "@{upstream}"]);
-      if (upstreamResult.exitCode === 0) {
-        return { value: createInvalidRepoSyncStatus(repoPath, countsResult.stderr.trim() || countsResult.error || "Unable to read repository sync status."), cacheable: false };
+      const context = await this.resolveReadContext(repoPath);
+      if ("error" in context) {
+        return createInvalidRepoSyncStatus(repoPath, context.error);
       }
-      // `rev-parse --verify --quiet` exits 1 only for a missing upstream. Any
-      // other failure may mean a reused validation is stale (the folder moved
-      // or stopped being a repository), so the repository is checked again.
-      if (upstreamResult.exitCode !== 1 || upstreamResult.error) {
-        const validationError = await this.revalidateAfterReadFailure(repoPath, context, upstreamResult);
-        if (validationError) return { value: createInvalidRepoSyncStatus(repoPath, validationError), cacheable: false };
-        cacheable = false;
-      }
-    }
 
-    return {
-      value: {
+      // Compare refs only. Unlike git status, this never scans the working tree,
+      // which matters when every recent repository refreshes on window focus.
+      const countsResult = await this.runGit(repoPath, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}", "--"]);
+      const counts = countsResult.exitCode === 0 ? parseLeftRightCounts(countsResult.stdout) : null;
+      if (!counts) {
+        // A detached or unborn HEAD, or a branch without an existing upstream,
+        // has nothing to compare, as with status's missing branch.ab line.
+        const upstreamResult = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", "@{upstream}"]);
+        if (upstreamResult.exitCode === 0) {
+          return createInvalidRepoSyncStatus(repoPath, countsResult.stderr.trim() || countsResult.error || "Unable to read repository sync status.");
+        }
+        // `rev-parse --verify --quiet` exits 1 only for a missing upstream. Any
+        // other failure may mean a reused validation is stale (the folder moved
+        // or stopped being a repository), so the repository is checked again.
+        if (upstreamResult.exitCode !== 1 || upstreamResult.error) {
+          const validationError = await this.revalidateAfterReadFailure(repoPath, context, upstreamResult);
+          if (validationError) return createInvalidRepoSyncStatus(repoPath, validationError);
+        }
+      }
+
+      return {
         repoPath,
         kind: "git",
         isValid: true,
         ahead: counts?.ahead ?? 0,
         behind: counts?.behind ?? 0,
         error: ""
-      },
-      cacheable
-    };
+      };
+    } catch (error) {
+      return createInvalidRepoSyncStatus(repoPath, error instanceof Error ? error.message : "Unable to read repository sync status.");
+    }
   }
 
   async getGitHubRepository(repoPath: string): Promise<GitHubRepository | null> {
@@ -4500,64 +4489,6 @@ export class GitService {
     return { context: { repoKey, paths }, result };
   }
 
-  /**
-   * Runs a per-repository probe, or reuses its last answer while everything
-   * that decides it is unchanged. Failures and interrupted reads are never
-   * kept, and any doubt about the repository's state asks Git.
-   */
-  private async readRepoProbe<T>(
-    kind: RepoProbeKind,
-    repoPath: string,
-    load: (context: RepoReadContext) => Promise<ImmutableLoadResult<T>>
-  ): Promise<T> {
-    let context = await this.resolveReadContext(repoPath);
-    if ("error" in context) throw new Error(context.error);
-    if (!this.repoProbes.noteRead(kind, context.repoKey)) return (await load(context)).value;
-    let location = context.paths ? await readRepoLocation(repoPath, context.paths) : "unknown";
-    if (context.reused && location === "changed") {
-      this.readContexts.forget([context.repoKey]);
-      this.historyPages.invalidateRepo(context.repoKey);
-      context = await this.resolveReadContext(repoPath);
-      if ("error" in context) throw new Error(context.error);
-      location = context.paths ? await readRepoLocation(repoPath, context.paths) : "unknown";
-    }
-    const validated = context;
-    const sources = location === "same" && !this.repoProbes.isUnsupported(validated.repoKey) ? await this.readConfigSources() : null;
-    if (!validated.paths || !sources) return (await load(validated)).value;
-    const { paths } = validated;
-    const readState = () => readRepoProbeFingerprint(kind, repoPath, paths, sources, this.configFiles);
-    const state = await readState();
-    if (state === "tooManyRefs") this.repoProbes.markUnsupported(validated.repoKey);
-    if (state === null || state === "tooManyRefs") return (await load(validated)).value;
-    const cached = this.repoProbes.get<T>(kind, validated.repoKey, state.fingerprint);
-    if (cached !== undefined) return cached;
-
-    const outcome = await observeInterruptions(() => load(validated));
-    if (!outcome.ok) throw outcome.error;
-    if (outcome.value.cacheable && !outcome.interrupted) {
-      // Something that existed only while Git ran leaves no timestamp behind,
-      // so the state must be the same on both sides of the read.
-      const after = await readState();
-      if (after !== null && after !== "tooManyRefs" && after.fingerprint === state.fingerprint) {
-        this.repoProbes.set(kind, validated.repoKey, state.fingerprint, outcome.value.value);
-      }
-    }
-    return outcome.value.value;
-  }
-
-  private readConfigSources(): Promise<GitConfigSources | null> {
-    const background = isInBackgroundProcessLane();
-    const existing = this.configSources.get(background);
-    if (existing) return existing;
-    const pending = observeInterruptions(() => readGitConfigSources((args) => this.runner.run("git", args))).then((outcome) => {
-      if (outcome.ok && !outcome.interrupted) return outcome.value;
-      this.configSources.delete(background);
-      return null;
-    });
-    this.configSources.set(background, pending);
-    return pending;
-  }
-
   private async readFingerprint(context: RepoReadContext): Promise<string | null> {
     return context.paths
       ? readRepoFingerprint(repoFingerprintPaths(context.paths), this.fingerprintStat)
@@ -4829,14 +4760,12 @@ export class GitService {
     ], createRunOptions(onOutput, stdin, env));
   }
 
-  getWorktrees(repoPath: string): Promise<GitWorktreeList> {
-    return this.readRepoProbe("worktrees", repoPath, async (context) => ({
-      value: await this.loadWorktrees(repoPath, context),
-      cacheable: true
-    }));
-  }
+  async getWorktrees(repoPath: string): Promise<GitWorktreeList> {
+    const context = await this.resolveReadContext(repoPath);
+    if ("error" in context) {
+      throw new Error(context.error);
+    }
 
-  private async loadWorktrees(repoPath: string, context: RepoReadContext): Promise<GitWorktreeList> {
     // The validated read context already carries the absolute common
     // directory, so a warm read spawns only `worktree list`.
     const knownCommonDir = context.paths?.commonDir;

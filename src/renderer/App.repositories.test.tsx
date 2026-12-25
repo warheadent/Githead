@@ -629,7 +629,7 @@ describe("App", { timeout: 10_000 }, () => {
       await waitForRepositoryWorkspace();
     };
 
-    it("refreshes only the active repository's group when the window is refocused, and every repository on a long interval", async () => {
+    it("refreshes only the active repository's group when the window is refocused, and every repository once a list of them is open", async () => {
       const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
       try {
         await renderWithRecents();
@@ -650,10 +650,21 @@ describe("App", { timeout: 10_000 }, () => {
         await refocus();
         expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath]]);
 
-        now.mockReturnValue(1_300_000);
+        now.mockReturnValue(9_000_000);
         await refocus();
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath], [repoPath]]);
+        expect(syncRequests().slice(syncScans)).toEqual([[repoPath], [repoPath], [repoPath]]);
+
+        await openQuickSwitcher();
+        await flushRendererAsync();
+        expect(groupRequests()).toHaveLength(groupScans + 4);
         expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
         expect(syncRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
+
+        now.mockReturnValue(9_300_000);
+        await refocus();
+        expect(groupRequests()).toHaveLength(groupScans + 5);
+        expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
       } finally {
         now.mockRestore();
       }

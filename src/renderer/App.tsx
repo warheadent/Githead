@@ -1219,6 +1219,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const focusActiveGroupRefreshAtRef = useRef<number | null>(null);
   const allRepositoriesRefreshAtRef = useRef<number | null>(null);
   const allRepositoriesFailedAtRef = useRef<number | null>(null);
+  /** Whether a list of saved repositories, with their sync status, is on screen. */
+  const repositoryListVisibleRef = useRef(false);
   // Orders overlapping group and sync-status refreshes (see RefreshSequence).
   const repoSyncStatusSequence = useRef(new RefreshSequence());
   /** The launch-time sync pass, until the first group scan has accounted for it. */
@@ -2526,7 +2528,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       });
       const now = Date.now();
       if (
-        isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
+        // A closed list rescans when it opens, so only a visible one needs every repository now.
+        repositoryListVisibleRef.current
+        && isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
         && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS)
       ) {
         focusActiveGroupRefreshAtRef.current = now;
@@ -7819,6 +7823,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const activityLogAttentionState = state.activeView === "activity" ? "none" : activityLogAttention;
 
   const [quickSwitcherMode, setQuickSwitcherMode] = useState<QuickSwitcherMode | null>(null);
+  repositoryListVisibleRef.current = state.showSetup || quickSwitcherMode === "all";
   const [quickSwitcherOpenId, setQuickSwitcherOpenId] = useState(0);
   const [showHiddenRepositories, setShowHiddenRepositories] = useState(false);
   const [recentBranches, setRecentBranches] = useState<string[]>([]);

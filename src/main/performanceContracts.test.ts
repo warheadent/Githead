@@ -16,7 +16,6 @@ import {
   HISTORY_PAGE_CACHE_MAX_SESSIONS,
   HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES
 } from "./gitHistoryPageCache";
-import { REPO_PROBE_CACHE_MAX_ENTRIES } from "./gitRepoProbeCache";
 
 describe("deterministic performance contracts", () => {
   it("keeps buffered text process output at or below eight MiB", () => {
@@ -44,9 +43,5 @@ describe("deterministic performance contracts", () => {
     expect(HISTORY_PAGE_CACHE_MAX_SESSIONS).toBeLessThanOrEqual(16);
     expect(HISTORY_PAGE_CACHE_IDLE_TTL_MS).toBeLessThanOrEqual(120_000);
     expect(HISTORY_REF_FINGERPRINT_MAX_LOOSE_ENTRIES).toBeLessThanOrEqual(10_000);
-  });
-
-  it("keeps the saved repository probe cache bounded by entries", () => {
-    expect(REPO_PROBE_CACHE_MAX_ENTRIES).toBeLessThanOrEqual(2_048);
   });
 });

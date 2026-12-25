@@ -25,7 +25,7 @@ export const HISTORY_REF_FINGERPRINT_CONTENT_LIMIT_BYTES = 1 * 1024 * 1024;
 
 const LOOSE_REF_STAT_CONCURRENCY = 64;
 /** Loose refs modified within this window are content-hashed to avoid same-tick mtime aliasing on coarse filesystems. */
-export const RACY_LOOSE_REF_WINDOW_MS = 2_500;
+const RACY_LOOSE_REF_WINDOW_MS = 2_500;
 const RACY_LOOSE_REF_MAX_BYTES = 256;
 
 export interface HistoryTipsSnapshot {
@@ -42,8 +42,7 @@ export interface CachedHistoryTips {
 }
 
 export type HistoryRefStoreFingerprintResult =
-  /** `settled` is false while a loose ref is so new that a rewrite could reuse its timestamp. */
-  | { kind: "ok"; fingerprint: string; settled: boolean }
+  | { kind: "ok"; fingerprint: string }
   | { kind: "repoChanged" }
   | { kind: "transient" }
   | { kind: "unsupported" };
@@ -335,7 +334,7 @@ export async function readHistoryRefStoreFingerprintResult(
     fingerprintLooseRefsTree(path.join(paths.commonDir, "refs"), maxLooseEntries),
     separateWorktree
       ? fingerprintLooseRefsTree(path.join(paths.gitDir, "refs"), maxLooseEntries)
-      : Promise.resolve({ kind: "ok" as const, digest: "same", settled: true })
+      : Promise.resolve({ kind: "ok" as const, digest: "same" })
   ]);
 
   if (!repoIdentityMatches) {
@@ -378,7 +377,7 @@ export async function readHistoryRefStoreFingerprintResult(
     .update(`looseWorktree:${worktreeLooseResult.digest}`)
     .digest("hex");
 
-  return { kind: "ok", fingerprint, settled: commonLooseResult.settled && worktreeLooseResult.settled };
+  return { kind: "ok", fingerprint };
 }
 
 async function readSymbolicHeadTargetIdentity(headBytes: Buffer, paths: RepoReadPaths): Promise<string | null> {
@@ -454,7 +453,7 @@ async function readOptionalFileIdentity(
 }
 
 type LooseRefsTreeResult =
-  | { kind: "ok"; digest: string; settled: boolean }
+  | { kind: "ok"; digest: string }
   | { kind: "transient" }
   | { kind: "unsupported" };
 
@@ -463,7 +462,7 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
   try {
     rootEntries = await fs.readdir(rootDir, { withFileTypes: true });
   } catch (error) {
-    return isMissingError(error) ? { kind: "ok", digest: "missing", settled: true } : { kind: "transient" };
+    return isMissingError(error) ? { kind: "ok", digest: "missing" } : { kind: "transient" };
   }
 
   const fileEntries: { relativePath: string; fullPath: string }[] = [];
@@ -507,7 +506,6 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
 
   const nowMs = Date.now();
   let statFailed = false;
-  let settled = true;
   const fileIdentities = await mapWithConcurrency(fileEntries, LOOSE_REF_STAT_CONCURRENCY, async (entry) => {
     try {
       const stats = await fs.lstat(entry.fullPath, { bigint: true });
@@ -519,8 +517,6 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
       // inside one timestamp tick could alias if we only hashed stat metadata.
       // Content-hash any recently modified loose ref directly (typically 41 bytes).
       const mtimeMs = Number(stats.mtimeNs / 1_000_000n);
-      const ctimeMs = Number(stats.ctimeNs / 1_000_000n);
-      if (nowMs - Math.max(mtimeMs, ctimeMs) <= RACY_LOOSE_REF_WINDOW_MS) settled = false;
       if (Math.abs(nowMs - mtimeMs) <= RACY_LOOSE_REF_WINDOW_MS) {
         if (stats.size > BigInt(RACY_LOOSE_REF_MAX_BYTES)) {
           statFailed = true;
@@ -548,7 +544,7 @@ async function fingerprintLooseRefsTree(rootDir: string, maxEntries: number): Pr
   for (const identity of fileIdentities) {
     hash.update(`f:${identity}\0`);
   }
-  return { kind: "ok", digest: hash.digest("hex"), settled };
+  return { kind: "ok", digest: hash.digest("hex") };
 }
 
 function formatBigIntStat(stats: BigIntStats): string {
@@ -570,7 +566,7 @@ async function readFileUpTo(filePath: string, expectedSize: number): Promise<Buf
   }
 }
 
-export function isMissingError(error: unknown): boolean {
+function isMissingError(error: unknown): boolean {
   const code = error instanceof Error && "code" in error ? String((error as NodeJS.ErrnoException).code) : "";
   return code === "ENOENT" || code === "ENOTDIR";
 }
