@@ -50,6 +50,7 @@ export const IPC_CHANNELS = {
   approveGitHubPullRequest: "github:pull-request-approve",
   commentOnGitHubItem: "github:item-comment",
   mergeGitHubPullRequest: "github:pull-request-merge",
+  getGitHubBranchPullRequests: "github:branch-pull-requests",
   getGitHubHistoryInsights: "github:history-insights",
   createGitHubPullRequest: "github:pull-request-create",
   cancelGitHubRequest: "github:request-cancel",

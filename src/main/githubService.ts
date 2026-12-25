@@ -1,4 +1,5 @@
 import { Effect } from "effect";
+import { GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES } from "../shared/types";
 import type {
   CreateIssueRequest,
   CreateIssueResult,
@@ -10,6 +11,8 @@ import type {
   GitHubIssueTemplates,
   GitHubItemCommentRequest,
   GitHubIssuesRequest,
+  GitHubBranchPullRequests,
+  GitHubBranchPullRequestsRequest,
   GitHubHistoryInsights,
   GitHubHistoryInsightsRequest,
   GitHubCommitAssociation,
@@ -46,6 +49,7 @@ import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath
 import { runEffect, tryPromise } from "../shared/effectRuntime";
 import { mapWithConcurrency } from "./asyncMap";
 import { GitHubHistoryInsightsCache, HISTORY_INSIGHTS_VOLATILE_TTL_MS } from "./githubHistoryInsightsCache";
+import { GitHubBranchPullRequestsCache } from "./githubBranchPullRequestsCache";
 import { buildWorkflowAnalytics, workflowAnalyticsWindow } from "./githubWorkflowAnalytics";
 
 const WORKFLOW_RUN_LIMIT = 30;
@@ -61,6 +65,7 @@ const HISTORY_INSIGHTS_BATCH_SIZE = 20;
  * overlapping batches cut cold History loads by about that factor without fanning out further.
  */
 const HISTORY_INSIGHTS_MAX_CONCURRENT_BATCHES = 3;
+const BRANCH_PULL_REQUESTS_BATCH_SIZE = 20;
 const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 
 interface GitHubRepositoryProvider {
@@ -189,6 +194,7 @@ interface GitHubGraphQlResponse {
 export class GitHubService {
   private readonly observedOpenCounts = new Map<string, Partial<Record<GitHubOpenKind, ObservedOpenCount>>>();
   private readonly historyInsightsCache: GitHubHistoryInsightsCache;
+  private readonly branchPullRequestsCache: GitHubBranchPullRequestsCache;
   /** History insight reads still running; a read started before a push may cache pre-push "unknown" results. */
   private activeHistoryInsightReads = 0;
 
@@ -198,6 +204,7 @@ export class GitHubService {
     private readonly now: () => number = Date.now
   ) {
     this.historyInsightsCache = new GitHubHistoryInsightsCache(() => client.cacheGeneration(), now);
+    this.branchPullRequestsCache = new GitHubBranchPullRequestsCache(() => client.cacheGeneration(), now);
   }
 
   async getWorkflowRuns(request: GitHubWorkflowRunsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubPage<GitHubWorkflowRun>>> {
@@ -311,6 +318,9 @@ export class GitHubService {
   }
   async mergePullRequest(request: GitHubPullRequestMergeRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubMutationResult>> {
     return this.mutate(() => this.mergePullRequestData(request, signal));
+  }
+  async getBranchPullRequests(request: GitHubBranchPullRequestsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubBranchPullRequests[]>> {
+    return this.read(() => this.getBranchPullRequestsData(request, signal));
   }
   async getHistoryInsights(request: GitHubHistoryInsightsRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubHistoryInsights>> {
     this.activeHistoryInsightReads += 1;
@@ -779,6 +789,54 @@ export class GitHubService {
     };
   }
 
+  private async getBranchPullRequestsData(request: GitHubBranchPullRequestsRequest, signal?: AbortSignal): Promise<GitHubBranchPullRequests[]> {
+    const branches = [...new Set(request.branches)].filter(Boolean);
+    if (branches.length > GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES) {
+      throw new Error(`Request pull requests for at most ${GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES} branches at a time.`);
+    }
+    const repository = await this.getRepository(request.repoPath);
+    const cached = this.branchPullRequestsCache.begin(normalizeRepository(repository));
+    const resolved = new Map<string, GitHubPullRequestAssociation[]>();
+    const missing: string[] = [];
+    for (const branch of branches) {
+      const pullRequests = cached.get(branch);
+      if (pullRequests) resolved.set(branch, pullRequests);
+      else missing.push(branch);
+    }
+
+    const batches: string[][] = [];
+    for (let offset = 0; offset < missing.length; offset += BRANCH_PULL_REQUESTS_BATCH_SIZE) {
+      batches.push(missing.slice(offset, offset + BRANCH_PULL_REQUESTS_BATCH_SIZE));
+    }
+    await mapWithConcurrency(batches, HISTORY_INSIGHTS_MAX_CONCURRENT_BATCHES, async (batch) => {
+      signal?.throwIfAborted();
+      const { payload } = await this.client.requestJson<GitHubGraphQlResponse>(repository, "/graphql", {
+        method: "POST", body: createBranchPullRequestsQuery(repository, batch), ...(signal ? { signal } : {})
+      });
+      const nodes = payload.data?.repository;
+      if (!nodes) {
+        throw new Error(payload.errors?.map((error) => error.message).filter(Boolean).join(" ") || "GitHub pull requests are unavailable.");
+      }
+      batch.forEach((branch, index) => {
+        const open = nodes[`open${index}`];
+        const recent = nodes[`recent${index}`];
+        // A partial GraphQL error blanks single branches; leave those unknown instead of reporting no pull requests.
+        if (!isRecord(open) || !Array.isArray(open.nodes) || !isRecord(recent) || !Array.isArray(recent.nodes)) return;
+        const byNumber = new Map([...recent.nodes, ...open.nodes]
+          .flatMap((node) => parsePullRequestAssociation(node, repository))
+          .map((pullRequest) => [pullRequest.number, pullRequest]));
+        const pullRequests = [...byNumber.values()].sort((left, right) => right.number - left.number);
+        resolved.set(branch, pullRequests);
+        cached.set(branch, pullRequests);
+      });
+    });
+
+    return branches.flatMap((branch) => {
+      const pullRequests = resolved.get(branch);
+      return pullRequests ? [{ branch, pullRequests }] : [];
+    });
+  }
+
   private async getHistoryInsightsData(request: GitHubHistoryInsightsRequest, signal?: AbortSignal): Promise<GitHubHistoryInsights> {
     const repository = await this.getRepository(request.repoPath);
     const requestedShas = [...new Set(request.commitShas.map((sha) => sha.trim().toLowerCase()).filter((sha) => FULL_SHA_PATTERN.test(sha)))].sort();
@@ -931,6 +989,7 @@ export class GitHubService {
   private invalidateRepository(repository: GitHubRepository): void {
     this.client.invalidateRepository(repository);
     this.historyInsightsCache.invalidateRepository(normalizeRepository(repository));
+    this.branchPullRequestsCache.invalidateRepository(normalizeRepository(repository));
   }
 
   private observeCount(repository: GitHubRepository, kind: GitHubOpenKind, value: number): void {
@@ -999,6 +1058,27 @@ function getNextPage(headers: Headers, currentPage: number, rawItemCount: number
     }
   }
   return null;
+}
+
+/**
+ * GitHub filters by head branch name but not by head repository, so forks' pull requests from a common name such as
+ * "main" share the page. Each selection reads GitHub's largest page, and open pull requests have their own, so neither
+ * forks nor older closed pull requests crowd out an open one.
+ */
+function createBranchPullRequestsQuery(repository: GitHubRepository, branches: string[]): { query: string; variables: Record<string, string> } {
+  const declarations = ["$owner:String!", "$name:String!", ...branches.map((_, index) => `$branch${index}:String!`)].join(",");
+  const selections = branches.map((_, index) => `
+    open${index}: pullRequests(headRefName:$branch${index},states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}) { ...Nodes }
+    recent${index}: pullRequests(headRefName:$branch${index},first:100,orderBy:{field:CREATED_AT,direction:DESC}) { ...Nodes }`).join("\n");
+  return {
+    query: `query GitheadBranchPullRequests(${declarations}) { repository(owner:$owner,name:$name) { ${selections} } }
+    fragment Nodes on PullRequestConnection { nodes {
+      number title state isDraft url headRefName headRefOid
+      baseRepository { nameWithOwner }
+      headRepository { nameWithOwner }
+    } }`,
+    variables: Object.fromEntries([["owner", repository.owner], ["name", repository.name], ...branches.map((branch, index) => [`branch${index}`, branch])])
+  };
 }
 
 function createHistoryInsightsQuery(repository: GitHubRepository, shas: string[]): { query: string; variables: Record<string, string> } {
