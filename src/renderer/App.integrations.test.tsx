@@ -1367,6 +1367,74 @@ describe("App", () => {
     expect(screen.queryByRole("heading", { name: "Stale first preview" })).toBeNull();
   });
 
+  it("keeps a hidden Markdown preview only for the diff it was opened from", async () => {
+    const user = userEvent.setup();
+    const files = [
+      createStatusFile("first.md", { isUnstaged: true, worktreeStatus: "M" }),
+      createStatusFile("second.md", { isUnstaged: true, worktreeStatus: "M" })
+    ];
+    let firstText = "# First version";
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files }));
+    vi.mocked(githead.getFileDiff).mockImplementation(async ({ path, side }) => createTextDiff(path, `diff of ${firstText}`, side));
+    vi.mocked(githead.getFilePreview).mockImplementation(async ({ path }) => ({ path, text: path === "first.md" ? firstText : "# Second file" }));
+    const article = (): Element | null => document.querySelector(".markdown-preview");
+
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /first\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await screen.findByRole("heading", { name: "First version" });
+    const first = article();
+
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(first?.closest("[inert]")?.classList.contains("is-kept")).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    expect(article()).toBe(first);
+    expect(first?.closest("[inert]")).toBeNull();
+
+    // A refreshed diff makes the hidden preview stale, so the next one shows the new text.
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    firstText = "# Changed version";
+    await user.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(githead.getFileDiff).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByRole("heading", { name: "Changed version" });
+    expect(screen.queryByRole("heading", { name: "First version" })).toBeNull();
+
+    // Another file drops it too.
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(article()).not.toBeNull();
+    await user.click(screen.getByRole("option", { name: /second\.md/ }));
+    await waitFor(() => expect(article()).toBeNull());
+  });
+
+  it.each([
+    ["find is open", "text", async (user: ReturnType<typeof userEvent.setup>) => { await user.click(screen.getByRole("button", { name: "Find in preview" })); }],
+    ["the outline is open", "text", async (user: ReturnType<typeof userEvent.setup>) => { await user.click(screen.getByRole("button", { name: "Document outline" })); }],
+    ["copy feedback is showing", "```\ncode\n```", async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(screen.getByRole("button", { name: "Copy code" }));
+      await screen.findByText("Code copied");
+    }],
+    ["it shows an image from the repository", "![Logo](logo.png)", async () => { await screen.findByRole("img", { name: "Logo" }); }],
+    ["the document is very long", "a".repeat(256 * 1024), async () => undefined]
+  ])("does not keep a hidden Markdown preview when %s", async (_state, body, act) => {
+    const user = userEvent.setup();
+    const file = createStatusFile("README.md", { isUnstaged: true, worktreeStatus: "M" });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
+    vi.mocked(githead.getFileDiff).mockResolvedValue(createTextDiff(file.path, "diff-value"));
+    vi.mocked(githead.getFilePreview).mockResolvedValue({ path: file.path, text: `# Title\n\n${body}` });
+    vi.mocked(githead.getFilePreviewImage).mockResolvedValue({ data: new Uint8Array([1]), byteLength: 1, mimeType: "image/png" });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:logo");
+    vi.spyOn(URL, "revokeObjectURL").mockReturnValue(undefined);
+
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await screen.findByRole("heading", { name: "Title" });
+    await act(user);
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(document.querySelector(".markdown-preview")).toBeNull();
+  });
+
   it("pushes the current branch to a selected existing remote branch without changing upstream", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({

@@ -11858,6 +11858,20 @@ function CommitFileStatusBadge({ status }: { status: string }): ReactNode {
   return <FileStatusChip visuals={getCommitFileStatusVisuals(status)} />;
 }
 
+/** Longer documents are not kept mounted while hidden, to bound the memory they hold. */
+const MAX_KEPT_PREVIEW_LENGTH = 256 * 1024;
+const KEPT_PREVIEW_RELEASE_DELAY_MS = 250;
+
+/**
+ * A preview is kept only if showing it again looks the same as opening it again, and nothing in it is
+ * still running: no diagrams, no pending or failed images, no copy feedback, no wrapped code. Images from
+ * the repository, which have blob URLs, can change without changing this file's diff.
+ */
+function canKeepMarkdownPreview(output: HTMLElement): boolean {
+  return output.querySelector('.markdown-document[data-default-view="true"]') !== null
+    && !output.querySelector('[class^="markdown-mermaid"], .markdown-image-status, img[src^="blob:"], .markdown-code-block.is-wrapped, .markdown-code-block > [role="status"]:not(:empty)');
+}
+
 function DiffPanel({
   title,
   eyebrow,
@@ -11929,7 +11943,26 @@ function DiffPanel({
   const previewRequest = previewSource ? { repoPath, path: filePath, source: previewSource } : null;
   const preview = useMarkdownFilePreview(isMarkdownPath(filePath) ? previewRequest : null, diff, previewVisible);
   const imagePreview = useImageFilePreview(svgFile ? previewRequest : null, diff, previewVisible && svgFile);
+  // Hiding the Markdown preview keeps it mounted for as long as this exact diff stays shown. Reusing the
+  // element means changes to this panel do not render the hidden document.
+  let markdownDocument: ReactNode = null;
+  const markdownOutput = useRef<HTMLDivElement>(null);
+  const [keptPreview, setKeptPreview] = useState<{ key: string; diff: GitFileDiff | null; element: ReactNode } | null>(null);
+  const keptPreviewStale = keptPreview !== null && (keptPreview.key !== previewKey || keptPreview.diff !== diff);
+  useEffect(() => {
+    if (!keptPreviewStale) return;
+    // Removing a long document takes a while, so let the newly selected file show first.
+    const timer = setTimeout(() => setKeptPreview(null), KEPT_PREVIEW_RELEASE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [keptPreviewStale]);
   const togglePreview = (): void => {
+    const output = markdownOutput.current;
+    const keep = output !== null && markdownDocument !== null && !preview.loading && !preview.error
+      && (preview.text?.length ?? 0) <= MAX_KEPT_PREVIEW_LENGTH && canKeepMarkdownPreview(output);
+    setKeptPreview(keep ? { key: previewKey, diff, element: markdownDocument } : null);
+    // Removing the preview would drop a selection in it, so a hidden one must not stay there to be copied.
+    const selection = window.getSelection();
+    if (keep && selection?.rangeCount && selection.getRangeAt(0).intersectsNode(output)) selection.removeAllRanges();
     setSelectedPreviewKey(previewKey);
     setShowPreview(!previewVisible);
   };
@@ -11960,12 +11993,13 @@ function DiffPanel({
       ? <LoadingState label="Loading Markdown preview" className="h-full" />
       : preview.error && preview.text === null
         ? <p className="markdown-preview-status bad selectable-text" role="alert">{preview.error}</p>
-        : (
-          <OptionalFeatureBoundary name="Markdown preview">
-            <MarkdownDocument key={previewKey} text={preview.text ?? ""} repoPath={repoPath} path={filePath} source={previewSource} readingPosition={readingPosition} revision={preview.revision} refreshing={preview.loading} error={preview.error}
-              diff={diff?.kind === "text" ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} groups={parsedDiffGroups} /> : undefined} />
-          </OptionalFeatureBoundary>
-        );
+        : null;
+    markdownDocument = content === null ? (
+      <OptionalFeatureBoundary name="Markdown preview">
+        <MarkdownDocument text={preview.text ?? ""} repoPath={repoPath} path={filePath} source={previewSource} readingPosition={readingPosition} revision={preview.revision} refreshing={preview.loading} error={preview.error}
+          diff={diff?.kind === "text" ? <DiffRows filePath={filePath} text={diff.text} truncated={Boolean(diff.truncated)} hunkAction={hunkAction} groups={parsedDiffGroups} /> : undefined} />
+      </OptionalFeatureBoundary>
+    ) : null;
   } else if (loading && !diff) {
     content = <LoadingState label="Loading diff" className="h-full" />;
   } else if (diff) {
@@ -11977,11 +12011,23 @@ function DiffPanel({
         : diff.text;
   }
 
-  const output = (
-    <div data-workspace-scroll-key={`diff:${eyebrow}`} className={`${outputClass}${changed ? " is-changed" : ""}`}>
-      {content}
-    </div>
-  );
+  const scrollKey = `diff:${eyebrow}`;
+  const changedClass = changed ? " is-changed" : "";
+  const mountedMarkdown = markdownDocument ? { key: previewKey, element: markdownDocument } : keptPreview;
+  const output = <>
+    {mountedMarkdown ? (
+      // Hidden with content-visibility (see styles.css), which keeps the layout that display: none would drop.
+      <div key={mountedMarkdown.key} ref={markdownOutput} className={`markdown-preview-output${markdownDocument ? changedClass : " is-kept"}`} inert={!markdownDocument}
+        data-workspace-scroll-key={markdownDocument ? scrollKey : undefined}>
+        {mountedMarkdown.element}
+      </div>
+    ) : null}
+    {markdownDocument ? null : (
+      <div key="output" data-workspace-scroll-key={scrollKey} className={`${outputClass}${changedClass}`}>
+        {content}
+      </div>
+    )}
+  </>;
 
   if (fileHeader) {
     return (
