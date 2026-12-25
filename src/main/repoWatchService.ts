@@ -1,4 +1,4 @@
-import { watch, type WatchOptions } from "node:fs";
+import { existsSync, watch, type WatchOptions } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -29,6 +29,8 @@ export interface RepoWatchTarget {
   path: string;
   recursive: boolean;
   kind: "content" | "metadata";
+  /** The watched worktree's own git dir: its `index` is the one status reads. */
+  ownGitDir?: boolean;
 }
 
 export interface RepoWatchOptions {
@@ -53,8 +55,15 @@ export interface RepoWatchServiceOptions {
   getWindows: () => BrowserWindow[];
   watchFactory?: RepoWatchFactory;
   isDirectory?: (absolutePath: string) => Promise<boolean>;
+  pathExists?: (absolutePath: string) => boolean;
+  /**
+   * Whether this app is writing to a repository or just finished. The app
+   * refreshes after its own writes, so their index events are dropped and
+   * their metadata events keep the full debounce.
+   */
+  isAppWriting?: () => boolean;
   debounceMs?: number;
-  /** Debounce for the start of a burst of working-tree changes; see scheduleChange. */
+  /** Debounce for the start of a burst of changes; see scheduleChange. */
   quickDebounceMs?: number;
   maxWaitMs?: number;
   clock?: () => Date;
@@ -77,12 +86,16 @@ const MAX_REMEMBERED_DIRECTORIES = 4_096;
 // Check soon after a new directory appears, before a bulk write into a newly
 // created ignored directory makes the Linux watcher walk much of it.
 const IGNORE_CHECK_DELAY_MS = 100;
+// Present while another Git command is still working, or a rebase is stopped.
+const GIT_BUSY_PATHS = ["index.lock", "rebase-merge", "rebase-apply"];
 const IGNORE_KEYS_ARE_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
 
 export class RepoWatchService {
   private readonly getWindows: () => BrowserWindow[];
   private readonly watchFactory: RepoWatchFactory;
   private readonly isDirectory: (absolutePath: string) => Promise<boolean>;
+  private readonly pathExists: (absolutePath: string) => boolean;
+  private readonly isAppWriting: () => boolean;
   private readonly debounceMs: number;
   private readonly quickDebounceMs: number;
   private readonly maxWaitMs: number;
@@ -111,12 +124,16 @@ export class RepoWatchService {
   private debounceTimer: NodeJS.Timeout | null = null;
   private maxWaitTimer: NodeJS.Timeout | null = null;
   private pendingReason: RepoChangedReason | null = null;
+  private pendingGitUpdate = false;
+  private ownGitDir: string | null = null;
   private watcherGeneration = 0;
 
   constructor(options: RepoWatchServiceOptions) {
     this.getWindows = options.getWindows;
     this.watchFactory = options.watchFactory ?? defaultWatchFactory;
     this.isDirectory = options.isDirectory ?? defaultIsDirectory;
+    this.pathExists = options.pathExists ?? existsSync;
+    this.isAppWriting = options.isAppWriting ?? (() => false);
     this.debounceMs = options.debounceMs ?? REPO_CHANGE_DEBOUNCE_MS;
     this.quickDebounceMs = options.quickDebounceMs ?? REPO_CHANGE_QUICK_DEBOUNCE_MS;
     this.maxWaitMs = options.maxWaitMs ?? REPO_CHANGE_MAX_WAIT_MS;
@@ -190,6 +207,8 @@ export class RepoWatchService {
       this.ignoreCheckTimer = null;
     }
     this.pendingReason = null;
+    this.pendingGitUpdate = false;
+    this.ownGitDir = null;
     this.lastEventAt = Number.NEGATIVE_INFINITY;
     this.burstStartedAt = Number.NEGATIVE_INFINITY;
     this.burstFlushed = false;
@@ -216,12 +235,20 @@ export class RepoWatchService {
   }
 
   private startMetadataWatcher(target: RepoWatchTarget, generation: number): void {
+    if (target.ownGitDir) this.ownGitDir = target.path;
+    const isRefsDirectory = path.basename(target.path) === "refs";
     let watcher: RepoWatcherLike | undefined;
     try {
       watcher = this.watchFactory(target.path, { recursive: target.recursive }, (_eventType, filename) => {
         if (generation !== this.watcherGeneration) return;
+        if (target.ownGitDir && filename?.toString() === "index") {
+          // `git add` and `git reset` can change nothing but the index. Status
+          // reads never write it, so this cannot loop.
+          if (!this.isAppWriting()) this.scheduleChange("filesystem", generation, true);
+          return;
+        }
         if (isNoisyGitMetadataEvent(filename)) return;
-        this.scheduleChange("filesystem-metadata", generation);
+        this.scheduleChange("filesystem-metadata", generation, isFinishedRefUpdate(filename, isRefsDirectory));
       });
     } catch {
       this.emitChange("watcher-error");
@@ -513,30 +540,46 @@ export class RepoWatchService {
     }
   }
 
-  private scheduleChange(reason: RepoChangedReason, generation: number): void {
+  /** `gitUpdate` marks the last step of a Git command: a moved ref or HEAD, or a new index. */
+  private scheduleChange(reason: RepoChangedReason, generation: number, gitUpdate = false): void {
     if (!this.watchedRepoPath || generation !== this.watcherGeneration) return;
     // A content event must not discard an earlier request to refresh metadata.
     if (this.pendingReason === null || this.pendingReason === "filesystem" || reason === "filesystem-unknown") {
       this.pendingReason = reason;
     }
+    this.pendingGitUpdate ||= gitUpdate;
     const now = this.now();
     if (now - this.lastEventAt >= this.debounceMs) {
       this.burstStartedAt = now;
       this.burstFlushed = false;
     }
     this.lastEventAt = now;
-    // The first report of a short burst of working-tree changes (typically a
-    // save) is quick. Metadata changes, long bursts, and later reports in the
-    // same burst use the full debounce, so a storm costs at most one extra
-    // status-only refresh.
-    const quick = this.pendingReason === "filesystem" && !this.burstFlushed && now - this.burstStartedAt < REPO_CHANGE_QUICK_BURST_MS;
+    // The first report of a short burst (a save, or a Git command that has
+    // finished) is quick. Other metadata changes, long bursts, and later
+    // reports in the same burst use the full debounce, so a storm costs at
+    // most one extra refresh.
+    const quick =
+      (this.pendingReason === "filesystem" || this.pendingGitUpdate) &&
+      !this.burstFlushed &&
+      now - this.burstStartedAt < REPO_CHANGE_QUICK_BURST_MS;
+    const quickMs = Math.min(this.quickDebounceMs, this.debounceMs);
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
+      if (quick && this.pendingGitUpdate && this.isGitBusy()) {
+        // More changes are likely: wait out the rest of the full debounce.
+        this.debounceTimer = setTimeout(() => this.flushChange(generation), this.debounceMs - quickMs);
+        return;
+      }
       this.flushChange(generation);
-    }, quick ? Math.min(this.quickDebounceMs, this.debounceMs) : this.debounceMs);
+    }, quick ? quickMs : this.debounceMs);
     this.maxWaitTimer ??= setTimeout(() => {
       this.flushChange(generation);
     }, this.maxWaitMs);
+  }
+
+  private isGitBusy(): boolean {
+    const gitDir = this.ownGitDir;
+    return this.isAppWriting() || (gitDir !== null && GIT_BUSY_PATHS.some((name) => this.pathExists(path.join(gitDir, name))));
   }
 
   private flushChange(generation: number): void {
@@ -547,6 +590,7 @@ export class RepoWatchService {
     this.maxWaitTimer = null;
     const reason = this.pendingReason;
     this.pendingReason = null;
+    this.pendingGitUpdate = false;
     this.burstFlushed = true;
     if (reason) this.emitChange(reason);
   }
@@ -582,6 +626,13 @@ function isNoisyGitMetadataEvent(filename: string | Buffer | null): boolean {
   if (!filename) return false;
   const normalized = filename.toString().replaceAll("\\", "/").toLocaleLowerCase();
   return normalized === "index" || normalized === "index.lock" || normalized.endsWith("/index") || normalized.endsWith("/index.lock") || normalized === "objects" || normalized.startsWith("objects/") || normalized.includes("/objects/") || normalized === "logs" || normalized.startsWith("logs/") || normalized.includes("/logs/");
+}
+
+/** A moved HEAD or ref, which Git writes last; not FETCH_HEAD, COMMIT_EDITMSG, or a lock file. */
+function isFinishedRefUpdate(filename: string | Buffer | null, isRefsDirectory: boolean): boolean {
+  if (!filename) return false;
+  const name = filename.toString();
+  return isRefsDirectory ? !name.endsWith(".lock") : name === "HEAD";
 }
 
 function defaultWatchFactory(
