@@ -4,6 +4,7 @@ import path from "node:path";
 import type { GitHubDeviceFlow, GitHubDeviceFlowPollResult } from "../shared/types";
 import { GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG } from "../shared/githubApp";
 import type { SecretStorage } from "./aiSettingsService";
+import { GitHubAuthTimeoutError } from "./githubClient";
 
 export { GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG };
 
@@ -11,6 +12,7 @@ const DEVICE_CODE_URL = "https://github.com/login/device/code";
 const ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const REFRESH_WINDOW_MS = 5 * 60 * 1_000;
 const MAX_PENDING_DEVICE_FLOWS_PER_OWNER = 8;
+const REFRESH_WAIT_TIMEOUT_MS = 10_000;
 
 interface StoredGitHubCredential {
   version: 1;
@@ -70,13 +72,13 @@ export class GitHubAuthService {
     if (expiresAt === null || expiresAt - this.now() > REFRESH_WINDOW_MS) {
       return this.decrypt(credential.encryptedAccessToken);
     }
-    if (this.refreshInFlight) return this.refreshInFlight;
-    this.refreshInFlight = this.refreshCredential(credential);
-    try {
-      return await this.refreshInFlight;
-    } finally {
-      this.refreshInFlight = undefined;
+    if (!this.refreshInFlight) {
+      const refresh = this.refreshCredential(credential).finally(() => {
+        if (this.refreshInFlight === refresh) this.refreshInFlight = undefined;
+      });
+      this.refreshInFlight = refresh;
     }
+    return waitForRefresh(this.refreshInFlight);
   }
 
   async beginDeviceFlow(ownerId: number): Promise<GitHubDeviceFlow> {
@@ -192,6 +194,10 @@ export class GitHubAuthService {
       grant_type: "refresh_token",
       refresh_token: this.decrypt(encryptedRefreshToken)
     });
+    // The user may have signed out or connected another account while GitHub was answering.
+    if (this.credential?.encryptedRefreshToken !== encryptedRefreshToken) {
+      return this.credential ? this.decrypt(this.credential.encryptedAccessToken) : null;
+    }
     if (!response.access_token?.trim()) {
       return null;
     }
@@ -278,6 +284,22 @@ export class GitHubAuthService {
     const payload = await response.json() as T;
     if (!response.ok) throw new Error(`GitHub authentication failed with status ${response.status}.`);
     return payload;
+  }
+}
+
+/**
+ * Limits how long a caller waits, never the refresh itself. Refresh tokens are single use, so
+ * aborting after GitHub has rotated one would sign the user out. A late result is still saved.
+ */
+async function waitForRefresh(refresh: Promise<string | null>): Promise<string | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new GitHubAuthTimeoutError()), REFRESH_WAIT_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([refresh, timeout]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
