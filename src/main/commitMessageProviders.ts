@@ -188,7 +188,7 @@ export class OpenAiCommitMessageProvider implements CommitMessageProvider {
         model: input.model,
         instructions: input.systemPrompt,
         input: input.userPrompt,
-        temperature: 0.2,
+        ...(acceptsOpenAiTemperature(input.model, input.reasoningEffort) ? { temperature: 0.2 } : {}),
         ...(input.reasoningEffort ? { reasoning: { effort: input.reasoningEffort } } : {}),
         max_output_tokens: input.maxTokens ?? DEFAULT_MAX_TOKENS
       })
@@ -340,6 +340,12 @@ export class ClaudeCodeCommitMessageProvider implements CommitMessageProvider {
 
     return { text: result.stdout, finishReason: "complete" };
   }
+}
+
+/** OpenAI rejects `temperature` on requests that reason, so only send it when the model will not. */
+function acceptsOpenAiTemperature(model: string, reasoningEffort: AiReasoningEffort | undefined): boolean {
+  if (reasoningEffort) return reasoningEffort === "none";
+  return /^(?:ft:)?(?:chatgpt-4|gpt-4|gpt-3\.5)/i.test(model);
 }
 
 function createApiTimeoutReason(): DOMException {

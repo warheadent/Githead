@@ -22,7 +22,7 @@ class CountingRunner implements ProcessRunner {
 
   take(): string[] {
     // Global options such as --no-optional-locks precede the subcommand.
-    return this.calls.splice(0).map((args) => args.filter((arg) => arg !== "--no-optional-locks").slice(0, 2).join(" "));
+    return this.calls.splice(0).map((args) => args.filter((arg) => arg !== "--no-optional-locks" && arg !== "--literal-pathspecs").slice(0, 2).join(" "));
   }
 }
 
