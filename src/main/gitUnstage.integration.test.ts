@@ -15,7 +15,8 @@ const env = {
   GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z"
 };
 const restoreArgs = ["restore", "--staged"];
-const removeArgs = ["rm", "--cached", "-r"];
+/** update-index writes all but one path, then git restore closes. */
+const fast = "update-index, restore";
 
 function git(cwd: string, args: string[], input?: string): string {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", input, env, stdio: ["pipe", "pipe", "pipe"] });
@@ -68,7 +69,6 @@ interface Scenario {
   paths?: string[];
   method: string;
   bulk?: boolean;
-  noHead?: boolean;
 }
 
 describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
@@ -84,7 +84,7 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     return new GitService(runner);
   };
   const methods = (commands: string[][]): string => commands
-    .map((args) => ["update-index", "restore", "rm", "hook"].find((name) => args.includes(name)))
+    .map((args) => ["update-index", "restore", "rm"].find((name) => args.includes(name)))
     .filter(Boolean).join(", ");
 
   beforeAll(async () => {
@@ -99,10 +99,8 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     const repo = path.join(directory, `repo-${counter}`);
     await initRepo(repo, scenario.files ?? { "a.txt": "a\n" }, scenario.initArgs);
     git(repo, ["add", "-A"]);
-    if (!scenario.noHead) {
-      if (scenario.bulk !== false) stageBlob(repo, trackedPadding, "old\n");
-      git(repo, ["commit", "-qm", "Initial"]);
-    }
+    if (scenario.bulk !== false) stageBlob(repo, trackedPadding, "old\n");
+    git(repo, ["commit", "-qm", "Initial"]);
     await scenario.setup?.(repo);
     if (scenario.bulk !== false) stageBlob(repo, padding, "new\n");
     return { repo, paths: [...scenario.paths ?? [], ...scenario.bulk === false ? [] : padding] };
@@ -130,7 +128,7 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     await fs.utimes(indexPath, atime, mtime);
     await fs.rm(hookLog, { force: true });
     const reference = spawnSync("git", [
-      "-C", repo, "--literal-pathspecs", ...(scenario.noHead ? removeArgs : restoreArgs), "--pathspec-from-file=-", "--pathspec-file-nul"
+      "-C", repo, "--literal-pathspecs", ...restoreArgs, "--pathspec-from-file=-", "--pathspec-file-nul"
     ], { encoding: "utf8", input: `${paths.join("\0")}\0`, env });
 
     expect(actual).toBe(snapshot(repo));
@@ -140,21 +138,16 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     return actual;
   }
 
-  /**
-   * Logs what the hook can observe. It logs its folder by file ID, because
-   * Git for Windows can name one folder in two ways: `git restore` enters the
-   * worktree by its long path, while `git hook run` keeps the path it was
-   * given, which may use 8.3 short names.
-   */
+  /** Logs what the hook can observe. */
   const writeHook = async (repo: string, name: string, exitCode = 0) => {
     await fs.mkdir(path.join(repo, ".git", "hooks"), { recursive: true });
-    await fs.writeFile(path.join(repo, ".git", "hooks", name), `#!/bin/sh\n{ echo "${name} $*"; ls -di .; env | grep '^GIT_' | sort; git diff --cached --name-only; } >> .git/hook-log\necho out\necho err >&2\nexit ${exitCode}\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(repo, ".git", "hooks", name), `#!/bin/sh\n{ echo "${name} $*"; pwd; env | grep '^GIT_' | sort; git diff --cached --name-only; } >> .git/hook-log\necho out\necho err >&2\nexit ${exitCode}\n`, { mode: 0o755 });
   };
 
   it("unstages modifications, additions, deletions, renames, and unusual names through update-index", async () => {
     const odd = process.platform === "win32" ? ["-dash", "ünï [x].txt"] : ["-dash", "*.txt", "tab\tname", "line\nbreak", " lead", "trail ", "quote\"'", "ünï [x].txt", "back\\slash"];
     const result = await expectSameAsBefore({
-      method: "update-index",
+      method: fast,
       files: { "a.txt": "a\n", "gone.txt": "gone\n", "from.txt": "renamed content\n", "other.txt": "o\n", ...Object.fromEntries(odd.map((name) => [name, "old\n"])) },
       paths: ["a.txt", "gone.txt", "from.txt", "to.txt", "staged-then-edited.txt", "staged-then-deleted.txt", ...odd],
       setup: async (repo) => {
@@ -182,52 +175,34 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
         git(root, ["add", "-A"]);
       } });
       const commands: string[][] = [];
-      await expect(service(commands).unstageFiles({ repoPath: repo, paths })).resolves.toMatchObject({ exitCode: 0 });
+      await expect(service(commands, async (args, options) => {
+        // Matching many pathspecs is what made this slow.
+        if (args.includes("restore")) expect(String(options?.stdin)).toBe(`${paths.at(-1)}\0`);
+        return options;
+      }).unstageFiles({ repoPath: repo, paths })).resolves.toMatchObject({ exitCode: 0 });
       return commands.map((args) => args.slice(2).join(" ").replaceAll(git(repo, ["rev-parse", "HEAD"]).trim(), "<head>")).sort();
     };
     const commands = await run(0);
-    // Two repository checks, three config and hook reads, two listings, one write, and the HEAD check.
+    // Two checks, four parallel reads, the bulk write, the HEAD check, and the closing git restore.
     expect(commands).toHaveLength(9);
-    // No command receives a path: matching pathspecs is what made this slow.
-    expect(commands.some((command) => command.includes("zz-") || command.includes("pathspec-from-file"))).toBe(false);
     expect(await run(300)).toEqual(commands);
-  });
-
-  it("keeps cached stat data for selected files that already match HEAD", async () => {
-    const result = await expectSameAsBefore({ method: "update-index", paths: ["a.txt"] });
-    const stat = /a\.txt\n\s+ctime: (\d+)/u.exec(result);
-    expect(Number(stat?.[1])).toBeGreaterThan(0);
   });
 
   it("unstages intent-to-add entries through update-index", async () => {
     await expectSameAsBefore({
-      method: "update-index",
-      files: { "a.txt": "a\n", "again.txt": "again\n" },
-      paths: ["intent.txt", "again.txt"],
+      method: fast,
+      paths: ["a.txt", "intent.txt"],
       setup: async (repo) => {
-        await write(repo, "intent.txt", "intent\n");
-        await write(repo, "other-intent.txt", "intent\n");
-        git(repo, ["update-index", "--force-remove", "again.txt"]);
-        git(repo, ["add", "-N", "intent.txt", "other-intent.txt", "again.txt"]);
-      }
-    });
-  });
-
-  it("uses git restore when an entry may be intent-to-add over an empty file", async () => {
-    await expectSameAsBefore({
-      method: "restore",
-      files: { "empty.txt": "" },
-      paths: ["empty.txt"],
-      setup: (repo) => {
-        git(repo, ["update-index", "--force-remove", "empty.txt"]);
-        git(repo, ["add", "-N", "empty.txt"]);
+        for (const name of ["intent.txt", "other-intent.txt"]) await write(repo, name, "intent\n");
+        git(repo, ["update-index", "--force-remove", "a.txt"]);
+        git(repo, ["add", "-N", "a.txt", "intent.txt", "other-intent.txt"]);
       }
     });
   });
 
   posixOnly("unstages mode changes, symlinks, and type changes through update-index", async () => {
     await expectSameAsBefore({
-      method: "update-index",
+      method: fast,
       files: { "run.sh": "run\n", "to-link": "file\n", "from-link": "placeholder\n" },
       paths: ["run.sh", "to-link", "from-link", "new-link"],
       setup: async (repo) => {
@@ -247,7 +222,7 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
 
   it("unstages .gitattributes and works with core.ignorecase through update-index", async () => {
     await expectSameAsBefore({
-      method: "update-index",
+      method: fast,
       paths: [".gitattributes", "Case.txt"],
       setup: async (repo) => {
         git(repo, ["config", "core.ignorecase", "true"]);
@@ -259,12 +234,12 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
   });
 
   it("unstages through update-index in SHA-256 repositories", async () => {
-    await expectSameAsBefore({ method: "update-index", initArgs: ["--object-format=sha256"] });
+    await expectSameAsBefore({ method: fast, initArgs: ["--object-format=sha256"] });
   });
 
   it("restores a file under a path that is an unselected staged file through update-index", async () => {
     await expectSameAsBefore({
-      method: "update-index",
+      method: fast,
       files: { "dir/inner.txt": "inner\n" },
       paths: ["dir/inner.txt"],
       setup: async (repo) => {
@@ -278,6 +253,7 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
   it.each<[string, Omit<Scenario, "method">]>([
     ["selections below the bulk size", { bulk: false, paths: ["a.txt"], setup: async (repo) => { await write(repo, "a.txt", "a2\n"); git(repo, ["add", "-A"]); } }],
     ["a path Git does not know", { paths: ["missing.txt"] }],
+    ["a file that already matches HEAD", { paths: ["a.txt"] }],
     ["a file replaced by a directory", {
       files: { swap: "file\n" },
       paths: ["swap", "swap/inner.txt"],
@@ -331,31 +307,33 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     ["a submodule", {
       paths: ["vendor/lib"],
       setup: (repo) => { git(repo, ["update-index", "--add", "--cacheinfo", `160000,${git(repo, ["rev-parse", "HEAD"]).trim()},vendor/lib`]); }
-    }],
-    // Git 2.54 and later run these; older versions ignore the settings.
-    ...["post-index-change", "post-checkout"].map((event): [string, Omit<Scenario, "method">] => [`a config-based ${event} hook`, {
-      setup: (repo) => {
-        git(repo, ["config", "hook.example.command", `echo "${event}" >> .git/hook-log; echo out; echo err >&2; true`]);
-        git(repo, ["config", "hook.example.event", event]);
-      }
-    }]),
-    ["a post-checkout hook disabled by config", {
-      setup: async (repo) => {
-        await writeHook(repo, "post-checkout");
-        git(repo, ["config", "hook.post-checkout.enabled", "false"]);
-      }
     }]
   ])("unstages %s through git restore", async (_name, scenario) => {
     await expectSameAsBefore({ ...scenario, method: "restore" });
   });
 
   it.each([0, 3])("runs post-checkout once with the same input and result as git restore (exit %s)", async (exitCode) => {
-    await expectSameAsBefore({ method: "update-index, hook", setup: (repo) => writeHook(repo, "post-checkout", exitCode) });
+    await expectSameAsBefore({ method: fast, setup: (repo) => writeHook(repo, "post-checkout", exitCode) });
+  });
+
+  it("runs a post-index-change hook as often as git restore", async () => {
+    await expectSameAsBefore({ method: fast, setup: (repo) => writeHook(repo, "post-index-change") });
+  });
+
+  // Git 2.54 and later run these; older versions ignore the settings.
+  it.each(["post-index-change", "post-checkout"])("runs a config-based %s hook as git restore does", async (event) => {
+    await expectSameAsBefore({
+      method: fast,
+      setup: (repo) => {
+        git(repo, ["config", "hook.example.command", `echo "${event}" >> .git/hook-log; echo out; echo err >&2; true`]);
+        git(repo, ["config", "hook.example.event", event]);
+      }
+    });
   });
 
   it("runs post-checkout from core.hooksPath", async () => {
     await expectSameAsBefore({
-      method: "update-index, hook",
+      method: fast,
       setup: async (repo) => {
         await writeHook(repo, "post-checkout");
         await fs.rename(path.join(repo, ".git", "hooks"), path.join(repo, ".git", "custom-hooks"));
@@ -364,30 +342,18 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     });
   });
 
-  it("uses git restore with a post-index-change hook", async () => {
-    await expectSameAsBefore({ method: "restore", setup: (repo) => writeHook(repo, "post-index-change") });
-  });
-
-  it("unstages before the first commit through update-index", async () => {
-    await expectSameAsBefore({
-      method: "update-index",
-      noHead: true,
-      paths: ["a.txt", "deleted.txt"],
-      files: { "a.txt": "a\n", "deleted.txt": "d\n", "stays.txt": "s\n" },
-      setup: async (repo) => {
-        await fs.rm(path.join(repo, "deleted.txt"));
-        // post-checkout does not run for git rm.
-        await writeHook(repo, "post-checkout");
-      }
-    });
-  });
-
-  it.each([
-    ["a file edited after staging", async (repo: string) => { await write(repo, "a.txt", "edited after staging\n"); }],
-    ["a file touched after staging", async (repo: string) => { await fs.utimes(path.join(repo, "a.txt"), 1_000_000, 1_000_000); }],
-    ["an intent-to-add file", async (repo: string) => { git(repo, ["update-index", "--force-remove", "a.txt"]); git(repo, ["add", "-N", "a.txt"]); }]
-  ])("leaves %s before the first commit to git rm", async (_name, setup) => {
-    await expectSameAsBefore({ method: "rm", noHead: true, paths: ["a.txt"], setup });
+  it("unstages before the first commit with git rm and no time limit", async () => {
+    const repo = path.join(directory, "unborn");
+    await initRepo(repo, {});
+    stageBlob(repo, padding, "new\n");
+    const commands: string[][] = [];
+    const result = await service(commands, async (args, options) => {
+      if (args.includes("rm")) expect(options?.timeoutMs).toBe(0);
+      return options;
+    }).unstageFiles({ repoPath: repo, paths: padding });
+    expect(result.exitCode).toBe(0);
+    expect(methods(commands)).toBe("rm");
+    expect(git(repo, ["ls-files"])).toBe("");
   });
 
   it("uses git restore from a subdirectory, where pathspecs are relative", async () => {
@@ -415,7 +381,22 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     expect(git(repo, ["diff", "--cached", "--name-only"])).toBe("");
   });
 
-  it("reports a locked index once and changes nothing", async () => {
+  it("keeps what another program stages while unstaging", async () => {
+    const { repo, paths } = await prepare({});
+    const result = await service([], async (args, options) => {
+      if (args.includes("update-index")) {
+        stageBlob(repo, ["a.txt", "zz-bulk/theirs.txt"], "theirs\n");
+        // A selected path is unstaged with whatever it holds by then, as before.
+        stageBlob(repo, [paths[0]!], "restaged\n");
+      }
+      return options;
+    }).unstageFiles({ repoPath: repo, paths });
+    expect(result.exitCode).toBe(0);
+    expect(git(repo, ["diff", "--cached", "--name-only"])).toBe("a.txt\nzz-bulk/theirs.txt\n");
+    expect(git(repo, ["show", ":a.txt"])).toBe("theirs\n");
+  });
+
+  it("reports a locked index as git restore does and changes nothing", async () => {
     const { repo, paths } = await prepare({});
     const before = snapshot(repo);
     const lock = path.join(repo, ".git", "index.lock");
@@ -424,7 +405,7 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     const result = await service(commands).unstageFiles({ repoPath: repo, paths });
     expect(result.exitCode).toBe(128);
     expect(result.stderr).toContain("index.lock': File exists");
-    expect(methods(commands)).toBe("update-index");
+    expect(methods(commands)).toBe(fast);
     await fs.rm(lock);
     expect(snapshot(repo)).toBe(before);
   });
