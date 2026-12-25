@@ -37,6 +37,7 @@ import {
   type RepoSummary
 } from "./AppTestHarness";
 import { App } from "./App";
+import { REPOSITORY_ORGANIZATION_KEY } from "./repositoryOrganization";
 
 type User = ReturnType<typeof userEvent.setup>;
 
@@ -584,7 +585,7 @@ describe("App", () => {
       await waitForRepositoryWorkspace();
     };
 
-    it("refreshes only the active repository's group when the window is refocused, and every repository on a long interval", async () => {
+    it("refreshes only the active repository's group when the window is refocused, and every repository once a list of them is open", async () => {
       const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
       try {
         await renderWithRecents();
@@ -605,13 +606,88 @@ describe("App", () => {
         await refocus();
         expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath]]);
 
-        now.mockReturnValue(1_300_000);
+        now.mockReturnValue(9_000_000);
         await refocus();
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath], [repoPath]]);
+        expect(syncRequests().slice(syncScans)).toEqual([[repoPath], [repoPath], [repoPath]]);
+
+        await openQuickSwitcher();
+        await flushRendererAsync();
+        expect(groupRequests()).toHaveLength(groupScans + 4);
         expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
         expect(syncRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
+
+        now.mockReturnValue(9_300_000);
+        await refocus();
+        expect(groupRequests()).toHaveLength(groupScans + 5);
+        expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
       } finally {
         now.mockRestore();
       }
+    });
+
+    it("keeps the header's incoming dot current on focus by reading only the open repository's group", async () => {
+      window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, JSON.stringify({
+        version: 1,
+        projects: [{ id: "tools", name: "Tools" }],
+        repositories: Object.fromEntries([repoPath, otherRepos[0]!].map((path) => [
+          path.toLowerCase(), { projectId: "tools", pinned: false, alias: "", hidden: false }
+        ]))
+      }));
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        await renderWithRecents();
+        const groupScans = groupRequests().length;
+        const syncScans = syncRequests().length;
+        screen.getByRole("button", { name: "Repository group: Tools" });
+
+        // Another program fetched commits for the other repository in the group.
+        vi.mocked(githead.getRepoSyncStatuses).mockImplementation(async (paths) => paths.map((path) =>
+          createRepoSyncStatus({ repoPath: path, behind: path === otherRepos[0] ? 2 : 0 })));
+        now.mockReturnValue(1_300_000);
+        await refocus();
+        screen.getByRole("button", { name: /^Repository group: Tools, other repositories have commits to pull$/ });
+        expect(syncRequests().slice(syncScans)).toContainEqual([repoPath, otherRepos[0]]);
+        expect(syncRequests().slice(syncScans).flat()).not.toContain(otherRepos[1]);
+        expect(groupRequests().slice(groupScans).flat()).toEqual([repoPath]);
+      } finally {
+        now.mockRestore();
+        window.localStorage.removeItem(REPOSITORY_ORGANIZATION_KEY);
+      }
+    });
+
+    it("reads each repository's sync status once at launch and adds linked worktrees after the group scan", async () => {
+      const linked = "D:\\Work\\Linked";
+      const worktree = { head: null, branch: "main", isBare: false, isDetached: false, locked: false, lockReason: null, prunable: false, prunableReason: null };
+      const all = [repoPath, ...otherRepos];
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(...all));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths).map((group) =>
+        group.id === otherRepos[0]
+          ? { ...group, worktrees: [{ ...worktree, path: group.id, isMain: true }, { ...worktree, path: linked, branch: "topic", isMain: false }] }
+          : group));
+      vi.mocked(githead.getRepoSyncStatuses).mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
+      render(<App />);
+      await flushRendererAsync();
+      await waitForRepositoryWorkspace();
+      expect(syncRequests()).toEqual([all, [linked]]);
+    });
+
+    it("retries only the repositories the launch-time sync pass could not read", async () => {
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, ...otherRepos));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths));
+      let finish: (statuses: ReturnType<typeof createRepoSyncStatus>[]) => void = () => {};
+      vi.mocked(githead.getRepoSyncStatuses)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+        .mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
+      render(<App />);
+      await flushRendererAsync();
+      await waitForRepositoryWorkspace();
+      expect(syncRequests()).toHaveLength(1);
+      await act(async () => {
+        finish([createRepoSyncStatus({ repoPath }), createRepoSyncStatus({ repoPath: otherRepos[0]! })]);
+      });
+      await flushRendererAsync();
+      expect(syncRequests().slice(1)).toEqual([[otherRepos[1]]]);
     });
 
     it("does not probe other recent repositories when the active repository's refs change", async () => {
@@ -1475,6 +1551,138 @@ describe("App", () => {
     expect(githead.getRepoSummary).toHaveBeenCalledTimes(2);
     expect(githead.getFileDiff).toHaveBeenCalledTimes(1);
     expect(githead.cancelRepositoryRead).toHaveBeenCalledWith({ requestId: "diff:1" });
+  });
+
+  describe("returning to a Repository with an open file", () => {
+    const otherRepo = "D:\\Work\\Other";
+    const changed = (path: string) => createStatusFile(path, { isUnstaged: true, worktreeStatus: "M" });
+
+    /** Opens src/a.ts in the first Repository, then switches to the other one. */
+    async function openFileAndLeave(user: User): Promise<void> {
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, otherRepo));
+      vi.mocked(githead.addRepoRecent).mockResolvedValue(repositoryRecents(repoPath, otherRepo));
+      vi.mocked(githead.getRepoSummary).mockImplementation(async (path) => createSummary({
+        repoPath: path,
+        files: path === repoPath ? [changed("src/a.ts"), changed("src/c.ts")] : [changed("src/b.ts")]
+      }));
+      vi.mocked(githead.getFileDiff).mockImplementation(async ({ path, side }) => createTextDiff(path, "first-read", side));
+      render(<App />);
+      await user.click(await screen.findByRole("option", { name: /src\/a\.ts/ }));
+      await screen.findByText(/first-read/);
+      await switchToRepository(otherRepo, user);
+      await screen.findByRole("option", { name: /src\/b\.ts/ });
+      vi.mocked(githead.getFileDiff).mockClear();
+      vi.mocked(githead.getFileDiff).mockImplementation(async ({ path, side }) => createTextDiff(path, "fresh-read", side));
+    }
+
+    it("reads the diff again once, after the status arrives", async () => {
+      const user = userEvent.setup();
+      await openFileAndLeave(user);
+      const pendingReturn = defer<RepoSummary>();
+      vi.mocked(githead.getRepoSummary).mockReturnValue(pendingReturn.promise);
+
+      await switchToRepository(repoPath, user);
+      expect(screen.queryByText(/first-read/)).toBeNull();
+      expect(githead.getFileDiff).not.toHaveBeenCalled();
+
+      pendingReturn.resolve(createSummary({ files: [changed("src/a.ts")] }));
+      expect(await screen.findByText(/fresh-read/)).toBeTruthy();
+      emitRepoChanged();
+      await flushRendererAsync();
+      expect(vi.mocked(githead.getFileDiff).mock.calls.filter(([request]) => request.requestId?.startsWith("diff:")))
+        .toEqual([[expect.objectContaining({ repoPath, path: "src/a.ts", side: "unstaged" })]]);
+    });
+
+    it("reads nothing when the file is no longer changed on that side", async () => {
+      const user = userEvent.setup();
+      await openFileAndLeave(user);
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+        files: [createStatusFile("src/a.ts", { isStaged: true, indexStatus: "M" }), changed("src/new.ts")]
+      }));
+
+      await switchToRepository(repoPath, user);
+      await screen.findByRole("option", { name: /src\/new\.ts/ });
+      await flushRendererAsync();
+      expect(githead.getFileDiff).not.toHaveBeenCalled();
+      expect(screen.queryByText("Refresh the diff to view this file.")).toBeNull();
+    });
+
+    it("reads the remaining file of a multi-file selection when the open one is gone", async () => {
+      const user = userEvent.setup();
+      await openFileAndLeave(user);
+      await switchToRepository(repoPath, user);
+      await screen.findByText(/fresh-read/);
+      fireEvent.click(screen.getByRole("option", { name: /src\/c\.ts/ }), { ctrlKey: true });
+      await flushRendererAsync();
+      await switchToRepository(otherRepo, user);
+      await screen.findByRole("option", { name: /src\/b\.ts/ });
+      vi.mocked(githead.getFileDiff).mockClear();
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [changed("src/a.ts")] }));
+
+      await switchToRepository(repoPath, user);
+      expect(await screen.findByText(/fresh-read/)).toBeTruthy();
+      expect(vi.mocked(githead.getFileDiff).mock.calls.map(([request]) => request.path)).toEqual(["src/a.ts"]);
+    });
+
+    it("restores both the commit diff and the open file's diff when History was active", async () => {
+      const user = userEvent.setup();
+      vi.mocked(githead.getCommitHistory).mockResolvedValue([createCommit()]);
+      vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(createCommit().hash, {
+        files: [{ path: "src/commit.ts", status: "M", additions: 1, deletions: 0 }]
+      }));
+      vi.mocked(githead.getCommitFileDiff).mockResolvedValue(createTextDiff("src/commit.ts", "commit-read"));
+      await openFileAndLeave(user);
+      await switchToRepository(repoPath, user);
+      await user.click(screen.getByRole("tab", { name: /^History/ }));
+      await waitFor(() => expect(githead.getCommitDetails).toHaveBeenCalled());
+      await switchToRepository(otherRepo, user);
+      await flushRendererAsync();
+      vi.mocked(githead.getFileDiff).mockClear();
+      vi.mocked(githead.getCommitDetails).mockClear();
+      vi.mocked(githead.getCommitFileDiff).mockClear();
+
+      await switchToRepository(repoPath, user);
+      await waitFor(() => expect(githead.getCommitFileDiff).toHaveBeenCalledWith(expect.objectContaining({ repoPath })));
+      expect(githead.getCommitDetails).toHaveBeenCalledWith(expect.objectContaining({ repoPath }));
+      await user.click(screen.getByRole("tab", { name: /^Changes/ }));
+      expect(await screen.findByText(/fresh-read/)).toBeTruthy();
+      expect(githead.getFileDiff).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not read twice when the user picks a file before the status arrives", async () => {
+      const user = userEvent.setup();
+      await openFileAndLeave(user);
+      const pendingReturn = defer<RepoSummary>();
+      vi.mocked(githead.getRepoSummary).mockReturnValue(pendingReturn.promise);
+
+      await switchToRepository(repoPath, user);
+      await user.click(screen.getByRole("option", { name: /src\/c\.ts/ }));
+      pendingReturn.resolve(createSummary({ files: [changed("src/a.ts"), changed("src/c.ts")] }));
+      await flushRendererAsync();
+      expect(vi.mocked(githead.getFileDiff).mock.calls.map(([request]) => request.path)).toEqual(["src/c.ts"]);
+    });
+
+    it("reads only for the final Repository during rapid switching", async () => {
+      const user = userEvent.setup();
+      await openFileAndLeave(user);
+      const firstReturn = defer<RepoSummary>();
+      const finalReturn = defer<RepoSummary>();
+      vi.mocked(githead.getRepoSummary)
+        .mockReturnValueOnce(firstReturn.promise)
+        .mockResolvedValueOnce(createSummary({ repoPath: otherRepo, files: [changed("src/b.ts")] }))
+        .mockReturnValueOnce(finalReturn.promise);
+
+      await switchToRepository(repoPath, user);
+      await switchToRepository(otherRepo, user);
+      await switchToRepository(repoPath, user);
+      firstReturn.resolve(createSummary({ files: [changed("src/a.ts")] }));
+      await flushRendererAsync();
+      expect(githead.getFileDiff).not.toHaveBeenCalled();
+
+      finalReturn.resolve(createSummary({ files: [changed("src/a.ts")] }));
+      expect(await screen.findByText(/fresh-read/)).toBeTruthy();
+      expect(githead.getFileDiff).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("ignores stale Git identity after switching Repositories", async () => {

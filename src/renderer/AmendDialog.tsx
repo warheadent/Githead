@@ -359,6 +359,9 @@ function PublicationNotice({ preview }: { preview: GitAmendPreview }): ReactNode
       </div>
     );
   }
+  if (preview.publication === "unchecked") {
+    return <p className="dialog-notice" data-tone="warning" role="alert"><AlertTriangle aria-hidden="true" /><span>Githead could not check whether this commit is published. If it is, amending it rewrites published history.</span></p>;
+  }
   if (preview.publication === "local-ahead") {
     return <p className="dialog-notice" data-tone="info" role="status"><Info aria-hidden="true" /><span>This commit appears local and ahead of {preview.upstream}. Amend will not push it.</span></p>;
   }

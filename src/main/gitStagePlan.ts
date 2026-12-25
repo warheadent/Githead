@@ -30,7 +30,7 @@ export interface StageWorktreeListing {
 }
 
 /** Splits streamed NUL-terminated output into records. */
-function createNulRecordStream(record: (token: string) => void): { push(text: string): void; finish(): void } {
+export function createNulRecordStream(record: (token: string) => void): { push(text: string): void; finish(): void } {
   let pending = "";
   return {
     push(text) {
