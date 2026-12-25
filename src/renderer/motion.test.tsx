@@ -2,7 +2,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { MotionList, MotionPresence, MotionSwap, type MotionListItem } from "./motion";
+import { MotionCollapse, MotionList, MotionPresence, MotionSwap, type MotionListItem } from "./motion";
 
 afterEach(() => {
   cleanup();
@@ -46,6 +46,23 @@ describe("MotionPresence", () => {
 
     expect(screen.getByRole("button", { name: "Action" })).toBeTruthy();
     expect(container.querySelector(".motion-presence")?.hasAttribute("inert")).toBe(false);
+  });
+});
+
+describe("MotionCollapse", () => {
+  it("keeps the last content, hidden and inert, until the exit completes", async () => {
+    const view = (message: string) => (
+      <MotionCollapse present={Boolean(message)}><p role="alert">{message}</p></MotionCollapse>
+    );
+    const { container, rerender } = render(view("Unable to save"));
+    rerender(view(""));
+
+    const exiting = container.querySelector<HTMLElement>(".motion-collapse");
+    expect(exiting?.textContent).toBe("Unable to save");
+    expect(exiting?.dataset.motionState).toBe("exiting");
+    expect(exiting?.getAttribute("aria-hidden")).toBe("true");
+    expect(exiting?.hasAttribute("inert")).toBe(true);
+    await waitFor(() => expect(container.querySelector(".motion-collapse")).toBeNull());
   });
 });
 

@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { TooltipTarget } from "@/components/ui/tooltip";
 import type { GitCommitGraphRow } from "../shared/types";
 import { EmptyState } from "./EmptyState";
+import { MotionCollapse } from "./motion";
 
 export interface TagDialogState {
   open: boolean;
@@ -124,11 +125,15 @@ export function TagDialog({ state, commit, remotes, saving, onOpenChange, onStat
                 <span><strong>Move an existing tag</strong><small>Allow this tag name to be reassigned to the selected commit.</small>{state.force ? <span className="mt-1 flex gap-2 text-xs text-destructive"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />Existing references to this tag may now resolve to a different commit.</span> : null}</span>
               </label>
 
-              {state.error ? <p id="tag-create-error" className="dialog-error" role="alert">{state.error}</p> : null}
-              <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>{saving ? "Cancel operation" : "Cancel"}</Button>
-                <Button type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : <Tag />}{saving ? "Creating…" : "Create tag"}</Button>
-              </DialogFooter>
+              <div className="min-w-0">
+                <MotionCollapse present={Boolean(state.error)} className="pb-5">
+                  <p id="tag-create-error" className="dialog-error" role="alert">{state.error}</p>
+                </MotionCollapse>
+                <DialogFooter>
+                  <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>{saving ? "Cancel operation" : "Cancel"}</Button>
+                  <Button type="submit" disabled={saving}>{saving ? <Loader2 className="animate-spin" /> : <Tag />}{saving ? "Creating…" : "Create tag"}</Button>
+                </DialogFooter>
+              </div>
             </form>
           </TabsContent>
 

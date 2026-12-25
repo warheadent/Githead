@@ -46,6 +46,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { serializeConfiguredInput } from "../shared/scriptActions";
 import { EmptyState } from "./EmptyState";
 import { ScriptActionEditor } from "./ScriptActionEditor";
+import { MotionCollapse } from "./motion";
 
 export interface RepositoryActionDraft extends GitConfiguredAction {
   id: string;
@@ -558,7 +559,9 @@ function FilePanel({
                       <small>Add this action to the Pull menu. Githead runs it only after Git Pull succeeds{selectedAction.script !== undefined ? ", using input defaults without prompting" : ""}.</small>
                     </span>
                   </label>
-                  {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+                  <MotionCollapse present={Boolean(error)}>
+                    <p className="dialog-error" role="alert">{error}</p>
+                  </MotionCollapse>
                 </div>
               </div>
             </>

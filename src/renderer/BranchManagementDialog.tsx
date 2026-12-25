@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { TooltipTarget } from "@/components/ui/tooltip";
 import type { GitBranch, RepoCapabilities, VcsKind } from "../shared/types";
 import { EmptyState } from "./EmptyState";
-import { MotionPresence } from "./motion";
+import { MotionCollapse, MotionPresence } from "./motion";
 
 type Action = { kind: "rename"; branchName: string } | { kind: "remove"; branchName: string };
 
@@ -196,39 +196,50 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
         </div>
       </div>
 
-      {bulkConfirm ? <form className="grid gap-3 border-t px-6 py-4" onSubmit={submitBulk} aria-label={`${removeVerb} selected branches`}>
-        <div className="dialog-notice" data-tone="danger">
-          <TriangleAlert aria-hidden="true" />
-          <div className="min-w-0">
-            <p className="dialog-notice-title">{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}?</p>
-            <p className="mt-1 truncate text-xs leading-5 font-medium" title={selectedNames.join(", ")}>
-              {selectedNames.slice(0, BULK_PREVIEW_LIMIT).join(", ")}{selectedNames.length > BULK_PREVIEW_LIMIT ? ` and ${selectedNames.length - BULK_PREVIEW_LIMIT} more` : ""}
-            </p>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">{archive ? "The branches will be archived and hidden from normal Lore branch lists." : forceDelete ? "The local branches will be deleted even if they contain unmerged commits. This cannot be undone." : "Only the local branches are deleted. Git keeps any branch with unmerged commits, so nothing is lost."}</p>
+      <div className="min-w-0">
+        <MotionCollapse present={bulkConfirm}>
+          <form className="grid gap-3 border-t px-6 py-4" onSubmit={submitBulk} aria-label={`${removeVerb} selected branches`}>
+            <div className="dialog-notice" data-tone="danger">
+              <TriangleAlert aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="dialog-notice-title">{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}?</p>
+                <p className="mt-1 truncate text-xs leading-5 font-medium" title={selectedNames.join(", ")}>
+                  {selectedNames.slice(0, BULK_PREVIEW_LIMIT).join(", ")}{selectedNames.length > BULK_PREVIEW_LIMIT ? ` and ${selectedNames.length - BULK_PREVIEW_LIMIT} more` : ""}
+                </p>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">{archive ? "The branches will be archived and hidden from normal Lore branch lists." : forceDelete ? "The local branches will be deleted even if they contain unmerged commits. This cannot be undone." : "Only the local branches are deleted. Git keeps any branch with unmerged commits, so nothing is lost."}</p>
+              </div>
+            </div>
+            {!archive ? <label className="choice-card" data-tone="danger">
+              <input type="checkbox" checked={forceDelete} onChange={(event) => setForceDelete(event.target.checked)} disabled={busy} />
+              <span><strong>Force delete</strong><small>Delete even when a branch has commits that haven’t been merged.</small></span>
+            </label> : null}
+            <div className="min-w-0">
+              <MotionCollapse present={Boolean(error)} className="pb-3">
+                <p className="dialog-error" role="alert">{error}</p>
+              </MotionCollapse>
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="outline" autoFocus onClick={cancel}>{busy ? "Cancel operation" : "Cancel"}</Button>
+                <Button type="submit" variant="destructive" disabled={busy || mutationBlocked || !selectedNames.length}>{busy ? <Loader2 className="animate-spin" /> : null}{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}</Button>
+              </div>
+            </div>
+          </form>
+        </MotionCollapse>
+        <MotionCollapse present={!bulkConfirm}>
+          <div className="flex items-center justify-between gap-4 border-t px-6 py-4">
+            {selectionCount ? <div className="flex min-w-0 items-center gap-2">
+              <span className="text-sm font-medium tabular-nums" aria-live="polite">{selectionCount} selected</span>
+              <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={clearSelection}>Clear</Button>
+            </div> : <p className="flex items-start gap-2 text-xs leading-5 text-muted-foreground">
+              <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{archive ? "Archived branches are hidden from normal Lore branch lists." : "Only local branches change. Remote branches are kept."}</span>
+            </p>}
+            <div className="flex shrink-0 items-center gap-2">
+              {selectionCount ? <Button type="button" variant="destructive" disabled={busy || mutationBlocked} onClick={beginBulkRemove}>{archive ? <Archive /> : <Trash2 />}{removeVerb} {branchCountLabel(selectionCount)}…</Button> : null}
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Done</Button>
+            </div>
           </div>
-        </div>
-        {!archive ? <label className="choice-card" data-tone="danger">
-          <input type="checkbox" checked={forceDelete} onChange={(event) => setForceDelete(event.target.checked)} disabled={busy} />
-          <span><strong>Force delete</strong><small>Delete even when a branch has commits that haven’t been merged.</small></span>
-        </label> : null}
-        {error ? <p className="dialog-error" role="alert">{error}</p> : null}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" autoFocus onClick={cancel}>{busy ? "Cancel operation" : "Cancel"}</Button>
-          <Button type="submit" variant="destructive" disabled={busy || mutationBlocked || !selectedNames.length}>{busy ? <Loader2 className="animate-spin" /> : null}{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}</Button>
-        </div>
-      </form> : <div className="flex items-center justify-between gap-4 border-t px-6 py-4">
-        {selectionCount ? <div className="flex min-w-0 items-center gap-2">
-          <span className="text-sm font-medium tabular-nums" aria-live="polite">{selectionCount} selected</span>
-          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={clearSelection}>Clear</Button>
-        </div> : <p className="flex items-start gap-2 text-xs leading-5 text-muted-foreground">
-          <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span>{archive ? "Archived branches are hidden from normal Lore branch lists." : "Only local branches change. Remote branches are kept."}</span>
-        </p>}
-        <div className="flex shrink-0 items-center gap-2">
-          {selectionCount ? <Button type="button" variant="destructive" disabled={busy || mutationBlocked} onClick={beginBulkRemove}>{archive ? <Archive /> : <Trash2 />}{removeVerb} {branchCountLabel(selectionCount)}…</Button> : null}
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Done</Button>
-        </div>
-      </div>}
+        </MotionCollapse>
+      </div>
     </DialogContent>
   </Dialog>;
 }
@@ -331,10 +342,14 @@ function BranchRow({ branch, action, selected, onSelectedChange, capabilities, b
           <input type="checkbox" checked={forceDelete} onChange={(event) => onForceDeleteChange(event.target.checked)} disabled={busy} />
           <span><strong>Force delete</strong><small>Delete even when it has commits that haven’t been merged.</small></span>
         </label> : null}
-        {error ? <p className="dialog-error" role="alert">{error}</p> : null}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" autoFocus onClick={onCancel}>{cancelLabel}</Button>
-          <Button type="submit" variant="destructive" size="sm" disabled={busy || mutationBlocked}>{busy ? <Loader2 className="animate-spin" /> : null}{removeVerb} branch</Button>
+        <div className="min-w-0">
+          <MotionCollapse present={Boolean(error)} className="pb-3">
+            <p className="dialog-error" role="alert">{error}</p>
+          </MotionCollapse>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" autoFocus onClick={onCancel}>{cancelLabel}</Button>
+            <Button type="submit" variant="destructive" size="sm" disabled={busy || mutationBlocked}>{busy ? <Loader2 className="animate-spin" /> : null}{removeVerb} branch</Button>
+          </div>
         </div>
       </form>
     </MotionPresence>

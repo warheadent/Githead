@@ -776,7 +776,7 @@ describe("App", () => {
       await user.click(screen.getByRole("menuitemcheckbox", { name: "Checks" }));
       expect(await screen.findByText("GitHub annotations unavailable.")).toBeTruthy();
       await user.click(screen.getByRole("menuitemcheckbox", { name: "Checks" }));
-      expect(screen.queryByText("GitHub annotations unavailable.")).toBeNull();
+      await waitFor(() => expect(screen.queryByText("GitHub annotations unavailable.")).toBeNull());
     } finally {
       window.localStorage.removeItem("githead.column-layout.history");
     }

@@ -583,7 +583,7 @@ describe("App", () => {
     expect((screen.getByLabelText("Custom instructions") as HTMLTextAreaElement).value).toBe("Use sentence case.");
     await user.click(screen.getByRole("button", { name: "Reset source control writing style to default" }));
     expect((screen.getByLabelText("Writing style") as HTMLSelectElement).value).toBe("conventional_commits");
-    expect(screen.queryByLabelText("Custom instructions")).toBeNull();
+    await waitFor(() => expect(screen.queryByLabelText("Custom instructions")).toBeNull());
 
     await user.click(screen.getByRole("button", { name: "Save" }));
 

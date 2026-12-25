@@ -51,6 +51,7 @@ import {
   type RepositoryPreference,
   type RepositoryProject,
 } from "./repositoryOrganization";
+import { MotionCollapse } from "./motion";
 
 export function RepositoryOrganizationMenu({
   preference,
@@ -141,11 +142,15 @@ export function RepositoryAliasDialog({
             <Input id={id} value={name} maxLength={120} placeholder={repositoryName(path)}
               onChange={(event) => setName(event.target.value)} />
           </div>
-          {error ? <p role="alert" className="dialog-error">{error}</p> : null}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit">Save name</Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(error)} className="pb-4">
+              <p role="alert" className="dialog-error">{error}</p>
+            </MotionCollapse>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+              <Button type="submit">Save name</Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>

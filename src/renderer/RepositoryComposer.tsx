@@ -9,6 +9,7 @@ import type { CloneDestinationStatus, GitHubCloneDetails, GitHubCloneRepository 
 import { repositoryMeta, type CloneRepositoryControls } from "./cloneRepository";
 import { CloneOptions, cloneOptionsSummary } from "./CloneOptions";
 import { ReferencePicker } from "./ReferencePicker";
+import { MotionCollapse } from "./motion";
 
 interface Props extends CloneRepositoryControls {
   selection: { source: RepositorySource; repository?: GitHubCloneRepository };
@@ -136,7 +137,9 @@ export function RepositoryComposer(props: Props) {
           customValueLabel={(branch) => `Use branch "${branch}"`} onValueChange={(branchName) => onCloneDraftChange({ ...draft, branchName, sourceRefPath: "" })} />
       </div>
       {destinationStatus?.exists ? <p className="repo-composer-warning" role="alert"><TriangleAlert /><span>{destinationStatus.path} already exists{destinationStatus.suggestedName ? <>. <button type="button" disabled={cloneRunning} onClick={() => onCloneDraftChange({ ...draft, directoryName: destinationStatus.suggestedName! })}>Use {destinationStatus.suggestedName}?</button></> : ". Choose another folder name."}</span></p> : null}
-      {folderError ? <p className="setup-error" role="alert">{folderError}</p> : null}
+      <MotionCollapse present={Boolean(folderError)} className="pt-2">
+        <p className="setup-error" role="alert">{folderError}</p>
+      </MotionCollapse>
       {lore ? <p className="repo-omnibox-notice"><Info />Lore clones the working tree. Remote branch listing is unavailable; choose Default branch or enter a branch name.</p> : <div className="repo-composer-options">
         <button type="button" className="repo-composer-options-summary" aria-expanded={optionsOpen} aria-controls={`${id}-options`} onClick={() => setOptionsOpen((open) => !open)}>
           {optionsOpen ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}<span className="shrink-0">Clone options</span><span className="repo-omnibox-meta min-w-0 truncate">{cloneOptionsSummary(draft)}</span>
@@ -144,9 +147,13 @@ export function RepositoryComposer(props: Props) {
         {optionsOpen ? <div id={`${id}-options`}><CloneOptions draft={draft} disabled={cloneRunning} idPrefix={id} onChange={onCloneDraftChange} /></div> : null}
       </div>}
       {cloneCheckRunning ? <p className="repo-omnibox-notice" role="status"><Loader2 className="animate-spin" aria-hidden="true" />Checking repository access and loading branches…</p> : props.cloneCheckStatus === "error" ? <div className="repo-omnibox-notice is-error" role="alert"><span className="min-w-0 flex-1">{props.cloneCheckMessage}</span><Button type="button" variant="secondary" size="sm" onClick={onCheckRepositoryAccess}>Retry</Button></div> : null}
-      {props.cloneError ? <p className="setup-error selectable-text" role="alert">{props.cloneError}</p> : null}
+      <MotionCollapse present={Boolean(props.cloneError)} className="pt-2">
+        <p className="setup-error selectable-text" role="alert">{props.cloneError}</p>
+      </MotionCollapse>
       {metadataError ? <p className="repo-omnibox-notice" role="status">{metadataError} You can still clone using Git.</p> : null}
-      {props.cancelError ? <p className="setup-error" role="alert">{props.cancelError}</p> : null}
+      <MotionCollapse present={Boolean(props.cancelError)} className="pt-2">
+        <p className="setup-error" role="alert">{props.cancelError}</p>
+      </MotionCollapse>
       {cannotPush && forkReason ? <p id={`${id}-fork-reason`} className="repo-omnibox-notice">{forkReason}</p> : null}
     </div>
     <div className="repo-omnibox-footer repo-composer-footer">

@@ -15,6 +15,7 @@ import type {
   GitRemoteBranch,
   GitBranch
 } from "../shared/types";
+import { MotionCollapse } from "./motion";
 
 export interface GitIntegrationDialogProps {
   open: boolean;
@@ -195,7 +196,9 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
             </>
           ) : null}
 
-          {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+          <MotionCollapse present={Boolean(error)}>
+            <p className="dialog-error" role="alert">{error}</p>
+          </MotionCollapse>
           <p className="sr-only" aria-live="polite">{loading ? "Integration preview loading" : preview ? `${preview.commits.length} commits in preview` : error}</p>
         </div>
 

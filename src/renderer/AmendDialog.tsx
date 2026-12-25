@@ -22,6 +22,7 @@ import type {
   GitAmendRestoreResult,
   GitAmendResult
 } from "../shared/types";
+import { MotionCollapse } from "./motion";
 
 interface AmendDialogProps {
   open: boolean;
@@ -307,7 +308,9 @@ export function AmendDialog({
             </div>
           ) : null}
 
-          {error ? <p className="dialog-notice mt-4" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><span>{error}</span></p> : null}
+          <MotionCollapse present={Boolean(error)}>
+            <p className="dialog-notice mt-4" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><span>{error}</span></p>
+          </MotionCollapse>
         </div>
 
         <DialogFooter>

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { GitRepositoryOperationAction, GitRepositoryOperationState } from "../shared/types";
+import { MotionCollapse } from "./motion";
 
 export interface GitOperationRecoveryBannerProps {
   state: GitRepositoryOperationState;
@@ -108,7 +109,9 @@ export function GitOperationRecoveryBanner({
               <NextStep state={state} nextConflict={nextConflict} readyToContinue={readyToContinue} />
             </p>
             <div className="operation-banner-details">
-              {error ? <p className="dialog-error operation-banner-error" role="alert">{error}</p> : null}
+              <MotionCollapse present={Boolean(error)}>
+                <p className="dialog-error operation-banner-error" role="alert">{error}</p>
+              </MotionCollapse>
             </div>
             <div className="operation-popout-actions" role="group" aria-label={`${operationName} recovery options`}>
               <Button type="button" size="sm" variant="ghost" disabled={busy || !state.actions.abort.enabled} onClick={() => requestAction("abort")}>

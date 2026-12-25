@@ -7,6 +7,7 @@ import { MarkdownPreview } from "./MarkdownPreview";
 import { MarkdownSource } from "./MarkdownSource";
 import { useMarkdownFind } from "./useMarkdownFind";
 import { scrollToMarkdownHeading, type MarkdownHeading } from "./markdownTransforms";
+import { MotionCollapse } from "./motion";
 
 export function MarkdownDocument({ text, repoPath, path, source, diff, refreshing = false, error = "", readingPosition, revision = 0 }: {
   text: string;
@@ -83,15 +84,17 @@ export function MarkdownDocument({ text, repoPath, path, source, diff, refreshin
       <span className="markdown-document-path" title={current.path}>{current.path}</span>
       {refreshing ? <span role="status">Refreshing…</span> : null}
     </div>
-    {findOpen ? <div className="markdown-find" role="search" aria-label="Find in Markdown preview">
+    <MotionCollapse present={findOpen}><div className="markdown-find" role="search" aria-label="Find in Markdown preview">
       <input ref={search} type="search" aria-label="Find in preview" value={query} placeholder="Find in preview…" onChange={(event) => setQuery(event.target.value)}
         onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); find.next(event.shiftKey ? -1 : 1); } }} />
       <span role="status" aria-live="polite">{find.index} of {find.count}</span>
       <TooltipButton variant="ghost" size="icon-sm" aria-label="Previous match" tooltip="Previous match" disabled={!find.count} onClick={() => find.next(-1)}><ChevronUp /></TooltipButton>
       <TooltipButton variant="ghost" size="icon-sm" aria-label="Next match" tooltip="Next match" disabled={!find.count} onClick={() => find.next(1)}><ChevronDown /></TooltipButton>
       <TooltipButton variant="ghost" size="icon-sm" aria-label="Close find" tooltip="Close find" onClick={() => setFindOpen(false)}><X /></TooltipButton>
-    </div> : null}
-    {error || notice ? <p role="alert" className="markdown-document-notice">{error || notice}</p> : null}
+    </div></MotionCollapse>
+    <MotionCollapse present={Boolean(error || notice)}>
+      <p role="alert" className="markdown-document-notice">{error || notice}</p>
+    </MotionCollapse>
     <div className={`markdown-document-body${split ? " is-split" : ""}`}>
       {split && content !== undefined ? <section className="markdown-source-pane" aria-label="Document comparison">
         <div className="markdown-source-toolbar">

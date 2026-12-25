@@ -16,6 +16,7 @@ import { getCommitFileStatusVisuals } from "./fileStatusVisuals";
 import { formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
 import { fileName } from "./statusFileTree";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
+import { MotionCollapse } from "./motion";
 
 export function StashesView({
   entries,
@@ -218,8 +219,12 @@ export function StashesView({
         <DialogContent showCloseButton={!submitting} className="sm:max-w-md">
           <DialogHeader><DialogTitle>Delete this stash?</DialogTitle><DialogDescription>The saved changes in {currentDropTarget?.ref ?? dropTarget?.entry.ref} will be deleted. This action cannot be undone.</DialogDescription></DialogHeader>
           {!loading && dropTarget && !currentDropTarget ? <p role="alert">The stash list changed. Close this dialog and select the stash again.</p> : null}
-          {dialogError ? <p className="text-sm text-destructive" role="alert">{dialogError}</p> : null}
-          <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={() => setDropTarget(null)}>Cancel</Button><Button type="button" variant="destructive" disabled={submitting || actionsDisabled || !currentDropTarget} onClick={() => { void dropSelected(); }}>{submitting ? "Deleting" : "Delete stash"}</Button></DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(dialogError)} className="pb-4">
+              <p className="text-sm text-destructive" role="alert">{dialogError}</p>
+            </MotionCollapse>
+            <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={() => setDropTarget(null)}>Cancel</Button><Button type="button" variant="destructive" disabled={submitting || actionsDisabled || !currentDropTarget} onClick={() => { void dropSelected(); }}>{submitting ? "Deleting" : "Delete stash"}</Button></DialogFooter>
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -229,7 +234,9 @@ export function StashesView({
             <DialogHeader><DialogTitle>Create branch from stash</DialogTitle><DialogDescription>Git creates the branch at the stash base, applies the stash, and deletes it after success.</DialogDescription></DialogHeader>
             <div className="grid gap-2 py-5"><Label htmlFor="stash-branch-name">Branch name</Label><Input id="stash-branch-name" value={branchName} autoFocus onChange={(event) => setBranchName(event.target.value)} disabled={submitting} /></div>
             {!loading && branchTarget && !currentBranchTarget ? <p role="alert">The stash list changed. Close this dialog and select the stash again.</p> : null}
-            {dialogError ? <p className="mb-4 text-sm text-destructive" role="alert">{dialogError}</p> : null}
+            <MotionCollapse present={Boolean(dialogError)} className="pb-4">
+              <p className="text-sm text-destructive" role="alert">{dialogError}</p>
+            </MotionCollapse>
             <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={() => setBranchTarget(null)}>Cancel</Button><Button type="submit" disabled={submitting || actionsDisabled || !currentBranchTarget || !branchName.trim()}>{submitting ? "Creating branch" : "Create branch"}</Button></DialogFooter>
           </form>
         </DialogContent>

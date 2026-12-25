@@ -111,6 +111,7 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
+  DialogPresence,
   DialogTitle
 } from "@/components/ui/dialog";
 import {
@@ -136,7 +137,7 @@ import { Segmented, type SegmentedOption } from "@/components/ui/segmented";
 import { Textarea } from "@/components/ui/textarea";
 import { motion } from "motion/react";
 import { TagDialog, type TagDialogState } from "./TagDialog";
-import { EASE_OUT, MotionPresence, MotionSwap } from "./motion";
+import { EASE_OUT, MotionCollapse, MotionPresence, MotionSwap } from "./motion";
 import {
   RepositoryActionsDialog,
   type RepositoryActionDraft,
@@ -7897,16 +7898,20 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     ? { kind: "active", token: cloneCancellation.token, operationId: cloneCancellation.operationId }
     : null;
   const progressOperation = state.activeOperation?.showProgress ? state.activeOperation : null;
-  const renderProgress = (className?: string): ReactNode => progressOperation ? (
-    <OperationProgressBanner
-      key={progressOperation.operationId}
-      operationId={progressOperation.operationId}
-      title={progressOperation.label}
-      canceling={progressOperation.cancelStatus === "canceling"}
-      store={operationProgressStore}
-      {...(className ? { className } : {})}
-    />
-  ) : null;
+  const renderProgress = (className?: string, present = true): ReactNode => (
+    <MotionCollapse present={present && progressOperation !== null}>
+      {progressOperation ? (
+        <OperationProgressBanner
+          key={progressOperation.operationId}
+          operationId={progressOperation.operationId}
+          title={progressOperation.label}
+          canceling={progressOperation.cancelStatus === "canceling"}
+          store={operationProgressStore}
+          {...(className ? { className } : {})}
+        />
+      ) : null}
+    </MotionCollapse>
+  );
   const showGitHubTabs = Boolean(state.summary?.githubRepository);
   const showAnalyticsTab = Boolean(state.summary?.isValid && state.summary.capabilities.analytics);
   // The stashes panel stays mounted while it holds the guest slot, even when it is not the active view.
@@ -8637,22 +8642,30 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         </WorkspacePanelStateProvider>
         <div className="operation-banner-slot">
           {/* A dialog that started the checkout stays open and shows the progress itself. */}
-          {state.branchDialogOpen || state.tagCheckoutOpen ? null : renderProgress()}
-          {state.summary?.isValid !== false && cancellationTarget?.cancelError ? (
-            <p className="operation-banner-alert selectable-text" role="alert">{cancellationTarget.cancelError}</p>
-          ) : null}
-          {state.summary?.isValid !== false && state.summary?.operationState ? (
-            <GitOperationRecoveryBanner
-              state={state.summary.operationState}
-              busy={running}
-              cancellable={Boolean(cancellationRequestTarget)}
-              error={state.repositoryOperationError}
-              onAction={(action) => { void resolveRepositoryOperation(action); }}
-              onOpenConflict={openRepositoryOperationConflict}
-              onOpenConflictFile={openRepositoryOperationConflictFile}
-              onCancel={cancelHeaderOperation}
-            />
-          ) : null}
+          {renderProgress(undefined, !state.branchDialogOpen && !state.tagCheckoutOpen)}
+          <MotionCollapse present={state.summary?.isValid !== false && Boolean(cancellationTarget?.cancelError)}>
+            <p className="operation-banner-alert selectable-text" role="alert">{cancellationTarget?.cancelError}</p>
+          </MotionCollapse>
+          <MotionPresence
+            present={state.summary?.isValid !== false && Boolean(state.summary?.operationState)}
+            className="operation-popout-layer"
+            enterDuration={180}
+            exitDuration={180}
+            initialY={8}
+          >
+            {state.summary?.operationState ? (
+              <GitOperationRecoveryBanner
+                state={state.summary.operationState}
+                busy={running}
+                cancellable={Boolean(cancellationRequestTarget)}
+                error={state.repositoryOperationError}
+                onAction={(action) => { void resolveRepositoryOperation(action); }}
+                onOpenConflict={openRepositoryOperationConflict}
+                onOpenConflictFile={openRepositoryOperationConflictFile}
+                onCancel={cancelHeaderOperation}
+              />
+            ) : null}
+          </MotionPresence>
         </div>
         <div className="app-workspace-body">
           {state.summary?.isValid === false ? (
@@ -8719,21 +8732,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   onGeneratePlan={generateCommitPlan}
                   onValidatePlan={validateCommitPlan}
                   onQuickCommit={quickCommitPlannedFiles}
-                  composer={stashComposer.open ? (
-                    <StashComposerDialog
-                      open
-                      branch={state.summary?.branch ?? null}
-                      files={state.summary?.files ?? []}
-                      selectedPaths={stashComposer.paths}
-                      disabled={disableUnrelatedMutations}
-                      canGenerateMessage={canUseSelectedAiProvider(state.aiSettings)}
-                      generateTitle={getStashGenerateMessageTitle(state)}
-                      onClose={() => setStashComposer(emptyStashComposer)}
-                      onManage={() => setWorkspaceView("stashes")}
-                      onCreate={createStash}
-                      onGenerateMessage={generateStashMessage}
-                    />
-                  ) : null}
+                  composer={(
+                    <DialogPresence>
+                      {stashComposer.open ? (
+                        <StashComposerDialog
+                          open
+                          branch={state.summary?.branch ?? null}
+                          files={state.summary?.files ?? []}
+                          selectedPaths={stashComposer.paths}
+                          disabled={disableUnrelatedMutations}
+                          canGenerateMessage={canUseSelectedAiProvider(state.aiSettings)}
+                          generateTitle={getStashGenerateMessageTitle(state)}
+                          onClose={() => setStashComposer(emptyStashComposer)}
+                          onManage={() => setWorkspaceView("stashes")}
+                          onCreate={createStash}
+                          onGenerateMessage={generateStashMessage}
+                        />
+                      ) : null}
+                    </DialogPresence>
+                  )}
                   commitBox={statusWorkspaceMode === "files" && !repositoryOperationActive ? (
                     <CommitPanel
                       commitMessageStore={commitMessageStore}
@@ -9080,21 +9097,23 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         </div>
       </Tabs>
 
-      {quickSwitcherMode && quickSwitcherSectionInput ? (
-        <AppQuickSwitcher
-          mode={quickSwitcherMode}
-          openId={quickSwitcherOpenId}
-          sectionInput={quickSwitcherSectionInput}
-          onSelect={runQuickSwitcherItem}
-          onClose={closeQuickSwitcher}
-          onModeChange={openQuickSwitcher}
-          renderItemContextMenu={renderQuickSwitcherContextMenu}
-          recentBranches={recentBranches}
-          branchFetch={quickSwitcherBranchFetch}
-          restoreFocus={restoreQuickSwitcherFocus}
-          upstreamError={state.upstreamError}
-        />
-      ) : null}
+      <DialogPresence>
+        {quickSwitcherMode && quickSwitcherSectionInput ? (
+          <AppQuickSwitcher
+            mode={quickSwitcherMode}
+            openId={quickSwitcherOpenId}
+            sectionInput={quickSwitcherSectionInput}
+            onSelect={runQuickSwitcherItem}
+            onClose={closeQuickSwitcher}
+            onModeChange={openQuickSwitcher}
+            renderItemContextMenu={renderQuickSwitcherContextMenu}
+            recentBranches={recentBranches}
+            branchFetch={quickSwitcherBranchFetch}
+            restoreFocus={restoreQuickSwitcherFocus}
+            upstreamError={state.upstreamError}
+          />
+        ) : null}
+      </DialogPresence>
       {switcherRepositoryActions.dialogs}
 
       <GitIndexLockRecovery
@@ -9154,20 +9173,22 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }}
       />
 
-      {amendDialogSource ? (
-        <AmendDialog
-          open
-          repoPath={state.repoPath}
-          source={amendDialogSource}
-          busy={running}
-          returnFocusRef={amendReturnFocusRef}
-          onOpenChange={(open) => {
-            if (!open) requestModalClose(["repo-operation"], () => setAmendDialogSource(null));
-          }}
-          onRun={amendLastCommit}
-          onRestore={restoreAmendRecovery}
-        />
-      ) : null}
+      <DialogPresence>
+        {amendDialogSource ? (
+          <AmendDialog
+            open
+            repoPath={state.repoPath}
+            source={amendDialogSource}
+            busy={running}
+            returnFocusRef={amendReturnFocusRef}
+            onOpenChange={(open) => {
+              if (!open) requestModalClose(["repo-operation"], () => setAmendDialogSource(null));
+            }}
+            onRun={amendLastCommit}
+            onRestore={restoreAmendRecovery}
+          />
+        ) : null}
+      </DialogPresence>
 
       <RedesignedSettingsDialog
         repoPath={state.repoPath}
@@ -9212,59 +9233,63 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           if (url) void window.githead.openExternalUrl({ url });
         }}
       />
-      {performanceDiagnosticsOpen ? (
-        <OptionalFeatureBoundary name="performance diagnostics">
-          <PerformanceDiagnosticsDialog
-            open
-            onOpenChange={setPerformanceDiagnosticsOpen}
-          />
-        </OptionalFeatureBoundary>
-      ) : null}
+      <DialogPresence>
+        {performanceDiagnosticsOpen ? (
+          <OptionalFeatureBoundary name="performance diagnostics">
+            <PerformanceDiagnosticsDialog
+              open
+              onOpenChange={setPerformanceDiagnosticsOpen}
+            />
+          </OptionalFeatureBoundary>
+        ) : null}
+      </DialogPresence>
       <RepositorySettingsDialog open={Boolean(repositorySettingsPath)} repoPath={repositorySettingsPath} onOpenChange={(open) => { if (!open) setRepositorySettingsPath(""); }} onSaved={handleRepositorySettingsSaved} onSaveGitIdentity={saveRepositoryGitIdentity} />
 
-      {state.remoteManager.open ? (
-      <OptionalFeatureBoundary name="remote management">
-      <RemoteManagementDialog
-        open={state.remoteManager.open}
-        repoPath={state.repoPath}
-        remotes={state.remoteManager.remotes}
-        loading={state.remoteManager.loading}
-        busy={remoteMutationRunning}
-        mutationBlocked={running || repositoryOperationActive}
-        loadError={state.remoteManager.error}
-        hasGitHubOrigin={Boolean(state.summary?.githubRepository)}
-        onOpenChange={(open) => {
-          if (!open) {
-            if (remoteMutationRunning) requestModalClose(["repo-operation"], closeRemoteManager);
-            else closeRemoteManager();
-          }
-        }}
-        onReload={() => {
-          void loadRemoteConfigs();
-        }}
-        onRefreshRemote={async (name) => {
-          const remotes = await loadRemoteConfigs();
-          return remotes?.find((remote) => remote.name === name) ?? null;
-        }}
-        onAdd={(name, url) => runRemoteOperation(
-          `Adding remote ${name.trim()}`,
-          (repoPath, operationId) => window.githead.addRemote({ repoPath, name, url, operationId })
-        )}
-        onRename={(currentName, newName) => runRemoteOperation(
-          `Renaming remote ${currentName}`,
-          (repoPath, operationId) => window.githead.renameRemote({ repoPath, currentName, newName, operationId })
-        )}
-        onSetUrl={(name, url) => runRemoteOperation(
-          `Updating remote ${name}`,
-          (repoPath, operationId) => window.githead.setRemoteUrl({ repoPath, name, url, operationId })
-        )}
-        onRemove={(name) => runRemoteOperation(
-          `Removing remote ${name}`,
-          (repoPath, operationId) => window.githead.removeRemote({ repoPath, name, operationId })
-        )}
-      />
-      </OptionalFeatureBoundary>
-      ) : null}
+      <DialogPresence>
+        {state.remoteManager.open ? (
+        <OptionalFeatureBoundary name="remote management">
+        <RemoteManagementDialog
+          open={state.remoteManager.open}
+          repoPath={state.repoPath}
+          remotes={state.remoteManager.remotes}
+          loading={state.remoteManager.loading}
+          busy={remoteMutationRunning}
+          mutationBlocked={running || repositoryOperationActive}
+          loadError={state.remoteManager.error}
+          hasGitHubOrigin={Boolean(state.summary?.githubRepository)}
+          onOpenChange={(open) => {
+            if (!open) {
+              if (remoteMutationRunning) requestModalClose(["repo-operation"], closeRemoteManager);
+              else closeRemoteManager();
+            }
+          }}
+          onReload={() => {
+            void loadRemoteConfigs();
+          }}
+          onRefreshRemote={async (name) => {
+            const remotes = await loadRemoteConfigs();
+            return remotes?.find((remote) => remote.name === name) ?? null;
+          }}
+          onAdd={(name, url) => runRemoteOperation(
+            `Adding remote ${name.trim()}`,
+            (repoPath, operationId) => window.githead.addRemote({ repoPath, name, url, operationId })
+          )}
+          onRename={(currentName, newName) => runRemoteOperation(
+            `Renaming remote ${currentName}`,
+            (repoPath, operationId) => window.githead.renameRemote({ repoPath, currentName, newName, operationId })
+          )}
+          onSetUrl={(name, url) => runRemoteOperation(
+            `Updating remote ${name}`,
+            (repoPath, operationId) => window.githead.setRemoteUrl({ repoPath, name, url, operationId })
+          )}
+          onRemove={(name) => runRemoteOperation(
+            `Removing remote ${name}`,
+            (repoPath, operationId) => window.githead.removeRemote({ repoPath, name, operationId })
+          )}
+        />
+        </OptionalFeatureBoundary>
+        ) : null}
+      </DialogPresence>
 
       <BranchManagementDialog
         open={state.branchManagerOpen}
@@ -9284,21 +9309,23 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         onRemove={(branchNames, force) => runBranchOperation("remove", `${force ? "Force deleting" : "Removing"} ${branchNames.length === 1 ? `branch ${branchNames[0]}` : `${branchNames.length} branches`}`, branchNames, (repoPath, operationId) => window.githead.deleteBranch({ repoPath, branchNames, force, operationId }))}
       />
 
-      {integrationDialog ? (
-        <GitIntegrationDialog
-          open
-          kind={integrationDialog.kind}
-          repoPath={state.repoPath}
-          currentBranch={state.summary?.branch ?? null}
-          branches={state.summary?.branches ?? []}
-          remoteBranches={state.summary?.remoteBranches ?? []}
-          commit={integrationDialog.commitHash ? getCommitByHash(state.history, integrationDialog.commitHash) : null}
-          allowAlreadyContainedCherryPick={state.appSettings?.gitBehaviors?.allowCherryPickingContainedCommits ?? false}
-          busy={running}
-          onOpenChange={(open) => { if (!open && !running) setIntegrationDialog(null); }}
-          onRun={runIntegration}
-        />
-      ) : null}
+      <DialogPresence>
+        {integrationDialog ? (
+          <GitIntegrationDialog
+            open
+            kind={integrationDialog.kind}
+            repoPath={state.repoPath}
+            currentBranch={state.summary?.branch ?? null}
+            branches={state.summary?.branches ?? []}
+            remoteBranches={state.summary?.remoteBranches ?? []}
+            commit={integrationDialog.commitHash ? getCommitByHash(state.history, integrationDialog.commitHash) : null}
+            allowAlreadyContainedCherryPick={state.appSettings?.gitBehaviors?.allowCherryPickingContainedCommits ?? false}
+            busy={running}
+            onOpenChange={(open) => { if (!open && !running) setIntegrationDialog(null); }}
+            onRun={runIntegration}
+          />
+        ) : null}
+      </DialogPresence>
 
       <Dialog open={Boolean(forceLeaseOffer)} onOpenChange={(open) => { if (!open && !running) setForceLeaseOffer(null); }}>
         <DialogContent>
@@ -9477,29 +9504,31 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }}
       />
 
-      {state.pushToBranchDialog.open ? (
-      <OptionalFeatureBoundary name="push to branch">
-      <PushToBranchDialog
-        state={state.pushToBranchDialog}
-        remotes={getPushRemotes(state.summary)}
-        remoteBranches={state.summary?.remoteBranches ?? []}
-        currentUpstream={state.summary?.upstream ?? null}
-        saving={state.runningAction === "push" && state.pushToBranchDialog.open}
-        onOpenChange={(open) => {
-          if (!open) {
-            requestModalClose(["action"], closePushToBranchDialog);
-          }
-        }}
-        onStateChange={(pushToBranchDialog) => {
-          updateState({ pushToBranchDialog });
-        }}
-        onPush={(event) => {
-          event.preventDefault();
-          void pushToBranch();
-        }}
-      />
-      </OptionalFeatureBoundary>
-      ) : null}
+      <DialogPresence>
+        {state.pushToBranchDialog.open ? (
+        <OptionalFeatureBoundary name="push to branch">
+        <PushToBranchDialog
+          state={state.pushToBranchDialog}
+          remotes={getPushRemotes(state.summary)}
+          remoteBranches={state.summary?.remoteBranches ?? []}
+          currentUpstream={state.summary?.upstream ?? null}
+          saving={state.runningAction === "push" && state.pushToBranchDialog.open}
+          onOpenChange={(open) => {
+            if (!open) {
+              requestModalClose(["action"], closePushToBranchDialog);
+            }
+          }}
+          onStateChange={(pushToBranchDialog) => {
+            updateState({ pushToBranchDialog });
+          }}
+          onPush={(event) => {
+            event.preventDefault();
+            void pushToBranch();
+          }}
+        />
+        </OptionalFeatureBoundary>
+        ) : null}
+      </DialogPresence>
 
       <CreatePullRequestDialog
         state={state.createPrDialog}
@@ -9537,15 +9566,17 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }}
       />
 
-      {state.tagCheckoutOpen && state.summary?.kind === "git" ? <CheckoutTagDialog
-        key={state.repoPath}
-        repoPath={state.repoPath}
-        remotes={state.summary.remotes}
-        busy={isOperationRunning(state)}
-        onClose={() => requestModalClose(["repo-operation"], () => { if (!isOperationRunning(stateRef.current)) updateState({ tagCheckoutOpen: false }); })}
-        progress={renderProgress("is-inline")}
-        onCheckout={checkoutTag}
-      /> : null}
+      <DialogPresence>
+        {state.tagCheckoutOpen && state.summary?.kind === "git" ? <CheckoutTagDialog
+          key={state.repoPath}
+          repoPath={state.repoPath}
+          remotes={state.summary.remotes}
+          busy={isOperationRunning(state)}
+          onClose={() => requestModalClose(["repo-operation"], () => { if (!isOperationRunning(stateRef.current)) updateState({ tagCheckoutOpen: false }); })}
+          progress={renderProgress("is-inline")}
+          onCheckout={checkoutTag}
+        /> : null}
+      </DialogPresence>
       <TagDialog
         state={state.tagDialog}
         commit={getCommitByHash(state.history, state.tagDialog.hash)}
@@ -9973,9 +10004,9 @@ function RepositorySetupScreen({
                 <ChevronRight className="setup-action-chevron" aria-hidden="true" />
               </button>
             </div>
-            {setupError ? (
+            <MotionCollapse present={Boolean(setupError)}>
               <p className="setup-error selectable-text" role="alert">{setupError}</p>
-            ) : null}
+            </MotionCollapse>
             {safeDirectory?.required ? (
               <div className="setup-safe-directory" role="status">
                 <OperationBanner
@@ -10301,11 +10332,13 @@ function RepositoryList({
           {headingAction}
         </div>
       </div>
-      {searchOpen || query ? <div className="repository-search">
+      <MotionCollapse present={searchOpen || Boolean(query)}><div className="repository-search">
         <Search aria-hidden="true" />
         <Input type="search" autoFocus aria-label="Search repositories" placeholder="Search repositories…" value={query} onChange={(event) => setQuery(event.target.value)} onBlur={() => { if (!query) setSearchOpen(false); }} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setQuery(""); setSearchOpen(false); } }} />
-      </div> : null}
-      {saveError ? <p role="alert" className="text-xs text-destructive">{saveError}</p> : null}
+      </div></MotionCollapse>
+      <MotionCollapse present={Boolean(saveError)}>
+        <p role="alert" className="text-xs text-destructive">{saveError}</p>
+      </MotionCollapse>
       <div
         className="repo-recents-list"
         onMouseUp={finishPointerDrag}
@@ -10656,9 +10689,9 @@ function CloneRepositoryForm({
         </details>
       </div>
 
-      {cloneError ? (
+      <MotionCollapse present={Boolean(cloneError)}>
         <p className="setup-error selectable-text" role="alert">{cloneError}</p>
-      ) : null}
+      </MotionCollapse>
       <MotionSwap
         item={cloneCheckMessage ? {
           key: `${cloneCheckStatus}:${cloneCheckMessage}`,
@@ -10672,9 +10705,9 @@ function CloneRepositoryForm({
         presenceClassName="clone-check-message-presence"
         initialY={-2}
       />
-      {cancelError ? (
+      <MotionCollapse present={Boolean(cancelError)}>
         <p className="setup-error selectable-text" role="alert">{cancelError}</p>
-      ) : null}
+      </MotionCollapse>
 
       <div className="setup-clone-footer">
         {cloneBusy ? (
@@ -11146,16 +11179,20 @@ function StatusView({
           {discardTarget && discardTarget.paths.length > 100 ? <p className="text-sm text-muted-foreground">Showing the first 100 of {discardTarget.paths.length} files.</p> : null}
           {discardTarget?.skipped ? <p className="text-sm text-muted-foreground">{discardSkippedMessage(discardTarget.skipped)}</p> : null}
           {discardChecking ? <p role="status" className="text-sm text-muted-foreground">Checking selected files…</p> : null}
-          {discardError ? <p role="alert" className="dialog-error">{discardError}</p> : null}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setDiscardTarget(null)}>Cancel</Button>
-            <Button type="button" variant="destructive" disabled={disabled || recoveryMode || !discardCurrent} onClick={() => {
-              if (discardTarget && discardCurrent) {
-                onContextAction(discardTarget.file, discardTarget.side, "revert", discardTarget.paths, discardTarget.snapshot ? discardCheck?.snapshot ?? undefined : undefined);
-                setDiscardTarget(null);
-              }
-            }}>Discard changes</Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(discardError)} className="pb-4">
+              <p role="alert" className="dialog-error">{discardError}</p>
+            </MotionCollapse>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setDiscardTarget(null)}>Cancel</Button>
+              <Button type="button" variant="destructive" disabled={disabled || recoveryMode || !discardCurrent} onClick={() => {
+                if (discardTarget && discardCurrent) {
+                  onContextAction(discardTarget.file, discardTarget.side, "revert", discardTarget.paths, discardTarget.snapshot ? discardCheck?.snapshot ?? undefined : undefined);
+                  setDiscardTarget(null);
+                }
+              }}>Discard changes</Button>
+            </DialogFooter>
+          </div>
         </DialogContent>
       </Dialog>
       {composer}
@@ -12466,12 +12503,13 @@ const HistoryView = memo(function HistoryView({
         />
       </div>
       <div className="history-list-shell">
-        {!annotationsVisible ? null : insightsError ? (
+        <MotionCollapse present={annotationsVisible && Boolean(insightsError)}>
           <div className="history-insights-error" role="status">
             <span>GitHub annotations unavailable.</span>
             <Button type="button" variant="ghost" size="sm" onClick={onRetryInsights}>Retry</Button>
           </div>
-        ) : insightsLoading ? <span className="sr-only" role="status">Loading GitHub annotations</span> : null}
+        </MotionCollapse>
+        {annotationsVisible && !insightsError && insightsLoading ? <span className="sr-only" role="status">Loading GitHub annotations</span> : null}
         {history.length === 0 ? (
           <div className="history-list" role={historyError ? "group" : "listbox"} aria-label="Commit history">
             {historyLoading ? (
@@ -12490,11 +12528,11 @@ const HistoryView = memo(function HistoryView({
         ) : (
           <>
             {historyLoading ? <span className="sr-only" role="status">Refreshing commit history</span> : null}
-            {historyError ? (
+            <MotionCollapse present={Boolean(historyError)}>
               <div className="history-refresh-error selectable-text" role="status">
                 Unable to load commit history: {historyError}
               </div>
-            ) : null}
+            </MotionCollapse>
             <FixedSizeVirtualList
               items={listRows}
               itemKey={getHistoryListRowKey}
@@ -12801,7 +12839,9 @@ function WorkflowRunsView({
               <WorkflowRunRow key={run.id} run={run} active={active} selected={selectedRun?.id === run.id} onSelect={setSelectedRun} />
             ))
           )}
-          {error && workflowRuns.length ? <GitHubFailureState failure={failure} fallback={error} stale onRetry={onRefresh} onConnect={onConnectGitHub} onReviewAccess={onReviewAccess} onCheckRemote={onCheckRemote} /> : null}
+          <MotionCollapse present={Boolean(error) && workflowRuns.length > 0}>
+            <GitHubFailureState failure={failure} fallback={error} stale onRetry={onRefresh} onConnect={onConnectGitHub} onReviewAccess={onReviewAccess} onCheckRemote={onCheckRemote} />
+          </MotionCollapse>
           <GitHubListFooter label="workflow runs" nextPage={nextPage} loading={loadingMore} error="" disabled={busy} onLoadMore={onLoadMore} />
         </div>
         <GitHubListCaption countLabel={countLabel} />
@@ -13049,7 +13089,9 @@ function PullRequestsView({
             />
           ))
         )}
-        {error && pullRequests.length ? <GitHubFailureState failure={failure} fallback={error} stale onRetry={onRefresh} onConnect={onConnectGitHub} onReviewAccess={onReviewAccess} onCheckRemote={onCheckRemote} /> : null}
+        <MotionCollapse present={Boolean(error) && pullRequests.length > 0}>
+          <GitHubFailureState failure={failure} fallback={error} stale onRetry={onRefresh} onConnect={onConnectGitHub} onReviewAccess={onReviewAccess} onCheckRemote={onCheckRemote} />
+        </MotionCollapse>
         <GitHubListFooter label="pull requests" nextPage={nextPage} loading={loadingMore} error="" disabled={busy} onLoadMore={onLoadMore} />
       </div>
       <GitHubListCaption countLabel={countLabel}>
@@ -13313,7 +13355,9 @@ function IssuesView({
             />
           ))
         )}
-        {error && issues.length ? <GitHubFailureState failure={failure} fallback={error} stale onRetry={onRefresh} onConnect={onConnectGitHub} onReviewAccess={onReviewAccess} onCheckRemote={onCheckRemote} /> : null}
+        <MotionCollapse present={Boolean(error) && issues.length > 0}>
+          <GitHubFailureState failure={failure} fallback={error} stale onRetry={onRefresh} onConnect={onConnectGitHub} onReviewAccess={onReviewAccess} onCheckRemote={onCheckRemote} />
+        </MotionCollapse>
         <GitHubListFooter label="issues" nextPage={nextPage} loading={loadingMore} error="" disabled={busy} onLoadMore={onLoadMore} />
       </div>
       <GitHubListCaption countLabel={countLabel}>
@@ -14644,7 +14688,7 @@ function CommitPanel({
           placeholder="Summarize staged changes..."
           onChange={(event) => onCommitMessageChange(event.target.value)}
         />
-        {commitMessageSuggestion ? (
+        <MotionCollapse present={Boolean(commitMessageSuggestion)}>
           <div
             className="commit-compose-band commit-suggestion-band"
             role="status"
@@ -14660,31 +14704,31 @@ function CommitPanel({
                 {commitMessage.trim() ? "Replace" : "Apply"}
               </Button>
             </div>
-            <p className="commit-suggestion-message selectable-text">{commitMessageSuggestion.message}</p>
+            <p className="commit-suggestion-message selectable-text">{commitMessageSuggestion?.message}</p>
             <p className="commit-suggestion-reason">
-              {commitMessageSuggestion.reason === "quick-commit-failed"
+              {commitMessageSuggestion?.reason === "quick-commit-failed"
                 ? "Quick Commit did not complete. This message is saved here for review and retry. Your draft has been preserved."
-                : commitMessageSuggestion.reason === "repository-changed"
+                : commitMessageSuggestion?.reason === "repository-changed"
                 ? "Staged changes changed while this message was being generated. Review it before replacing your draft."
                 : "Your draft changed while this message was being generated. Review it before replacing your draft."}
             </p>
           </div>
-        ) : null}
-        {generationError ? (
+        </MotionCollapse>
+        <MotionCollapse present={Boolean(generationError)}>
           <p className="commit-compose-band commit-error-band" role="alert">{generationError}</p>
-        ) : null}
-        {commitPushSafetyNotice ? (
+        </MotionCollapse>
+        <MotionCollapse present={Boolean(commitPushSafetyNotice)}>
           <div className="commit-compose-band commit-safety-band" role="alert">
             <ShieldAlert aria-hidden="true" />
-            <p className="min-w-0 flex-1">{commitPushSafetyNotice.message}</p>
-            {commitPushSafetyNotice.undoRequest ? (
+            <p className="min-w-0 flex-1">{commitPushSafetyNotice?.message}</p>
+            {commitPushSafetyNotice?.undoRequest ? (
               <Button type="button" variant="outline" size="xs" disabled={disabled} onClick={onUndoFailedCommitPush} className="shrink-0">
                 <RotateCcw />
                 Undo commit
               </Button>
             ) : null}
           </div>
-        ) : null}
+        </MotionCollapse>
         <div className="commit-compose-actions">
           <div className="commit-generate-group">
             <TooltipButton
@@ -14850,23 +14894,26 @@ function GenerateWithContextDialog({
             />
           </div>
 
-          {error ? <p className="dialog-error" role="alert">{error}</p> : null}
-
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={cancelStatus === "canceling"}
-              onClick={() => onOpenChange(false)}
-            >
-              {cancelStatus === "canceling" ? <Loader2 className="animate-spin" /> : null}
-              {cancelStatus === "canceling" ? "Stopping…" : generating ? "Stop" : "Cancel"}
-            </Button>
-            <Button type="submit" disabled={generating || context.trim().length === 0}>
-              {generating ? <Loader2 className="animate-spin" /> : <Sparkles />}
-              {generating ? "Generating…" : "Generate"}
-            </Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(error)} className="pb-4">
+              <p className="dialog-error" role="alert">{error}</p>
+            </MotionCollapse>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={cancelStatus === "canceling"}
+                onClick={() => onOpenChange(false)}
+              >
+                {cancelStatus === "canceling" ? <Loader2 className="animate-spin" /> : null}
+                {cancelStatus === "canceling" ? "Stopping…" : generating ? "Stop" : "Cancel"}
+              </Button>
+              <Button type="submit" disabled={generating || context.trim().length === 0}>
+                {generating ? <Loader2 className="animate-spin" /> : <Sparkles />}
+                {generating ? "Generating…" : "Generate"}
+              </Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>
@@ -14992,16 +15039,20 @@ function ResetCommitDialog({
               </>
             ) : null}
           </div>
-          {state.error ? <p className="dialog-error" role="alert">{state.error}</p> : null}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" variant={state.mode === "hard" ? "destructive" : "default"} disabled={saving || !branchName}>
-              {saving ? <Loader2 className="animate-spin" /> : <GitBranchIcon />}
-              {saving ? "Resetting branch…" : "Reset branch"}
-            </Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(state.error)} className="pb-3.5">
+              <p className="dialog-error" role="alert">{state.error}</p>
+            </MotionCollapse>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant={state.mode === "hard" ? "destructive" : "default"} disabled={saving || !branchName}>
+                {saving ? <Loader2 className="animate-spin" /> : <GitBranchIcon />}
+                {saving ? "Resetting branch…" : "Reset branch"}
+              </Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>
@@ -15043,20 +15094,24 @@ function ResetCommitFileDialog({
               rows={Math.max(1, Math.min(6, state.paths.length))}
             />
           </div>
-          {state.error ? <p className="dialog-error" role="alert">{state.error}</p> : null}
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={saving || state.paths.length === 0} onClick={onCopy}>
-              <Clipboard />
-              Copy paths
-            </Button>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" variant="destructive" disabled={saving || state.paths.length === 0}>
-              {saving ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-              {saving ? "Resetting files…" : "Reset files"}
-            </Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(state.error)} className="pb-3.5">
+              <p className="dialog-error" role="alert">{state.error}</p>
+            </MotionCollapse>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={saving || state.paths.length === 0} onClick={onCopy}>
+                <Clipboard />
+                Copy paths
+              </Button>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="destructive" disabled={saving || state.paths.length === 0}>
+                {saving ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+                {saving ? "Resetting files…" : "Reset files"}
+              </Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>
@@ -15086,16 +15141,20 @@ function RevertCommitDialog({
               Are you sure you want to create a new commit reversing all the changes in {commit ? getCommitSummaryLabel(commit) : "the selected commit"}?
             </DialogDescription>
           </DialogHeader>
-          {state.error ? <p className="dialog-error" role="alert">{state.error}</p> : null}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={saving}>
-              {saving ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-              {saving ? "Reversing commit…" : "Reverse commit"}
-            </Button>
-          </DialogFooter>
+          <div className="min-w-0">
+            <MotionCollapse present={Boolean(state.error)} className="pb-3.5">
+              <p className="dialog-error" role="alert">{state.error}</p>
+            </MotionCollapse>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving}>
+                {saving ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+                {saving ? "Reversing commit…" : "Reverse commit"}
+              </Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>
@@ -15346,14 +15405,20 @@ function CreatePullRequestDialog({
               </div>
             </div>
 
-            {templateUnavailable && !state.templatesLoading ? <p className="dialog-notice" data-tone="neutral" role="status">Select an available template or No template before generating. Your text is preserved.</p> : null}
+            <MotionCollapse present={Boolean(templateUnavailable && !state.templatesLoading)}>
+              <p className="dialog-notice" data-tone="neutral" role="status">Select an available template or No template before generating. Your text is preserved.</p>
+            </MotionCollapse>
             {state.templateError ? <div className="dialog-error flex items-center gap-2" role="alert">
               <span>{state.templateError}</span>
               <Button type="button" variant="outline" size="sm" disabled={busy || generating || state.templatesLoading}
                 onClick={() => onStateChange({ ...state, templateRequest: state.templateRequest + 1 })}>Retry</Button>
             </div> : null}
-            {state.draftSaveError ? <p className="dialog-error" role="alert">Unable to save this draft on this device. Keep this window open or copy your text.</p> : null}
-            {state.error ? <p className="dialog-error" role="alert">{state.error}</p> : null}
+            <MotionCollapse present={Boolean(state.draftSaveError)}>
+              <p className="dialog-error" role="alert">Unable to save this draft on this device. Keep this window open or copy your text.</p>
+            </MotionCollapse>
+            <MotionCollapse present={Boolean(state.error)}>
+              <p className="dialog-error" role="alert">{state.error}</p>
+            </MotionCollapse>
             {state.failure?.outcomeUnknown && !state.unknownOutcomeReviewed ? (
               <Button type="button" variant="outline" className="w-fit" onClick={onReviewUnknownOutcome}><ExternalLink />Open pull requests</Button>
             ) : null}

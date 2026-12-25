@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { GitOperationResult, GitStashCreateRequest, GitStashScope, GitStashSelection, GitStatusFile } from "../shared/types";
+import { MotionCollapse } from "./motion";
 
 export type StashCreateDraft = Omit<GitStashCreateRequest, "repoPath">;
 
@@ -162,7 +163,9 @@ export function StashComposerDialog({
             </fieldset>
 
             <p className="text-xs text-muted-foreground">Ignored files always stay in the working tree.</p>
-            {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+            <MotionCollapse present={Boolean(error)}>
+              <p className="dialog-error" role="alert">{error}</p>
+            </MotionCollapse>
           </div>
 
           <footer className="stash-composer-footer">

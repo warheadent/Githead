@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { formatOutcome, isActivityLogRunFailed, type ActivityLogBlock, type ActivityLogRun, type ActivityLogState } from "./activityLog";
 import { formatLocaleDateTime, formatLocaleTime } from "./relativeTime";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
+import { MotionPresence } from "./motion";
 
 type LogRow = { key: string; block: ActivityLogBlock; run?: never } | { key: string; run: ActivityLogRun; block?: never };
 interface PositionedRow { row: LogRow; top: number; height: number }
@@ -263,7 +264,7 @@ export function ActivityLogOutput({ log, wrapLines, onCopyRun, runId = null }: {
         ))}
       </div> : <div className="activity-log-empty">No command output yet.</div>}
     </div>
-    {!following && rows.length > 0 ? <Button type="button" className="activity-log-jump" variant="outline" size="sm" onClick={() => {
+    <MotionPresence present={!following && rows.length > 0} className="activity-log-jump" initial={false} initialY={4}><Button type="button" variant="outline" size="sm" onClick={() => {
       const output = outputRef.current;
       if (output) output.scrollTop = output.scrollHeight;
       setFollowing(true);
@@ -271,7 +272,7 @@ export function ActivityLogOutput({ log, wrapLines, onCopyRun, runId = null }: {
         const top = output?.scrollTop ?? 0;
         return current.top === top ? current : { ...current, top };
       });
-    }}><ArrowDown />Jump to latest</Button> : null}
+    }}><ArrowDown />Jump to latest</Button></MotionPresence>
   </>;
 }
 

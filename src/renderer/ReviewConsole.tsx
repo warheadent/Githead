@@ -52,6 +52,7 @@ import {
   type StateBadgeTone
 } from "./GitHubDetailStatus";
 import { formatDateTime, formatRelativeDate } from "./relativeTime";
+import { MotionCollapse } from "./motion";
 
 const MarkdownPreview = lazy(() => import("./MarkdownPreview.js").then((module) => ({ default: module.MarkdownPreview })));
 
@@ -244,7 +245,7 @@ export function ReviewConsole({
       )}
 
       <div className="review-console-mutation" aria-live="polite" aria-atomic="true">
-        {mutation.error ? <p role="alert">{mutation.error}</p> : null}
+        <MotionCollapse present={Boolean(mutation.error)}><p role="alert">{mutation.error}</p></MotionCollapse>
         <span className="sr-only">{mutation.message}</span>
       </div>
 
