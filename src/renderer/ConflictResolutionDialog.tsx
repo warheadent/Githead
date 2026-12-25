@@ -47,41 +47,69 @@ export function ConflictResolutionDialog({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [reloadGeneration, setReloadGeneration] = useState(0);
+  const [notice, setNotice] = useState("");
   const loadGeneration = useRef(0);
+  /** Unsaved results by path, with the working file each one was based on. */
+  const drafts = useRef(new Map<string, { text: string; workingHash: string }>());
+  /** The path whose editor is on screen, so a refresh can load behind it. */
+  const loadedPath = useRef<string | null>(null);
   const conflictedPaths = operation?.conflictedPaths ?? [];
+  const operationKind = operation?.kind;
+  const operationStateId = operation?.stateId;
+  const active = open && Boolean(operation);
 
   useEffect(() => {
-    if (!open) return;
-    if (initialPath && conflictedPaths.includes(initialPath)) {
-      setSelectedPath(initialPath);
-      return;
-    }
-    if (!conflictedPaths.includes(selectedPath)) setSelectedPath(conflictedPaths[0] ?? "");
+    if (open && initialPath) setSelectedPath(initialPath);
+  }, [initialPath, open]);
+
+  useEffect(() => {
+    if (!open || conflictedPaths.includes(selectedPath)) return;
+    setSelectedPath(initialPath && conflictedPaths.includes(initialPath) ? initialPath : conflictedPaths[0] ?? "");
   }, [conflictedPaths, initialPath, open, selectedPath]);
+
+  useEffect(() => {
+    if (!active) return;
+    return () => {
+      drafts.current.clear();
+      loadedPath.current = null;
+    };
+  }, [active, repoPath]);
 
   useEffect(() => {
     if (open && operation && conflictedPaths.length === 0) onOpenChange(false);
   }, [conflictedPaths.length, onOpenChange, open, operation]);
 
   useEffect(() => {
-    if (!open || !operation || !selectedPath) return;
+    if (!open || !operationKind || !operationStateId || !selectedPath) return;
     const generation = ++loadGeneration.current;
     const requestId = `conflict-resolution:${generation}:${Date.now()}`;
-    setLoading(true);
-    setError("");
-    setResolution(null);
+    // A repository refresh reloads the file on screen. Keep its editor mounted so typing is not interrupted.
+    if (loadedPath.current !== selectedPath) {
+      loadedPath.current = null;
+      setLoading(true);
+      setResolution(null);
+      setNotice("");
+      setError("");
+    }
     void window.githead.getConflictResolution({
       repoPath,
       path: selectedPath,
-      expectedKind: operation.kind,
-      expectedStateId: operation.stateId,
+      expectedKind: operationKind,
+      expectedStateId: operationStateId,
       requestId
     }).then((next) => {
       if (generation !== loadGeneration.current) return;
       setResolution(next);
       if (next.outcome === "ready") {
-        setResultText(next.workingText ?? "");
+        const draft = drafts.current.get(selectedPath);
+        loadedPath.current = selectedPath;
+        setError("");
+        setResultText(draft?.text ?? next.workingText ?? "");
+        setNotice(draft && draft.workingHash !== next.workingHash
+          ? "This file changed on disk after you started editing. Your edits are kept, and saving replaces the version on disk. Select Reload to discard your edits and load that version."
+          : "");
       } else {
+        loadedPath.current = null;
         setResultText("");
         setError(next.message);
       }
@@ -95,7 +123,20 @@ export function ConflictResolutionDialog({
       if (generation === loadGeneration.current) loadGeneration.current += 1;
       void window.githead.cancelRepositoryRead({ requestId }).catch(() => undefined);
     };
-  }, [open, operation, reloadGeneration, repoPath, selectedPath]);
+  }, [open, operationKind, operationStateId, reloadGeneration, repoPath, selectedPath]);
+
+  const editResult = useCallback((text: string): void => {
+    setResultText(text);
+    if (!resolution?.workingHash) return;
+    const draft = drafts.current.get(selectedPath);
+    drafts.current.set(selectedPath, { text, workingHash: draft?.workingHash ?? resolution.workingHash });
+  }, [resolution?.workingHash, selectedPath]);
+
+  const reload = useCallback((): void => {
+    drafts.current.delete(selectedPath);
+    loadedPath.current = null;
+    setReloadGeneration((value) => value + 1);
+  }, [selectedPath]);
 
   const hasMarkers = containsGitConflictMarkers(resultText);
   const ready = resolution?.outcome === "ready" && Boolean(resolution.workingHash);
@@ -119,8 +160,12 @@ export function ConflictResolutionDialog({
       if (/changed|reload/i.test(saveError)) setReloadGeneration((value) => value + 1);
       return;
     }
-    onOpenChange(false);
-  }, [hasMarkers, onOpenChange, onSave, operation, repoPath, resolution?.workingHash, resultText, selectedPath]);
+    drafts.current.delete(selectedPath);
+    // Closing discards every draft, so move on to a file that still has unsaved edits.
+    const nextDraft = conflictedPaths.find((filePath) => drafts.current.has(filePath));
+    if (nextDraft) setSelectedPath(nextDraft);
+    else onOpenChange(false);
+  }, [conflictedPaths, hasMarkers, onOpenChange, onSave, operation, repoPath, resolution?.workingHash, resultText, selectedPath]);
 
   return (
     <Dialog open={open && Boolean(operation)} onOpenChange={(nextOpen) => { if (!busy) onOpenChange(nextOpen); }}>
@@ -170,7 +215,7 @@ export function ConflictResolutionDialog({
                 Compare both sides, edit the result, then stage it. Nothing is selected automatically.
               </p>
               <div className="flex shrink-0 items-center gap-2">
-                <Button type="button" size="sm" variant="ghost" disabled={busy || loading} onClick={() => setReloadGeneration((value) => value + 1)}>
+                <Button type="button" size="sm" variant="ghost" disabled={busy || loading} onClick={reload}>
                   <RefreshCw />Reload
                 </Button>
                 <Button type="button" size="sm" variant="outline" disabled={busy || !selectedPath} onClick={() => onOpenFile(selectedPath)}>
@@ -205,16 +250,16 @@ export function ConflictResolutionDialog({
                     </span>
                   </div>
                   <div className="grid h-10 grid-cols-3 items-center gap-1 border-b px-3">
-                    <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => setResultText(resolution.currentText ?? "")}>Use current</Button>
-                    <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => setResultText(joinConflictSides(resolution.currentText, resolution.incomingText))}>Use both</Button>
-                    <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => setResultText(resolution.incomingText ?? "")}>Use incoming</Button>
+                    <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => editResult(resolution.currentText ?? "")}>Use current</Button>
+                    <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => editResult(joinConflictSides(resolution.currentText, resolution.incomingText))}>Use both</Button>
+                    <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => editResult(resolution.incomingText ?? "")}>Use incoming</Button>
                   </div>
                   <ConflictResultEditor
                     filePath={selectedPath}
                     baseText={resolution.baseText}
                     value={resultText}
                     disabled={busy}
-                    onChange={setResultText}
+                    onChange={editResult}
                   />
                 </section>
 
@@ -245,7 +290,8 @@ export function ConflictResolutionDialog({
         <footer className="flex items-center justify-between gap-4 border-t px-5 py-3">
           <div className="min-w-0">
             {error && ready ? <p className="dialog-error whitespace-pre-wrap" role="alert">{error}</p> : null}
-            {!error && ready ? (
+            {!error && notice && ready ? <p className="text-xs text-status-modified" role="alert">{notice}</p> : null}
+            {!error && !notice && ready ? (
               <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 {hasMarkers
                   ? <><FileWarning className="size-3.5 text-status-modified" aria-hidden="true" />Remove every conflict marker before staging.</>
