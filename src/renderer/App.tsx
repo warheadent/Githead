@@ -12807,7 +12807,10 @@ function PullRequestsView({
   onCreatePullRequest: () => void;
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
-  const [selectedPullRequest, setSelectedPullRequest] = useState<GitHubPullRequest | null>(null);
+  // A selected row holds its own description, so it must not outlive its repository or GitHub account.
+  const scope = `${summary?.repoPath ?? ""}\0${repository?.fullName ?? ""}\0${gitHubQueryStore.getClearCount()}`;
+  const [selection, setSelection] = useState<{ scope: string; pullRequest: GitHubPullRequest } | null>(null);
+  const selectedPullRequest = selection?.scope === scope ? selection.pullRequest : null;
   const filtered = Object.keys(query).some((key) => !["sort", "direction"].includes(key)) || query.sort !== "updated" || query.direction !== "desc";
   const countLabel = loaded ? (filtered && totalCount !== null ? `${totalCount} matching` : formatLoadedCount(pullRequests.length, openCount, "open pull request", "open pull requests")) : "-";
   const activeFilterCount = Object.entries(query).filter(([key, value]) => !["search", "sort", "direction"].includes(key) && value !== undefined && value !== "").length;
@@ -12822,11 +12825,11 @@ function PullRequestsView({
     else onQueryChange({ ...DEFAULT_PULL_REQUEST_QUERY });
   };
   useEffect(() => {
-    setSelectedPullRequest(null);
-  }, [summary?.repoPath]);
+    setSelection(null);
+  }, [scope]);
   const closeDetail = (): void => {
     const number = selectedPullRequest?.number;
-    setSelectedPullRequest(null);
+    setSelection(null);
     if (number !== undefined) focusGitHubRowLater(`pullRequest:${number}`);
   };
 
@@ -12873,7 +12876,7 @@ function PullRequestsView({
               key={pullRequest.number}
               pullRequest={pullRequest}
               selected={selectedPullRequest?.number === pullRequest.number}
-              onSelect={setSelectedPullRequest}
+              onSelect={(selected) => setSelection({ scope, pullRequest: selected })}
             />
           ))
         )}

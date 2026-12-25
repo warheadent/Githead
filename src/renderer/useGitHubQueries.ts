@@ -224,7 +224,7 @@ function usePagedQuery<T>(repository: GitHubRepositoryScope | null, resource: Pa
   const lastLoadedPage = useRef(1);
   const canonicalQuery = canonicalPageQuery(resource, query);
   const queryKey = JSON.stringify(canonicalQuery);
-  const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${queryKey}` : "";
+  const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${gitHubQueryStore.getClearCount()}\0${queryKey}` : "";
   useEffect(() => {
     generation.current += 1;
     busy.current = false;
