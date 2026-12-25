@@ -567,4 +567,32 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
       }
     });
   });
+
+  it("allows staging beside a fetch only when nothing the fetch runs could touch the index", async () => {
+    const repo = path.join(directory, "beside-fetch");
+    await initRepo(repo, { "a.txt": "a\n" });
+    const allowed = () => service([]).fetchLeavesIndexAlone(repo);
+    // Sample hooks, which Git installs by default, never run.
+    await expect(allowed()).resolves.toBe(true);
+
+    const hook = path.join(repo, ".git", "hooks", "reference-transaction");
+    await fs.mkdir(path.dirname(hook), { recursive: true });
+    await fs.writeFile(hook, "#!/bin/sh\n");
+    await expect(allowed()).resolves.toBe(false);
+    await fs.rm(hook);
+
+    await write(repo, "shared-hooks/pre-auto-gc", "#!/bin/sh\n");
+    git(repo, ["config", "core.hooksPath", "shared-hooks"]);
+    await expect(allowed()).resolves.toBe(false);
+    git(repo, ["config", "core.hooksPath", "missing-hooks"]);
+    await expect(allowed()).resolves.toBe(true);
+
+    for (const [key, value] of [["hook.audit.event", "reference-transaction"], ["gc.pruneExpire", "now"]] as const) {
+      git(repo, ["config", key, value]);
+      await expect(allowed(), key).resolves.toBe(false);
+      git(repo, ["config", "--unset", key]);
+    }
+    await expect(allowed()).resolves.toBe(true);
+    await expect(service([]).fetchLeavesIndexAlone(path.join(directory, "no-such-repository"))).resolves.toBe(false);
+  });
 });

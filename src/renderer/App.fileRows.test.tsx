@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { createStatusFile, createSummary, emitRepoChanged, flushRendererAsync, githead } from "./AppTestHarness";
+import { createOperationResult, createStatusFile, createSummary, defer, emitRepoChanged, flushRendererAsync, githead } from "./AppTestHarness";
 import { App } from "./App";
 
 // Each row renders one tooltip target with its path, so the calls for a path count the renders of that row.
@@ -46,6 +46,22 @@ describe("changed file rows", () => {
     // A shorter list changes the size that each row announces.
     fireEvent.change(screen.getByRole("textbox", { name: "Search changed files" }), { target: { value: "d.ts" } });
     expect(row("d.ts").getAttribute("aria-setsize")).toBe("1");
+  });
+
+  it("disables and enables a row's stage button when only staging is blocked", async () => {
+    const staging = defer<Awaited<ReturnType<typeof githead.stageFiles>>>();
+    vi.mocked(githead.runGitAction).mockReturnValueOnce(new Promise(() => undefined));
+    vi.mocked(githead.stageFiles).mockReturnValueOnce(staging.promise);
+    const isDisabled = (name: string): boolean => screen.getByRole("button", { name }).hasAttribute("disabled");
+    // The fetch disables everything but staging, so from here only staging changes for the row of d.ts.
+    fireEvent.click(screen.getByRole("button", { name: /^Fetch/ }));
+    await waitFor(() => expect(isDisabled("Discard changes in d.ts")).toBe(true));
+    expect(isDisabled("Stage d.ts")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Stage a.ts" }));
+    await waitFor(() => expect(isDisabled("Stage d.ts")).toBe(true));
+    await act(async () => { staging.resolve(createOperationResult()); });
+    await waitFor(() => expect(isDisabled("Stage d.ts")).toBe(false));
+    expect(isDisabled("Discard changes in d.ts")).toBe(true);
   });
 
   it("acts on the current selection and status from a row that did not render again", async () => {

@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { GitFileDiff } from "../shared/types";
 import { parseUnifiedDiff } from "../shared/diffParser";
-import { readLargeUntrackedFileDiff } from "./gitLargeNewFileDiff";
+import { LARGE_FILE_MIN_BYTES, readLargeUntrackedFileDiff } from "./gitLargeNewFileDiff";
 import { GitService } from "./gitService";
 import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
@@ -72,6 +72,11 @@ function lines(ending = "\n", bytes = LIMIT + 100_000): Buffer {
   return Buffer.from(parts.join(""));
 }
 
+/** Repeats content past the minimum size, so its first bytes stay the same. */
+function enlarge(content: Buffer): Buffer {
+  return Buffer.concat(Array<Buffer>(Math.floor(LARGE_FILE_MIN_BYTES / content.length) + 1).fill(content));
+}
+
 function withByte(content: Buffer, offset: number, value: number): Buffer {
   const copy = Buffer.from(content);
   copy[offset] = value;
@@ -123,20 +128,22 @@ interface Case {
   config?: Record<string, string>;
   executable?: boolean;
   posixOnly?: boolean;
+  exactSize?: boolean;
   /** Whether Git still reads the whole file. */
   git: boolean;
   kind?: "binary";
 }
 
 const text = lines();
+const largeText = enlarge(text);
 const crlf = lines("\r\n");
 const threeByte = Buffer.from("漢字かな交じり文".repeat(12).concat("\n").repeat(4_000));
 const emoji = Buffer.from("x😀".repeat(20).concat("\n").repeat(9_000));
 
 const cases: Case[] = [
   { name: "plain text", content: text, git: false },
-  { name: "one byte over the limit", content: text.subarray(0, LIMIT + 1), git: false },
-  { name: "exactly the limit", content: text.subarray(0, LIMIT), git: true },
+  { name: "one byte over the minimum size", content: enlarge(text).subarray(0, LARGE_FILE_MIN_BYTES + 1), exactSize: true, git: false },
+  { name: "exactly the minimum size", content: enlarge(text).subarray(0, LARGE_FILE_MIN_BYTES), exactSize: true, git: true },
   { name: "no trailing newline", content: text.subarray(0, text.length - 3), git: false },
   { name: "blank lines only", content: Buffer.alloc(LIMIT + 10, "\n"), git: false },
   { name: "lines that look like diff headers", content: Buffer.from("++ b/x\n-- a/x\n@@ -1 +1 @@\ndiff --git a/x b/x\nBinary files a and b differ\n".repeat(16_000)), git: false },
@@ -204,7 +211,7 @@ describe.concurrent("large new file diffs match Git", () => {
       for (const [key, value] of Object.entries(testCase.config ?? {})) await git(repo, "config", key, value);
       if (testCase.attributes) await fs.writeFile(path.join(repo, ".gitattributes"), `${testCase.attributes}\n`);
       await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
-      await fs.writeFile(path.join(repo, file), testCase.content, { mode: testCase.executable ? 0o755 : 0o644 });
+      await fs.writeFile(path.join(repo, file), testCase.exactSize ? testCase.content : enlarge(testCase.content), { mode: testCase.executable ? 0o755 : 0o644 });
 
       const { usedGit, diff } = await compareWithGit(repo, file);
       expect(usedGit).toBe(testCase.git);
@@ -217,7 +224,7 @@ describe("large new file diffs", () => {
   it("leaves small files, staged files, and symlinks to Git", async () => {
     const repo = await createRepo();
     await fs.writeFile(path.join(repo, "small.txt"), "small\n");
-    await fs.writeFile(path.join(repo, "staged.txt"), text);
+    await fs.writeFile(path.join(repo, "staged.txt"), largeText);
     await git(repo, "add", "staged.txt");
     for (const [file, side] of [["small.txt", "unstaged"], ["staged.txt", "staged"]] as const) {
       const runner = new RecordingRunner();
@@ -227,7 +234,7 @@ describe("large new file diffs", () => {
     }
 
     if (!posix) return;
-    await fs.writeFile(path.join(root, "outside.txt"), text);
+    await fs.writeFile(path.join(root, "outside.txt"), largeText);
     await fs.symlink(path.join(root, "outside.txt"), path.join(repo, "link.txt"));
     const link = await compareWithGit(repo, "link.txt");
     expect(link.usedGit).toBe(true);
@@ -236,7 +243,7 @@ describe("large new file diffs", () => {
 
   it("does not show a file outside the repository", async () => {
     const repo = await createRepo();
-    await fs.writeFile(path.join(root, "secret.txt"), text);
+    await fs.writeFile(path.join(root, "secret.txt"), largeText);
     const diff = await new GitService(new RecordingRunner()).getFileDiff({ repoPath: repo, path: "../secret.txt", side: "unstaged" });
     expect(JSON.stringify(diff)).not.toContain("some value for this row");
   });
@@ -254,14 +261,14 @@ describe("large new file diffs", () => {
       return stats;
     }) as typeof fs.lstat);
 
-    await fs.writeFile(file, text);
+    await fs.writeFile(file, largeText);
     expect(await read()).toMatchObject({ exitCode: 0, stdoutTruncated: true });
-    afterLstat(() => fs.appendFile(file, text));
+    afterLstat(() => fs.appendFile(file, largeText));
     expect(await read()).toMatchObject({ exitCode: 0, stdoutTruncated: true });
     afterLstat(() => fs.truncate(file, 100));
     expect(await read()).toBeNull();
 
-    await fs.writeFile(file, text);
+    await fs.writeFile(file, largeText);
     vi.spyOn(fs, "open").mockImplementationOnce(async (...args) => {
       const handle = await open(...args);
       const stat = handle.stat.bind(handle);
@@ -274,18 +281,18 @@ describe("large new file diffs", () => {
     });
     expect(await read()).toBeNull();
 
-    await fs.writeFile(file, text);
+    await fs.writeFile(file, largeText);
     afterLstat(() => fs.rm(file));
     expect(await read()).toBeNull();
     expect(await read()).toBeNull();
 
     if (!posix) return;
-    await fs.writeFile(path.join(root, "target.txt"), text);
-    await fs.writeFile(file, text);
+    await fs.writeFile(path.join(root, "target.txt"), largeText);
+    await fs.writeFile(file, largeText);
     afterLstat(async () => { await fs.rm(file); await fs.symlink(path.join(root, "target.txt"), file); });
     expect(await read()).toBeNull();
     await fs.rm(file);
-    await fs.writeFile(file, text);
+    await fs.writeFile(file, largeText);
     afterLstat(async () => { await fs.rm(file); execFileSync("mkfifo", [file]); });
     expect(await read()).toBeNull();
     expect(await read()).toBeNull();
@@ -293,7 +300,7 @@ describe("large new file diffs", () => {
 
   it("falls back when an attribute or settings read fails or throws", async () => {
     const repo = await createRepo();
-    await fs.writeFile(path.join(repo, "data.txt"), text);
+    await fs.writeFile(path.join(repo, "data.txt"), largeText);
     for (const command of ["check-attr", "config", "-"]) {
       for (const fail of [async () => ({ exitCode: 128, stdout: "", stderr: "" }), async () => { throw new Error("spawn failed"); }]) {
         const inner = new NodeProcessRunner();
@@ -305,8 +312,8 @@ describe("large new file diffs", () => {
 
   it("makes a diff that Git refuses to apply, and leaves commit plans complete", async () => {
     const repo = await createRepo();
-    const oneLine = Buffer.alloc(LIMIT + 9, "x");
-    for (const [name, content] of [["data.txt", text], ["line.txt", oneLine]] as const) {
+    const oneLine = Buffer.alloc(LARGE_FILE_MIN_BYTES + 9, "x");
+    for (const [name, content] of [["data.txt", largeText], ["line.txt", oneLine]] as const) {
       await fs.writeFile(path.join(repo, name), content);
       const service = new GitService(new NodeProcessRunner());
       const diff = await service.getFileDiff({ repoPath: repo, path: name, side: "unstaged" });

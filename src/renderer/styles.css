@@ -8630,6 +8630,19 @@ textarea,
   font-size: 0.75rem;
 }
 
+/* Below a description that is shown before the rest has loaded. */
+.review-console-loading[data-preview] {
+  min-height: 0;
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  padding: 10px 16px;
+}
+
+.review-console-stale-error[data-preview] {
+  border-top: 1px solid color-mix(in oklab, var(--destructive) 30%, var(--border));
+  border-bottom: 0;
+}
+
 /* Main column plus the 240px facts column. Below 620px the facts stack under the main column. */
 .github-detail-body {
   display: grid;
