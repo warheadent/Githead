@@ -8383,6 +8383,13 @@ textarea,
   margin: 4px 0;
 }
 
+/* Below known rows it stays in view, so a cached list never looks current. */
+.github-list > .github-failure[data-stale="true"] {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+}
+
 .github-failure-body {
   display: grid;
   min-width: 0;
