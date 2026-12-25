@@ -63,6 +63,7 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
   const maxEntries = options.maxEntries ?? 100;
   let disposed = false;
   let requestSequence = 0;
+  let clearCount = 0;
 
   const notify = (entry: Entry): void => entry.listeners.forEach((listener) => listener());
   const touch = (entry: Entry): void => { entry.lastAccess = now(); };
@@ -155,7 +156,9 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
     },
     invalidate(matcher: GitHubQueryMatcher): void { for (const entry of entries.values()) if (matches(entry, matcher) && !entry.snapshot.isStale) { entry.snapshot = { ...entry.snapshot, isStale: true }; notify(entry); } },
     clearRepository(repository: GitHubRepositoryScope): void { for (const [key, entry] of entries) if (matches(entry, { repository })) { entry.generation++; entry.interrupt?.(); entries.delete(key); } },
-    clear(): void { for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); } entries.clear(); },
+    /** Changes when everything is cleared, as after a GitHub account change. Data loaded before that must not be shown. */
+    getClearCount(): number { return clearCount; },
+    clear(): void { clearCount++; for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); } entries.clear(); },
     dispose(): void { disposed = true; for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); entry.listeners.clear(); } entries.clear(); }
   };
 }

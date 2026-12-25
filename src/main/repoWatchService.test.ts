@@ -46,7 +46,7 @@ const repoPath = "D:\\Repo";
 const gitDir = "D:\\Repo\\.git";
 const metadataTargets: RepoWatchTarget[] = [
   { path: repoPath, recursive: true, kind: "content" },
-  { path: gitDir, recursive: false, kind: "metadata" },
+  { path: gitDir, recursive: false, kind: "metadata", ownGitDir: true },
   { path: "D:\\Repo\\.git\\refs", recursive: true, kind: "metadata" }
 ];
 
@@ -125,16 +125,104 @@ describe("RepoWatchService", () => {
     expect(fixture.send).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the full debounce for repository metadata changes", async () => {
-    const fixture = createWatchFixture();
-    fixture.service.watchRepo(repoPath, metadataTargets);
-    await settle();
+  describe("Git commands run outside the app", () => {
+    const root = path.resolve("repo");
+    const ownGitDir = path.join(root, ".git", "worktrees", "linked");
+    const commonDir = path.join(root, ".git");
+    const refsDir = path.join(commonDir, "refs");
+    const targets: RepoWatchTarget[] = [
+      { path: root, recursive: true, kind: "content" },
+      { path: ownGitDir, recursive: false, kind: "metadata", ownGitDir: true },
+      { path: commonDir, recursive: false, kind: "metadata" },
+      { path: refsDir, recursive: true, kind: "metadata" }
+    ];
 
-    fixture.metadata(gitDir).listener("change", "HEAD");
-    await vi.advanceTimersByTimeAsync(749);
-    expect(fixture.send).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(fixture.send).toHaveBeenLastCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem-metadata" }));
+    async function watchGit(options: Partial<RepoWatchServiceOptions> = {}): Promise<WatchFixture> {
+      const fixture = createWatchFixture({ pathExists: () => false, ...options });
+      fixture.service.watchRepo(root, targets);
+      await settle();
+      return fixture;
+    }
+    const reasons = (fixture: WatchFixture): string[] => fixture.send.mock.calls.map(([, event]) => (event as { reason: string }).reason);
+
+    it.each([
+      ["a branch switch", ownGitDir, "HEAD", "filesystem-metadata"],
+      ["a commit", refsDir, path.join("heads", "main"), "filesystem-metadata"],
+      ["git add", ownGitDir, "index", "filesystem"]
+    ])("reports %s quickly and once", async (_name, watched, filename, reason) => {
+      const fixture = await watchGit();
+      fixture.metadata(watched).listener("rename", `${filename}.lock`);
+      fixture.metadata(watched).listener("rename", filename);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(fixture.send).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reasons(fixture)).toEqual([reason]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fixture.send).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["FETCH_HEAD", commonDir],
+      ["COMMIT_EDITMSG", ownGitDir],
+      ["HEAD.lock", ownGitDir],
+      [path.join("heads", "main.lock"), refsDir]
+    ])("waits out the full debounce for %s, which Git writes before it finishes", async (filename, watched) => {
+      const fixture = await watchGit();
+      fixture.metadata(watched).listener("change", filename);
+      await vi.advanceTimersByTimeAsync(749);
+      expect(fixture.send).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+    });
+
+    it("reports a commit's index and ref together as one metadata change", async () => {
+      const fixture = await watchGit();
+      fixture.metadata(refsDir).listener("rename", path.join("heads", "main"));
+      fixture.metadata(ownGitDir).listener("rename", "index");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+    });
+
+    it.each(["index.lock", "rebase-merge", "rebase-apply"])("keeps the full debounce while %s exists", async (busy) => {
+      const fixture = await watchGit({ pathExists: (candidate) => candidate === path.join(ownGitDir, busy) });
+      // Rebase steps 200 ms apart, in the pause of which a quick report would fire.
+      for (let step = 0; step < 5; step += 1) {
+        fixture.metadata(ownGitDir).listener("rename", "HEAD");
+        fixture.metadata(ownGitDir).listener("rename", "index");
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      expect(fixture.send).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(550);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+    });
+
+    it("drops index writes by the app and keeps the full debounce for its ref updates", async () => {
+      let appWriting = true;
+      const fixture = await watchGit({ isAppWriting: () => appWriting });
+      fixture.metadata(ownGitDir).listener("rename", "index");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fixture.send).not.toHaveBeenCalled();
+
+      fixture.metadata(refsDir).listener("rename", path.join("heads", "main"));
+      await vi.advanceTimersByTimeAsync(749);
+      expect(fixture.send).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+
+      appWriting = false;
+      await vi.advanceTimersByTimeAsync(750);
+      fixture.metadata(ownGitDir).listener("rename", "index");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata", "filesystem"]);
+    });
+
+    it("ignores the main worktree's index while a linked worktree is open", async () => {
+      const fixture = await watchGit();
+      fixture.metadata(commonDir).listener("rename", "index");
+      fixture.metadata(ownGitDir).listener("rename", "index.lock");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fixture.send).not.toHaveBeenCalled();
+    });
   });
 
   it("bounds sustained activity with max wait and emits one final settled notification", async () => {
@@ -267,7 +355,7 @@ describe("RepoWatchService", () => {
     }
   );
 
-  it.each(["index", "index.lock", "objects", "logs"])("ignores noisy git dir writes for %s", async (filename) => {
+  it.each(["index.lock", "objects", "logs"])("ignores noisy git dir writes for %s", async (filename) => {
     const fixture = createWatchFixture();
     fixture.service.watchRepo(repoPath, metadataTargets);
     await settle();

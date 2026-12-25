@@ -43,7 +43,8 @@ export class RepositorySnapshotCache {
       ? { ...snapshot.selection, paths: snapshot.selection.paths.filter((path) => filePaths.has(path)) }
       : null;
     const entry: StoredSnapshot = {
-      summary: { ...snapshot.summary, files, ...(retainStatus && snapshot.summary.submodules ? { submodules: snapshot.summary.submodules.slice() } : { submodules: [] }) },
+      // Without its files the summary would look clean. A failed read is tried again on return.
+      summary: { ...snapshot.summary, files, statusUnread: retainStatus && !snapshot.summary.statusUnread ? null : { error: null }, ...(retainStatus && snapshot.summary.submodules ? { submodules: snapshot.summary.submodules.slice() } : { submodules: [] }) },
       history,
       historyTipsToken: snapshot.historyTipsToken,
       historyHasMore: snapshot.historyHasMore || snapshot.history.length > history.length,

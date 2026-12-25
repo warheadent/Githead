@@ -3,13 +3,19 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ProcessResult, ProcessRunner, ProcessRunOptions } from "./processRunner";
 
+/**
+ * The prefix read runs three Git commands instead of one, so one diff of the
+ * whole file is faster up to about 2 MB (1 MB: 29 vs 42 ms, 4 MB: 100 vs 52 ms).
+ */
+export const LARGE_FILE_MIN_BYTES = 2 * 1024 * 1024;
+
 /** Attributes that change what Git compares, or whether it shows text at all. */
 const CONTENT_ATTRIBUTES = ["diff", "filter", "ident", "working-tree-encoding"];
 
 /**
- * Reads the viewer diff of an untracked file that is larger than the viewer
- * limit. Git compares a whole file before it prints anything, so this gives Git
- * only the bytes that the viewer can show.
+ * Reads the viewer diff of an untracked file over LARGE_FILE_MIN_BYTES. Git
+ * compares a whole file before it prints anything, so this gives Git only the
+ * bytes that the viewer can show.
  *
  * The result is always a truncated diff without file headers: the viewer does
  * not show them, and Git refuses to apply a patch that has none. Null means the
@@ -57,9 +63,9 @@ function isPlainText(bytes: Buffer): boolean {
   return true;
 }
 
-/** Reads the first bytes of a regular file, or null when it is not larger than that. */
+/** Reads the first bytes of a large regular file, or null for any other file. */
 async function readLargeFilePrefix(absolutePath: string, limitBytes: number): Promise<Buffer | null> {
-  const isLarge = (stats: Stats): boolean => stats.isFile() && stats.size > limitBytes;
+  const isLarge = (stats: Stats): boolean => stats.isFile() && stats.size > Math.max(LARGE_FILE_MIN_BYTES, limitBytes);
   if (!isLarge(await fs.lstat(absolutePath))) return null;
   // The path can be replaced after lstat: never follow a symlink or wait for a FIFO's writer.
   // Windows has neither flag.
