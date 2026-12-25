@@ -8,15 +8,6 @@ const nodeModules = new Set([
   ...builtinModules.map((moduleName) => `node:${moduleName}`)
 ]);
 
-// CommonJS output has no `import.meta`. These two files only use it in code Githead does not
-// need: Sentry's search for its own preload script, which `src/main/preload.ts` loads instead,
-// and Vite's browser module preloading.
-function isExpectedImportMetaWarning(warning: { code?: string; id?: string; loc?: { file?: string } }): boolean {
-  const file = warning.loc?.file ?? warning.id ?? "";
-  return warning.code === "EMPTY_IMPORT_META"
-    && /@sentry\/electron\/esm\/main\/integrations\/preload-injection\.js$|vite\/preload-helper\.js$/.test(file.replaceAll("\\", "/"));
-}
-
 export default defineConfig({
   plugins: [createSentryVitePlugin("dist/main/**/*.map")],
   define: {
@@ -38,9 +29,6 @@ export default defineConfig({
     // Bundled packages do not ship their own license files, so list them in one file.
     license: { fileName: "third-party-licenses.md" },
     rollupOptions: {
-      onwarn: (warning, warn) => {
-        if (!isExpectedImportMetaWarning(warning)) warn(warning);
-      },
       input: {
         bootstrap: path.resolve(__dirname, "src/main/bootstrap.ts"),
         main: path.resolve(__dirname, "src/main/main.ts"),
