@@ -72,7 +72,8 @@ function shortenDiff(text: string): string {
 
 /** Prepares a diff that arrives in chunks, without holding all of a large one. */
 export class MessageDiffReader {
-  private readonly hash = createHash("sha256");
+  /** Only notices a changed diff; SHA-1 is the fastest choice for that. */
+  private readonly hash = createHash("sha1");
   private text = "";
   private shortened = false;
   private shortenAt: number;

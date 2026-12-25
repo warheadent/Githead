@@ -35,7 +35,7 @@ async function expectSampleMatches() {
   });
   expect(streamed).toEqual({ ...whole, stdout: "" });
   const { digest, ...actual } = reader.finish();
-  expect(digest).toBe(createHash("sha256").update(whole.stdout).digest("hex"));
+  expect(digest).toBe(createHash("sha1").update(whole.stdout).digest("hex"));
   const expected = prepareMessageDiff(whole.stdout.trim());
   expect(actual.warning).toBe(expected.warning);
   expect(actual.text === expected.text).toBe(true);
