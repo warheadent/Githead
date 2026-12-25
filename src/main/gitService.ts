@@ -196,6 +196,8 @@ interface CommitRemotePreflightReady {
   stdout: string;
   /** Set when the remote could not be reached and the last fetched upstream was used. */
   warning?: string;
+  /** True when a recent check stood in for asking the remote now. */
+  reusedLease: boolean;
 }
 
 interface CommitRemotePreflightBlocked {
@@ -1978,7 +1980,7 @@ export class GitService {
     const branchResult = await this.runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
     const branchName = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "";
     const readyWithoutUpstream: CommitRemotePreflightReady = {
-      ready: true, runId, branchName: branchName || null, ahead: null, behind: null, stdout: ""
+      ready: true, runId, branchName: branchName || null, ahead: null, behind: null, stdout: "", reusedLease: false
     };
     if (!branchName) {
       return requireRemoteUpstream
@@ -2142,6 +2144,7 @@ export class GitService {
       ahead: counts.ahead,
       behind: counts.behind,
       stdout: fetchStdout,
+      reusedLease: canReuseLease,
       ...(warning ? { warning } : {})
     };
   }
@@ -2200,12 +2203,10 @@ export class GitService {
       return createCommitAndPushFailure(request.repoPath, "preflight-failed", "Enter a commit message.");
     }
 
-    const preflight = await this.checkRemoteBeforeCommit(
-      request.repoPath,
-      onOutput,
-      true,
-      pushOptions.remoteCheckLeaseDurationMs ?? 0
-    );
+    // A recent check covers the upstream, so it can only stand in when the push goes there too.
+    const requestedLeaseMs = pushOptions.remoteCheckLeaseDurationMs ?? 0;
+    const pushesToUpstream = requestedLeaseMs > 0 && await this.pushesToUpstream(request.repoPath);
+    const preflight = await this.checkRemoteBeforeCommit(request.repoPath, onOutput, true, pushesToUpstream ? requestedLeaseMs : 0);
     if (!preflight.ready) {
       return createCommitAndPushFailure(request.repoPath, preflight.outcome, preflight.stderr, preflight);
     }
@@ -2229,6 +2230,12 @@ export class GitService {
       ["push", "--dry-run", "--porcelain", "--no-verify", pushRemote.remoteName],
       onOutput
     );
+    // The dry run asks the remote. If the push is refused, forced, or would create the branch, the recent
+    // check is out of date. Nothing is committed yet, so start over with a real one.
+    if (preflight.reusedLease && dryRunResult.terminationReason !== "aborted" && dryRunResult.terminationReason !== "timedOut"
+      && (dryRunResult.exitCode !== 0 || /^[*+]\t[^\t]*:refs\/heads\//mu.test(dryRunResult.stdout))) {
+      return this.commitAndPush(request, onOutput, { ...pushOptions, remoteCheckLeaseDurationMs: 0 }, createCommit);
+    }
     if (dryRunResult.exitCode !== 0) {
       const remoteAhead = isNonFastForwardPushError(dryRunResult);
       const message = remoteAhead
@@ -2271,12 +2278,19 @@ export class GitService {
     const headResult = await this.runGit(request.repoPath, ["rev-parse", "--verify", "HEAD"]);
     const headOid = headResult.exitCode === 0 ? headResult.stdout.trim() : "";
     onOutput?.(this.createOutputEvent(runId, "commit-and-push", "system", "Commit created. Pushing the branch.\n"));
+    const pushStartedAt = Date.now();
     const pushResult = await this.runPush(
       { repoPath: request.repoPath, action: "push" },
       runId,
       onOutput,
       pushOptions
     );
+    const leaseKey = remoteCheckLeaseKey(request.repoPath);
+    const lease = this.remoteCheckLeases.get(leaseKey);
+    if (pushesToUpstream && lease && pushResult.push.branchSucceeded) {
+      // The remote just accepted this commit. Should the upstream ref say otherwise, the lease does not match it.
+      this.remoteCheckLeases.set(leaseKey, { ...lease, upstreamOid: headOid, checkedAt: pushStartedAt });
+    }
     const stdout = `${fetchStdout}${dryRunResult.stdout}${commitResult.stdout}${pushResult.stdout}`;
     if (pushResult.exitCode === 0) {
       return {
@@ -5596,6 +5610,12 @@ export class GitService {
       onOutput,
       options.signal
     );
+  }
+
+  private async pushesToUpstream(repoPath: string): Promise<boolean> {
+    const result = await this.runGit(repoPath, ["rev-parse", "--symbolic-full-name", "@{upstream}", "@{push}"]);
+    const [upstream, push] = splitLines(result.stdout);
+    return result.exitCode === 0 && Boolean(upstream) && upstream === push;
   }
 
   private async resolveOrdinaryPushRemote(

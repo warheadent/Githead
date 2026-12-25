@@ -1088,11 +1088,10 @@ ipcMain.handle(IPC_CHANNELS.commitAndPush, async (event, request: CoordinatedReq
   return forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, runTrustedExclusiveRepositoryOperation(
     async (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       const settings = await getAppSettingsService().getSettings();
-      const pushOptions = await snapshotGitPushExecutionOptions(
-        () => Promise.resolve(settings),
-        signal
-      );
-      pushOptions.remoteCheckLeaseDurationMs = remoteCheckLeaseDurationMs(settings);
+      const pushOptions = {
+        ...await snapshotGitPushExecutionOptions(() => Promise.resolve(settings), signal),
+        remoteCheckLeaseDurationMs: remoteCheckLeaseDurationMs(settings)
+      };
       return gitService.commitAndPush(request, onOutput, pushOptions);
     }),
     repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true),
