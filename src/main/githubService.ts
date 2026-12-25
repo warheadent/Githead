@@ -24,6 +24,7 @@ import type {
   GitHubPullRequestTemplate,
   GitHubPullRequestDetail,
   GitHubPullRequestDetailRequest,
+  GitHubPullRequestPreview,
   GitHubPullRequestMergeRequest,
   GitHubPullRequestReviewRequest,
   GitHubPullRequestsRequest,
@@ -190,6 +191,9 @@ interface GitHubGraphQlResponse {
   data?: { repository?: Record<string, unknown> | null } | null;
   errors?: Array<{ message?: string }>;
 }
+
+/** Rows with a longer description leave it out, so that loaded lists stay small. It then appears with the details. */
+const PREVIEW_BODY_MAX_LENGTH = 20_000;
 
 export class GitHubService {
   private readonly observedOpenCounts = new Map<string, Partial<Record<GitHubOpenKind, ObservedOpenCount>>>();
@@ -591,6 +595,7 @@ export class GitHubService {
           title: normalizeText(pullRequest.title, "(no title)"),
           state: normalizeText(pullRequest.state, "open"),
           authorLogin: normalizeText(pullRequest.user?.login, "-"),
+          ...(pullRequest.body !== undefined && (pullRequest.body?.length ?? 0) <= PREVIEW_BODY_MAX_LENGTH ? { preview: mapPullRequestPreview(pullRequest) } : {}),
           sourceBranch: normalizeText(pullRequest.head?.ref, ""),
           sourceRepositoryFullName: normalizeText(pullRequest.head?.repo?.full_name, ""),
           targetBranch: normalizeText(pullRequest.base?.ref, ""),
@@ -662,9 +667,7 @@ export class GitHubService {
       title: normalizeText(pullRequest.title, "(no title)"),
       displayState,
       draft: pullRequest.draft === true,
-      author: mapUser(pullRequest.user),
-      body: pullRequest.body ?? "",
-      createdAt: normalizeText(pullRequest.created_at, ""),
+      ...mapPullRequestPreview(pullRequest),
       updatedAt: normalizeText(pullRequest.updated_at, ""),
       mergedAt: pullRequest.merged_at?.trim() || null,
       url: normalizeText(pullRequest.html_url, `${repository.webUrl}/pull/${number}`),
@@ -1305,6 +1308,10 @@ function stringValue(value: unknown): string | null {
 
 function finiteNumber(value: unknown, fallback: number): number {
   return Number.isFinite(value) ? Number(value) : fallback;
+}
+
+function mapPullRequestPreview(pullRequest: GitHubApiPullRequest): GitHubPullRequestPreview {
+  return { author: mapUser(pullRequest.user), body: pullRequest.body ?? "", createdAt: normalizeText(pullRequest.created_at, "") };
 }
 
 function mapUser(value: unknown): GitHubPullRequestDetail["author"] {

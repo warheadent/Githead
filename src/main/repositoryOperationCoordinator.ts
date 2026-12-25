@@ -7,7 +7,11 @@ export type CoordinatedOperationResult<T> =
 
 export interface RepositoryOperationOptions {
   operationId: string;
-  access?: "exclusive" | "remote-sync" | "actions-config" | "read";
+  /**
+   * "fetch" is a "remote-sync" that cannot touch the index, so an "index"
+   * operation (stage or unstage) may run beside it. See OPERATIONS_BESIDE.
+   */
+  access?: "exclusive" | "remote-sync" | "fetch" | "actions-config" | "index" | "read";
   resolveAccess?: (signal: AbortSignal) => Promise<NonNullable<RepositoryOperationOptions["access"]>>;
   ownerId: string;
   repoPath: string;
@@ -43,6 +47,12 @@ type OperationSettlement<T> =
   | { status: "fulfilled"; value: T }
   | { status: "rejected"; reason: unknown };
 
+/** Operations that change the repository but may share it. Every other pair conflicts, except with "read". */
+const OPERATIONS_BESIDE: Partial<Record<ActiveOperation["access"], readonly ActiveOperation["access"][]>> = {
+  "actions-config": ["remote-sync", "fetch"],
+  index: ["fetch"]
+};
+
 const DEFAULT_ABORT_GRACE_MS = 1_000;
 const OPERATION_SCOPE_BUSY = Symbol("operation-scope-busy");
 
@@ -50,6 +60,7 @@ export class RepositoryOperationCoordinator {
   private readonly activeByScope = new Map<string, Set<ActiveOperation>>();
   private readonly activeById = new Map<string, ActiveOperation>();
   private readonly activeByOwner = new Map<string, Set<ActiveOperation>>();
+  private lastWriteFinishedAt = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly abortGraceMs = DEFAULT_ABORT_GRACE_MS) {}
 
@@ -221,12 +232,21 @@ export class RepositoryOperationCoordinator {
     return this.activeByScope.has(repositoryOperationKey(repoPath));
   }
 
+  /**
+   * Whether an operation that can write, in any repository, is running or
+   * finished within `ms`. Scopes are ignored because an operation's scope can
+   * be a different path than the worktree it was started from.
+   */
+  wroteWithin(ms: number): boolean {
+    return performance.now() - this.lastWriteFinishedAt < ms
+      || [...this.activeById.values()].some((active) => active.access !== "read");
+  }
+
   private hasConflict(scopeKey: string, access: ActiveOperation["access"], self?: ActiveOperation): boolean {
     return [...this.activeByScope.get(scopeKey) ?? []].some((active) => {
       if (active === self) return false;
       if (access === "read" || active.access === "read") return false;
-      return !((access === "actions-config" && active.access === "remote-sync")
-        || (access === "remote-sync" && active.access === "actions-config"));
+      return !(OPERATIONS_BESIDE[access]?.includes(active.access) || OPERATIONS_BESIDE[active.access]?.includes(access));
     });
   }
 
@@ -255,6 +275,7 @@ export class RepositoryOperationCoordinator {
       clearTimeout(active.timeout);
     }
     this.removeFromScope(active);
+    if (active.access !== "read") this.lastWriteFinishedAt = performance.now();
     if (this.activeById.get(active.operationId) === active) {
       this.activeById.delete(active.operationId);
     }

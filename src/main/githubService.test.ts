@@ -244,6 +244,20 @@ describe("GitHubService", () => {
     expect(result).toEqual({ ok: true, rateLimit: null, data: { items: [{ number: 11, title: "PR", state: "open", authorLogin: "taylor", sourceBranch: "feature", sourceRepositoryFullName: "openai/githead", targetBranch: "main", labels: ["ui"], comments: 7, draft: true, updatedAt: "now", url: "pr-url" }], page: 1, nextPage: null, totalCount: null } });
   });
 
+  it("passes on list descriptions, except long ones and ones GitHub did not send", async () => {
+    const row = (number: number, extra: object) => ({ number, title: "PR", user: { login: "taylor", avatar_url: "avatar", html_url: "author-url" }, created_at: "then", ...extra });
+    const client = new FakeClient([[row(1, { body: "Why" }), row(2, { body: null }), row(3, { body: "x".repeat(20_001) }), row(4, {})]]);
+    const result = await new GitHubService(provider(repository), client).getPullRequests({ repoPath: "/repo" });
+    const author = { login: "taylor", avatarUrl: "avatar", url: "author-url" };
+    expect(result.ok && result.data.items.map((item) => item.preview)).toEqual([
+      { author, body: "Why", createdAt: "then" },
+      { author, body: "", createdAt: "then" },
+      undefined,
+      undefined
+    ]);
+    expect(client.calls).toHaveLength(1);
+  });
+
   it("maps pull request detail resources into the dedicated model", async () => {
     const client = new FakeClient([
       {
