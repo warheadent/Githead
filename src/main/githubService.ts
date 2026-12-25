@@ -633,7 +633,8 @@ export class GitHubService {
         ? this.client.requestJson<unknown>(repository, `${prefix}/commits/${encodePath(sourceSha)}/check-runs?per_page=100`, readRequest)
         : Promise.resolve(null),
       sourceSha && targetSha
-        ? this.client.requestJson<unknown>(repository, `${prefix}/compare/${encodePath(targetSha)}...${encodePath(sourceSha)}`, readRequest)
+        // Only status, ahead_by and behind_by are used. GitHub sends the file patches on page 1 only.
+        ? this.client.requestJson<unknown>(repository, `${prefix}/compare/${encodePath(targetSha)}...${encodePath(sourceSha)}?per_page=1&page=2`, readRequest)
         : Promise.resolve(null)
     ]);
 
