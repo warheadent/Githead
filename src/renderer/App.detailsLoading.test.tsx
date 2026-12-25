@@ -15,7 +15,7 @@ import {
 } from "./AppTestHarness";
 import { App } from "./App";
 
-describe("Commit detail loading", { timeout: 10_000 }, () => {
+describe("Commit detail loading", () => {
   it("ignores the previous commit diff while the next commit details load", async () => {
     const user = userEvent.setup();
     const first = createCommit({ hash: "a".repeat(40), subject: "first commit" });

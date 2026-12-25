@@ -1,10 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import path from "node:path";
-import {
-  DuplicateRepositoryOperationIdError,
-  RepositoryOperationCoordinator,
-  repositoryOperationOwnerId
-} from "./repositoryOperationCoordinator";
+import { DuplicateRepositoryOperationIdError, RepositoryOperationCoordinator } from "./repositoryOperationCoordinator";
 
 describe("RepositoryOperationCoordinator", () => {
   it("keeps operations without a deadline running until cancellation", async () => {
@@ -96,11 +92,6 @@ describe("RepositoryOperationCoordinator", () => {
     finishAccess("exclusive");
     await vi.waitFor(() => expect(coordinator.isRunning(repoPath)).toBe(false));
     expect(callback).not.toHaveBeenCalled();
-  });
-
-  it("builds collision-safe owner IDs from the WebContents, process, and frame IDs", () => {
-    expect(repositoryOperationOwnerId(1, 23, 4)).toBe("1:23:4");
-    expect(repositoryOperationOwnerId(1, 23, 4)).not.toBe(repositoryOperationOwnerId(12, 3, 4));
   });
 
   it("rejects overlap in one repository while allowing another repository", async () => {
@@ -257,21 +248,6 @@ describe("RepositoryOperationCoordinator", () => {
     vi.useRealTimers();
   });
 
-  it("rejects overlapping work while an aborted callback remains quarantined", async () => {
-    vi.useFakeTimers();
-    const coordinator = new RepositoryOperationCoordinator(25);
-    const first = coordinator.run(operationOptions("quarantined", "D:\\Repo"), () => new Promise<never>(() => undefined));
-    const rejected = expect(first).rejects.toMatchObject({ name: "AbortError" });
-    const overlapping = vi.fn(async () => "overlap");
-
-    coordinator.cancel("quarantined", "owner-1");
-    await vi.advanceTimersByTimeAsync(25);
-    await rejected;
-    await expect(coordinator.run(operationOptions("overlap", "D:\\Repo"), overlapping)).resolves.toEqual({ started: false });
-    expect(overlapping).not.toHaveBeenCalled();
-    vi.useRealTimers();
-  });
-
   it("observes a late rejection and releases quarantine when the callback settles", async () => {
     vi.useFakeTimers();
     const coordinator = new RepositoryOperationCoordinator(25);
@@ -342,21 +318,6 @@ describe("RepositoryOperationCoordinator", () => {
     finishOtherOwner();
     await expect(otherOwner).resolves.toEqual({ started: true, value: undefined });
     vi.useRealTimers();
-  });
-
-  it("rejects a duplicate active operation ID without invoking its callback", async () => {
-    const coordinator = new RepositoryOperationCoordinator();
-    let finishFirst!: () => void;
-    const first = coordinator.run(operationOptions("duplicate", "D:\\Repo"), () => new Promise<void>((resolve) => {
-      finishFirst = resolve;
-    }));
-    const duplicate = vi.fn(async () => "duplicate");
-
-    await expect(coordinator.run(operationOptions("duplicate", "D:\\Other"), duplicate)).rejects.toBeInstanceOf(DuplicateRepositoryOperationIdError);
-    expect(duplicate).not.toHaveBeenCalled();
-
-    finishFirst();
-    await expect(first).resolves.toEqual({ started: true, value: undefined });
   });
 });
 

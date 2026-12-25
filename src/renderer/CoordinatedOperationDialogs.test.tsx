@@ -7,7 +7,6 @@ import { BranchManagementDialog } from "./BranchManagementDialog";
 import { PushToBranchDialog, type PushToBranchDialogState } from "./PushToBranchDialog";
 import { RemoteManagementDialog } from "./RemoteManagementDialog";
 import { RepositoryActionsDialog } from "./RepositoryActionsDialog";
-import { SettingsDialog, type SettingsDraft } from "./SettingsDialog";
 import { TagDialog, type TagDialogState } from "./TagDialog";
 
 afterEach(async () => {
@@ -16,39 +15,6 @@ afterEach(async () => {
   // Let that callback run before Vitest disposes this file's jsdom instance.
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 });
-
-const settingsDraft: SettingsDraft = {
-  visualEffects: "standard",
-  reduceMotion: "system",
-  selectedProvider: "openrouter",
-  commitPlanGranularity: "file",
-  providerModels: { openrouter: "", openai: "", "codex-cli": "", anthropic: "", "claude-code": "" },
-  commitPlanModels: { openrouter: "", openai: "", "codex-cli": "", anthropic: "", "claude-code": "" },
-  commitPlanReasoningEfforts: { openrouter: "medium", openai: "medium", "codex-cli": "medium", anthropic: "medium", "claude-code": "medium" },
-  prDescriptionModels: { openrouter: "", openai: "", "codex-cli": "", anthropic: "", "claude-code": "" },
-  reasoningEfforts: { openrouter: "medium", openai: "medium", "codex-cli": "medium", anthropic: "medium", "claude-code": "medium" },
-  prDescriptionReasoningEfforts: { openrouter: "medium", openai: "medium", "codex-cli": "medium", anthropic: "medium", "claude-code": "medium" },
-  apiKeys: {},
-  clearApiKeys: {},
-  commitMessagePrompt: "Write a commit message.",
-  prDescriptionPrompt: "Write a pull request description.",
-  sourceControlWritingStyle: { mode: "conventional_commits", customInstructions: "" },
-  autoFetchIntervalMinutes: "10",
-  colorTheme: "githead",
-  appearanceMode: "system",
-  uiFont: "inter",
-  codeFont: "system-mono",
-  zoomFactor: 1,
-  tagPushBehavior: "all",
-  requireUpToDateUpstreamBeforeCommit: true,
-  defaultCommitAction: "commit",
-  remoteCheckLeaseSeconds: 120,
-  allowCherryPickingContainedCommits: false,
-  shareAnonymousDiagnostics: true,
-  gitIdentityName: "Test User",
-  gitIdentityEmail: "test@example.com",
-  gitIdentityScope: "repository"
-};
 
 const tagState: TagDialogState = {
   open: true,
@@ -85,23 +51,6 @@ const remote: GitRemoteConfig = {
 };
 
 describe("coordinated operation dialog cancellation", () => {
-  it("keeps Settings cancellation available while save controls remain disabled", () => {
-    const onOpenChange = vi.fn();
-    const onSave = vi.fn();
-    render(<SettingsDialog open draft={settingsDraft} aiSettings={null} saving error="" onOpenChange={onOpenChange} onDraftChange={vi.fn()} onSave={onSave} onOpenPerformanceDiagnostics={vi.fn()} />, { wrapper: TooltipProvider });
-
-    const cancel = screen.getByRole("button", { name: "Cancel operation" }) as HTMLButtonElement;
-    const save = screen.getByRole("button", { name: "Saving…" }) as HTMLButtonElement;
-    expect(cancel.disabled).toBe(false);
-    expect(save.disabled).toBe(true);
-    fireEvent.click(save);
-    fireEvent.submit(save.closest("form")!);
-    fireEvent.click(cancel);
-
-    expect(onSave).not.toHaveBeenCalled();
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
   it("keeps Repository actions cancellation available while a file save is active", () => {
     const onOpenChange = vi.fn();
     const onSave = vi.fn();

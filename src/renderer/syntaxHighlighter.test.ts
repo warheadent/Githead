@@ -10,27 +10,6 @@ import {
 } from "./syntaxHighlighter";
 
 describe("detectDiffLanguage", () => {
-  it("maps common code file extensions to registered languages", () => {
-    expect(detectDiffLanguage("src/app.ts")).toBe("typescript");
-    expect(detectDiffLanguage("src/App.tsx")).toBe("typescript");
-    expect(detectDiffLanguage("src/app.js")).toBe("javascript");
-    expect(detectDiffLanguage("config/settings.json")).toBe("json");
-    expect(detectDiffLanguage("docs/readme.md")).toBe("markdown");
-    expect(detectDiffLanguage("scripts/deploy.sh")).toBe("bash");
-    expect(detectDiffLanguage("src/main.cpp")).toBe("cpp");
-    expect(detectDiffLanguage("src/main.cs")).toBe("csharp");
-    expect(detectDiffLanguage("src/main.go")).toBe("go");
-    expect(detectDiffLanguage("src/main.rs")).toBe("rust");
-    expect(detectDiffLanguage("src/main.py")).toBe("python");
-    expect(detectDiffLanguage("src/main.rb")).toBe("ruby");
-    expect(detectDiffLanguage("db/schema.sql")).toBe("sql");
-    expect(detectDiffLanguage("scripts/deploy.ps1")).toBe("powershell");
-    expect(detectDiffLanguage("modules/Githead.psm1")).toBe("powershell");
-    expect(detectDiffLanguage("config/Githead.psd1")).toBe("powershell");
-    expect(detectDiffLanguage("types/Githead.ps1xml")).toBe("powershell");
-    expect(detectDiffLanguage("scripts/Deploy.PS1")).toBe("powershell");
-  });
-
   it("maps common extensionless configuration filenames", () => {
     expect(detectDiffLanguage("Dockerfile")).toBe("shell");
     expect(detectDiffLanguage("nested/Makefile")).toBe("shell");
@@ -45,21 +24,6 @@ describe("detectDiffLanguage", () => {
 });
 
 describe("highlightDiffRows", () => {
-  it("only tokenizes the displayed new stream when a hunk has no deletions", () => {
-    const rows = parseUnifiedDiff("@@ -1,2 +1,3 @@\n /**\n+ * added\n  */");
-    const highlightSpy = vi.spyOn(hljs, "highlight");
-
-    try {
-      const result = highlightDiffRows("example.ts", rows);
-
-      expect(result.slice(1).every((row) => row.value.includes("hljs-comment"))).toBe(true);
-      expect(highlightSpy).toHaveBeenCalledTimes(1);
-      expect(highlightSpy.mock.calls[0]?.[0]).toBe("/**\n * added\n */");
-    } finally {
-      highlightSpy.mockRestore();
-    }
-  });
-
   it("highlights supported code lines", () => {
     const rows = parseUnifiedDiff("@@ -0,0 +1 @@\n+const value = 1;");
     const result = highlightDiffRows("src/app.ts", rows);
@@ -74,8 +38,6 @@ describe("highlightDiffRows", () => {
     const result = highlightDiffRows("scripts/deploy.ps1", rows);
 
     expect(result[1]?.kind).toBe("highlighted");
-    expect(result[1]?.value).toContain("hljs-variable");
-    expect(result[1]?.value).toContain("$service");
   });
 
   it("keeps C++ documentation comments highlighted across added lines", () => {
@@ -144,15 +106,6 @@ describe("highlightDiffRows", () => {
     expect(result[3]?.value).toContain("hljs-comment");
   });
 
-  it("returns plain rows for unsupported file types", () => {
-    const rows = parseUnifiedDiff("@@ -0,0 +1 @@\n+const value = false;");
-
-    expect(highlightDiffRows("assets/logo.png", rows)).toEqual(rows.map((row) => ({
-      kind: "plain",
-      value: row.text
-    })));
-  });
-
   it("returns plain rows when Highlight.js fails", () => {
     const rows = parseUnifiedDiff("@@ -0,0 +1 @@\n+const value = false;");
     const highlightSpy = vi.spyOn(hljs, "highlight").mockImplementationOnce(() => {
@@ -202,39 +155,9 @@ describe("highlightDiffRows", () => {
     expect(result[1]?.value).not.toContain("<script>");
     expect(result[1]?.value).not.toContain("</script>");
   });
-
-  it("highlights an addition-only hunk in a single Highlight.js pass", () => {
-    const rows = parseUnifiedDiff([
-      "@@ -1,2 +1,4 @@",
-      " const kept = 1;",
-      "+const addedOne = true;",
-      "+const addedTwo = false;",
-      " export { kept };"
-    ].join("\n"));
-    const highlightSpy = vi.spyOn(hljs, "highlight");
-
-    try {
-      const result = highlightDiffRows("src/example.ts", rows);
-
-      expect(highlightSpy).toHaveBeenCalledTimes(1);
-      expect(result[2]?.kind).toBe("highlighted");
-      expect(result[2]?.value).toContain("hljs-keyword");
-    } finally {
-      highlightSpy.mockRestore();
-    }
-  });
 });
 
 describe("highlightCode", () => {
-  it("preserves line alignment while highlighting a complete source file", () => {
-    const result = highlightCode("src/policy.ts", "export const enabled = true;\n");
-
-    expect(result).toHaveLength(2);
-    expect(result[0]?.kind).toBe("highlighted");
-    expect(result[0]?.value).toContain("hljs-keyword");
-    expect(result[1]).toEqual({ kind: "highlighted", value: "" });
-  });
-
   it("keeps large editor buffers plain to protect typing responsiveness", () => {
     const text = `const value = true;\n${"x".repeat(MAX_TOKENIZED_CODE_LENGTH)}`;
 

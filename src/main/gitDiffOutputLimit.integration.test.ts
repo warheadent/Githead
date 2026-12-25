@@ -20,8 +20,6 @@ describe("viewer diff output limits", () => {
       expect(result.exitCode, result.stderr).toBe(0);
     };
     await git("init");
-    await git("config", "user.name", "Diff Limit Test");
-    await git("config", "user.email", "diff-limit@example.test");
     const line = "generated content line that is long enough to add up quickly\n";
     const content = line.repeat(Math.ceil((DEFAULT_PROCESS_MAX_OUTPUT_BYTES + 1024 * 1024) / line.length));
     await fs.writeFile(path.join(dir, "large.txt"), "seed\n");

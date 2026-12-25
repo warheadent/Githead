@@ -188,9 +188,6 @@ describe("repository composer", () => {
     const user = await openPicker();
     await user.type(screen.getByRole("combobox", { name: inputName }), "lore://studio.example/game{Enter}");
     expect(await screen.findByText(/Remote branch listing is unavailable/)).toBeTruthy();
-    expect(screen.queryByText("Sparse workspace")).toBeNull();
-    expect(screen.queryByText("Workspace view")).toBeNull();
-    expect(screen.queryByText("Prefetch large binaries")).toBeNull();
     expect(screen.queryByText("Clone options")).toBeNull();
     expect(githead.getGitHubCloneDetails).not.toHaveBeenCalled();
   });

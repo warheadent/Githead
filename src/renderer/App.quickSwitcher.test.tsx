@@ -22,7 +22,7 @@ function selectedTab(name: RegExp): HTMLElement {
   return screen.getByRole("tab", { name, selected: true });
 }
 
-describe("quick switcher", { timeout: 10_000 }, () => {
+describe("quick switcher", () => {
   it("opens with Ctrl+K, closes with it, and switches repositories", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, otherRepo));

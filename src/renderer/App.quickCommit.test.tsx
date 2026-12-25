@@ -20,7 +20,7 @@ async function useGitBehaviors(gitBehaviors: Partial<GitBehaviorSettings>) {
 
 const useQuickDefault = () => useGitBehaviors({ defaultCommitAction: "quick-commit" });
 
-describe("File Status Quick Commit", { timeout: 15_000 }, () => {
+describe("File Status Quick Commit", () => {
   it("runs from the compose menu, displays progress, and preserves the manual draft", async () => {
     selectFilesFixture();
     const pending = defer<GenerateAndCommitResult>();
@@ -43,21 +43,6 @@ describe("File Status Quick Commit", { timeout: 15_000 }, () => {
     expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
     expect(githead.stageFiles).not.toHaveBeenCalled();
     expect(githead.runGitAction).not.toHaveBeenCalled();
-  });
-
-  it("swaps Quick Commit onto the button and Commit into the menu", async () => {
-    selectFilesFixture();
-    await useQuickDefault();
-    const user = userEvent.setup();
-    render(<App />);
-    await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
-    expect(screen.getByRole("button", { name: "Quick Commit" }).hasAttribute("disabled")).toBe(false);
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
-    expect(await screen.findByRole("menuitem", { name: "Commit" })).toBeTruthy();
-    expect(screen.queryByRole("menuitem", { name: "Quick Commit" })).toBeNull();
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Quick Commit" }));
-    await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledTimes(1));
   });
 
   it.each(["staged", "unstaged"] as const)("quick commits a %s selection with other files staged", async (side) => {

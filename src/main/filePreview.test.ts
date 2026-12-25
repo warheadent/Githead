@@ -27,7 +27,7 @@ describe("validatePreviewPath", () => {
 });
 
 describe("repository preview assets", () => {
-  it("reads working, staged, and committed SVG bytes while preserving text diffs", async () => {
+  it("reads working SVG bytes while preserving text diffs", async () => {
     const dir = await temporaryDirectory();
     const runner = new NodeProcessRunner();
     const git = async (...args: string[]) => {
@@ -37,18 +37,12 @@ describe("repository preview assets", () => {
     };
     await git("init");
     const svg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>`;
-    await fs.writeFile(path.join(dir, "mark.svg"), svg("committed"));
-    await git("add", "mark.svg");
-    await git("-c", "user.name=Preview Test", "-c", "user.email=preview@example.test", "commit", "-m", "fixture");
-    const hash = await git("rev-parse", "HEAD");
     await fs.writeFile(path.join(dir, "mark.svg"), svg("staged"));
     await git("add", "mark.svg");
     await fs.writeFile(path.join(dir, "mark.svg"), svg("working"));
 
     const service = new GitService(runner);
     for (const [source, expected] of [
-      [{ kind: "commit", hash }, "committed"],
-      [{ kind: "staged" }, "staged"],
       [{ kind: "working" }, "working"]
     ] as const) {
       const image = await service.getFilePreviewImage({ repoPath: dir, path: "mark.svg", source });

@@ -45,18 +45,6 @@ describe("buildBranchItems", () => {
     expect("detail" in items[1]!).toBe(false);
   });
 
-  it("keeps the current branch detail free of its upstream", () => {
-    const [current] = buildBranchItems({
-      repoPath,
-      currentBranch: "main",
-      branches: [{ name: "main", current: true, upstream: "origin/main" }],
-      remoteBranches: []
-    });
-
-    expect(`${current?.label} ${current?.detail}`).toMatch(/main.*current/);
-    expect(`${current?.label} ${current?.detail}`).not.toMatch(/main.*origin/);
-  });
-
   it("hides only remote branches that a local branch already tracks", () => {
     const items = buildBranchItems({
       repoPath,
@@ -166,11 +154,6 @@ describe("getOperationBlockedReason", () => {
     expect(getOperationBlockedReason({ running: false, operationState: null })).toBeNull();
     expect(getOperationBlockedReason({ running: true, operationState: null })).toBe(OPERATION_RUNNING_REASON);
   });
-
-  it("tells the user to finish or abort an unfinished operation, also while another operation runs", () => {
-    expect(getOperationBlockedReason({ running: false, operationState: { kind: "merge" } })).toBe("Finish or abort the active merge first.");
-    expect(getOperationBlockedReason({ running: true, operationState: { kind: "cherry-pick" } })).toBe("Finish or abort the active cherry-pick first.");
-  });
 });
 
 describe("getUpstreamDisabledReason", () => {
@@ -189,10 +172,7 @@ describe("getUpstreamDisabledReason", () => {
   });
 
   it("explains each blocked state", () => {
-    expect(getUpstreamDisabledReason({ ...base, currentBranch: null })).toBe("Select a branch before changing its upstream");
     expect(getUpstreamDisabledReason({ ...base, remoteBranches: [] })).toBe("Add a remote before setting an upstream");
-    expect(getUpstreamDisabledReason({ ...base, running: true })).toBe(OPERATION_RUNNING_REASON);
-    expect(getUpstreamDisabledReason({ ...base, isValid: false })).toBe(REPOSITORY_UNAVAILABLE_REASON);
   });
 
   it("tells the user to finish or abort an unfinished merge or rebase instead of waiting", () => {

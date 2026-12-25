@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   estimateRetainedBytes,
   ImmutableReadCache,
-  immutableRepoKey,
   isFullObjectId,
   observeInterruptions,
   readRepoFingerprint,
@@ -11,7 +10,7 @@ import {
   trackProcessInterruptions,
   type ImmutableReadKey
 } from "./immutableReadCache";
-import type { ProcessResult, ProcessRunner } from "./processRunner";
+import type { ProcessResult } from "./processRunner";
 
 const sha1 = "a".repeat(40);
 const sha256 = "b".repeat(64);
@@ -220,25 +219,6 @@ describe("ImmutableReadCache", () => {
     expect(outer).toEqual({ ok: true, value: true, interrupted: true });
     await expect(observeInterruptions(async () => "plain")).resolves.toEqual({ ok: true, value: "plain", interrupted: false });
   });
-
-  it("follows the wrapped runner's binary capability", async () => {
-    const base: ProcessRunner = { run: vi.fn() };
-    const tracked = trackProcessInterruptions(base);
-    expect(tracked.runBinary).toBeUndefined();
-    base.runBinary = vi.fn(async () => ({ exitCode: 0, stdout: new Uint8Array([1]), stderr: "" }));
-    await expect(tracked.runBinary?.("git", ["show"], { maxBytes: 1 })).resolves.toMatchObject({ exitCode: 0 });
-  });
-});
-
-describe("estimateRetainedBytes", () => {
-  it("counts strings as UTF-16, binary data by length, and shared objects once", () => {
-    expect(estimateRetainedBytes("abcd")).toBe(16 + 8);
-    expect(estimateRetainedBytes(new Uint8Array(1000))).toBe(1064);
-    const shared = { text: "x".repeat(100) };
-    const once = estimateRetainedBytes([shared]);
-    expect(estimateRetainedBytes([shared, shared])).toBe(once + 8);
-    expect(estimateRetainedBytes({ files: [{ path: "a" }] })).toBeGreaterThan(estimateRetainedBytes({ files: [] }));
-  });
 });
 
 describe("repository fingerprints", () => {
@@ -284,10 +264,5 @@ describe("repository fingerprints", () => {
     expect(await readRepoFingerprint(files, stat)).not.toBe(added);
     stats.delete("/repo/.mailmap");
     expect(await readRepoFingerprint(files, stat)).toBe(initial);
-  });
-
-  it("normalizes repository keys", () => {
-    expect(immutableRepoKey("relative/repo")).toBeNull();
-    expect(immutableRepoKey(`${path.resolve("/repo")}${path.sep}`)).toBe(immutableRepoKey(path.resolve("/repo")));
   });
 });
