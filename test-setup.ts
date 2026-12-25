@@ -19,3 +19,20 @@ process.env.GIT_CONFIG_GLOBAL = globalConfigPath;
 for (const name of ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) {
   delete process.env[name];
 }
+
+// Git copies this template into every repository a test creates or clones:
+// - empty hooks and info folders instead of 14 sample files,
+// - a committer identity, so fixtures need no extra `git config` processes,
+// - no automatic maintenance, which otherwise starts another Git process after
+//   commits and can change a repository while a test is reading it.
+// Process starts dominate these tests on Windows. A test about a missing
+// identity must unset user.name and user.email in its own repository.
+const templatePath = path.join(os.tmpdir(), `githead-test-template-${process.pid}`);
+if (!fs.existsSync(path.join(templatePath, "config"))) {
+  for (const folder of ["hooks", "info"]) fs.mkdirSync(path.join(templatePath, folder), { recursive: true });
+  fs.writeFileSync(
+    path.join(templatePath, "config"),
+    "[user]\n\tname = Githead Test\n\temail = githead@example.test\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n"
+  );
+}
+process.env.GIT_TEMPLATE_DIR = templatePath;
