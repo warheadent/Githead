@@ -1,3 +1,4 @@
+import { EarlyRemoteCheck, type RemoteCheckLease } from "./earlyRemoteCheck";
 import { gitSyncArgs } from "./gitSyncConfig";
 import type { GitTagListRequest, GitTagCheckoutRequest, GitCheckoutTag } from "../shared/types";
 import { isVersionTag } from "../shared/versionTag";
@@ -208,14 +209,6 @@ interface CommitRemotePreflightBlocked {
 
 type CommitRemotePreflightResult = CommitRemotePreflightReady | CommitRemotePreflightBlocked;
 
-interface RemoteCheckLease {
-  branchName: string;
-  upstreamName: string;
-  remoteName: string;
-  upstreamOid: string;
-  checkedAt: number;
-}
-
 export interface GitBranchRangeRequest {
   repoPath: string;
   baseRef: string;
@@ -346,6 +339,7 @@ function isGitAttributesPath(filePath: string): boolean {
 
 export class GitService {
   private readonly remoteCheckLeases = new Map<string, RemoteCheckLease>();
+  private readonly earlyRemoteCheck: EarlyRemoteCheck;
   private readonly submoduleCheckoutSnapshots = new Map<string, { configText: string; statuses: SubmoduleCheckoutStatuses }>();
   private readonly operationRecovery: GitOperationRecoveryService;
   private readonly integration: GitIntegrationService;
@@ -364,6 +358,7 @@ export class GitService {
     this.indexRefresh = indexRefresh;
     if (indexRefresh) runner = observeWorkingTreeRewrites(runner, (repoPath) => indexRefresh.workingTreeRewritten(repoPath));
     this.runner = trackProcessInterruptions(runner);
+    this.earlyRemoteCheck = new EarlyRemoteCheck(this.runner, this.remoteCheckLeases);
     this.immutableReads = options.immutableReadCache ?? new ImmutableReadCache();
     this.historyPages = options.historyPageCache ?? new CommitHistoryPageCache();
     this.historyCommitGraph = options.historyCommitGraph;
@@ -1967,6 +1962,11 @@ export class GitService {
     return result;
   }
 
+  /** Checks the upstream before the user commits. See {@link EarlyRemoteCheck}. */
+  prepareRemoteCheck(repoPath: string, leaseDurationMs: number): Promise<void> {
+    return this.earlyRemoteCheck.run(repoPath, remoteCheckLeaseKey(repoPath), leaseDurationMs);
+  }
+
   private async checkRemoteBeforeCommit(
     repoPath: string,
     onOutput: GitOutputHandler | undefined,
@@ -2042,9 +2042,14 @@ export class GitService {
       && lease.upstreamOid === upstreamOid;
     let fetchStdout = "";
     let warning: string | undefined;
+    const unreachableWarning = `Githead could not check ${validatedFetchRemote.remoteName} for new commits. It compared with the last fetched ${upstreamName} instead.`;
 
     if (canReuseLease) {
       onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", "Using a recent remote check before creating a commit.\n"));
+    } else if (!requireRemoteUpstream
+      && this.earlyRemoteCheck.timedOutRecently(leaseKey, branchName, upstreamName, validatedFetchRemote.remoteName, leaseDurationMs)) {
+      warning = unreachableWarning;
+      onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", `${warning}\n`));
     } else {
       onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", "Checking the remote before creating a commit.\n"));
       const timeoutMs = requireRemoteUpstream ? NETWORK_OPERATION_TIMEOUT_MS : COMMIT_REMOTE_CHECK_TIMEOUT_MS;
@@ -2078,7 +2083,7 @@ export class GitService {
             { branchName, stdout: fetchResult.stdout }
           );
         }
-        warning = `Githead could not check ${validatedFetchRemote.remoteName} for new commits. It compared with the last fetched ${upstreamName} instead.`;
+        warning = unreachableWarning;
         onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", `${warning}\n`));
       }
       fetchStdout = fetchResult.stdout;
