@@ -1918,7 +1918,9 @@ export class GitService {
    * looks each path up directly.
    *
    * The closing `git restore` reports errors and runs the hooks, once, after
-   * everything is unstaged, so hooks are off here. update-index reads the
+   * everything is unstaged, so hooks are off here. (Only Git 2.54 cannot turn
+   * off a post-index-change hook set in config, so it runs that hook once
+   * more.) update-index reads the
    * index again under its lock and touches only the selected paths, so a file
    * another program stages after the listing stays staged. If HEAD moved,
    * `git restore` repeats every path with the new HEAD.

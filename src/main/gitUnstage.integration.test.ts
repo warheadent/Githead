@@ -306,12 +306,15 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
     await expectSameAsBefore({ method: fast, setup: (repo) => writeHook(repo, "post-index-change") });
   });
 
-  // Git 2.54 and later run these; older versions ignore the settings.
-  it.each(["post-index-change", "post-checkout"])("runs a config-based %s hook as git restore does", async (event) => {
+  // Git 2.54 and later run these; older versions ignore the settings. Git 2.54
+  // itself cannot turn off a configured post-index-change hook for one command.
+  const configEvents = ["post-checkout", ...(git(".", ["--version"]).includes(" 2.54.") ? [] : ["post-index-change"])];
+  it.each(configEvents)("runs a config-based %s hook as git restore does", async (event) => {
     await expectSameAsBefore({
       method: fast,
-      setup: (repo) => {
-        git(repo, ["config", "hook.example.command", `echo "${event}" >> .git/hook-log; echo out; echo err >&2; true`]);
+      setup: async (repo) => {
+        await writeHook(repo, "configured");
+        git(repo, ["config", "hook.example.command", ".git/hooks/configured"]);
         git(repo, ["config", "hook.example.event", event]);
       }
     });
