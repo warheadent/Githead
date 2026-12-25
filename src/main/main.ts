@@ -2388,7 +2388,10 @@ function getRepositoryAnalyticsSettingsService(): RepositoryAnalyticsSettingsSer
 }
 
 function getRepositoryAnalyticsService(): RepositoryAnalyticsService {
-  repositoryAnalyticsService ??= new RepositoryAnalyticsService(processRunner, { cacheDirectory: path.join(app.getPath("userData"), "analytics-cache") });
+  repositoryAnalyticsService ??= new RepositoryAnalyticsService(processRunner, {
+    cacheDirectory: path.join(app.getPath("userData"), "analytics-cache"),
+    appVersion: app.getVersion()
+  });
   return repositoryAnalyticsService;
 }
 
