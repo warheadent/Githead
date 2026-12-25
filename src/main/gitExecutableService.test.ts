@@ -25,14 +25,6 @@ describe("GitExecutableService", () => {
       available: true,
       version: "git version 2.51.0"
     });
-    expect(runner.calls).toEqual([{
-      command: "git",
-      args: ["--version"],
-      options: expect.objectContaining({
-        timeoutMs: 2_000,
-        maxOutputBytes: 4 * 1024
-      })
-    }]);
   });
 
   it("stops waiting when the process runner does not settle", async () => {

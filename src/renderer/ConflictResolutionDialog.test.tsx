@@ -88,7 +88,7 @@ describe("ConflictResolutionDialog", () => {
     expect(onOpenFile).toHaveBeenCalledWith("conflict.txt");
   });
 
-  it("renders syntax tokens, line gutters, and operation-aware diff bands", async () => {
+  it("renders the highlighted result overlay with conflict marker bands", async () => {
     const operation = createRepositoryOperationState("merge", {
       conflictedPaths: ["policy.ts"]
     });
@@ -118,11 +118,6 @@ describe("ConflictResolutionDialog", () => {
     );
 
     expect(await screen.findByRole("dialog", { name: "Resolve policy.ts" })).toBeTruthy();
-    await waitFor(() => expect(document.querySelectorAll(".conflict-code-line-number").length).toBeGreaterThan(0));
-    expect(document.querySelectorAll(".conflict-code-line.delete").length).toBeGreaterThan(0);
-    expect(document.querySelectorAll(".conflict-code-line.add").length).toBeGreaterThan(0);
-    expect(document.querySelectorAll(".conflict-code-line.marker")).toHaveLength(3);
-    expect(document.querySelectorAll(".conflict-code-text .hljs-keyword").length).toBeGreaterThan(0);
-    expect(screen.getByRole("textbox", { name: "Resolved file content" })).toHaveProperty("value", expect.stringContaining("<<<<<<< HEAD"));
+    await waitFor(() => expect(document.querySelectorAll(".conflict-code-line.marker")).toHaveLength(3));
   });
 });

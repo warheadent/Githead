@@ -33,7 +33,6 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
   const active = saving || busy;
   const mainPath = group?.worktrees.find((worktree) => worktree.isMain && !worktree.isBare)?.path ?? group?.anchorPath ?? "";
   const existingBranches = useMemo(() => branches.filter((branch) => !branch.worktreePath), [branches]);
-  const startPoints = useMemo(() => ["HEAD", ...branches.map((branch) => branch.name), ...remoteBranches.map((branch) => branch.name)].filter((value, index, values) => values.indexOf(value) === index), [branches, remoteBranches]);
   const effectiveBranch = mode === "existing-branch" ? branchName : branchName.trim();
 
   useEffect(() => {
@@ -121,17 +120,10 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
             <div className="grid gap-2">
               <Label htmlFor="worktree-branch">Branch</Label>
               {mode === "existing-branch" ? (
-                <ReferencePicker
-                  id="worktree-branch"
+                <ExistingBranchPicker
                   value={branchName}
-                  displayValue={branchName || "Select a branch"}
-                  options={existingBranches.map((branch) => ({ value: branch.name, label: branch.name, icon: <GitBranchIcon /> }))}
+                  branches={existingBranches}
                   disabled={saving || busy}
-                  ariaLabel="Select worktree branch"
-                  placeholder="Select a branch"
-                  searchPlaceholder="Search branches..."
-                  emptyMessage="No available branches."
-                  triggerIcon={<GitBranchIcon />}
                   onValueChange={(value) => { setBranchName(value); setDestinationEdited(false); }}
                 />
               ) : <Input id="worktree-branch" value={branchName} onChange={(event) => { setBranchName(event.target.value); if (!destinationEdited) setDestinationEdited(false); }} placeholder="feature/worktrees" disabled={saving || busy} autoFocus />}
@@ -139,20 +131,7 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
             {mode === "new-branch" ? (
               <div className="grid gap-2">
                 <Label htmlFor="worktree-start">Start from</Label>
-                <ReferencePicker
-                  id="worktree-start"
-                  value={startPoint}
-                  options={startPoints.map((point) => ({
-                    value: point,
-                    label: point,
-                    icon: remoteBranches.some((branch) => branch.name === point) ? <Download /> : <GitBranchIcon />
-                  }))}
-                  disabled={saving || busy}
-                  ariaLabel="Select worktree start point"
-                  searchPlaceholder="Search references..."
-                  triggerIcon={<GitBranchIcon />}
-                  onValueChange={setStartPoint}
-                />
+                <StartPointPicker value={startPoint} branches={branches} remoteBranches={remoteBranches} disabled={saving || busy} onValueChange={setStartPoint} />
               </div>
             ) : null}
             <div className="grid gap-2">
@@ -179,6 +158,58 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+// These pickers build their options themselves because App keeps the dialog mounted while it is closed.
+// Dialog content renders only while the dialog is open or closing, so a closed dialog does no per-branch work.
+function ExistingBranchPicker({ value, branches, disabled, onValueChange }: {
+  value: string;
+  branches: GitBranch[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+}): ReactNode {
+  const options = useMemo(() => branches.map((branch) => ({ value: branch.name, label: branch.name, icon: <GitBranchIcon /> })), [branches]);
+  return (
+    <ReferencePicker
+      id="worktree-branch"
+      value={value}
+      displayValue={value || "Select a branch"}
+      options={options}
+      disabled={disabled}
+      ariaLabel="Select worktree branch"
+      placeholder="Select a branch"
+      searchPlaceholder="Search branches..."
+      emptyMessage="No available branches."
+      triggerIcon={<GitBranchIcon />}
+      onValueChange={onValueChange}
+    />
+  );
+}
+
+function StartPointPicker({ value, branches, remoteBranches, disabled, onValueChange }: {
+  value: string;
+  branches: GitBranch[];
+  remoteBranches: GitRemoteBranch[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+}): ReactNode {
+  const options = useMemo(() => {
+    const remoteNames = new Set(remoteBranches.map((branch) => branch.name));
+    const names = new Set(["HEAD", ...branches.map((branch) => branch.name), ...remoteNames]);
+    return [...names].map((name) => ({ value: name, label: name, icon: remoteNames.has(name) ? <Download /> : <GitBranchIcon /> }));
+  }, [branches, remoteBranches]);
+  return (
+    <ReferencePicker
+      id="worktree-start"
+      value={value}
+      options={options}
+      disabled={disabled}
+      ariaLabel="Select worktree start point"
+      searchPlaceholder="Search references..."
+      triggerIcon={<GitBranchIcon />}
+      onValueChange={onValueChange}
+    />
   );
 }
 

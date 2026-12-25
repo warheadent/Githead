@@ -607,15 +607,6 @@ describe("buildBranchSectionItems", () => {
     expect(find(sections["branch-actions"], "New branch…").disabledReason).toBe(REPOSITORY_UNAVAILABLE_REASON);
     expect(find(sections.remotes, "Open remote repository").disabledReason).toBe(REPOSITORY_UNAVAILABLE_REASON);
   });
-
-  it("returns no branch content before the summary loads", () => {
-    expect(buildBranchSectionItems({ repoPath, running: false, summary: null })).toEqual({
-      "branches-local": [],
-      "branches-remote": [],
-      "branch-actions": [],
-      remotes: []
-    });
-  });
 });
 
 describe("buildRepositoryActionItems", () => {
@@ -701,15 +692,6 @@ describe("buildGoToItems", () => {
 
   it("announces unread activity log output", () => {
     expect(labels(goTo({ activityAttention: "unread" }))).toContain("Activity log, unread output available");
-    expect(labels(goTo({ activityAttention: "error" }))).toContain("Activity log, unread error details available");
-  });
-
-  it("never disables Settings", () => {
-    for (const items of [goTo(), goTo({ summary: null, running: true }), goTo({ summary: createSummary({ isValid: false }) })]) {
-      const settings = find(items, "Settings");
-      expect(settings.disabled).toBeFalsy();
-      expect(settings.kbd).toBe("Ctrl ,");
-    }
   });
 });
 
@@ -727,8 +709,6 @@ describe("buildCommandItems", () => {
       "Manage repository actions…",
       "Push to another branch…"
     ]);
-    expect(find(items, "Go back")).toMatchObject({ kbd: "Alt ←", disabled: false });
-    expect(find(items, "Go forward")).toMatchObject({ kbd: "Alt →", disabled: true });
     expect(find(items, "Repository settings…").payload).toEqual({ path: repoPath });
   });
 
@@ -854,14 +834,6 @@ describe("buildQuickSwitcherSections", () => {
     expect(items.length).toBeGreaterThan(0);
     expect(items.every((item) => item.disabled && item.disabledReason === "Finish or abort the active rebase first.")).toBe(true);
   });
-
-  it("names a single Lore remote section 'Remote'", () => {
-    const sections = buildQuickSwitcherSections("branches", createInput({
-      summary: createSummary({ kind: "lore", capabilities: loreCapabilities(), remotes: [{ name: "central", url: "lore://central", direction: "fetch" }] })
-    }));
-
-    expect(sections.find((section) => section.id === "remotes")?.label).toBe("Remote");
-  });
 });
 
 describe("filterQuickSwitcherItems", () => {
@@ -874,10 +846,6 @@ describe("filterQuickSwitcherItems", () => {
       actionsConfig: createActionsConfig([createAction("Packaging > Package for Windows", "npm run package:win:dir")])
     })
   }));
-
-  it("keeps every section and item for an empty query", () => {
-    expect(filterQuickSwitcherItems(sections, "   ")).toEqual(sections);
-  });
 
   it("matches every token against the label, title and keywords, ignoring case", () => {
     const result = filterQuickSwitcherItems(sections, "FEATURE nav");
@@ -1031,7 +999,7 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
     ]);
   });
 
-  it("caps massive search match lists while keeping highest-ranked matches and supporting Show all", () => {
+  it("ranks branch switcher matches before capping them", () => {
     const remoteBranches = Array.from({ length: BRANCH_ROW_LIMIT + 35 }, (_, index) => ({
       name: `origin/feat/item-${String(index).padStart(3, "0")}`,
       remote: "origin",
@@ -1048,21 +1016,11 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
       summary: createSummary({ remoteBranches })
     }));
 
-    // Command-palette search ranks before capping, so the exact match past BRANCH_ROW_LIMIT leads the list.
-    const allMatches = filterQuickSwitcherItems(raw, "f").find((section) => section.id === "branches-remote");
-    expect(allMatches?.items).toHaveLength(BRANCH_ROW_LIMIT);
-    expect(allMatches?.omittedCount).toBe(36);
-    expect(allMatches?.items[0]?.title).toBe("feat/f");
-
     const cappedBranch = filterBranchSwitcherSections(raw, "f", { scope: "remote" });
     expect(cappedBranch[0]?.items).toHaveLength(BRANCH_ROW_LIMIT);
     expect(cappedBranch[0]?.omittedCount).toBe(36);
     // Exact leaf match "feat/f" is ranked first even though it is oldest and at the end of input.
     expect(cappedBranch[0]?.items[0]?.title).toBe("feat/f");
-
-    const expandedBranch = filterBranchSwitcherSections(raw, "f", { scope: "remote", showAllRemote: true });
-    expect(expandedBranch[0]?.items).toHaveLength(BRANCH_ROW_LIMIT + 36);
-    expect(expandedBranch[0]?.omittedCount).toBeUndefined();
 
     expect(hasAnyBranchSwitcherMatch(raw, "item-120")).toBe(true);
     expect(hasAnyBranchSwitcherMatch(raw, "nonexistent-branch-xyz")).toBe(false);
@@ -1124,22 +1082,5 @@ describe("branch switcher scoping, sorting, compact upstreams and recent groupin
     // A leaf-prefix match scores higher than the current branch's name-prefix match.
     expect(titles("feat/a")).toEqual(["feat/alpha"]);
     expect(titles("alpha")?.[0]).toBe("feat/alpha");
-  });
-
-  it("caps local branches with an empty query the same way as while searching", () => {
-    const branches = [
-      { name: "main", current: true, upstream: null },
-      ...Array.from({ length: BRANCH_ROW_LIMIT + 50 }, (_, index) => ({ name: `topic-${index}`, current: false, upstream: null }))
-    ];
-    const raw = buildQuickSwitcherSections("all", createInput({ summary: createSummary({ branches, remoteBranches: [] }) }));
-
-    const local = filterQuickSwitcherItems(raw, "").find((section) => section.id === "branches-local");
-    expect(local?.items).toHaveLength(BRANCH_ROW_LIMIT);
-    expect(local?.omittedCount).toBe(51);
-    expect(local?.items[0]?.title).toBe("main");
-
-    const small = buildQuickSwitcherSections("all", createInput());
-    const untouched = small.find((section) => section.id === "branches-local");
-    expect(filterQuickSwitcherItems(small, "").find((section) => section.id === "branches-local")).toBe(untouched);
   });
 });

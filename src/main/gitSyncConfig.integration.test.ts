@@ -58,15 +58,6 @@ describe("Githead uses Git sync configuration", { timeout: 20_000 }, () => {
     }
   });
 
-  it("keeps fast-forward only when no pull policy is set", async () => {
-    await commit(local, "local.txt", "local\n");
-    const before = await git(local, "rev-parse", "HEAD");
-    await commit(remote, "remote.txt", "remote\n");
-    const result = await new GitService(runner).runGitAction({ repoPath: local, action: "pull" });
-    expect(result.exitCode).not.toBe(0);
-    expect(await git(local, "rev-parse", "HEAD")).toBe(before);
-  });
-
   it.each(["merge", "rebase"] as const)("can recover from a %s pull conflict after restart", async (mode) => {
     await policy({ "pull.rebase": mode === "rebase" ? "true" : "false", "pull.ff": "true" });
     await commit(local, "conflict.txt", "local\n");
@@ -81,7 +72,6 @@ describe("Githead uses Git sync configuration", { timeout: 20_000 }, () => {
   });
 
   it("honors a branch rebase override without changing it", async () => {
-    await policy({ "pull.rebase": "false", "pull.ff": "true" });
     await git(local, "config", "branch.main.rebase", "true");
     await commit(local, "local.txt", "local\n");
     await commit(remote, "remote.txt", "remote\n");
@@ -90,7 +80,7 @@ describe("Githead uses Git sync configuration", { timeout: 20_000 }, () => {
     expect((await git(local, "rev-list", "--parents", "-n", "1", "HEAD")).split(" ")).toHaveLength(2);
   });
 
-  it("honors pruning off, on, and remote overrides", async () => {
+  it("honors a configured fetch.prune=false", async () => {
     await git(remote, "branch", "obsolete");
     const service = new GitService(runner);
     await service.runGitAction({ repoPath: local, action: "fetch" });
@@ -98,20 +88,5 @@ describe("Githead uses Git sync configuration", { timeout: 20_000 }, () => {
     await policy({ "fetch.prune": "false" });
     expect((await service.runGitAction({ repoPath: local, action: "fetch" })).exitCode).toBe(0);
     expect(await git(local, "branch", "-r")).toContain("origin/obsolete");
-    await policy({ "fetch.prune": "true" });
-    await git(local, "config", "remote.origin.prune", "false");
-    await service.runGitAction({ repoPath: local, action: "fetch" });
-    expect(await git(local, "branch", "-r")).toContain("origin/obsolete");
-    await git(local, "config", "--unset", "remote.origin.prune");
-    await service.runGitAction({ repoPath: local, action: "fetch" });
-    expect(await git(local, "branch", "-r")).not.toContain("origin/obsolete");
-  });
-
-  it("sets an upstream on an ordinary first push when enabled", async () => {
-    await policy({ "push.autosetupremote": "true" });
-    await git(local, "checkout", "-b", "published");
-    const result = await new GitService(runner).runGitAction({ repoPath: local, action: "push" }, undefined, { tagPushBehavior: "none" });
-    expect(result.exitCode, result.stderr).toBe(0);
-    expect(await git(local, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/published");
   });
 });

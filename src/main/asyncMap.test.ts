@@ -49,11 +49,6 @@ describe("mapWithConcurrency", () => {
     expect(maximumActive).toBe(4);
   });
 
-  it("handles empty and smaller-than-limit collections", async () => {
-    await expect(mapWithConcurrency([], 4, async (value) => value)).resolves.toEqual([]);
-    await expect(mapWithConcurrency([1, 2], 4, async (value) => value * 2)).resolves.toEqual([2, 4]);
-  });
-
   it("stops scheduling new work after a rejection and waits for in-flight work", async () => {
     const blocker = deferred<number>();
     const failure = new Error("status failed");

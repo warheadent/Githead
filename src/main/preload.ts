@@ -292,6 +292,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.commitChanges, request) as ReturnType<GitheadApi["commitChanges"]>,
   commitWithRemoteCheck: (request: CoordinatedRequest<GitCommitRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.commitWithRemoteCheck, request) as ReturnType<GitheadApi["commitWithRemoteCheck"]>,
+  prepareRemoteCheck: (request: CoordinatedRequest<{ repoPath: string }>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.prepareRemoteCheck, request) as ReturnType<GitheadApi["prepareRemoteCheck"]>,
   commitAndPush: (request: CoordinatedRequest<GitCommitRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.commitAndPush, request) as ReturnType<GitheadApi["commitAndPush"]>,
   undoCommitAndKeepStaged: (request: CoordinatedRequest<GitUndoCommitRequest>) =>

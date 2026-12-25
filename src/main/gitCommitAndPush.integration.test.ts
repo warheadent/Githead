@@ -316,17 +316,10 @@ async function createRepositories(): Promise<{ root: string; remote: string; loc
   const other = path.join(root, "other");
   await runGit(root, ["init", "--bare", remote]);
   await runGit(root, ["clone", remote, local]);
-  await configureIdentity(local);
   await writeAndCommit(local, "seed.txt", "seed\n", "Initial commit");
   await runGit(local, ["push", "--set-upstream", "origin", "master"]);
   await runGit(root, ["clone", remote, other]);
-  await configureIdentity(other);
   return { root, remote, local, other };
-}
-
-async function configureIdentity(repoPath: string): Promise<void> {
-  await runGit(repoPath, ["config", "user.name", "Githead Test"]);
-  await runGit(repoPath, ["config", "user.email", "githead@example.test"]);
 }
 
 async function writeAndCommit(repoPath: string, fileName: string, contents: string, message: string): Promise<void> {

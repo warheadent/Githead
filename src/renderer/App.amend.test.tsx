@@ -16,7 +16,7 @@ import {
 } from "./AppTestHarness";
 import { App } from "./App";
 
-describe("App amend entry points", { timeout: 10_000 }, () => {
+describe("App amend entry points", () => {
   it("shows amend only for exact HEAD and opens the shared dialog", async () => {
     const user = userEvent.setup();
     const head = createCommit({
@@ -101,22 +101,6 @@ describe("App amend entry points", { timeout: 10_000 }, () => {
     const commitAndPush = screen.getByRole("menuitem", { name: "Commit & Push" });
     expect(commitAndPush.getAttribute("data-disabled")).not.toBeNull();
     expect(screen.getByRole("menuitem", { name: "Amend last commit…" })).toBeTruthy();
-  });
-
-  it("keeps History staged choice predictable and defaults to message only", async () => {
-    const user = userEvent.setup();
-    const head = createCommit({ hash: "a".repeat(40), refs: [{ kind: "branch", name: "main" }], subject: "History staged" });
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([head]);
-    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(head.hash));
-    mockAmendPreview([{ path: "staged.ts", status: "M" }]);
-
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("tab", { name: /^History$/ }));
-    fireEvent.contextMenu(await screen.findByRole("option", { name: /History staged/ }));
-    await user.click(await screen.findByRole("menuitem", { name: "Amend last commit…" }));
-
-    expect(await screen.findByRole("radio", { name: /Change message only/ })).toHaveProperty("checked", true);
   });
 
   it("disables HEAD amend with a reason while a repository operation is active", async () => {

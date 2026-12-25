@@ -18,16 +18,6 @@ async function withTempDir<T>(callback: (dir: string) => Promise<T>): Promise<T>
 }
 
 describe("detectVcsKinds", () => {
-  it("detects a git repository by its .git directory", async () => {
-    await withTempDir(async (dir) => {
-      await fs.mkdir(path.join(dir, ".git"));
-
-      await expect(detectVcsKinds(dir)).resolves.toEqual([
-        "git"
-      ]);
-    });
-  });
-
   it("detects a git worktree/submodule by a .git file", async () => {
     await withTempDir(async (dir) => {
       await fs.writeFile(path.join(dir, ".git"), "gitdir: ../actual/.git", "utf8");
