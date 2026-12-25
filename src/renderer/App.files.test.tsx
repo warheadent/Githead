@@ -21,6 +21,7 @@ import {
   openWorkspaceView,
   repoPath,
   repositoryRecents,
+  switchToRepository,
   updateStateCallback,
   waitForRepositoryWorkspace,
   type GitFileDiff,
@@ -28,6 +29,11 @@ import {
   type GitCommitAndPushResult
 } from "./AppTestHarness";
 import { App } from "./App";
+import type { RepoStatusSection } from "../shared/types";
+
+const createStatus = (overrides: Partial<RepoStatusSection>): RepoStatusSection => ({
+  repoPath, generation: 1, ahead: null, behind: null, files: [], operationState: null, ...overrides
+});
 
 function installHistoryPreloadProbe(): () => void {
   let callback: IdleRequestCallback | null = null;
@@ -188,6 +194,70 @@ describe("App", () => {
     expect(screen.queryByRole("region", { name: "Staged files" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Unstaged files" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Stage all" })).toBeNull();
+  });
+
+  it("shows loading, not a clean tree, until the first status arrives, and keeps it on later refreshes", async () => {
+    const first = defer<RepoStatusSection>();
+    vi.mocked(githead.getRepoStatus).mockReturnValueOnce(first.promise);
+    render(<App />);
+    expect(await screen.findByText("Loading changed files")).toBeTruthy();
+    await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(1));
+    await flushRendererAsync();
+    expect(screen.queryByText("Working tree clean")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Commit plan view" }));
+    expect(screen.getByText("Loading changed files")).toBeTruthy();
+    expect(screen.queryByText("No changes to plan")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "List view" }));
+    first.resolve(createStatus({ generation: 1 }));
+    expect(await screen.findByText("Working tree clean")).toBeTruthy();
+    expect(screen.queryByText("Loading changed files")).toBeNull();
+
+    const later = defer<RepoStatusSection>();
+    vi.mocked(githead.getRepoStatus).mockReturnValueOnce(later.promise);
+    act(() => emitRepoChanged({ reason: "filesystem" }));
+    await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Working tree clean")).toBeTruthy();
+    later.reject(new Error("fatal: index file corrupt"));
+    await flushRendererAsync();
+    expect(screen.getByText("Working tree clean")).toBeTruthy();
+  });
+
+  it("shows why the first status failed, without waiting for metadata, and reads it again on request", async () => {
+    vi.mocked(githead.getRepoStatus).mockRejectedValueOnce(new Error("Error invoking remote method 'repo:status': Error: fatal: index file corrupt"));
+    const metadata = defer<Awaited<ReturnType<typeof githead.getRepoMetadata>>>();
+    vi.mocked(githead.getRepoMetadata).mockReturnValueOnce(metadata.promise);
+    render(<App />);
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("fatal: index file corrupt")).toBeTruthy();
+    expect(screen.queryByText("Working tree clean")).toBeNull();
+    expect(screen.queryByText("Loading changed files")).toBeNull();
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(screen.getByText("Loading changed files")).toBeTruthy();
+    metadata.reject(new Error("offline"));
+    await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText("Loading changed files")).toBeNull());
+    expect(screen.queryByText("fatal: index file corrupt")).toBeNull();
+  });
+
+  it("does not show one repository's status, or a clean tree, for another that is still loading", async () => {
+    const other = "D:\\Work\\Other";
+    const pending = defer<RepoStatusSection>();
+    vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, other));
+    vi.mocked(githead.addRepoRecent).mockResolvedValue(repositoryRecents(repoPath, other));
+    vi.mocked(githead.getRepoSummary).mockImplementation(async (path) => createSummary({ repoPath: path, files: [] }));
+    render(<App />);
+    await screen.findByText("Working tree clean");
+    vi.mocked(githead.getRepoStatus).mockImplementation((request) => request.repoPath === other ? pending.promise : Promise.resolve(createStatus(request)));
+    await switchToRepository(other);
+    expect(await screen.findByText("Loading changed files")).toBeTruthy();
+    expect(screen.queryByText("Working tree clean")).toBeNull();
+    // The first repository was read before, so it keeps its last known status.
+    await switchToRepository(repoPath);
+    expect(await screen.findByText("Working tree clean")).toBeTruthy();
+    // Leaving before the first status arrived must not make the repository look clean on return.
+    await switchToRepository(other);
+    expect(await screen.findByText("Loading changed files")).toBeTruthy();
+    expect(screen.queryByText("Working tree clean")).toBeNull();
   });
 
   it("collapses a group with files and keeps its icon action named for assistive technology", async () => {
