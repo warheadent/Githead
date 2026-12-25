@@ -71,6 +71,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -81,7 +82,8 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactElement,
-  type ReactNode
+  type ReactNode,
+  type RefObject
 } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button, TooltipButton } from "@/components/ui/button";
@@ -265,7 +267,7 @@ import { OperationProgressBanner } from "./OperationProgressBanner";
 import { OperationProgressStore } from "./operationProgressStore";
 import { ConflictResolutionDialog } from "./ConflictResolutionDialog";
 import { emptyPushToBranchDialog, type PushToBranchDialogState } from "./pushToBranchState";
-import { gitHubQueryStore, useGitHubQueries } from "./useGitHubQueries";
+import { gitHubQueryStore, runGitHubChange, useGitHubQueries } from "./useGitHubQueries";
 import { GitHubQueryToolbar } from "./GitHubQueryToolbar";
 import { CreateIssueDialog, type CreateIssueDraft } from "./CreateIssueDialog";
 import { RunStatusIcon, WorkflowRunConsole } from "./WorkflowRunConsole";
@@ -5571,7 +5573,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }));
 
     try {
-      const result = await window.githead.createGitHubPullRequest({
+      const result = await runGitHubChange(window.githead.createGitHubPullRequest({
         repoPath,
         title,
         body: dialog.body,
@@ -5579,7 +5581,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         headBranch: summary.branch,
         draft: dialog.draft,
         operationId: createOperation.operationId
-      });
+      }));
 
       if (
         !isActiveOperationCurrent(createOperation.token) ||
@@ -6398,6 +6400,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         await waitForMilliseconds(flow.intervalSeconds * 1_000);
         if (githubConnectionGenerationRef.current !== generation) return;
         const result = await window.githead.pollGitHubDeviceFlow({ flowId: flow.flowId });
+        // The account has changed even if Settings was closed meanwhile.
+        if (result.state === "connected") gitHubQueryStore.clear();
         if (githubConnectionGenerationRef.current !== generation) return;
         if (result.state === "pending") {
           flow = { ...flow, intervalSeconds: result.intervalSeconds };
@@ -6408,7 +6412,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           updateState({ githubConnecting: false, githubDeviceFlow: null, githubConnectionError: result.message });
           return;
         }
-        gitHubQueryStore.clear();
         updateState({ githubConnection: result.connection, githubDeviceFlow: null });
         const current = stateRef.current;
         const connection = await window.githead.getGitHubConnection(
@@ -6433,8 +6436,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     updateState({ githubConnecting: true, githubDeviceFlow: null, githubConnectionError: "" });
     try {
       const connection = await window.githead.disconnectGitHub();
-      if (githubConnectionGenerationRef.current !== generation) return;
       gitHubQueryStore.clear();
+      if (githubConnectionGenerationRef.current !== generation) return;
       updateState({ githubConnection: connection, githubConnecting: false });
     } catch (error) {
       if (githubConnectionGenerationRef.current !== generation) return;
@@ -12667,7 +12670,8 @@ function WorkflowRunsView({
   onCheckRemote: () => void;
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
-  const [selectedRun, setSelectedRun] = useState<GitHubWorkflowRun | null>(null);
+  const listRef = useGitHubListRef(summary?.repoPath, query);
+  const [selectedRun, setSelectedRun] = useGitHubSelection<GitHubWorkflowRun>(summary);
   const displayedRuns = useMemo(() => sortLoadedWorkflowRuns(filterLoadedWorkflowRuns(workflowRuns, search), query.sortDirection), [workflowRuns, search, query.sortDirection]);
   const filtered = Boolean(search || query.branch || query.event || query.status);
   const countLabel = loaded ? (search ? `${displayedRuns.length} matches in ${workflowRuns.length} loaded runs` : formatLoadedCount(workflowRuns.length, totalCount, "run", "runs")) : "-";
@@ -12681,10 +12685,8 @@ function WorkflowRunsView({
     else onQueryChange({ ...DEFAULT_WORKFLOW_QUERY });
   };
   useEffect(() => {
-    setSelectedRun(null);
-  }, [summary?.repoPath]);
-  useEffect(() => {
-    setSelectedRun((current) => current ? workflowRuns.find((run) => run.id === current.id) ?? current : null);
+    const latest = selectedRun && workflowRuns.find((run) => run.id === selectedRun.id);
+    if (latest) setSelectedRun(latest);
   }, [workflowRuns]);
   const closeDetail = (): void => {
     const runId = selectedRun?.id;
@@ -12715,7 +12717,7 @@ function WorkflowRunsView({
           <label className="github-query-field"><span>Event</span><input value={query.event ?? ""} placeholder="push" onChange={(event) => { onPresetChange("custom"); onQueryChange({ ...query, event: event.target.value || undefined }); }} /></label>
           <label className="github-query-field"><span>Status</span><select value={query.status ?? ""} onChange={(event) => { onPresetChange("custom"); onQueryChange({ ...query, status: (event.target.value || undefined) as GitHubWorkflowRunQuery["status"] }); }}><option value="">Any</option><option value="queued">Queued</option><option value="in_progress">In progress</option><option value="completed">Completed</option><option value="success">Success</option><option value="failure">Failure</option><option value="cancelled">Cancelled</option></select></label>
         </GitHubQueryToolbar>
-        <div className="github-list" role="list" aria-label="Workflow runs">
+        <div ref={listRef} className="github-list" role="list" aria-label="Workflow runs">
           {!repository ? (
             <GitHubListEmptyState icon={<GitFork />} title="No GitHub repository" description="Select a repository with a supported GitHub origin." />
           ) : loading ? (
@@ -12818,6 +12820,23 @@ function focusGitHubRowLater(rowKey: string): void {
   });
 }
 
+/** The open item of a GitHub list. It holds its own data, so it must not outlive its repository or GitHub account. */
+function useGitHubSelection<T>(summary: RepoSummary | null): [T | null, (item: T | null) => void] {
+  const scope = `${summary?.repoPath ?? ""}\0${summary?.githubRepository?.fullName ?? ""}\0${gitHubQueryStore.getClearCount()}`;
+  const [selection, setSelection] = useState<{ scope: string; item: T } | null>(null);
+  useEffect(() => { setSelection(null); }, [scope]);
+  const select = useCallback((item: T | null) => setSelection(item === null ? null : { scope, item }), [scope]);
+  return [selection?.scope === scope ? selection.item : null, select];
+}
+
+/** Starts a GitHub list at the top when its repository or query changes, also when its rows are already known. */
+function useGitHubListRef(repoPath: string | undefined, query: object): RefObject<HTMLDivElement | null> {
+  const ref = useRef<HTMLDivElement>(null);
+  const key = JSON.stringify([repoPath, query]);
+  useLayoutEffect(() => { if (ref.current) ref.current.scrollTop = 0; }, [key]);
+  return ref;
+}
+
 /** The caption row at the bottom of a GitHub list column: the count, then optional actions. */
 function GitHubListCaption({ countLabel, children }: { countLabel: string; children?: ReactNode }): ReactNode {
   const showCount = countLabel !== "-";
@@ -12893,10 +12912,8 @@ function PullRequestsView({
   onCreatePullRequest: () => void;
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
-  // A selected row holds its own description, so it must not outlive its repository or GitHub account.
-  const scope = `${summary?.repoPath ?? ""}\0${repository?.fullName ?? ""}\0${gitHubQueryStore.getClearCount()}`;
-  const [selection, setSelection] = useState<{ scope: string; pullRequest: GitHubPullRequest } | null>(null);
-  const selectedPullRequest = selection?.scope === scope ? selection.pullRequest : null;
+  const listRef = useGitHubListRef(summary?.repoPath, query);
+  const [selectedPullRequest, setSelectedPullRequest] = useGitHubSelection<GitHubPullRequest>(summary);
   const filtered = Object.keys(query).some((key) => !["sort", "direction"].includes(key)) || query.sort !== "updated" || query.direction !== "desc";
   const countLabel = loaded ? (filtered && totalCount !== null ? `${totalCount} matching` : formatLoadedCount(pullRequests.length, openCount, "open pull request", "open pull requests")) : "-";
   const activeFilterCount = Object.entries(query).filter(([key, value]) => !["search", "sort", "direction"].includes(key) && value !== undefined && value !== "").length;
@@ -12910,12 +12927,9 @@ function PullRequestsView({
     else if (value === "drafts") onQueryChange({ ...DEFAULT_PULL_REQUEST_QUERY, draft: "draft" });
     else onQueryChange({ ...DEFAULT_PULL_REQUEST_QUERY });
   };
-  useEffect(() => {
-    setSelection(null);
-  }, [scope]);
   const closeDetail = (): void => {
     const number = selectedPullRequest?.number;
-    setSelection(null);
+    setSelectedPullRequest(null);
     if (number !== undefined) focusGitHubRowLater(`pullRequest:${number}`);
   };
 
@@ -12945,7 +12959,7 @@ function PullRequestsView({
         <label className="github-query-field"><span>Label</span><input value={query.label ?? ""} onChange={(event) => { onPresetChange("custom"); onQueryChange({ ...query, label: event.target.value || undefined }); }} /></label>
         <label className="github-query-field"><span>Draft</span><select value={query.draft ?? ""} onChange={(event) => { onPresetChange("custom"); onQueryChange({ ...query, draft: (event.target.value || undefined) as GitHubPullRequestQuery["draft"] }); }}><option value="">Any</option><option value="draft">Draft</option><option value="ready">Ready</option></select></label>
       </GitHubQueryToolbar>
-      <div className="github-list" role="list" aria-label="Pull requests">
+      <div ref={listRef} className="github-list" role="list" aria-label="Pull requests">
         {!repository ? (
           <GitHubListEmptyState icon={<GitFork />} title="No GitHub repository" description="Select a repository with a supported GitHub origin." />
         ) : loading ? (
@@ -12962,7 +12976,7 @@ function PullRequestsView({
               key={pullRequest.number}
               pullRequest={pullRequest}
               selected={selectedPullRequest?.number === pullRequest.number}
-              onSelect={(selected) => setSelection({ scope, pullRequest: selected })}
+              onSelect={setSelectedPullRequest}
             />
           ))
         )}
@@ -13099,7 +13113,8 @@ function IssuesView({
   onCheckRemote: () => void;
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
-  const [selectedIssue, setSelectedIssue] = useState<GitHubIssue | null>(null);
+  const listRef = useGitHubListRef(summary?.repoPath, query);
+  const [selectedIssue, setSelectedIssue] = useGitHubSelection<GitHubIssue>(summary);
   const [createIssueDialog, setCreateIssueDialog] = useState<CreateIssueDialogState>(EMPTY_CREATE_ISSUE_DIALOG);
   const createIssueOperationRef = useRef<string | null>(null);
   const createIssueGenerationRef = useRef(0);
@@ -13120,7 +13135,6 @@ function IssuesView({
     else onQueryChange({ ...DEFAULT_ISSUE_QUERY });
   };
   useEffect(() => {
-    setSelectedIssue(null);
     setCreateIssueDialog(EMPTY_CREATE_ISSUE_DIALOG);
     return abandonCreateIssueMutation;
   }, [abandonCreateIssueMutation, summary?.repoPath]);
@@ -13144,14 +13158,14 @@ function IssuesView({
     setCreateIssueDialog((current) => ({ ...current, busy: true, error: "", outcomeUnknown: false, unknownOutcomeReviewed: true }));
 
     try {
-      const result = await window.githead.createGitHubIssue({
+      const result = await runGitHubChange(window.githead.createGitHubIssue({
         repoPath,
         title: draft.title,
         body: draft.body,
         ...(draft.labels.length ? { labels: draft.labels } : {}),
         ...(draft.assignees.length ? { assignees: draft.assignees } : {}),
         operationId
-      });
+      }));
       if (createIssueOperationRef.current !== operationId || createIssueGenerationRef.current !== generation) return;
       createIssueOperationRef.current = null;
       if (!result.ok) {
@@ -13209,7 +13223,7 @@ function IssuesView({
       <GitHubQueryToolbar compact activeFilterCount={activeFilterCount} refreshDisabled={!repository} refreshing={loading || busy} onRefresh={onRefresh} view="issues" search={query.search ?? ""} preset={preset} presets={[{ value: "all", label: "All open" }, { value: "authored", label: "Authored by me", disabled: !viewerLogin }, { value: "assigned", label: "Assigned to me", disabled: !viewerLogin }, { value: "unassigned", label: "Unassigned" }, { value: "custom", label: "Custom" }]} sort={`${query.sort}-${query.direction}`} sortOptions={[{ value: "updated-desc", label: "Recently updated" }, { value: "created-desc", label: "Newest" }, { value: "created-asc", label: "Oldest" }]} viewerAvailable={Boolean(viewerLogin)} status={loading || busy ? "Loading issues" : countLabel} onSearchChange={(value) => { onPresetChange("custom"); onQueryChange({ ...query, search: value || undefined }); }} onPresetChange={applyPreset} onSortChange={(value) => { const [sort, direction] = value.split("-") as ["updated" | "created", "asc" | "desc"]; onPresetChange("custom"); onQueryChange({ ...query, sort, direction }); }} onClear={() => applyPreset("all")}>
         <label className="github-query-field"><span>Label</span><input value={query.label ?? ""} onChange={(event) => { onPresetChange("custom"); onQueryChange({ ...query, label: event.target.value || undefined }); }} /></label>
       </GitHubQueryToolbar>
-      <div className="github-list" role="list" aria-label="Issues">
+      <div ref={listRef} className="github-list" role="list" aria-label="Issues">
         {!repository ? (
           <GitHubListEmptyState icon={<GitFork />} title="No GitHub repository" description="Select a repository with a supported GitHub origin." />
         ) : loading ? (
