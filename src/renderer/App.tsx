@@ -271,7 +271,8 @@ import { gitHubQueryStore, runGitHubChange, useGitHubQueries } from "./useGitHub
 import { GitHubQueryToolbar } from "./GitHubQueryToolbar";
 import { CreateIssueDialog, type CreateIssueDraft } from "./CreateIssueDialog";
 import { RunStatusIcon, WorkflowRunConsole } from "./WorkflowRunConsole";
-import { formatCompactRelativeUnix, formatDateTime, formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
+import { formatCompactRelativeUnix, formatDateTime, formatLocaleDateTime } from "./relativeTime";
+import { useRelativeDate } from "./useRelativeDate";
 import { WorkflowDuration } from "./WorkflowDuration";
 import { DEFAULT_ISSUE_QUERY, DEFAULT_PULL_REQUEST_QUERY, DEFAULT_WORKFLOW_QUERY, filterLoadedWorkflowRuns, sortLoadedWorkflowRuns } from "./githubViewQuery";
 import { useBranchPullRequests } from "./useBranchPullRequests";
@@ -12821,6 +12822,7 @@ function WorkflowRunRow({
   selected: boolean;
   onSelect: (run: GitHubWorkflowRun) => void;
 }): ReactNode {
+  const updated = useRelativeDate(run.updatedAt);
   const statusText = formatWorkflowRunStatus(run);
   const title = run.displayTitle || run.commitMessage || run.name;
 
@@ -12841,7 +12843,7 @@ function WorkflowRunRow({
             <TooltipTarget overflowOnly content={run.name}><strong>{run.name}</strong></TooltipTarget>
             <span className="github-issue-number">{run.runNumber === null ? "Run" : `#${run.runNumber}`}</span>
             <TooltipTarget content={<WorkflowRunTiming run={run} active={active} />}>
-              <span className="github-row-time">{formatRelativeDate(run.updatedAt)}</span>
+              <span className="github-row-time">{updated}</span>
             </TooltipTarget>
           </span>
           <TooltipTarget overflowOnly content={title}><span className="github-row-title">{title}</span></TooltipTarget>
@@ -13423,6 +13425,7 @@ function GitHubItemRow({ itemType, number, title, state, qualifier, authorLogin,
   onSelect: () => void;
 }): ReactNode {
   const pullRequest = itemType === "pullRequest";
+  const updated = useRelativeDate(updatedAt);
   const visualState = getGitHubItemVisualState(itemType, state, qualifier === "Draft");
   return <div
     className={`github-row github-item-row ${selected ? "is-selected" : ""}`}
@@ -13450,7 +13453,7 @@ function GitHubItemRow({ itemType, number, title, state, qualifier, authorLogin,
           {qualifier ? <span className="github-item-qualifier">{qualifier}</span> : null}
           <TooltipTarget overflowOnly content={authorLogin}><span className="truncate">{authorLogin}</span></TooltipTarget>
           <span aria-hidden="true">·</span>
-          <TooltipTarget content={formatDate(updatedAt)}><span className="github-row-time">{formatRelativeDate(updatedAt)}</span></TooltipTarget>
+          <TooltipTarget content={formatDate(updatedAt)}><span className="github-row-time">{updated}</span></TooltipTarget>
         </span>
         <GitHubLabels labels={labels} max={2} />
       </span>
