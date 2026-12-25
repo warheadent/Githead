@@ -195,11 +195,32 @@ describe("ConflictResolutionDialog", () => {
       const loads = vi.mocked(githead.getConflictResolution).mock.calls.length;
 
       view.rerender(dialog("one"));
-      expect(githead.getConflictResolution).toHaveBeenCalledTimes(loads);
-      view.rerender(dialog("two"));
       await waitFor(() => expect(githead.getConflictResolution).toHaveBeenCalledTimes(loads + 1));
       expect(await expectResult("a.txt", "my a")).toBe(editor);
       expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("loads an outside edit on refresh when there are no unsaved edits", async () => {
+      const view = render(dialog("one"));
+      await expectResult("a.txt", "disk a.txt");
+
+      disk["a.txt"] = { text: "resolved in another editor", hash: "newer hash" };
+      view.rerender(dialog("one"));
+      await expectResult("a.txt", "resolved in another editor");
+    });
+
+    it("keeps a failed save's message through the refresh that follows it", async () => {
+      const onSave = vi.fn().mockResolvedValue("Unable to stage the file.");
+      const view = render(dialog("one", onSave));
+      fireEvent.change(await expectResult("a.txt", "disk a.txt"), { target: { value: "my a" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save and stage" }));
+      await screen.findByText("Unable to stage the file.");
+      const loads = vi.mocked(githead.getConflictResolution).mock.calls.length;
+
+      view.rerender(dialog("one", onSave));
+      await waitFor(() => expect(githead.getConflictResolution).toHaveBeenCalledTimes(loads + 1));
+      await expectResult("a.txt", "my a");
+      expect(screen.getByRole("alert").textContent).toBe("Unable to stage the file.");
     });
 
     it("warns instead of replacing edits when the file changed on disk, and Reload loads the new version", async () => {
@@ -208,7 +229,8 @@ describe("ConflictResolutionDialog", () => {
       fireEvent.change(await expectResult("a.txt", "disk a.txt"), { target: { value: "my a" } });
 
       disk["a.txt"] = { text: "newer a", hash: "newer hash" };
-      view.rerender(dialog("two", onSave));
+      // Git's status, and so the state ID, stays the same when only a conflicted file's content changes.
+      view.rerender(dialog("one", onSave));
       expect((await screen.findByRole("alert")).textContent).toContain("changed on disk");
       await expectResult("a.txt", "my a");
 

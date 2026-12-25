@@ -54,8 +54,6 @@ export function ConflictResolutionDialog({
   /** The path whose editor is on screen, so a refresh can load behind it. */
   const loadedPath = useRef<string | null>(null);
   const conflictedPaths = operation?.conflictedPaths ?? [];
-  const operationKind = operation?.kind;
-  const operationStateId = operation?.stateId;
   const active = open && Boolean(operation);
 
   useEffect(() => {
@@ -80,10 +78,11 @@ export function ConflictResolutionDialog({
   }, [conflictedPaths.length, onOpenChange, open, operation]);
 
   useEffect(() => {
-    if (!open || !operationKind || !operationStateId || !selectedPath) return;
+    if (!open || !operation || !selectedPath) return;
     const generation = ++loadGeneration.current;
     const requestId = `conflict-resolution:${generation}:${Date.now()}`;
-    // A repository refresh reloads the file on screen. Keep its editor mounted so typing is not interrupted.
+    // Every repository refresh passes a new operation, even with the same state ID, and must reload the file
+    // because outside edits do not change that ID. Keep the editor mounted so typing is not interrupted.
     if (loadedPath.current !== selectedPath) {
       loadedPath.current = null;
       setLoading(true);
@@ -94,18 +93,19 @@ export function ConflictResolutionDialog({
     void window.githead.getConflictResolution({
       repoPath,
       path: selectedPath,
-      expectedKind: operationKind,
-      expectedStateId: operationStateId,
+      expectedKind: operation.kind,
+      expectedStateId: operation.stateId,
       requestId
     }).then((next) => {
       if (generation !== loadGeneration.current) return;
       setResolution(next);
       if (next.outcome === "ready") {
         const draft = drafts.current.get(selectedPath);
+        const changedOnDisk = Boolean(draft && draft.workingHash !== next.workingHash);
         loadedPath.current = selectedPath;
-        setError("");
+        if (changedOnDisk) setError("");
         setResultText(draft?.text ?? next.workingText ?? "");
-        setNotice(draft && draft.workingHash !== next.workingHash
+        setNotice(changedOnDisk
           ? "This file changed on disk after you started editing. Your edits are kept, and saving replaces the version on disk. Select Reload to discard your edits and load that version."
           : "");
       } else {
@@ -114,7 +114,8 @@ export function ConflictResolutionDialog({
         setError(next.message);
       }
     }).catch((loadError: unknown) => {
-      if (generation !== loadGeneration.current) return;
+      // The editor on screen still works, and saving checks the file again.
+      if (generation !== loadGeneration.current || loadedPath.current === selectedPath) return;
       setError(loadError instanceof Error ? loadError.message : "Unable to load this conflict.");
     }).finally(() => {
       if (generation === loadGeneration.current) setLoading(false);
@@ -123,7 +124,7 @@ export function ConflictResolutionDialog({
       if (generation === loadGeneration.current) loadGeneration.current += 1;
       void window.githead.cancelRepositoryRead({ requestId }).catch(() => undefined);
     };
-  }, [open, operationKind, operationStateId, reloadGeneration, repoPath, selectedPath]);
+  }, [open, operation, reloadGeneration, repoPath, selectedPath]);
 
   const editResult = useCallback((text: string): void => {
     setResultText(text);
