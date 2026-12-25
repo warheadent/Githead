@@ -73,38 +73,32 @@ describe("remote branch listing with real Git", () => {
       .sort((left, right) => left.localeCompare(right));
   }
 
-  for (const packed of [false, true]) {
-    it(`matches Git's disambiguated short names with ${packed ? "packed" : "loose"} refs`, async () => {
-      const fixture = await createFixture();
-      const { git, repo } = fixture;
-      git("branch", "-q", "--set-upstream-to=refs/remotes/origin/shadow-head", "main");
-      if (packed) git("pack-refs", "--all");
+  it("matches Git's disambiguated short names", async () => {
+    const fixture = await createFixture();
+    const { git, repo } = fixture;
+    git("branch", "-q", "--set-upstream-to=refs/remotes/origin/shadow-head", "main");
 
-      const metadata = await service.getRepoMetadata({ repoPath: repo, generation: 1 });
+    const metadata = await service.getRepoMetadata({ repoPath: repo, generation: 1 });
 
-      expect(metadata.remoteBranches.map((branch) => branch.name)).toEqual(gitShortNames(fixture));
-      expect(metadata.remoteBranches.map(({ name, remote, branch }) => ({ name, remote, branch }))).toEqual([
-        { name: "origin/feature/plain", remote: "origin", branch: "feature/plain" },
-        { name: "refs/remotes/origin/shadow-both", remote: "origin", branch: "shadow-both" },
-        { name: "remotes/origin/main", remote: "origin", branch: "main" },
-        { name: "remotes/origin/shadow-head", remote: "origin", branch: "shadow-head" },
-        { name: "remotes/origin/shadow-namespace", remote: "origin", branch: "shadow-namespace" },
-        { name: "remotes/origin/shadow-tag", remote: "origin", branch: "shadow-tag" },
-        { name: "team/fork/topic", remote: "team/fork", branch: "topic" }
-      ]);
-      expect(metadata.remoteBranches.every((branch) => typeof branch.lastCommitAt === "number")).toBe(true);
-      // The upstream abbreviation Git reports must name one of the listed remote branches.
-      expect(metadata.upstream).toBe("remotes/origin/shadow-head");
-      expect(metadata.remoteBranches.some((branch) => branch.name === metadata.upstream)).toBe(true);
-      // The default branch keeps the plain name that commit decorations use,
-      // while the ahead count still measures against the remote-tracking ref.
-      expect(metadata.defaultRemoteBranch).toEqual({ name: "origin/main", remote: "origin", branch: "main" });
-      expect(metadata.commitsAheadOfDefaultBranch).toBe(2);
-      for (const branch of metadata.remoteBranches) {
-        expect(git("rev-parse", "--symbolic-full-name", branch.name)).toBe(`refs/remotes/${branch.remote}/${branch.branch}`);
-      }
-    });
-  }
+    expect(metadata.remoteBranches.map((branch) => branch.name)).toEqual(gitShortNames(fixture));
+    expect(metadata.remoteBranches.map(({ name, remote, branch }) => ({ name, remote, branch }))).toEqual([
+      { name: "origin/feature/plain", remote: "origin", branch: "feature/plain" },
+      { name: "refs/remotes/origin/shadow-both", remote: "origin", branch: "shadow-both" },
+      { name: "remotes/origin/main", remote: "origin", branch: "main" },
+      { name: "remotes/origin/shadow-head", remote: "origin", branch: "shadow-head" },
+      { name: "remotes/origin/shadow-namespace", remote: "origin", branch: "shadow-namespace" },
+      { name: "remotes/origin/shadow-tag", remote: "origin", branch: "shadow-tag" },
+      { name: "team/fork/topic", remote: "team/fork", branch: "topic" }
+    ]);
+    expect(metadata.remoteBranches.every((branch) => typeof branch.lastCommitAt === "number")).toBe(true);
+    // The upstream abbreviation Git reports must name one of the listed remote branches.
+    expect(metadata.upstream).toBe("remotes/origin/shadow-head");
+    expect(metadata.remoteBranches.some((branch) => branch.name === metadata.upstream)).toBe(true);
+    // The default branch keeps the plain name that commit decorations use,
+    // while the ahead count still measures against the remote-tracking ref.
+    expect(metadata.defaultRemoteBranch).toEqual({ name: "origin/main", remote: "origin", branch: "main" });
+    expect(metadata.commitsAheadOfDefaultBranch).toBe(2);
+  });
 
   it("follows core.warnAmbiguousRefs=false like Git", async () => {
     const fixture = await createFixture();

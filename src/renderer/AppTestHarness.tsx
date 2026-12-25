@@ -407,6 +407,7 @@ export function createGitheadMock(): GitheadApi {
     discardHunk: vi.fn().mockResolvedValue(okOperation),
     unstageHunk: vi.fn().mockResolvedValue(okOperation),
     commitChanges: vi.fn().mockResolvedValue(okOperation),
+    prepareRemoteCheck: vi.fn().mockResolvedValue(undefined),
     commitWithRemoteCheck: vi.fn().mockResolvedValue({
       ...okOperation,
       outcome: "committed",

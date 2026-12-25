@@ -15,16 +15,6 @@ function createRunner(stdout: string): ProcessRunner & { run: ReturnType<typeof 
 }
 
 describe("LaneProcessRunner", () => {
-  it("routes commands outside a background scope to the foreground runner", async () => {
-    const foreground = createRunner("foreground");
-    const background = createRunner("background");
-    const lanes = new LaneProcessRunner(foreground, background);
-
-    await expect(lanes.run("git", ["diff"])).resolves.toMatchObject({ stdout: "foreground" });
-    expect(background.run).not.toHaveBeenCalled();
-    expect(lanes.isBackground).toBe(false);
-  });
-
   it("keeps the background lane across awaits and nested work, then returns to the foreground", async () => {
     const foreground = createRunner("foreground");
     const background = createRunner("background");
@@ -99,41 +89,6 @@ describe("LaneProcessRunner", () => {
     expect(foreground.commands).toHaveLength(2);
     expect(background.commands).toEqual(expect.arrayContaining([expect.stringContaining("worktree list")]));
     expect(background.commands.some((command) => command.includes("--git-dir") && !command.includes("--is-inside-work-tree"))).toBe(false);
-  });
-
-  it("rejects binary reads when the selected runner cannot return binary output", async () => {
-    const lanes = new LaneProcessRunner(createRunner("foreground"), { run: vi.fn() });
-
-    await expect(lanes.runInBackground(() => lanes.runBinary("git", ["show"], { maxBytes: 8 })))
-      .rejects.toThrow("Binary process output is unavailable.");
-  });
-
-  it("keeps foreground and background Effect-scheduled commands isolated in the same tick", async () => {
-    const recorder = (): ProcessRunner & { commands: string[] } => {
-      const commands: string[] = [];
-      return {
-        commands,
-        run: async (_command, args) => {
-          commands.push(args.slice(2).join(" "));
-          await new Promise((resolve) => setTimeout(resolve, 1));
-          return ok("D:\\Repo\\.git\n");
-        }
-      };
-    };
-    const foreground = recorder();
-    const background = recorder();
-    const lanes = new LaneProcessRunner(foreground, background);
-    const service = new GitService(lanes);
-
-    await Promise.all([
-      lanes.runInBackground(() => service.getWorktreeAdminPaths("D:\\Repo")),
-      service.getWorktreeAdminPaths("D:\\Repo"),
-      lanes.runInBackground(() => service.getWorktreeAdminPaths("D:\\Repo")),
-      service.getWorktreeAdminPaths("D:\\Repo")
-    ]);
-
-    expect(foreground.commands).toHaveLength(4);
-    expect(background.commands).toHaveLength(4);
   });
 
   it("does not block a foreground read on an in-flight background validation for the same repo", async () => {

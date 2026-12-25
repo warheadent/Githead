@@ -201,16 +201,12 @@ describe("ignored directories with real Git", () => {
     try {
       await fs.mkdir(sub, { recursive: true });
       git(sub, ["init", "-q"]);
-      git(sub, ["config", "user.name", "Test"]);
-      git(sub, ["config", "user.email", "test@example.com"]);
       await fs.writeFile(path.join(sub, "README.md"), "sub\n");
       git(sub, ["add", "README.md"]);
       git(sub, ["commit", "-qm", "init sub"]);
 
       await fs.mkdir(repo, { recursive: true });
       git(repo, ["init", "-q"]);
-      git(repo, ["config", "user.name", "Test"]);
-      git(repo, ["config", "user.email", "test@example.com"]);
       await fs.writeFile(path.join(repo, ".gitignore"), "dist/\n");
       git(repo, ["add", ".gitignore"]);
       git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mod"]);

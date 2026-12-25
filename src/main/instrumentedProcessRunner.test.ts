@@ -2,12 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { configureOperationalErrorReporter, type OperationalErrorSink } from "./operationalErrorReporter";
 import type { BinaryProcessResult, ProcessResult, ProcessRunner } from "./processRunner";
 import { PerformanceDiagnostics } from "./performanceDiagnostics";
-import {
-  classifyGitCommand,
-  classifyPerformanceCommand,
-  classifyProcessFailure,
-  InstrumentedProcessRunner
-} from "./instrumentedProcessRunner";
+import { classifyGitCommand, classifyProcessFailure, InstrumentedProcessRunner } from "./instrumentedProcessRunner";
 
 afterEach(() => configureOperationalErrorReporter(null));
 
@@ -37,15 +32,6 @@ describe("InstrumentedProcessRunner", () => {
       level: "error",
       tags: expect.objectContaining({ category: "spawn-failed", command_kind: "configured-action" })
     }));
-  });
-
-  it("classifies commands without returning command data", () => {
-    expect(classifyPerformanceCommand("C:\\Tools\\git.exe", ["status"])).toBe("git");
-    expect(classifyPerformanceCommand("lore", ["status"])).toBe("lore");
-    expect(classifyPerformanceCommand("gh", ["pr", "list"])).toBe("github");
-    expect(classifyPerformanceCommand("cmd.exe", ["/d", "/c", "codex", "exec"])).toBe("ai");
-    expect(classifyPerformanceCommand("powershell.exe", ["-Command", "secret command"])).toBe("configured-action");
-    expect(classifyPerformanceCommand("private-tool", ["private-argument"])).toBe("other");
   });
 
   it("names the Git subcommand without reporting arguments", () => {

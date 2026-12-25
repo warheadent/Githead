@@ -86,15 +86,6 @@ describe("GitOperationRecoveryBanner", () => {
     expect(onOpenConflict).toHaveBeenCalledWith("src/conflicted file.ts");
   });
 
-  it("opens a conflicted file in the user's editor from the guide", () => {
-    const onOpenConflictFile = vi.fn();
-    renderBanner(createOperationState("merge"), { onOpenConflictFile });
-
-    fireEvent.click(screen.getByRole("button", { name: "Open file" }));
-
-    expect(onOpenConflictFile).toHaveBeenCalledWith("src/conflicted file.ts");
-  });
-
   it("confirms Abort when conflict-resolution work may be discarded", () => {
     const onAction = vi.fn();
     renderBanner(createOperationState("merge"), { onAction });

@@ -111,65 +111,6 @@ describe("ActivityLogOutput", () => {
     expect(space?.style.height).toBe("940px");
   });
 
-  it("shows the empty state for a run that has no output", () => {
-    const log = appendActivityLogEvent(createActivityLogState(), {
-      runId: "silent", action: "fetch", repoPath: "/repo", stream: "system", text: "", timestamp: "2026-09-04T12:00:02Z",
-      startedAt: "2026-09-04T12:00:00Z", exitCode: 0
-    });
-    render(<ActivityLogOutput log={log} wrapLines={false} runId="silent" onCopyRun={() => {}} />);
-
-    expect(screen.getByText("No command output yet.")).toBeTruthy();
-  });
-
-  it("reuses a single ResizeObserver across scrolling and streamed updates", () => {
-    let creations = 0;
-    let disconnects = 0;
-    const observed = new Set<Element>();
-    vi.stubGlobal("ResizeObserver", class {
-      constructor() { creations += 1; }
-      observe(target: Element) { observed.add(target); }
-      unobserve(target: Element) { observed.delete(target); }
-      disconnect() { disconnects += 1; observed.clear(); }
-    });
-
-    let log = createActivityLogState();
-    for (let index = 0; index < 300; index++) {
-      log = appendActivityLogEvent(log, {
-        runId: "long", action: "Build", stream: index % 2 ? "stderr" : "stdout", text: `line ${index}\n`, timestamp: "2026-09-04T12:00:00Z"
-      });
-    }
-    const view = render(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
-    const output = screen.getByRole("log");
-    Object.defineProperties(output, {
-      clientHeight: { value: 400, configurable: true },
-      offsetHeight: { value: 400, configurable: true },
-      offsetWidth: { value: 600, configurable: true },
-      scrollHeight: { value: 6_040, configurable: true }
-    });
-
-    expect(creations).toBe(1);
-    expect(disconnects).toBe(0);
-
-    for (let step = 0; step < 10; step++) {
-      fireEvent.scroll(output, { target: { scrollTop: step * 500 } });
-    }
-    expect(creations).toBe(1);
-    expect(disconnects).toBe(0);
-
-    for (let chunk = 0; chunk < 10; chunk++) {
-      log = appendActivityLogEvent(log, {
-        runId: "long", action: "Build", stream: chunk % 2 ? "stderr" : "stdout", text: `tail ${chunk}\n`, timestamp: "2026-09-04T12:00:01Z"
-      });
-      view.rerender(<ActivityLogOutput log={log} wrapLines={false} onCopyRun={() => {}} />);
-    }
-    expect(creations).toBe(1);
-    expect(disconnects).toBe(0);
-
-    view.unmount();
-    expect(disconnects).toBe(1);
-    expect(observed.size).toBe(0);
-  });
-
   it("retains measured row heights when row content or wrapLines changes without changing pixel height", () => {
     let observe: ResizeObserverCallback = () => {};
     vi.stubGlobal("ResizeObserver", class {

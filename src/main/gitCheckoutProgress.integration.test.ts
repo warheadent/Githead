@@ -28,8 +28,6 @@ describe("checkout progress", { timeout: 30_000 }, () => {
     repo = path.join(root, "repo");
     await fs.mkdir(repo);
     await git("init", "-b", "main");
-    await git("config", "user.name", "Checkout test");
-    await git("config", "user.email", "checkout@example.test");
     await git("commit", "--allow-empty", "-m", "Start");
     await git("switch", "-c", "feature");
     for (let index = 0; index < 6; index += 1) await fs.writeFile(path.join(repo, `file-${index}.txt`), `${index}\n`);
