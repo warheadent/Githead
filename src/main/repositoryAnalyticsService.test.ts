@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -450,7 +450,7 @@ describe("saved analytics snapshot", () => {
     });
   }, 60_000);
 
-  it("does not save a tree with objects missing from a partial clone", async () => {
+  it("does not save a tree with objects missing from a partial clone", async ({ skip }) => {
     await withRepository(async (repo, git, cacheDirectory) => {
       await seed(repo, git);
       git("config", "uploadpack.allowFilter", "true");
@@ -458,6 +458,9 @@ describe("saved analytics snapshot", () => {
       git("clone", "-q", "--no-checkout", "--filter=blob:none", pathToFileURL(repo).href, clone);
       // Only the newest commit is read, so its blob is all that history needs.
       git("-C", clone, "show", "HEAD");
+      // Some Git versions fail or download here instead of listing the size as BAD.
+      const listing = spawnSync("git", ["-C", clone, "ls-tree", "-r", "-l", "HEAD"], { encoding: "utf8", env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
+      skip(listing.status !== 0 || !/ BAD\t/u.test(listing.stdout), "This Git does not list missing objects.");
       const service = () => new RepositoryAnalyticsService(new NodeProcessRunner(), { cacheDirectory, appVersion, maxCommits: 1 }).getAnalytics(query(clone));
       expect((await service()).assets.lfsFiles).toBe(0);
       git("-C", clone, "checkout", "-q");
