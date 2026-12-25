@@ -75,7 +75,9 @@ function descriptor(repository: GitHubRepositoryScope | null, resource: GitHubRe
   return repository ? { repository, resource, params } : null;
 }
 function useSnapshot<T>(value: GitHubQueryDescriptor | null): GitHubQuerySnapshot<T> {
-  const subscribe = useCallback((listener: () => void) => value ? gitHubQueryStore.subscribe(value, listener) : () => undefined, [value]);
+  // Clearing drops the entries, so listen to the new one afterwards.
+  const clearCount = gitHubQueryStore.getClearCount();
+  const subscribe = useCallback((listener: () => void) => value ? gitHubQueryStore.subscribe(value, listener) : () => undefined, [value, clearCount]);
   const getSnapshot = useCallback(() => value ? gitHubQueryStore.getSnapshot<T>(value) : EMPTY, [value]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
@@ -178,6 +180,8 @@ export function useGitHubQueries(
 ) {
   const stableRepository = useMemo(() => repository ? { repoPath: repository.repoPath, githubFullName: repository.githubFullName } : null,
     [repository?.repoPath, repository?.githubFullName]);
+  // An account change must reach the screen at once, whatever else renders.
+  useSyncExternalStore(gitHubQueryStore.onClear, gitHubQueryStore.getClearCount);
   const descriptors = useMemo(() => ({ openCounts: descriptor(stableRepository, "openCounts"), viewer: descriptor(stableRepository, "viewer") }), [stableRepository]);
   const workflows = usePagedQuery<GitHubWorkflowRun>(stableRepository, "workflowRuns", workflowRunKey, queries?.workflows);
   const counts = useSnapshot<ResourceData["openCounts"]>(descriptors.openCounts);
@@ -244,7 +248,7 @@ function usePagedQuery<T>(repository: GitHubRepositoryScope | null, resource: Pa
   const lastLoadedPage = useRef(1);
   const canonicalQuery = canonicalPageQuery(resource, query);
   const queryKey = JSON.stringify(canonicalQuery);
-  const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${queryKey}` : "";
+  const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${gitHubQueryStore.getClearCount()}\0${queryKey}` : "";
   const pageDescriptor = useCallback((page: number): GitHubQueryDescriptor | null => repository ? {
     repository,
     resource,

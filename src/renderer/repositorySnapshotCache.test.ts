@@ -57,7 +57,7 @@ describe("RepositorySnapshotCache", () => {
   it("omits oversized File Status and its selection", () => {
     const cache = new RepositorySnapshotCache();
     cache.set("D:\\Huge", snapshot("D:\\Huge", REPOSITORY_SNAPSHOT_MAX_FILES_PER_ENTRY + 1));
-    expect(cache.get("D:\\Huge")?.summary.files).toHaveLength(0);
+    expect(cache.get("D:\\Huge")?.summary).toMatchObject({ files: [], statusUnread: { error: null } });
     expect(cache.get("D:\\Huge")?.selection).toBeNull();
   });
 

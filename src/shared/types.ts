@@ -225,11 +225,16 @@ export interface GitHubIssue {
   url: string;
 }
 
+/** The description part of a pull request, which the list response already contains. */
+export type GitHubPullRequestPreview = Pick<GitHubPullRequestDetail, "author" | "body" | "createdAt">;
+
 export interface GitHubPullRequest {
   number: number;
   title: string;
   state: string;
   authorLogin: string;
+  /** Shown until the details load. Missing when the description is too long to keep for every row. */
+  preview?: GitHubPullRequestPreview;
   sourceBranch: string;
   sourceRepositoryFullName: string;
   targetBranch: string;
@@ -676,6 +681,8 @@ export interface RepoSummary {
   ahead: number | null;
   behind: number | null;
   files: GitStatusFile[];
+  /** Set by the renderer while no file status is known: an empty `files` then does not mean a clean working tree. */
+  statusUnread?: { error: string | null } | null;
   operationState: GitRepositoryOperationState | null;
   submodules?: GitSubmodule[];
   statusTruncation?: GitStatusTruncation | null;

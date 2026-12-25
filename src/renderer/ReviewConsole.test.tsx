@@ -174,6 +174,93 @@ describe("ReviewConsole", () => {
     await act(async () => pending.resolve({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", targetBranch: "release" }), rateLimit: null }));
   });
 
+  describe("before the details load", () => {
+    const author = { login: "taylor", avatarUrl: "", url: "https://github.com/taylor" };
+    const withPreview = (number: number, body: string) => createPullRequest({ number, title: `Pull ${number}`, preview: { author, body, createdAt: "2026-05-30T10:00:00Z" } });
+    type DetailResult = Awaited<ReturnType<typeof githead.getGitHubPullRequestDetail>>;
+    const loaded = (number: number, body: string): DetailResult => ({ ok: true, data: createPullRequestDetail({ number, title: `Pull ${number}`, body }), rateLimit: null });
+    const isDisabled = (name: string) => screen.getByRole("button", { name }).hasAttribute("disabled");
+
+    it("shows the description from the list, and keeps its place when a newer one arrives", async () => {
+      const pending = defer<DetailResult>();
+      vi.mocked(githead.getGitHubPullRequestDetail).mockReturnValue(pending.promise);
+      const { container } = renderConsole({ selection: { itemType: "pullRequest", item: withPreview(24, "First paragraph.\n\nOld ending.") } });
+
+      const paragraph = await screen.findByText("First paragraph.");
+      expect(isDisabled("Approve")).toBe(true);
+      expect(isDisabled("Merge into main")).toBe(true);
+      expect(screen.queryByRole("textbox", { name: "Write a comment" })).toBeNull();
+      expect(screen.getByRole("complementary", { name: "Merge readiness" }).textContent).toContain("Loading");
+      expect(screen.queryByText("No checks")).toBeNull();
+      expect(screen.queryByText("No reviews")).toBeNull();
+      const scroller = container.querySelector(".review-console-overview")!;
+      scroller.scrollTop = 40;
+
+      await act(async () => pending.resolve(loaded(24, "First paragraph.\n\nNew ending.")));
+
+      await screen.findByText("New ending.");
+      expect(screen.queryByText("Old ending.")).toBeNull();
+      expect(screen.getByText("First paragraph.")).toBe(paragraph);
+      expect(container.querySelector(".review-console-overview")).toBe(scroller);
+      expect(scroller.scrollTop).toBe(40);
+      expect(isDisabled("Approve")).toBe(false);
+      expect(isDisabled("Merge into main")).toBe(false);
+      expect(githead.getGitHubPullRequestDetail).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the description and blocks review actions when the details fail, until a retry works", async () => {
+      const user = userEvent.setup();
+      vi.mocked(githead.getGitHubPullRequestDetail)
+        .mockResolvedValueOnce({ ok: false, error: { kind: "authorization", message: "Checks are not accessible.", retryable: false, retryAfterAt: null, outcomeUnknown: false, source: "rest", rateLimit: null } })
+        .mockResolvedValue(loaded(24, "Why this changed."));
+      renderConsole({ selection: { itemType: "pullRequest", item: withPreview(24, "Why this changed.") } });
+
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("Could not load comments, reviews, files, checks and commits: Checks are not accessible.");
+      expect(await screen.findByText("Why this changed.")).toBeTruthy();
+      expect(screen.getByRole("complementary", { name: "Merge readiness" }).textContent).toContain("Could not load");
+      expect(screen.queryByText("No checks")).toBeNull();
+      expect(isDisabled("Approve")).toBe(true);
+      expect(isDisabled("Merge into main")).toBe(true);
+
+      await user.click(screen.getByRole("tab", { name: "Checks" }));
+      expect(screen.getByRole("alert").textContent).toContain("Checks are not accessible.");
+      expect(screen.queryByText("No CI checks were returned.")).toBeNull();
+
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(isDisabled("Approve")).toBe(false));
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("follows the selection when pull requests are switched quickly", async () => {
+      const [first, second] = [defer<DetailResult>(), defer<DetailResult>()];
+      vi.mocked(githead.getGitHubPullRequestDetail).mockImplementation(({ number }) => (number === 24 ? first : second).promise);
+      const { container, props, rerender } = renderConsole({ selection: { itemType: "pullRequest", item: withPreview(24, "First description.") } });
+      await screen.findByText("First description.");
+      container.querySelector(".review-console-overview")!.scrollTop = 40;
+
+      rerender(<TooltipProvider><ReviewConsole {...props} selection={{ itemType: "pullRequest", item: withPreview(25, "Second description.") }} /></TooltipProvider>);
+      expect(screen.getByText("Second description.")).toBeTruthy();
+      expect(screen.queryByText("First description.")).toBeNull();
+      expect(container.querySelector(".review-console-overview")!.scrollTop).toBe(0);
+
+      await act(async () => first.resolve(loaded(24, "Late first description.")));
+      expect(screen.queryByText("Late first description.")).toBeNull();
+      expect(isDisabled("Approve")).toBe(true);
+
+      await act(async () => second.resolve(loaded(25, "Second description.")));
+      await waitFor(() => expect(isDisabled("Approve")).toBe(false));
+    });
+
+    it("shows only the loading state when the list row has no description", async () => {
+      vi.mocked(githead.getGitHubPullRequestDetail).mockReturnValue(new Promise(() => undefined));
+      renderConsole();
+      expect(screen.getByRole("status").textContent).toBe("Loading details");
+      expect(screen.queryByText("No description provided.")).toBeNull();
+      expect(isDisabled("Approve")).toBe(true);
+    });
+  });
+
   it("shows approve progress and mutation errors inside the drawer", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
