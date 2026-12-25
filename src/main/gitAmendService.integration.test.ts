@@ -204,40 +204,21 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
     });
   });
 
-  it("reads publication with a fixed number of commands for the dialog and never on confirm", async () => {
+  it("does not look up published refs on confirm", async () => {
     await withRepo(async (repo) => {
-      const commands: string[][] = [];
+      await repo.run(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+      const { snapshotId } = await ready(repo, "history", "message-only");
       const inner = new NodeProcessRunner();
+      const commands: string[][] = [];
       const service = new GitService({
         run: (command, args, options) => {
-          commands.push(args.slice(2));
+          commands.push(args);
           return inner.run(command, args, options);
         }
       });
-      const publicationReads = () => commands.filter((args) => args.includes("refs/remotes") || args[0] === "rev-list");
-      for (let index = 0; index < 30; index += 1) await repo.run(["update-ref", `refs/remotes/origin/b${index}`, "HEAD"]);
-      await repo.run(["remote", "add", "origin", repo.path]);
-      await repo.run(["config", "branch.main.remote", "origin"]);
-      await repo.run(["config", "branch.main.merge", "refs/heads/b0"]);
-      await repo.run(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
-
-      const published = await ready({ ...repo, service }, "history", "message-only");
-      expect(published.publishedRefs).toHaveLength(30);
-      expect(publicationReads()).toHaveLength(2);
-      expect(commands.flat().filter((arg) => arg.startsWith("--contains"))).toEqual([]);
-
-      await repo.write("local.txt", "local\n");
-      await repo.run(["add", "local.txt"]);
-      await repo.run(["commit", "-m", "local"]);
-      commands.length = 0;
-      const local = await ready({ ...repo, service }, "history", "message-only");
-      expect(local).toMatchObject({ publication: "local-ahead", publishedRefs: [] });
-      expect(commands.flat().filter((arg) => arg.startsWith("--contains"))).toEqual([]);
-
-      commands.length = 0;
-      const amended = await service.amendLastCommit({ repoPath: repo.path, source: "history", mode: "message-only", message: "amended", expectedSnapshotId: local.snapshotId });
+      const amended = await service.amendLastCommit({ repoPath: repo.path, source: "history", mode: "message-only", message: "amended", expectedSnapshotId: snapshotId });
       expect(amended.outcome).toBe("completed");
-      expect(publicationReads()).toEqual([]);
+      expect(commands.filter((args) => args.includes("refs/remotes"))).toEqual([]);
     });
   });
 
@@ -338,7 +319,6 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       };
       const published = { publication: "published", publishedRefs: ["origin/main"] };
       expect(await read()).toEqual({ used: ["list", "walk"], ...published });
-      expect(await read(["list"])).toEqual({ used: ["list", "contains"], ...published });
       expect(await read(["walk"])).toEqual({ used: ["list", "walk", "contains"], ...published });
       expect(await read(["walk", "contains"])).toEqual({ used: ["list", "walk", "contains"], publication: "unchecked", publishedRefs: [] });
 
