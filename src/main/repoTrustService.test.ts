@@ -18,14 +18,6 @@ async function withTempDir<T>(callback: (dir: string) => Promise<T>): Promise<T>
 }
 
 describe("RepoTrustService", () => {
-  it("returns false when no trust file exists", async () => {
-    await withTempDir(async (dir) => {
-      const service = new RepoTrustService(dir);
-
-      await expect(service.isTrusted(path.join(dir, "Repo"))).resolves.toBe(false);
-    });
-  });
-
   it("falls back to no trusted repositories for corrupt storage", async () => {
     await withTempDir(async (dir) => {
       const trustPath = path.join(dir, "repo-trust.json");

@@ -2929,6 +2929,8 @@ export interface GitheadApi {
   unstageHunk(request: CoordinatedRequest<GitHunkRequest>): Promise<GitOperationResult>;
   commitChanges(request: CoordinatedRequest<GitCommitRequest>): Promise<GitOperationResult>;
   commitWithRemoteCheck(request: CoordinatedRequest<GitCommitRequest>): Promise<GitCommitWithRemoteCheckResult>;
+  /** Checks the upstream in the background, before the commit that needs the answer. It never asks for input or reports a failure. */
+  prepareRemoteCheck(request: CoordinatedRequest<{ repoPath: string }>): Promise<void>;
   commitAndPush(request: CoordinatedRequest<GitCommitRequest>): Promise<GitCommitAndPushResult>;
   undoCommitAndKeepStaged(request: CoordinatedRequest<GitUndoCommitRequest>): Promise<GitOperationResult>;
   getAmendPreview(request: GitAmendPreviewRequest): Promise<GitAmendPreviewResult>;

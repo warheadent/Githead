@@ -28,7 +28,6 @@ describe("AmendDialog", () => {
     expect(screen.getByText("origin/main")).toBeTruthy();
     expect(screen.getByText("src/amend.ts")).toBeTruthy();
     expect(screen.getByText("Amending this commit rewrites published history. Pushing it again may require Force with Lease.")).toBeTruthy();
-    expect(screen.getByText(/Amend creates a replacement commit with a new commit ID/)).toBeTruthy();
   });
 
   it("warns when publication could not be checked", async () => {

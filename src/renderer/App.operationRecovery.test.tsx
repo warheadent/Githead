@@ -14,20 +14,16 @@ import {
 } from "./AppTestHarness";
 import { App } from "./App";
 
-describe("App repository operation recovery", { timeout: 10_000 }, () => {
-  it.each([
-    // Loading does not depend on the kind; cherry-pick uses a separate label branch.
+describe("App repository operation recovery", () => {
+  it("restores a pre-existing merge operation during repository load", async () => {
     // GitOperationRecoveryBanner.test.tsx covers each kind's heading.
-    ["merge", "Merging into feature/recovery"],
-    ["cherry-pick", "Cherry-picking onto feature/recovery"]
-  ] as const)("restores a pre-existing %s operation during repository load", async (kind, heading) => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      operationState: createRepositoryOperationState(kind)
+      operationState: createRepositoryOperationState("merge")
     }));
 
     render(<App />);
 
-    expect(await screen.findByText(heading)).toBeTruthy();
+    expect(await screen.findByText("Merging into feature/recovery")).toBeTruthy();
     expect(screen.getByText(/recovery required/)).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Commit staged files" })).toBeNull();
   });

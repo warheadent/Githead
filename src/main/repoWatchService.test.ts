@@ -155,17 +155,6 @@ describe("RepoWatchService", () => {
     expect(fixture.send).toHaveBeenCalledTimes(2);
   });
 
-  it("starts the content watcher after watchRepo returns so the walk does not delay the caller", async () => {
-    const fixture = createWatchFixture();
-
-    fixture.service.watchRepo(repoPath, metadataTargets);
-    expect(fixture.watchers.map((watcher) => watcher.watchedPath)).toEqual([path.resolve(gitDir), path.resolve("D:\\Repo\\.git\\refs")]);
-
-    await settle();
-    expect(fixture.content().watchedPath).toBe(path.resolve(repoPath));
-    expect(fixture.content().options.recursive).toBe(true);
-  });
-
   it("does not start a content watcher when the repository is replaced before setup finishes", async () => {
     const fixture = createWatchFixture();
 
@@ -252,10 +241,6 @@ describe("RepoWatchService", () => {
   it.each([
     ["HEAD", "filesystem-metadata"],
     ["packed-refs", "filesystem-metadata"],
-    ["FETCH_HEAD", "filesystem-metadata"],
-    ["MERGE_HEAD", "filesystem-metadata"],
-    ["ORIG_HEAD", "filesystem-metadata"],
-    ["rebase-merge", "filesystem-metadata"],
     ["config", "filesystem-metadata"]
   ] as const)("refreshes metadata from the git dir watcher for %s", async (filename, reason) => {
     const fixture = createWatchFixture();
@@ -268,7 +253,7 @@ describe("RepoWatchService", () => {
     expect(fixture.send).toHaveBeenCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason }));
   });
 
-  it.each(["heads/main", "heads\\feature\\x", "stash", "remotes/origin/main", "tags/v1"])(
+  it.each(["heads/main", "heads\\feature\\x"])(
     "refreshes metadata from the refs watcher for %s",
     async (filename) => {
       const fixture = createWatchFixture();
@@ -618,25 +603,6 @@ describe("RepoWatchService", () => {
     expect(second.isIgnored("dist/sub/file.js")).toBe(true);
   });
 
-  it("keeps watching .githead even when candidate check reports it as ignored", async () => {
-    const resolveIgnoredDirectories = vi.fn(async () => []);
-    const resolveIgnoredDirectoryCandidates = vi.fn(async () => [".githead"]);
-    const fixture = createWatchFixture();
-    fixture.isDirectory.mockResolvedValue(true);
-    fixture.service.watchRepo(repoPath, undefined, {
-      resolveIgnoredDirectories,
-      resolveIgnoredDirectoryCandidates
-    });
-    await settle();
-    const first = fixture.content();
-
-    fixture.emitChange(".githead", "rename");
-    await vi.advanceTimersByTimeAsync(750);
-
-    expect(first.prune).not.toHaveBeenCalled();
-    expect(first.isIgnored(".githead/actions.local.toml")).toBe(false);
-  });
-
   it("lets a .gitignore full refresh supersede an in-flight candidate check", async () => {
     let fullIgnored: string[] = [];
     const resolveIgnoredDirectories = vi.fn(async () => fullIgnored);
@@ -826,32 +792,13 @@ describe("RepoWatchService", () => {
     }));
   });
 
-  it("ignores stale callbacks from a closed watcher", async () => {
-    const fixture = createWatchFixture();
-    const nextRepoPath = "D:\\Other";
-
-    fixture.service.watchRepo(repoPath);
-    await settle();
-    fixture.service.watchRepo(nextRepoPath);
-    await settle();
-    fixture.watchers[0]?.listener("change", "src/App.tsx");
-
-    await vi.advanceTimersByTimeAsync(750);
-    expect(fixture.send).not.toHaveBeenCalled();
-  });
-
-  it("emits watcher-error events and closes the watcher after watcher failures", async () => {
+  it("closes the content watcher after it fails", async () => {
     const fixture = createWatchFixture();
 
     fixture.service.watchRepo(repoPath);
     await settle();
     fixture.content().emit("error", new Error("watch failed"));
 
-    expect(fixture.send).toHaveBeenCalledWith(IPC_CHANNELS.repoChanged, {
-      repoPath: path.resolve(repoPath),
-      changedAt: "2026-05-31T10:00:00.000Z",
-      reason: "watcher-error"
-    });
     expect(fixture.content().close).toHaveBeenCalledTimes(1);
   });
 

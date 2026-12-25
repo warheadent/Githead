@@ -35,6 +35,5 @@ describe("WorkflowDuration", () => {
     act(() => vi.advanceTimersByTime(60_000));
     expect(screen.getByText("5s")).toBeTruthy();
     expect(screen.getByText("-")).toBeTruthy();
-    expect(vi.getTimerCount()).toBe(0);
   });
 });

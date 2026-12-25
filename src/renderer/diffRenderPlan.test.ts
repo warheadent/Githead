@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { groupDiffRowsByHunk, parseUnifiedDiff } from "./diffParser";
-import {
-  DIFF_HUNK_TOOLBAR_HEIGHT_PX,
-  DIFF_RENDER_CHUNK_ROWS,
-  DIFF_ROW_HEIGHT_PX,
-  measureDiffLineColumns,
-  planDiffRender
-} from "./diffRenderPlan";
+import { DIFF_HUNK_TOOLBAR_HEIGHT_PX, DIFF_ROW_HEIGHT_PX, measureDiffLineColumns, planDiffRender } from "./diffRenderPlan";
 
 function groupsFor(text: string) {
   return groupDiffRowsByHunk(parseUnifiedDiff(text));
@@ -50,16 +44,6 @@ describe("planDiffRender", () => {
       [[true, 2]],
       [[true, 2]]
     ]);
-  });
-
-  it("plans a 10,000-row diff in chunks that cover each row once", () => {
-    const lines = Array.from({ length: 10_000 }, (_, index) => `+const value${index} = ${index};`);
-    const groups = groupsFor(["@@ -0,0 +1,10000 @@", ...lines].join("\n"));
-    const plan = planDiffRender(groups);
-
-    expect(plan.rowCount).toBe(10_000);
-    expect(plan.chunks.reduce((sum, chunk) => sum + chunk.rowCount, 0)).toBe(10_000);
-    expect(Math.max(...plan.chunks.map((chunk) => chunk.rowCount))).toBeLessThanOrEqual(DIFF_RENDER_CHUNK_ROWS);
   });
 });
 

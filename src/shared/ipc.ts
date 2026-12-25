@@ -88,6 +88,7 @@ export const IPC_CHANNELS = {
   unstageHunk: "git:unstage-hunk",
   commitChanges: "git:commit-changes",
   commitWithRemoteCheck: "git:commit-with-remote-check",
+  prepareRemoteCheck: "git:prepare-remote-check",
   commitAndPush: "git:commit-and-push",
   undoCommitAndKeepStaged: "git:commit-and-push-undo",
   getAmendPreview: "git:amend-preview",

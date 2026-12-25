@@ -25,8 +25,6 @@ async function withRepository(test: (repoPath: string, service: GitService, run:
   };
   try {
     await run(["init"]);
-    await run(["config", "user.name", "Plan Test"]);
-    await run(["config", "user.email", "plan@example.test"]);
     await run(["config", "commit.gpgsign", "false"]);
     await run(["config", "core.hooksPath", path.join(repoPath, "no-hooks")]);
     await run(["commit", "--allow-empty", "-m", "Initial"]);
@@ -95,8 +93,6 @@ describe("commit plan content validation", { timeout: 20_000 }, () => {
         };
 
         await runIn(subSource, ["init"]);
-        await runIn(subSource, ["config", "user.name", "Plan Test"]);
-        await runIn(subSource, ["config", "user.email", "plan@example.test"]);
         await runIn(subSource, ["config", "commit.gpgsign", "false"]);
         await fs.writeFile(path.join(subSource, "lib.txt"), "v1\n");
         await runIn(subSource, ["add", "."]);

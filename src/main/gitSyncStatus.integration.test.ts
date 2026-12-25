@@ -18,8 +18,6 @@ describe("repository sync status with real Git", () => {
     try {
       execFileSync("git", ["init", "-q", "--bare", remote], { env: gitEnv });
       execFileSync("git", ["init", "-q", "-b", "main", repo], { env: gitEnv });
-      git(repo, "config", "user.name", "Githead Test");
-      git(repo, "config", "user.email", "githead@example.test");
       git(repo, "remote", "add", "origin", remote);
       const commands: string[][] = [];
       const actual = new NodeProcessRunner();

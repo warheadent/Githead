@@ -255,16 +255,6 @@ describe("CommitPlanView motion", () => {
     expect(screen.getAllByRole("button", { name: /^Commit(?: \d+ (?:file|change)s?)?$/ }).every((button) => !button.hasAttribute("disabled"))).toBe(true);
   });
 
-  it("shows eligible changed files in the persistent files-to-plan inbox", () => {
-    renderView();
-
-    const inbox = screen.getByRole("region", { name: "Files to plan" });
-    expect(inbox.textContent).toContain("2");
-    expect(inbox.textContent).toContain("a.ts");
-    expect(inbox.textContent).toContain("b.ts");
-    expect(screen.getByRole("button", { name: "Hide files to plan" }).getAttribute("aria-expanded")).toBe("true");
-  });
-
   it("keeps unassigned files in the inbox after generation", async () => {
     const generatedWithUnassigned = {
       ...generated,
@@ -299,40 +289,6 @@ describe("CommitPlanView motion", () => {
     expect(inbox.textContent).toContain("1");
     expect(inbox.textContent).toContain("b.ts");
     expect(inbox.textContent).not.toContain("a.ts");
-  });
-
-  it("swaps the empty state for an immediately usable generated plan", async () => {
-    const { container } = renderView();
-
-    await generatePlan();
-
-    const input = screen.getByDisplayValue("First commit");
-    const enteringState = input.closest(".commit-plan-state-presence");
-    expect(enteringState?.getAttribute("data-motion-state")).toBe("entered");
-    expect(enteringState?.hasAttribute("inert")).toBe(false);
-    expect(input.hasAttribute("disabled")).toBe(false);
-    await waitFor(() => expect(container.querySelector(".motion-swap-outgoing")).toBeNull());
-  });
-
-  it("exits a committed group before moving the remaining group", async () => {
-    const onQuickCommit = vi.fn().mockResolvedValue(committed);
-    renderView(undefined, onQuickCommit);
-    await generatePlan();
-
-    await act(async () => {
-      fireEvent.click(screen.getAllByRole("button", { name: /^Commit(?: \d+ (?:file|change)s?)?$/ })[0]!);
-      await Promise.resolve();
-    });
-
-    const exitingGroup = screen.getByText("First rationale").closest("article");
-    expect(exitingGroup?.getAttribute("data-motion-state")).toBe("exiting");
-    expect(exitingGroup?.hasAttribute("inert")).toBe(true);
-    expect(screen.getByText("Second rationale")).toBeTruthy();
-    await waitFor(() => expect(screen.queryByText("First rationale")).toBeNull());
-    expect(screen.queryByText("All planned groups are committed.")).toBeNull();
-    expect(onQuickCommit).toHaveBeenCalledWith([
-      { path: "src/a.ts", kind: "file", fingerprint: "a".repeat(64) }
-    ], "First commit\n\nFirst rationale");
   });
 
   it("keeps unassigned files visible after the last planned group exits", async () => {

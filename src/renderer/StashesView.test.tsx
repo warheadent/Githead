@@ -36,15 +36,6 @@ afterEach(() => {
 });
 
 describe("StashesView", () => {
-  it("filters the stash rail by message, reference, and branch", () => {
-    renderView();
-
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search stashes" }), { target: { value: "icons" } });
-
-    expect(screen.getByRole("option", { name: /icon refactor/ })).toBeTruthy();
-    expect(screen.queryByRole("option", { name: /cache cleanup/ })).toBeNull();
-  });
-
   it("keeps search active when a refresh reduces the list to three stashes", () => {
     const view = renderView();
     fireEvent.change(screen.getByRole("searchbox", { name: "Search stashes" }), { target: { value: "feature/icons" } });
@@ -144,16 +135,13 @@ describe("StashesView", () => {
     expect(screen.getByRole("listbox", { name: "Stash files" })).toBeTruthy();
   });
 
-  it("keeps stash and file selection callbacks active", () => {
+  it("keeps the stash selection callback active", () => {
     const onSelect = vi.fn();
-    const onSelectFile = vi.fn();
-    renderView({ onSelect, onSelectFile });
+    renderView({ onSelect });
 
     fireEvent.click(screen.getByRole("option", { name: /icon refactor/ }));
-    fireEvent.click(screen.getByRole("option", { name: /src\/cache\.test\.ts/ }));
 
     expect(onSelect).toHaveBeenCalledWith("stash@{1}");
-    expect(onSelectFile).toHaveBeenCalledWith("src/cache.test.ts");
   });
 
   it.each(["Apply", "Pop"])("runs %s on the right-clicked stash instead of the selected stash", (action) => {

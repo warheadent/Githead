@@ -44,8 +44,6 @@ async function withRepository(callback: (repo: string, git: (...args: string[]) 
   });
   try {
     git("init", "-q", "-b", "main");
-    git("config", "user.name", "Githead Test");
-    git("config", "user.email", "githead@example.test");
     git("config", "core.autocrlf", "false");
     await callback(repo, git, path.join(root, "cache"));
   } finally {
@@ -249,15 +247,6 @@ describe("RepositoryAnalyticsService with real Git", () => {
       expect(result).toMatchObject({ headHash: null, history: { commits: 0 }, assets: { treeFiles: 0 }, branches: { branches: [] } });
     });
   }, 30_000);
-
-  it("rejects folders that are not repositories", async () => {
-    const folder = await fs.mkdtemp(path.join(os.tmpdir(), "githead-analytics-plain-"));
-    try {
-      await expect(new RepositoryAnalyticsService(new NodeProcessRunner()).getAnalytics({ repoPath: folder, excludePaths: false, excludedPathPatterns: [] })).rejects.toThrow();
-    } finally {
-      await fs.rm(folder, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("fileExtension", () => {

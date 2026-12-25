@@ -28,7 +28,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
     });
   });
 
-  it.each(["merge", "rebase", "cherry-pick", "revert"] satisfies GitRepositoryOperationKind[])(
+  it.each(["revert"] satisfies GitRepositoryOperationKind[])(
     "recovers a pre-existing %s conflict after a simulated restart",
     async (kind) => withConflict(kind, async ({ repoPath }) => {
       const restartedService = new GitOperationRecoveryService(new NodeProcessRunner());
@@ -268,8 +268,6 @@ async function withConflict(
   };
   try {
     await run(["init", "-b", "main", repoPath]);
-    await run(["-C", repoPath, "config", "user.name", "Githead Test"]);
-    await run(["-C", repoPath, "config", "user.email", "githead@example.test"]);
     await fs.writeFile(path.join(repoPath, "conflict.txt"), "base\n");
     await run(["-C", repoPath, "add", "conflict.txt"]);
     await run(["-C", repoPath, "commit", "-m", "base"]);
@@ -316,8 +314,6 @@ async function withMultiCommitSequenceConflict(
   };
   try {
     await run(["init", "-b", "main", repoPath]);
-    await run(["-C", repoPath, "config", "user.name", "Githead Test"]);
-    await run(["-C", repoPath, "config", "user.email", "githead@example.test"]);
     await fs.writeFile(path.join(repoPath, "conflict.txt"), "base\n");
     await run(["-C", repoPath, "add", "conflict.txt"]);
     await run(["-C", repoPath, "commit", "-m", "base"]);

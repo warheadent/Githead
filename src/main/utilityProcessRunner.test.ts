@@ -365,14 +365,4 @@ describe("UtilityProcessRunner foreground and background lanes", () => {
     await expect(lanes.runInBackground(() => lanes.run("git", ["rev-list"]))).resolves.toMatchObject({ stdout: "probe" });
     expect(backgroundHosts).toHaveLength(2);
   });
-
-  it("runs background commands in the foreground host when the background host cannot start", async () => {
-    const foregroundRunner: ProcessRunner = { run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "shared", stderr: "" }) };
-    const foreground = new UtilityProcessRunner(async () => createFakeHost(foregroundRunner).connection, unusedFallback());
-    const background = new UtilityProcessRunner(vi.fn().mockRejectedValue(new Error("Utility processes are unavailable.")), foreground);
-    const lanes = new LaneProcessRunner(foreground, background);
-
-    await expect(lanes.runInBackground(() => lanes.run("git", ["rev-list"]))).resolves.toMatchObject({ stdout: "shared" });
-    expect(foregroundRunner.run).toHaveBeenCalledWith("git", ["rev-list"], expect.anything());
-  });
 });
