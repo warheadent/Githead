@@ -165,7 +165,8 @@ function hashParts(parts: string[]): string {
   return hash.digest("hex");
 }
 
+/** Splits a patch on LF only, because a carriage return belongs to a CRLF file's content. */
 function splitLines(text: string): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = text.split("\n");
   return lines.at(-1) === "" ? lines.slice(0, -1) : lines;
 }
