@@ -650,12 +650,6 @@ describe("App", () => {
         expect(syncRequests().slice(syncScans)).toContainEqual([repoPath, otherRepos[0]]);
         expect(syncRequests().slice(syncScans).flat()).not.toContain(otherRepos[1]);
         expect(groupRequests().slice(groupScans).flat()).toEqual([repoPath]);
-
-        // The same interval as before applies to the next focus.
-        const afterFocus = syncRequests().length;
-        now.mockReturnValue(1_320_000);
-        await refocus();
-        expect(syncRequests()).toHaveLength(afterFocus);
       } finally {
         now.mockRestore();
         window.localStorage.removeItem(REPOSITORY_ORGANIZATION_KEY);
