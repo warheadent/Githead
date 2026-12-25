@@ -14,8 +14,6 @@ describe("oversized File Status with real Git", () => {
     const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: gitEnv });
     try {
       git("init", "-q");
-      git("config", "user.name", "Githead Test");
-      git("config", "user.email", "githead@example.test");
       await fs.writeFile(path.join(repo, "tracked.txt"), "one\n");
       await fs.writeFile(path.join(repo, "old name.txt"), "rename me\n");
       git("add", ".");

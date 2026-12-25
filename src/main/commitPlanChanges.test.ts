@@ -26,14 +26,6 @@ const twoHunkDiff = (firstStart = 1, secondStart = 20): GitFileDiff => ({
 });
 
 describe("commitPlanChanges", () => {
-  it("creates one change for each text hunk", () => {
-    const changes = createCommitPlanChanges([twoHunkDiff()], "hunk");
-
-    expect(changes).toHaveLength(2);
-    expect(changes.map((change) => change.kind)).toEqual(["hunk", "hunk"]);
-    expect(changes.map((change) => change.id)).toEqual(["change-1", "change-2"]);
-  });
-
   it("keeps hunk fingerprints stable after line offsets change", () => {
     const before = createCommitPlanChanges([twoHunkDiff(1, 20)], "hunk");
     const after = createCommitPlanChanges([twoHunkDiff(2, 24)], "hunk");

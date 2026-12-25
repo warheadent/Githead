@@ -15,16 +15,18 @@ const REQUIRED_ASAR_ENTRIES = Object.freeze([
   "dist/main/main/main.js",
   "dist/main/main/preload.js",
   "dist/main/main/process-host.js",
+  "dist/main/main/third-party-licenses.md",
   "dist/renderer/index.html",
   "resources/icon.png",
   "resources/icon.ico",
-  "node_modules/@sentry/electron/package.json",
   "node_modules/electron-updater/package.json",
   "package.json"
 ]);
 
-const RENDERER_ONLY_DEPENDENCIES = Object.freeze([
+// Dependencies built into the main or renderer bundles. The app never loads them from disk.
+const BUNDLED_DEPENDENCIES = Object.freeze([
   "@fontsource-variable/inter",
+  "@sentry/electron",
   "highlight.js",
   "pele",
   "radix-ui",
@@ -59,9 +61,9 @@ export function inspectAsarEntries(entries) {
     errors.push(`Packaged TypeScript declarations: ${packagedDeclarations.join(", ")}`);
   }
 
-  for (const dependency of RENDERER_ONLY_DEPENDENCIES) {
+  for (const dependency of BUNDLED_DEPENDENCIES) {
     if (normalizedEntries.has(`node_modules/${dependency}/package.json`)) {
-      errors.push(`Packaged renderer-only dependency: ${dependency}`);
+      errors.push(`Packaged a dependency that is already bundled: ${dependency}`);
     }
   }
 

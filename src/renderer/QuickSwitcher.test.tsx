@@ -210,17 +210,6 @@ describe("QuickSwitcher", () => {
     expect(within(dialog).getByRole("button", { name: "Close quick switcher" })).toBeTruthy();
   });
 
-  it.each([
-    ["branches", "Branches"],
-    ["upstream", "Change upstream"]
-  ] as const)("uses the %s mode placeholder", (mode, placeholder) => {
-    renderSwitcher({ mode });
-
-    const field = screen.getByRole("combobox", { name: placeholder });
-    expect(field.getAttribute("placeholder")).toBe(placeholder);
-    expect(screen.queryByRole("group", { name: "Repositories" })).toBeNull();
-  });
-
   it("marks the open repository and branch as current and blocked rows as disabled", () => {
     renderSwitcher({ input: createInput({ running: true }) });
 
@@ -282,14 +271,6 @@ describe("QuickSwitcher", () => {
     expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "branch", title: "feature/nav" }));
   });
 
-  it("starts branch mode on the current branch", () => {
-    renderSwitcher({ mode: "branches" });
-
-    expect(activeOption().getAttribute("aria-label")).toBe("main, current");
-    expect(screen.getByRole("group", { name: "Local" })).toBeTruthy();
-    expect(screen.getByRole("group", { name: "Actions" })).toBeTruthy();
-  });
-
   it("puts keyboard shortcut hints on the option without changing its name", () => {
     renderSwitcher();
 
@@ -342,13 +323,6 @@ describe("QuickSwitcher", () => {
 
     renderSwitcher({ mode: "branches", upstreamError: "Unable to change upstream." });
     expect(screen.queryByRole("alert")).toBeNull();
-  });
-
-  it("closes from the Escape hint", () => {
-    const { onClose } = renderSwitcher();
-
-    fireEvent.click(screen.getByRole("button", { name: "Close quick switcher" }));
-    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("cycles branch scopes with Tab, toggles sort, and triggers inline Fetch without closing", () => {

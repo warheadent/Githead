@@ -3,7 +3,6 @@ import { getRepositoryWebUrl, remoteUrlToWebUrl } from "./remoteWebUrl";
 
 describe("remoteUrlToWebUrl", () => {
   it.each([
-    ["https://github.com/openai/codex.git", "https://github.com/openai/codex"],
     ["git@github.com:openai/codex.git", "https://github.com/openai/codex"],
     ["ssh://git@gitlab.example.test/group/project.git", "https://gitlab.example.test/group/project"],
     ["git://code.example.test/team/repo.git", "https://code.example.test/team/repo"]

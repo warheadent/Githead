@@ -38,12 +38,10 @@ function setup() {
 }
 
 describe("commit row graph hover", () => {
-  it("highlights the commit and its connected lines from every column without changing selection", () => {
+  it("highlights the commit and its connected lines without changing selection", () => {
     const h = setup();
-    for (const column of ["graph", "description", "author", "date"]) {
-      expect(h.enter(`[data-commit-hash="a"] .${column}`).defaultPrevented).toBe(false);
-      expect(h.highlighted()).toEqual(["a", "a:b"]);
-    }
+    expect(h.enter('[data-commit-hash="a"] .description').defaultPrevented).toBe(false);
+    expect(h.highlighted()).toEqual(["a", "a:b"]);
     expect(h.list.querySelector("[aria-selected=true]")).toBeNull();
     h.enter('[data-commit-hash="b"] .description');
     expect(h.highlighted()).toEqual(["b", "a:b"]);

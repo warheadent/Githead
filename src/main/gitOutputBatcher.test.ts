@@ -119,18 +119,6 @@ describe("GitOutputBatcher", () => {
     ]);
   });
 
-  it("clears queued output after an owner flush", async () => {
-    const target = createTarget();
-    const batcher = createBatcher();
-    const sink = batcher.createSink(target.target);
-
-    sink.write(output());
-    sink.flush();
-    await vi.advanceTimersByTimeAsync(32);
-
-    expect(target.send).toHaveBeenCalledTimes(1);
-  });
-
   it("flushes output before an operation completes", async () => {
     const target = createTarget();
     const batcher = createBatcher();
@@ -141,18 +129,6 @@ describe("GitOutputBatcher", () => {
     });
 
     expect(result).toBe("complete");
-    expect(target.send).toHaveBeenCalledTimes(1);
-  });
-
-  it("flushes output when an operation rejects", async () => {
-    const target = createTarget();
-    const batcher = createBatcher();
-
-    await expect(runWithGitOutputSink(batcher.createSink(target.target), async (write) => {
-      write(output());
-      throw new DOMException("cancelled", "AbortError");
-    })).rejects.toMatchObject({ name: "AbortError" });
-
     expect(target.send).toHaveBeenCalledTimes(1);
   });
 

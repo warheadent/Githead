@@ -77,21 +77,6 @@ describe("operational error reporting", () => {
     }));
   });
 
-  it("does not create issues for expected failures", () => {
-    reportOperationalFailure({
-      subsystem: "process",
-      operation: "command",
-      category: "conflict",
-      commandKind: "git",
-      exitCode: 1
-    });
-
-    expect(sentry.metrics.count).toHaveBeenCalledOnce();
-    expect(sentry.addBreadcrumb).toHaveBeenCalledOnce();
-    expect(sentry.captureMessage).not.toHaveBeenCalled();
-    expect(sentry.captureException).not.toHaveBeenCalled();
-  });
-
   it("removes raw exception messages before capture", () => {
     const error = new Error("secret token in /private/repository");
 

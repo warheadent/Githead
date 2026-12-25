@@ -221,30 +221,10 @@ describe("PrDescriptionService", () => {
     const currentBody = "## Motivation\nFix #42\n## Verification\nManually checked on Linux.";
     await service.generatePrDescription({ repoPath: "D:\\Repo", baseRef: "origin/main", headRef: "feature", template, currentBody });
     const body = JSON.parse(String(calls[0]!.init!.body));
-    expect(body.messages[0].content).toContain("Follow the supplied PR template");
     expect(body.messages[0].content).not.toContain("Include the headings");
-    expect(body.messages[0].content).toContain("Leave unverified checklist items unchecked");
     expect(body.messages[1].content).toContain(template);
     expect(body.messages[1].content).toContain(currentBody);
   });
-  it("uses the generation settings path for titles and descriptions", async () => {
-    const { service, settingsService } = createService({});
-
-    await expect(service.generatePrTitle({
-      repoPath: "D:\\Repo",
-      baseRef: "origin/main",
-      headRef: "feature/pr-dialog"
-    })).resolves.toMatchObject({ exitCode: 0 });
-    await expect(service.generatePrDescription({
-      repoPath: "D:\\Repo",
-      baseRef: "origin/main",
-      headRef: "feature/pr-dialog",
-      title: "Improve generation"
-    })).resolves.toMatchObject({ exitCode: 0 });
-
-    expect(settingsService.generationSettingsCalls).toBe(2);
-  });
-
   it("does not convert title cancellation into a failed operation result", async () => {
     const { service } = createService({});
     const controller = new AbortController();

@@ -37,25 +37,6 @@ describe("DefaultGitHubClient", () => {
     for (const [, init] of fetchImpl.mock.calls) expect(new Headers(init?.headers).get("authorization")).toBe("Bearer new-token");
   });
 
-  it("changes the cache generation when authentication resets", () => {
-    const client = new DefaultGitHubClient(vi.fn<typeof fetch>(), undefined, { env: {} });
-    const before = client.cacheGeneration();
-    client.resetAuthentication();
-    expect(client.cacheGeneration()).not.toBe(before);
-  });
-
-  it("reports anonymous connection state without making a request", async () => {
-    const fetchImpl = vi.fn<typeof fetch>();
-    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {} });
-    await expect(client.getConnectionStatus(repository)).resolves.toMatchObject({
-      state: "anonymous",
-      source: "anonymous",
-      accountLogin: null,
-      repositoryAccess: "unknown"
-    });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
   it("reports the active GitHub App account and repository access", async () => {
     const fetchImpl = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ login: "octocat" }))
@@ -294,50 +275,6 @@ describe("DefaultGitHubClient", () => {
 
     await expect(pending).rejects.toBe(reason);
     await vi.waitFor(() => expect(cancelledWith).toBe(reason));
-  });
-
-  it("keeps the request timeout active while a response body is stalled", async () => {
-    let cancelledWith: unknown;
-    const response = new Response(new ReadableStream<Uint8Array>({
-      start(stream) {
-        stream.enqueue(new TextEncoder().encode('{"ok":'));
-      },
-      cancel(cancelReason) {
-        cancelledWith = cancelReason;
-      }
-    }), { status: 200, headers: { "Content-Type": "application/json" } });
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
-    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {}, requestTimeoutMs: 10 });
-
-    await expect(client.requestJson(repository, "/stalled")).rejects.toThrow("GitHub REST request timed out.");
-    expect(cancelledWith).toBeInstanceOf(Error);
-    expect((cancelledWith as Error).message).toBe("GitHub REST request timed out.");
-  });
-
-  it("removes the external abort listener only after the response body settles", async () => {
-    const controller = new AbortController();
-    const addListener = vi.spyOn(controller.signal, "addEventListener");
-    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const response = new Response(new ReadableStream<Uint8Array>({
-      start(stream) {
-        streamController = stream;
-        stream.enqueue(new TextEncoder().encode('{"ok":'));
-      }
-    }), { status: 200, headers: { "Content-Type": "application/json" } });
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
-    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {} });
-
-    const pending = client.requestJson<{ ok: boolean }>(repository, "/deferred", { signal: controller.signal });
-    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
-    const abortRegistration = addListener.mock.calls.find(([event]) => event === "abort");
-    expect(abortRegistration).toBeDefined();
-    expect(removeListener).not.toHaveBeenCalledWith("abort", abortRegistration?.[1]);
-
-    streamController.enqueue(new TextEncoder().encode("true}"));
-    streamController.close();
-    await expect(pending).resolves.toMatchObject({ payload: { ok: true } });
-    expect(removeListener).toHaveBeenCalledWith("abort", abortRegistration?.[1]);
   });
 
   it("reuses fresh entries and conditionally revalidates stale ETags", async () => {

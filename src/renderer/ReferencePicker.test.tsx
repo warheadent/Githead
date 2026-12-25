@@ -60,7 +60,7 @@ describe("ReferencePicker", () => {
 
     await user.click(screen.getByRole("button", { name: "Select branch" }));
     const search = screen.getByRole("combobox", { name: "Search branches..." });
-    await user.type(search, "feature");
+    fireEvent.change(search, { target: { value: "feature" } });
     expect(screen.queryByRole("option", { name: /main/ })).toBeNull();
     fireEvent.keyDown(search, { key: "Enter" });
 

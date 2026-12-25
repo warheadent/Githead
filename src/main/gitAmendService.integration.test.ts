@@ -343,8 +343,6 @@ async function withRepo(test: (repo: RepoFixture) => Promise<void>): Promise<voi
   const run = (args: string[]) => runner.run("git", ["-C", repoPath, ...args]);
   try {
     await run(["init", "-q", "-b", "main"]);
-    await run(["config", "user.name", "Githead Test"]);
-    await run(["config", "user.email", "githead@example.test"]);
     await fs.writeFile(path.join(repoPath, "README.md"), "initial\n");
     await run(["add", "README.md"]);
     await run(["commit", "-q", "-m", "initial commit"]);

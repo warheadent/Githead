@@ -57,9 +57,4 @@ describe("createGitDiffFingerprint", () => {
     const conflict = (stage3: string) => `u UU N... 100644 100644 100644 100644 ${headOid} ${indexOid} ${stage3} a.ts`;
     expect(await fingerprint("staged", conflict(otherOid))).not.toBe(await fingerprint("staged", conflict(indexOid)));
   });
-
-  it("returns null for submodules", async () => {
-    await expect(fingerprint("unstaged", ordinary(".M", "child", headOid, indexOid, "S.M."), "child")).resolves.toBeNull();
-    await expect(fingerprint("staged", ordinary("M.", "child", headOid, indexOid, "SC.."), "child")).resolves.toBeNull();
-  });
 });

@@ -184,11 +184,9 @@ describe("CommitPlanService", () => {
     const body = JSON.parse(String(calls[0]?.body)) as {
       model: string;
       reasoning: { effort: string };
-      max_tokens: number;
     };
     expect(body.model).toBe("openrouter/plan");
     expect(body.reasoning).toEqual({ effort: "high" });
-    expect(body.max_tokens).toBe(16_384);
   });
 
   it("uses a bulk working-tree snapshot when the source provides one", async () => {

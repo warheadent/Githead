@@ -23,8 +23,6 @@ async function createRepository() {
     return result.stdout;
   };
   await git("init");
-  await git("config", "user.name", "Fingerprint Test");
-  await git("config", "user.email", "fingerprint@example.test");
   await git("config", "core.autocrlf", "false");
   const service = new GitService(runner);
   const fingerprint = async (filePath: string, side: GitDiffSide) =>

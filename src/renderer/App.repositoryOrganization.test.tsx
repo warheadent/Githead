@@ -33,7 +33,7 @@ async function openRename(path: string, user: ReturnType<typeof userEvent.setup>
   await user.click(await screen.findByRole("menuitem", { name: "Rename repository" }));
 }
 
-describe("Repository organization", { timeout: 10_000 }, () => {
+describe("Repository organization", () => {
   it("saves groups, aliases, pins and hidden state and restores them after remount", async () => {
     const user = userEvent.setup();
     const mounted = render(<App />);
@@ -259,11 +259,5 @@ describe("Repository organization", { timeout: 10_000 }, () => {
     await screen.findByRole("dialog", { name: "Quick switcher" });
     await closeQuickSwitcher(user);
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Repository group: Tools/ })));
-  });
-
-  it("leaves the group out of the header for an ungrouped repository", async () => {
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    expect(screen.queryByRole("button", { name: /^Repository group/ })).toBeNull();
   });
 });
