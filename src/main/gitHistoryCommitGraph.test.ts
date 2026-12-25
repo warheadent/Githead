@@ -295,6 +295,11 @@ describe("HistoryCommitGraphSidecar", () => {
     await note(sidecar, "t", first);
     now += 1_000;
     await note(sidecar, "t", second);
+    // Quick writes can get equal file times, so give the sidecars clearly different ages.
+    for (const [dir, ageMs] of [[first, 120_000], [second, 60_000]] as const) {
+      const time = new Date(now - ageMs);
+      await fs.utimes(path.join(await sidecar.objectDir(dir), "githead-commit-graph.json"), time, time);
+    }
     await fs.writeFile(path.join(rootDir, "stray-file"), "");
     // Reading the first repository's history marks its sidecar as recently used.
     now += 1_000;
