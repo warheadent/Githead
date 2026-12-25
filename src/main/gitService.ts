@@ -136,11 +136,7 @@ import { buildScriptInputArguments, formatInvocation, serializeConfiguredActionF
 import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import { mapWithConcurrency } from "./asyncMap";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
-import {
-  areRestoreSettingsValid, canMatchDiscardPaths, canTrustCheckoutIndex, createDiscardDiffParser, createDiscardIndexParser, createUnselectedParser,
-  DISCARD_BULK_MIN_PATHS, pairRawDiffRecords, parseHasFilters, planBulkDiscard, RESTORE_ONLY_CONFIG_PATTERN,
-  type BulkDiscardPlan, type DiscardListing, type GitRecordParser
-} from "./gitDiscardPlan";
+import { canMatchListedPaths, createRecordParser, DISCARD_LISTING_MIN_PATHS, type GitRecordParser } from "./gitDiscardListing";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { mapRepoSyncStatuses } from "./repoSyncStatus";
@@ -325,6 +321,17 @@ export const STAGE_UPDATE_INDEX_MIN_PATHS = 100;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
 const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
+
+interface DiscardListing {
+  /** The selected paths, sorted. */
+  paths: string[];
+  /** `ls-files --stage` records. */
+  index: string[];
+  /** `diff --raw` records. */
+  diff: string[];
+  /** Arguments that let one command read all selected files but no other changed file. Null when only their paths can. */
+  scope: string[] | null;
+}
 
 interface RepoReadContext {
   repoKey: string;
@@ -3836,34 +3843,18 @@ export class GitService {
   async getDiscardSnapshot(request: GitFileChangesRequest): Promise<string> {
     const pathsResult = sanitizeRepoPaths(request.paths);
     if ("error" in pathsResult) throw new Error(pathsResult.error);
-    return this.createDiscardSnapshot(request, pathsResult.paths, await this.readDiscardListing(request, pathsResult.paths));
+    return this.createDiscardSnapshot(request, await this.readDiscardListing(request, pathsResult.paths));
   }
 
-  private async createDiscardSnapshot(request: GitFileChangesRequest, selectedPaths: string[], listing: DiscardListing | null): Promise<string> {
+  private async createDiscardSnapshot(request: GitFileChangesRequest, listing: DiscardListing): Promise<string> {
     // Every part of the snapshot has a fixed size per file, so large binary files fit the git
     // output limit. The raw diff records modes, deletions, type changes, and HEAD and index
     // blobs; the working tree, which Git leaves unhashed in a raw diff, is hashed directly.
-    // Literal pathspecs keep a name such as `a*.txt` from also matching `ab.txt`.
-    const paths = [...selectedPaths].sort();
+    const { paths } = listing;
     const hash = createHash("sha256").update(JSON.stringify([request.side, paths]));
-    const indexRecords = listing ? listing.index.records : [];
-    const diffRecords = listing ? listing.diff.records : [];
-    if (!listing) {
-      for (const batch of chunkGitStatusPaths(paths)) {
-        const read = async (args: string[]): Promise<string[]> => {
-          const result = await this.runGit(request.repoPath, ["--literal-pathspecs", ...args, "--", ...batch]);
-          if (result.exitCode !== 0 || result.stdoutTruncated || result.exceededLimit) {
-            throw new Error(result.stderr.trim() || DISCARD_CHECK_FAILED);
-          }
-          return result.stdout.split("\0").slice(0, -1);
-        };
-        indexRecords.push(...await read(["ls-files", "--stage", "-z"]));
-        diffRecords.push(...pairRawDiffRecords(await read(["diff", ...discardDiffArgs(request.side), "--ignore-submodules=none"])));
-      }
-    }
-    // The dialog and the confirmation may read the same state in different ways, for example when the
-    // index is refreshed in between, so the snapshot does not depend on order or batches.
-    for (const records of [indexRecords, diffRecords]) hash.update("\0").update(JSON.stringify([...new Set(records)].sort()));
+    // The dialog and the confirmation may read the same files in different ways, so order and
+    // batches do not matter.
+    for (const records of [listing.index, listing.diff]) hash.update("\0").update(JSON.stringify([...new Set(records)].sort()));
     if (request.side === "unstaged") {
       const identities = await mapWithConcurrency(paths, DISCARD_SNAPSHOT_HASH_CONCURRENCY,
         (filePath) => readWorktreeIdentity(request.repoPath, filePath, { fullContent: true }));
@@ -3872,54 +3863,69 @@ export class GitService {
     return hash.digest("hex");
   }
 
+  /** Reads the index entries and the raw diff of the selected files. */
+  private async readDiscardListing({ repoPath, side }: GitFileChangesRequest, selectedPaths: string[]): Promise<DiscardListing> {
+    const paths = [...selectedPaths].sort();
+    const diffArgs = ["diff", ...(side === "staged" ? ["--cached"] : []), "--raw", "-z", "--relative", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff"];
+    const whole = await this.readWholeDiscardListing(repoPath, side, paths, diffArgs);
+    if (whole) return whole;
+
+    const index: string[] = [];
+    const diff: string[] = [];
+    // Literal pathspecs keep a name such as `a*.txt` from also matching `ab.txt`.
+    for (const batch of chunkGitStatusPaths(paths)) {
+      for (const [args, size, records] of [
+        [["ls-files", "--stage", "-z"], 1, index],
+        [[...diffArgs, "--ignore-submodules=none"], 2, diff]
+      ] as const) {
+        const result = await this.runGit(repoPath, ["--literal-pathspecs", ...args, "--", ...batch]);
+        const parser = createRecordParser(size, (record) => records.push(record), () => true);
+        parser.push(result.stdout);
+        if (result.exitCode !== 0 || result.stdoutTruncated || result.exceededLimit || !parser.finish()) {
+          throw new Error(result.stderr.trim() || DISCARD_CHECK_FAILED);
+        }
+      }
+    }
+    return { paths, index, diff, scope: null };
+  }
+
   /**
-   * Reads the index entries and raw diff of a large selection with one pass over the repository
-   * each. Returns null when the per-path commands must decide: for a small selection, one that needs
-   * Git's own pathspec matching, or when reading the whole repository could fail, run filters, or
-   * download because of an unselected file.
+   * Reads each listing of a large selection once. Returns null when the listings must be limited to
+   * the selected paths instead, which is also the answer to every doubt or failure.
    *
-   * The diff must be `git diff`, as in the per-path check. It fails when it cannot read the original
-   * of an edited file, for example a damaged object or one that a partial clone cannot fetch. The
-   * discard must then be refused, because Git removes the edited file before it reads the original.
-   * `diff-files` never looks at the originals.
+   * Git opens a file, or its original, only when the file looks changed. Changed files that are not
+   * selected are excluded, so these commands open the same files as when they are given the paths.
    */
-  private async readDiscardListing(request: GitFileChangesRequest, paths: string[]): Promise<DiscardListing | null> {
-    if (paths.length < DISCARD_BULK_MIN_PATHS || !canMatchDiscardPaths(paths)) return null;
-    const { repoPath, side } = request;
+  private async readWholeDiscardListing(repoPath: string, side: GitDiffSide, paths: string[], diffArgs: string[]): Promise<DiscardListing | null> {
+    if (paths.length < DISCARD_LISTING_MIN_PATHS || !canMatchListedPaths(paths)) return null;
     const selected = new Set(paths);
-    const [partialClone, index, unselected] = await Promise.all([
-      this.mayBePartialClone(repoPath),
-      this.readDiscardRecords(repoPath, ["ls-files", "--stage", "-v", "-z"], createDiscardIndexParser(selected)),
-      side === "unstaged"
-        ? this.readDiscardRecords(repoPath, ["--no-optional-locks", "diff-files", "--name-only", "-z", "--ignore-submodules=all"], createUnselectedParser(selected))
-        : []
+    const found = new Set<string>();
+    const index: string[] = [];
+    const diff: string[] = [];
+    const others: string[] = [];
+    const [indexRead, othersRead] = await Promise.all([
+      this.streamGitRecords(repoPath, ["ls-files", "--stage", "-z"], createRecordParser(1, (record) => {
+        const filePath = record.slice(record.indexOf("\t") + 1);
+        // Submodules, which start with this mode, need the per-path commands.
+        if (!selected.has(filePath) || record.startsWith("160000 ")) return;
+        found.add(filePath);
+        index.push(record);
+      }, () => true)),
+      side === "staged" || this.streamGitRecords(repoPath, ["--no-optional-locks", "diff-files", "--name-only", "-z", "--relative", "--ignore-submodules=all"],
+        createRecordParser(1, (filePath) => { if (!selected.has(filePath)) others.push(filePath); }, () => true))
     ]);
-    // `git diff` reads every file whose stat data is stale. With many unselected ones, for example
-    // after a tool touched the whole repository, limiting it to the selected paths is faster.
-    if (partialClone || !index || index.gitlink || !unselected || unselected.length > paths.length) return null;
-    // It also runs the clean filter, such as Git LFS, on every changed file that has one.
-    if (unselected.length > 0 && await this.readHasFilters(repoPath, unselected) !== false) return null;
-    const diff = await this.readDiscardRecords(repoPath, ["diff", ...discardDiffArgs(side),
-      // Unselected submodules are not inspected, and selecting one returned null above.
-      `--ignore-submodules=${side === "staged" ? "none" : "all"}`], createDiscardDiffParser(selected));
-    return diff && { index, diff };
-  }
-
-  /** In a partial clone, `git diff` may download the originals of unselected files. True when unknown. */
-  private async mayBePartialClone(repoPath: string): Promise<boolean> {
-    const result = await this.runGit(repoPath, ["config", "-z", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.promisor)$"]);
-    // Exit 1 means no key is set.
-    return result.exitCode !== 1 || Boolean(result.error);
-  }
-
-  /** Whether any path has a `filter` attribute. Null when unknown. */
-  private async readHasFilters(repoPath: string, paths: string[]): Promise<boolean | null> {
-    const result = await this.runGit(repoPath, ["check-attr", "-z", "--stdin", "filter"], undefined, createPathspecInput(paths));
-    return result.exitCode !== 0 || result.error || result.stdoutTruncated ? null : parseHasFilters(result.stdout, paths);
+    // Every selected path must be a file in the index. The others must fit one command line; there are
+    // many, for example, after a tool touched the whole repository.
+    if (!indexRead || !othersRead || found.size !== paths.length || chunkGitStatusPaths(others).length > 1) return null;
+    const scope = ["--ignore-submodules=all", "--", ".", ...others.map((filePath) => `:(exclude,literal)${filePath}`)];
+    const diffRead = await this.streamGitRecords(repoPath, [...diffArgs, ...scope], createRecordParser(2, (record, filePath) => {
+      if (selected.has(filePath)) diff.push(record);
+    }, () => true));
+    return diffRead ? { paths, index, diff, scope } : null;
   }
 
   /** Streams one listing. Null when Git fails or its output is incomplete. */
-  private async readDiscardRecords<T>(repoPath: string, args: string[], parser: GitRecordParser<T>): Promise<T | null> {
+  private async streamGitRecords<T>(repoPath: string, args: string[], parser: GitRecordParser<T>): Promise<T | null> {
     let streamed = false;
     const result = await this.runner.run("git", ["-C", repoPath, ...args], {
       streamStdout: true,
@@ -3934,37 +3940,6 @@ export class GitService {
     return parser.finish();
   }
 
-  /**
-   * A planned discard skips the per-path status check, since every selected file is known to be
-   * tracked. That check also refuses a discard whenever `git status` fails: on a damaged HEAD, an
-   * invalid setting, or an original that it reads and `git diff` does not, which depends on settings
-   * such as diff.autoRefreshIndex and core.autocrlf. So one status for the whole repository must
-   * succeed. A failure may be due to an unselected file, and then the per-path check decides.
-   */
-  private async canReadDiscardStatus(repoPath: string): Promise<boolean> {
-    const names = await this.readDiscardRecords(repoPath,
-      ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=no", "--ignore-submodules=all"], createUnselectedParser(new Set()));
-    return names !== null;
-  }
-
-  /**
-   * Whether `checkout-index` can write the selected files. Null when even `git restore` needs the
-   * per-path checks first.
-   */
-  private async canCheckOutDiscardDirectly(repoPath: string, paths: string[]): Promise<boolean | null> {
-    if (paths.length < DISCARD_BULK_MIN_PATHS || !canMatchDiscardPaths(paths)) return null;
-    const [config, hasFilters, version, restoreSettings] = await Promise.all([
-      this.readStageConfig(repoPath),
-      this.readHasFilters(repoPath, paths),
-      this.runGit(repoPath, ["version"]),
-      this.runGit(repoPath, ["config", "-z", "--get-regexp", RESTORE_ONLY_CONFIG_PATTERN])
-    ]);
-    if (!config || config.sparseCheckout || hasFilters === null) return null;
-    // Exit 1 means none of these settings is set.
-    const settingsValid = restoreSettings.exitCode === 1 || (restoreSettings.exitCode === 0 && areRestoreSettingsValid(restoreSettings.stdout));
-    return !hasFilters && settingsValid && version.exitCode === 0 && canTrustCheckoutIndex(version.stdout);
-  }
-
   async revertFileChanges(request: GitFileChangesRequest): Promise<GitOperationResult> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) {
@@ -3976,21 +3951,20 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, pathsResult.error);
     }
 
-    const { paths } = pathsResult;
-    let plan: BulkDiscardPlan | null = null;
+    // True once Git's status check has passed for a selection of tracked files.
+    let statusChecked = false;
     if (request.expectedSnapshot !== undefined) {
       try {
-        // The plan is ready before the files are hashed, so that writing starts right after the check.
-        const [listing, direct] = await Promise.all([
-          this.readDiscardListing(request, paths),
-          request.side === "unstaged" ? this.canCheckOutDiscardDirectly(request.repoPath, paths) : null
+        const listing = await this.readDiscardListing(request, pathsResult.paths);
+        // Every file in a whole listing is tracked, so only the status check's own refusals matter, for
+        // example of a damaged HEAD. If it fails, the per-path check below decides.
+        const [snapshot, status] = await Promise.all([
+          this.createDiscardSnapshot(request, listing),
+          listing.scope && request.side === "unstaged"
+            ? this.runGitStatus(request.repoPath, ["--porcelain=v2", "-z", "--untracked-files=no", ...listing.scope], { outputMode: "truncate" })
+            : null
         ]);
-        const candidate = listing && direct !== null ? planBulkDiscard(paths, listing, direct) : null;
-        const [snapshot, statusReadable] = await Promise.all([
-          this.createDiscardSnapshot(request, paths, listing),
-          candidate ? this.canReadDiscardStatus(request.repoPath) : false
-        ]);
-        if (statusReadable) plan = candidate;
+        statusChecked = status?.exitCode === 0 && !status.error;
         if (snapshot !== request.expectedSnapshot) {
           return this.createOperationFailure(request.repoPath, "The selected files changed. Review the files and try discarding again.");
         }
@@ -4002,13 +3976,11 @@ export class GitService {
     if (request.side === "staged") {
       return this.unstageFiles({
         repoPath: request.repoPath,
-        paths
+        paths: pathsResult.paths
       });
     }
 
-    if (plan) return this.runBulkDiscard(request.repoPath, plan);
-
-    const statusFiles = await this.getStatusFiles(request.repoPath, paths);
+    const statusFiles = statusChecked ? [] : await this.getStatusFiles(request.repoPath, pathsResult.paths);
     if (statusFiles.some((statusFile) => statusFile?.indexStatus === "?")) {
       return this.createOperationFailure(
         request.repoPath,
@@ -4016,35 +3988,13 @@ export class GitService {
       );
     }
 
-    return this.restoreWorktreeFiles(request.repoPath, paths);
-  }
-
-  private restoreWorktreeFiles(repoPath: string, paths: string[]): Promise<GitOperationResult> {
-    return this.runGitOperation(repoPath, [
+    return this.runGitOperation(request.repoPath, [
       "--literal-pathspecs",
       "restore",
       "--worktree",
       "--pathspec-from-file=-",
       "--pathspec-file-nul"
-    ], paths);
-  }
-
-  /** Discards a selection that `planBulkDiscard` proved equivalent to one `git restore`. */
-  private async runBulkDiscard(repoPath: string, plan: BulkDiscardPlan): Promise<GitOperationResult> {
-    if (plan.direct.length === 0) return this.restoreWorktreeFiles(repoPath, plan.restore);
-    const result = await this.runGit(repoPath, ["checkout-index", "--force", "--index", "-z", "--stdin"], undefined, createPathspecInput(plan.direct));
-    const written = this.createOperationResult(repoPath, result);
-    // Exit 1 means some files could not be written. Like `git restore`, continue with the others and
-    // run the hook. Anything else, such as a held index lock or a cancellation, stops the discard.
-    if (result.error || (written.exitCode !== 0 && written.exitCode !== 1)) return written;
-    const restored = await this.restoreWorktreeFiles(repoPath, plan.restore);
-    return {
-      ...restored,
-      exitCode: restored.exitCode || written.exitCode,
-      stdout: written.stdout + restored.stdout,
-      stderr: written.stderr + restored.stderr,
-      ...(restored.errorKind ?? written.errorKind ? { errorKind: restored.errorKind ?? written.errorKind } : {})
-    };
+    ], pathsResult.paths);
   }
 
   async addPathToIgnore(request: GitIgnorePathRequest): Promise<GitOperationResult> {
@@ -5963,10 +5913,6 @@ export class GitService {
     const result = await this.runGit(repoPath, args, options?.onOutput
       ? (output) => options.onOutput?.(this.createOutputEvent(runId, args.slice(0, 2).join("-"), output.stream, output.text))
       : undefined, input, options?.env, options?.timeoutMs, options?.maxOutputBytes);
-    return this.createOperationResult(repoPath, result);
-  }
-
-  private createOperationResult(repoPath: string, result: ProcessResult): GitOperationResult {
     const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
     const errorKind = result.exitCode === 0 ? null : classifyGitOperationError(stderr);
 
@@ -6264,10 +6210,6 @@ function parseRepositoryAccessRefs(stdout: string): { branches: string[]; defaul
     branches: [...branches].sort((left, right) => left.localeCompare(right)),
     defaultBranch
   };
-}
-
-function discardDiffArgs(side: GitFileChangesRequest["side"]): string[] {
-  return [...(side === "staged" ? ["--cached"] : []), "--raw", "-z", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff"];
 }
 
 function chunkGitStatusPaths(paths: string[], maxPaths = Number.POSITIVE_INFINITY): string[][] {
