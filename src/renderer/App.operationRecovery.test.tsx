@@ -18,8 +18,8 @@ describe("App repository operation recovery", { timeout: 10_000 }, () => {
   it.each([
     // Loading does not depend on the kind; cherry-pick uses a separate label branch.
     // GitOperationRecoveryBanner.test.tsx covers each kind's heading.
-    ["merge", "Finish this merge"],
-    ["cherry-pick", "Finish this cherry-pick"]
+    ["merge", "Merging into feature/recovery"],
+    ["cherry-pick", "Cherry-picking onto feature/recovery"]
   ] as const)("restores a pre-existing %s operation during repository load", async (kind, heading) => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
       operationState: createRepositoryOperationState(kind)
@@ -67,7 +67,7 @@ describe("App repository operation recovery", { timeout: 10_000 }, () => {
       action: "continue",
       operationId: expect.any(String)
     }));
-    await waitFor(() => expect(screen.queryByText("Finish this merge")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Merging into feature/recovery")).toBeNull());
   });
 
   it("keeps recovery visible and adopts fresh state after stale-action rejection", async () => {
@@ -91,8 +91,9 @@ describe("App repository operation recovery", { timeout: 10_000 }, () => {
     fireEvent.click(await screen.findByRole("button", { name: "Continue revert" }));
 
     expect((await screen.findByRole("alert")).textContent).toContain("state changed");
-    expect(screen.getByText("Finish this revert")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Continue revert" })).toHaveProperty("disabled", true);
+    expect(screen.getByText("Reverting on feature/recovery")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue revert" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Resolve conflict" })).toHaveProperty("disabled", false);
   });
 
   it("opens a focused conflict resolver and saves an explicitly chosen result", async () => {
@@ -193,12 +194,12 @@ describe("App repository operation recovery", { timeout: 10_000 }, () => {
     }));
 
     render(<App />);
-    expect(await screen.findByText("Finish this cherry-pick")).toBeTruthy();
+    expect(await screen.findByText("Cherry-picking onto feature/recovery")).toBeTruthy();
     vi.mocked(githead.getRepoStatus).mockRejectedValueOnce(new Error("status unavailable"));
     emitRepoChanged();
 
     await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(2));
-    expect(screen.getByText("Finish this cherry-pick")).toBeTruthy();
+    expect(screen.getByText("Cherry-picking onto feature/recovery")).toBeTruthy();
   });
 
   it("limits file actions to inspection and staging while recovery is active", async () => {
