@@ -583,12 +583,9 @@ export class RepositoryAnalyticsService {
 
   /** Whether commit ids alone decide the results. Shallow clones, grafts, and `git replace` can change them under the same ids. */
   private async hasPlainHistory(repoPath: string): Promise<boolean> {
-    const [state, replacements] = await Promise.all([
-      this.git(repoPath, ["rev-parse", "--is-shallow-repository", "--git-path", "info/grafts"]),
-      this.git(repoPath, ["for-each-ref", "--count=1", "refs/replace"])
-    ]);
-    const [shallow, grafts] = state.stdout.trim().split(/\r?\n/);
-    if (state.exitCode !== 0 || replacements.exitCode !== 0 || shallow !== "false" || !grafts || replacements.stdout) return false;
+    const state = await this.git(repoPath, ["rev-parse", "--is-shallow-repository", "--git-path", "info/grafts", "--glob=refs/replace/*"]);
+    const [shallow, grafts, replacement] = state.stdout.trim().split(/\r?\n/);
+    if (state.exitCode !== 0 || shallow !== "false" || !grafts || replacement) return false;
     return fs.access(path.resolve(repoPath, grafts)).then(() => false, () => true);
   }
 
