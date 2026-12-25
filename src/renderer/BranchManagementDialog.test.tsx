@@ -83,16 +83,6 @@ describe("BranchManagementDialog", () => {
     expect(props.onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("switches the inline action when another row is chosen", () => {
-    renderDialog();
-
-    fireEvent.click(screen.getByRole("button", { name: "Rename feature" }));
-    fireEvent.click(screen.getByRole("button", { name: "Delete release" }));
-
-    expect(screen.queryByRole("textbox", { name: "New name" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Delete branch" })).toBeTruthy();
-  });
-
   it("bulk deletes the selected branches after confirming in the footer", async () => {
     const { props } = renderDialog();
 

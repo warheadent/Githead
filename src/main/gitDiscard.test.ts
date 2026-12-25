@@ -21,8 +21,6 @@ async function fixture() {
   };
   await git("init");
   await git("config", "core.autocrlf", "false");
-  await git("config", "user.name", "Discard Test");
-  await git("config", "user.email", "discard@example.test");
   await fs.writeFile(path.join(repoPath, "file.txt"), "original\n");
   await git("add", ".");
   await git("commit", "-m", "initial");

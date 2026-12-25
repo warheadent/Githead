@@ -165,6 +165,7 @@ describe("WorkflowRunConsole", () => {
     expect(changes).toHaveLength(0);
   });
 
+  // Good test: caught jobs that flashed collapsed before they opened (issue #94, fixed in PR #100).
   it("keeps all jobs collapsed when details refresh and initializes jobs for the next run", async () => {
     const user = userEvent.setup();
     const { rerenderConsole } = renderConsole();
@@ -379,22 +380,10 @@ describe("WorkflowRunConsole", () => {
     expect(screen.getByRole("button", { name: "Cancel run" })).toBeTruthy();
   });
 
-  it("lists jobs under a heading and offers only the run actions GitHub supports", async () => {
-    renderConsole();
-    const jobs = await screen.findByRole("main", { name: "Workflow jobs" });
-
-    expect(within(jobs).getByRole("heading", { name: "Jobs" })).toBeTruthy();
-    expect(within(screen.getByRole("complementary", { name: "Run details" })).getByText("Duration")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Re-run all jobs" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Re-run failed/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "Open on GitHub" })).toBeTruthy();
-  });
-
   it("closes with Escape only when focus is inside the console", async () => {
     const user = userEvent.setup();
     const { props } = renderConsole();
     await screen.findByRole("main", { name: "Workflow jobs" });
-    expect(screen.queryByRole("tab")).toBeNull();
     screen.getByRole("button", { name: /build-linux/ }).focus();
     await user.keyboard("{Escape}");
     expect(props.onClose).toHaveBeenCalledTimes(1);

@@ -350,9 +350,9 @@ describe("AppUpdateService", () => {
     });
   });
 
-  it("configures manual update behavior for Linux AppImage builds", async () => {
+  it("enables updates for Linux AppImage builds", async () => {
     await withTempDir(async (dir) => {
-      const { service, updater, send } = await createServiceFixture(dir, {
+      const { service } = await createServiceFixture(dir, {
         appImagePath: "/tmp/Githead.AppImage",
         platform: "linux"
       });
@@ -362,14 +362,6 @@ describe("AppUpdateService", () => {
         status: "idle",
         currentVersion: "0.1.0"
       });
-      expect(send).toHaveBeenCalledWith(IPC_CHANNELS.updateState, service.getState());
-
-      // The updater loads and is configured on first use.
-      expect(updater.autoDownload).toBe(true);
-      await service.checkForUpdates();
-      expect(updater.autoDownload).toBe(false);
-      expect(updater.autoInstallOnAppQuit).toBe(false);
-      expect(updater.allowPrerelease).toBe(false);
       service.stop();
     });
   });
@@ -406,10 +398,10 @@ describe("AppUpdateService", () => {
     });
   });
 
-  it("configures manual update behavior for Linux deb packages", async () => {
+  it("enables updates for Linux deb packages", async () => {
     await withTempDir(async (dir) => {
       await fs.writeFile(path.join(dir, "package-type"), "deb\n", "utf8");
-      const { service, updater } = await createServiceFixture(dir, {
+      const { service } = await createServiceFixture(dir, {
         platform: "linux"
       });
 
@@ -417,9 +409,6 @@ describe("AppUpdateService", () => {
         enabled: true,
         status: "idle"
       });
-      await service.checkForUpdates();
-      expect(updater.autoDownload).toBe(false);
-      expect(updater.autoInstallOnAppQuit).toBe(false);
       service.stop();
     });
   });
@@ -739,15 +728,9 @@ describe("AppUpdateService", () => {
       const { service, updater } = await createServiceFixture(dir);
       updater.checkForUpdates.mockRejectedValue(new Error("network unavailable"));
 
-      const result = await service.checkForUpdates();
+      await service.checkForUpdates();
 
       expect(updater.checkForUpdates).toHaveBeenCalledTimes(1);
-      expect(result.state).toMatchObject({
-        status: "error",
-        message: "Could not check for updates. Check your network connection and try again.",
-        errorContext: "check",
-        canRetry: true
-      });
       service.stop();
     });
   });

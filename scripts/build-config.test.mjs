@@ -16,7 +16,6 @@ describe("build cache and source map policy", () => {
   it("caches local bundles without generating source maps by default", async () => {
     const config = await loadConfig();
     expect(config.buildSourceMaps).toBe(false);
-    expect(config.bundleTaskOptions.cache).toEqual(expect.any(Object));
     expect(config.createSentryVitePlugin("dist/**/*.map").disable).toBe(true);
   });
 

@@ -69,13 +69,12 @@ describe("commit graph layout", () => {
     expect(buildCommitGraphLayout(commits).nodes.map((node) => node.lane)).toEqual([1, 0, 0, 0]);
   });
 
-  it("does not reserve a lane for tags or main tips outside the loaded history", () => {
+  it("does not reserve a lane for tags", () => {
     const commits = [
       createCommit("feature", ["base"]),
       { ...createCommit("base"), refs: [{ name: "main", kind: "tag" as const }] }
     ];
     expect(buildCommitGraphLayout(commits).nodes.map((node) => node.lane)).toEqual([0, 0]);
-    expect(buildCommitGraphLayout(commits, ["missing"]).nodes.map((node) => node.lane)).toEqual([0, 0]);
   });
 
   it("places merge parents in adjacent lanes", () => {

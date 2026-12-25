@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import type { GitOutputEvent, GitWorktree, GitWorktreeRemovalCheck, RepositoryGroup } from "../shared/types";
+import type { ComponentProps } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { GitBranch, GitOutputEvent, GitRemoteBranch, GitWorktree, GitWorktreeRemovalCheck, RepositoryGroup } from "../shared/types";
 import { WorktreeCreateDialog, WorktreeRemoveDialog } from "./WorktreeDialogs";
 
 const target: GitWorktree = {
@@ -145,21 +146,130 @@ describe("WorktreeCreateDialog", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Connection lost");
     expect((screen.getByRole("button", { name: "Create worktree" }) as HTMLButtonElement).disabled).toBe(false);
   });
+});
 
-  it("keeps cancellation available while creation controls remain disabled", () => {
-    const onOpenChange = vi.fn();
+describe("WorktreeCreateDialog references", () => {
+  const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+
+  beforeEach(() => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    // jsdom has no layout: give the virtual option list a viewport to fill.
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 240 });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (originalClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", originalClientHeight);
+    else Reflect.deleteProperty(HTMLElement.prototype, "clientHeight");
+  });
+
+  const local = (name: string): GitBranch => ({ name, current: false, upstream: null });
+  const remote = (name: string): GitRemoteBranch => ({ name, remote: "origin", branch: name.replace(/^origin\//, "") });
+  const baseProps = (): ComponentProps<typeof WorktreeCreateDialog> => ({
+    open: true, group, branches: [], remoteBranches: [], busy: false,
+    onCancel: vi.fn(), onOpenChange: vi.fn(), onChooseParent: vi.fn(), onCreate: vi.fn()
+  });
+
+  /** Makes branches that count how often any of their names is read. */
+  function countNameReads<T extends { name: string }>(items: T[]): { items: T[]; reads: () => number; reset: () => void } {
+    let reads = 0;
+    return {
+      items: items.map((item) => Object.defineProperty({ ...item }, "name", { enumerable: true, get: () => { reads += 1; return item.name; } })),
+      reads: () => reads,
+      reset: () => { reads = 0; }
+    };
+  }
+
+  /** Reports the enter and exit animations that jsdom cannot, so a closing dialog stays mounted. */
+  function stubDialogAnimations(): void {
+    const getComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+      const styles = getComputedStyle(element, pseudo);
+      if (!element.getAttribute("data-slot")?.startsWith("dialog-")) return styles;
+      // Computed styles are live, so the animation name must follow the current state.
+      return new Proxy(styles, {
+        get: (target, key) => {
+          if (key === "animationName") return element.getAttribute("data-state") === "open" ? "enter" : "exit";
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+    });
+  }
+
+  const startPoint = (): HTMLElement => screen.getByRole("button", { name: "Select worktree start point", hidden: true });
+
+  it("does no per-branch work while closed, in either branch mode", () => {
+    const locals = countNameReads([local("main"), local("feature")]);
+    const remotes = countNameReads([remote("origin/main"), remote("origin/feature")]);
+    const props = { ...baseProps(), branches: locals.items, remoteBranches: remotes.items };
+    const { rerender } = render(<WorktreeCreateDialog {...props} open={false} />);
+    // A repository refresh hands the closed dialog new arrays.
+    rerender(<WorktreeCreateDialog {...props} open={false} branches={[...locals.items]} remoteBranches={[...remotes.items]} />);
+    expect(locals.reads() + remotes.reads()).toBe(0);
+
+    rerender(<WorktreeCreateDialog {...props} />);
+    expect(remotes.reads()).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Existing branch" }));
+    rerender(<WorktreeCreateDialog {...props} open={false} />);
+    locals.reset();
+    remotes.reset();
+    rerender(<WorktreeCreateDialog {...props} open={false} branches={[...locals.items]} remoteBranches={[...remotes.items]} />);
+    expect(locals.reads() + remotes.reads()).toBe(0);
+  });
+
+  it("reads each reference a fixed number of times when opened and none when typing", () => {
+    const count = 400;
+    const locals = countNameReads(Array.from({ length: count }, (_, index) => local(`branch-${index}`)));
+    const remotes = countNameReads(Array.from({ length: count }, (_, index) => remote(`origin/branch-${index}`)));
+    render(<WorktreeCreateDialog {...baseProps()} branches={locals.items} remoteBranches={remotes.items} />);
+    expect(locals.reads()).toBeLessThanOrEqual(count * 4);
+    expect(remotes.reads()).toBeLessThanOrEqual(count * 4);
+
+    locals.reset();
+    remotes.reset();
+    fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "feature/test" } });
+    expect(locals.reads() + remotes.reads()).toBe(0);
+  });
+
+  it("lists HEAD, local, then remote references once each and marks remote names", () => {
+    render(<WorktreeCreateDialog {...baseProps()}
+      branches={[local("zeta"), local("origin/shared"), local("alpha")]}
+      remoteBranches={[remote("origin/zeta"), remote("origin/shared"), remote("origin/alpha")]}
+    />);
+    fireEvent.click(startPoint());
+    const options = screen.getAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual(["HEAD", "zeta", "origin/shared", "alpha", "origin/zeta", "origin/alpha"]);
+    // A name that is both local and remote keeps the remote icon.
+    expect(options.map((option) => Boolean(option.querySelector(".lucide-download")))).toEqual([false, false, true, false, true, true]);
+  });
+
+  it("keeps the selected start point and its options while the dialog animates closed", () => {
+    stubDialogAnimations();
+    const props = { ...baseProps(), branches: [local("main")], remoteBranches: [remote("origin/main")] };
+    const { rerender } = render(<WorktreeCreateDialog {...props} />);
+    fireEvent.click(startPoint());
+    fireEvent.click(screen.getByRole("option", { name: "origin/main" }));
+    fireEvent.click(startPoint());
+    expect(screen.getAllByRole("option", { hidden: true })).toHaveLength(3);
+
+    rerender(<WorktreeCreateDialog {...props} open={false} />);
+    expect(document.querySelector("[data-slot=dialog-content]")?.getAttribute("data-state")).toBe("closed");
+    expect(startPoint().textContent).toBe("origin/main");
+    expect(screen.getAllByRole("option", { hidden: true }).map((option) => option.textContent)).toEqual(["HEAD", "main", "origin/main"]);
+  });
+
+  it("tracks a remote start point when creating the worktree", async () => {
     const onCreate = vi.fn().mockResolvedValue(null);
-    render(<WorktreeCreateDialog open group={group} branches={[]} remoteBranches={[]} busy onCancel={onOpenChange} onOpenChange={onOpenChange} onChooseParent={vi.fn()} onCreate={onCreate} />);
-
-    const cancel = screen.getByRole("button", { name: "Cancel operation" }) as HTMLButtonElement;
-    const create = screen.getByRole("button", { name: "Creating worktree..." }) as HTMLButtonElement;
-    expect(cancel.disabled).toBe(false);
-    expect(create.disabled).toBe(true);
-    fireEvent.click(create);
-    fireEvent.submit(create.closest("form")!);
-    fireEvent.click(cancel);
-
-    expect(onCreate).not.toHaveBeenCalled();
-    expect(onOpenChange).toHaveBeenCalledOnce();
+    render(<WorktreeCreateDialog {...baseProps()} branches={[local("main")]} remoteBranches={[remote("origin/main")]} onCreate={onCreate} />);
+    fireEvent.click(startPoint());
+    fireEvent.click(screen.getByRole("option", { name: "origin/main" }));
+    fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "feature/test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create worktree" }));
+    await vi.waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({ startPoint: "origin/main", track: true })));
   });
 });

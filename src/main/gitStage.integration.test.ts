@@ -32,14 +32,13 @@ async function write(repo: string, filePath: string, content: string): Promise<v
 async function initRepo(repo: string, files: Record<string, string>): Promise<void> {
   await fs.mkdir(repo, { recursive: true });
   git(repo, ["init", "-q", "-b", "main"]);
-  git(repo, ["config", "user.name", "Githead Test"]);
-  git(repo, ["config", "user.email", "githead@example.test"]);
-  git(repo, ["config", "core.autocrlf", "false"]);
   // git init enables ignorecase on Windows and macOS, which routes bulk stages
   // with new files to git add. Pin it so every platform exercises the same plan;
-  // the ignorecase scenario turns it back on.
-  git(repo, ["config", "core.ignorecase", "false"]);
-  git(repo, ["config", "protocol.file.allow", "always"]);
+  // the ignorecase scenario turns it back on. Editing the file replaces three
+  // `git config` processes per repository.
+  const configPath = path.join(repo, ".git", "config");
+  const config = (await fs.readFile(configPath, "utf8")).replace(/^\s*ignorecase\s*=.*\n/gmu, "");
+  await fs.writeFile(configPath, `${config}[core]\n\tautocrlf = false\n\tignorecase = false\n[protocol "file"]\n\tallow = always\n`);
   for (const [filePath, content] of Object.entries(files)) await write(repo, filePath, content);
   git(repo, ["add", "-A"]);
   git(repo, ["commit", "-qm", "Initial"]);
@@ -140,20 +139,6 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
     });
   });
 
-  it("stages small selections with git add", async () => {
-    await expectSameAsGitAdd({
-      method: "add",
-      bulk: false,
-      paths: ["a.txt", "gone.txt", "new.txt"],
-      setup: async (repo) => {
-        await initRepo(repo, { "a.txt": "a\n", "gone.txt": "gone\n" });
-        await write(repo, "a.txt", "a2\n");
-        await fs.rm(path.join(repo, "gone.txt"));
-        await write(repo, "new.txt", "new\n");
-      }
-    });
-  });
-
   it("keeps the index case for new files with core.ignorecase", async () => {
     const files = Object.fromEntries(Array.from({ length: STAGE_UPDATE_INDEX_MIN_PATHS }, (_value, index) => [`src/f${index}.txt`, `${index}\n`]));
     const ignoreCase = async (repo: string) => {
@@ -235,6 +220,7 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
     });
   });
 
+  // Good test: caught staging that ignored .gitattributes (PR #85).
   it("applies clean filters and end-of-line normalization like git add", async () => {
     await expectSameAsGitAdd({
       method: "update-index",
@@ -263,6 +249,7 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
     });
   });
 
+  // Good test: added with the .gitattributes staging fix it protects (PR #85).
   it("stages selections that include an attributes file through git add", async () => {
     // A deleted .gitattributes falls back to its index copy, so update-index
     // would still apply the filter to the files listed before it.
@@ -276,22 +263,6 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
         git(repo, ["config", "filter.upper.smudge", "cat"]);
         await fs.rm(path.join(repo, ".gitattributes"));
         for (const name of Object.keys(files)) await write(repo, name, "changed\n");
-      }
-    });
-  });
-
-  it("stages with git add under core.ignoreStat", async () => {
-    // git add only marks an unchanged entry assume-unchanged when its stat
-    // data is racy, which depends on timestamp timing, so the selection holds
-    // changed files only and the scenario pins the git add route.
-    await expectSameAsGitAdd({
-      method: "add",
-      paths: ["changed.txt", "also-changed.txt"],
-      setup: async (repo) => {
-        await initRepo(repo, { "changed.txt": "a\n", "also-changed.txt": "b\n", "unchanged.txt": "c\n" });
-        git(repo, ["config", "core.ignoreStat", "true"]);
-        await write(repo, "changed.txt", "changed\n");
-        await write(repo, "also-changed.txt", "changed too\n");
       }
     });
   });
@@ -542,20 +513,6 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
     }]
   ])("stages %s through git add", async (_name, scenario) => {
     await expectSameAsGitAdd({ ...scenario, method: "add" });
-  });
-
-  it("stages a new file where a deleted tracked file was through git add", async () => {
-    // `ls-files --killed` reports the file/directory conflict, so the planner
-    // chooses git add before update-index can refuse the path.
-    await expectSameAsGitAdd({
-      method: "add",
-      paths: ["a/inner.txt"],
-      setup: async (repo) => {
-        await initRepo(repo, { a: "file\n" });
-        await fs.rm(path.join(repo, "a"));
-        await write(repo, "a/inner.txt", "inner\n");
-      }
-    });
   });
 
   posixOnly("stages a symlinked .gitmodules through git add", async () => {

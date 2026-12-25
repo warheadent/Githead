@@ -25,8 +25,6 @@ describe("GitService LFS recovery with a local remote", { timeout: 30_000 }, () 
       await fs.mkdir(repoPath);
       await git(["init", "--initial-branch=main"]);
       await git(["init", "--bare", remotePath]);
-      await git(["config", "user.name", "Githead Test"]);
-      await git(["config", "user.email", "githead-test@example.test"]);
       await git(["config", "commit.gpgsign", "false"]);
       await git(["remote", "add", "origin", remotePath]);
       await git(["config", "lfs.fetchrecentalways", "true"]);

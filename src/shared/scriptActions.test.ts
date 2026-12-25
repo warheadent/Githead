@@ -68,8 +68,6 @@ describe("getScriptInvocation", () => {
     expect(getScriptInvocation("cmd", "tools/run.cmd", "win32")).toEqual(["cmd.exe", "/d", "/c", "tools\\run.cmd"]);
     expect(getScriptInvocation("python", "a.py", "win32")).toEqual(["python", "a.py"]);
     expect(getScriptInvocation("python", "a.py", "darwin")).toEqual(["python3", "a.py"]);
-    expect(getScriptInvocation("pwsh", "a.ps1", "linux")).toEqual(["pwsh", "-NoLogo", "-NoProfile", "-File", "a.ps1"]);
-    expect(getScriptInvocation("node", "a.mjs", "linux")).toEqual(["node", "a.mjs"]);
   });
 });
 

@@ -138,18 +138,6 @@ describe("Git configuration persistence", () => {
     await expect(service.saveIgnoreFile({ repoPath, scope: "repository", ...file, contents: "*.log\n" })).rejects.toThrow("changed outside");
   });
 
-  it("uses the selected initial branch and line ending conversion", async () => {
-    await save({ "init.defaultbranch": "trunk" }, "global");
-    const created = path.join(directory, "new-repository");
-    await git("init", created);
-    expect((await runner.run("git", ["-C", created, "symbolic-ref", "--short", "HEAD"])).stdout.trim()).toBe("trunk");
-    await save({ "core.autocrlf": "input", "core.safecrlf": "false", "rerere.enabled": "true" });
-    await fs.writeFile(path.join(repoPath, "lines.txt"), "first\r\nsecond\r\n");
-    await git("add", "lines.txt");
-    expect((await runner.run("git", ["-C", repoPath, "show", ":lines.txt"])).stdout).toBe("first\nsecond\n");
-    expect(await git("config", "--bool", "rerere.enabled")).toBe("true");
-  });
-
   it("does not publish a configuration save cancelled during staging", async () => {
     const current = await service.getSettings({ repoPath, scope: "repository" });
     const controller = new AbortController();

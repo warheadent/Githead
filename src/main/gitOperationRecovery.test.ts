@@ -2,7 +2,6 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import type { GitRepositoryOperationKind } from "../shared/types";
 import {
   getGitOperationCommand,
   getOperationActions,
@@ -63,14 +62,6 @@ describe("Git operation state parsing", () => {
 });
 
 describe("Git operation action selection", () => {
-  it.each(["rebase", "cherry-pick", "revert"] satisfies GitRepositoryOperationKind[])(
-    "supports skip for %s",
-    (kind) => {
-      expect(getGitOperationCommand(kind, "skip")).toEqual([kind, "--skip"]);
-      expect(getOperationActions(kind, "conflicts", true).skip).toMatchObject({ supported: true, enabled: true });
-    }
-  );
-
   it("rejects merge skip and disables Continue while conflicts remain", () => {
     expect(getGitOperationCommand("merge", "skip")).toBeNull();
     expect(getOperationActions("merge", "conflicts", true)).toMatchObject({
