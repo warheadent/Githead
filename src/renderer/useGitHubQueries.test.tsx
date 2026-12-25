@@ -317,9 +317,10 @@ describe("GitHub query polling", () => {
     vi.useFakeTimers();
     const list = vi.mocked(githead.getGitHubPullRequests);
     const details = vi.mocked(githead.getGitHubPullRequestDetail);
-    const answers = (title: string): void => {
+    const answers = (title: string, body = "Description"): void => {
+      const preview = { author: { login: "taylor", avatarUrl: "", url: "" }, body, createdAt: "" };
       // Every answer is a new object, as it is after IPC.
-      list.mockImplementation(async () => ({ ok: true, data: { items: [createPullRequest({ title })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null }));
+      list.mockImplementation(async () => ({ ok: true, data: { items: [createPullRequest({ title, preview: structuredClone(preview) })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null }));
       details.mockImplementation(async () => ({ ok: true, data: createPullRequestDetail({ title, updatedAt: "2020-01-01T00:00:00Z" }), rateLimit: null }));
     };
     answers("Old");
@@ -351,6 +352,10 @@ describe("GitHub query polling", () => {
     await act(() => vi.advanceTimersByTimeAsync(30_000));
     expect(result.current.github.pullRequests.data).toMatchObject([{ title: "New" }]);
     expect(result.current.detail.data).toMatchObject({ title: "New" });
+
+    answers("New", "Edited description");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(result.current.github.pullRequests.data).toMatchObject([{ title: "New", preview: { body: "Edited description" } }]);
 
     list.mockRejectedValueOnce(new Error("Offline"));
     details.mockRejectedValueOnce(new Error("Offline"));
