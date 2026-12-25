@@ -485,6 +485,27 @@ export class GitService {
   }
 
   /**
+   * Whether staging may run beside `git fetch`. Fetch itself never writes the
+   * index, but the hooks it can run might, and its automatic gc keeps newly
+   * staged objects only through the default expiry. False on any doubt.
+   */
+  async fetchLeavesIndexAlone(repoPath: string): Promise<boolean> {
+    const [config, hooksPath] = await Promise.all([
+      this.runGit(repoPath, ["config", "--get-regexp", "^(hook\\..*\\.event|gc\\.pruneexpire)$"]),
+      this.runGit(repoPath, ["rev-parse", "--git-path", "hooks"])
+    ]);
+    // Exit code 1 means that no such key is set.
+    if (config.exitCode !== 1 || config.error || hooksPath.exitCode !== 0) return false;
+    try {
+      const hooks = await fs.readdir(path.resolve(repoPath, hooksPath.stdout.replace(/\r?\n$/u, "")));
+      return !hooks.some((name) => /^(reference-transaction|pre-auto-gc)(\.exe)?$/iu.test(name));
+    } catch (error) {
+      // No hooks folder, or hooks turned off with a path such as /dev/null.
+      return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+    }
+  }
+
+  /**
    * Writes refreshed stat data back to the index so later status reads stop
    * hashing unchanged files. Best effort: it never throws, and when another
    * process holds index.lock or changed the index meanwhile, Git skips the

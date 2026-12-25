@@ -7,7 +7,11 @@ export type CoordinatedOperationResult<T> =
 
 export interface RepositoryOperationOptions {
   operationId: string;
-  access?: "exclusive" | "remote-sync" | "actions-config" | "read";
+  /**
+   * "fetch" is a "remote-sync" that cannot touch the index, so an "index"
+   * operation (stage or unstage) may run beside it. See OPERATIONS_BESIDE.
+   */
+  access?: "exclusive" | "remote-sync" | "fetch" | "actions-config" | "index" | "read";
   resolveAccess?: (signal: AbortSignal) => Promise<NonNullable<RepositoryOperationOptions["access"]>>;
   ownerId: string;
   repoPath: string;
@@ -42,6 +46,12 @@ interface ActiveOperation {
 type OperationSettlement<T> =
   | { status: "fulfilled"; value: T }
   | { status: "rejected"; reason: unknown };
+
+/** Operations that change the repository but may share it. Every other pair conflicts, except with "read". */
+const OPERATIONS_BESIDE: Partial<Record<ActiveOperation["access"], readonly ActiveOperation["access"][]>> = {
+  "actions-config": ["remote-sync", "fetch"],
+  index: ["fetch"]
+};
 
 const DEFAULT_ABORT_GRACE_MS = 1_000;
 const OPERATION_SCOPE_BUSY = Symbol("operation-scope-busy");
@@ -225,8 +235,7 @@ export class RepositoryOperationCoordinator {
     return [...this.activeByScope.get(scopeKey) ?? []].some((active) => {
       if (active === self) return false;
       if (access === "read" || active.access === "read") return false;
-      return !((access === "actions-config" && active.access === "remote-sync")
-        || (access === "remote-sync" && active.access === "actions-config"));
+      return !(OPERATIONS_BESIDE[access]?.includes(active.access) || OPERATIONS_BESIDE[active.access]?.includes(access));
     });
   }
 

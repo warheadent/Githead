@@ -990,14 +990,14 @@ ipcMain.handle(IPC_CHANNELS.removeGitIndexLock, (event, request: CoordinatedRequ
 ipcMain.handle(IPC_CHANNELS.stageFiles, async (event, request: CoordinatedRequest<GitPathRequest>) => {
   return runExclusiveGitOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).stageFiles(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    indexOperationOptions(event, request.operationId, request.repoPath)
   );
 });
 
 ipcMain.handle(IPC_CHANNELS.unstageFiles, async (event, request: CoordinatedRequest<GitPathRequest>) => {
   return runExclusiveGitOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).unstageFiles(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    indexOperationOptions(event, request.operationId, request.repoPath)
   );
 });
 
@@ -1742,9 +1742,12 @@ ipcMain.handle(IPC_CHANNELS.runGitAction, async (event, request: CoordinatedRequ
     }),
     {
       ...repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, request.action === "push"),
-      access: request.action === "fetch" || request.action === "push" ? "remote-sync" : "exclusive",
-      resolveAccess: async () => (request.action === "fetch" || request.action === "push") && await vcsRouter.resolveKind(request.repoPath) === "git"
-        ? "remote-sync" : "exclusive"
+      access: request.action === "fetch" ? "fetch" : request.action === "push" ? "remote-sync" : "exclusive",
+      resolveAccess: async (signal) => {
+        if ((request.action !== "fetch" && request.action !== "push") || await vcsRouter.resolveKind(request.repoPath) !== "git") return "exclusive";
+        return request.action === "fetch" && await processRunner.runWithSignal(signal, () => gitService.fetchLeavesIndexAlone(request.repoPath))
+          ? "fetch" : "remote-sync";
+      }
     },
     (failure) => createGitRunFailure("untrusted", request.action, request.repoPath, failure.stderr),
     () => createGitRunFailure(
@@ -2201,6 +2204,15 @@ function repositoryOperationOptions(
         () => gitService.resolveMutationScope(repoPath)
       )
     } : {})
+  };
+}
+
+/** Staging changes only the index, so in a Git repository it may run beside a fetch. */
+function indexOperationOptions(event: Electron.IpcMainInvokeEvent, operationId: string, repoPath: string): RepositoryOperationOptions {
+  return {
+    ...repositoryOperationOptions(event, operationId, repoPath),
+    access: "index",
+    resolveAccess: async () => await vcsRouter.resolveKind(repoPath) === "git" ? "index" : "exclusive"
   };
 }
 
