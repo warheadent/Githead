@@ -25,7 +25,7 @@ class LfsConfigurationRunner implements ProcessRunner {
 
   async run(_command: string, args: string[]): Promise<ProcessResult> {
     // Global options such as --no-optional-locks precede the subcommand.
-    const command = args.slice(2).filter((arg) => arg !== "--no-optional-locks");
+    const command = args.slice(2).filter((arg) => arg !== "--no-optional-locks" && arg !== "--literal-pathspecs");
     if (command[0] === "rev-parse") return ok(command.includes("--is-inside-work-tree") ? "true\n" : `${hash}\n`);
     if (command[0] === "symbolic-ref") return this.branch ? ok(`${this.branch}\n`) : absent();
     if (command[0] === "config") {

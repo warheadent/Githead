@@ -39,6 +39,7 @@ export function getPullableCommitCount(summary: RepoSummary | null): number {
 }
 
 export function getPrimaryCommitAction(summary: RepoSummary | null, defaultCommitAction: DefaultCommitAction = "commit"): PrimaryCommitAction | null {
+  if (summary?.statusUnread) return null;
   if (defaultCommitAction !== "commit" && summary?.kind === "git" && summary.files.length > 0) {
     return defaultCommitAction;
   }

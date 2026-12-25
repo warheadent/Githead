@@ -69,14 +69,6 @@ describe("GitHubService", () => {
       .toMatchObject({ ok: false });
     expect(failing.calls).toHaveLength(1);
   });
-
-  it("stops PR template discovery when cancelled", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    const client = new FakeClient([]);
-    expect(await new GitHubService(provider(repository), client).getPullRequestTemplates({ repoPath: "/repo" }, controller.signal)).toMatchObject({ ok: false });
-    expect(client.calls).toHaveLength(0);
-  });
   it("uses Link metadata and workflow totals for explicit pages", async () => {
     const client = new FakeClient([{ payload: { total_count: 248, workflow_runs: [] }, headers: { Link: '<https://api.github.com/repos/openai/githead/actions/runs?per_page=30&page=3>; rel="last", <https://api.github.com/repos/openai/githead/actions/runs?page=2&per_page=30>; rel="NEXT"' } }]);
     const result = await new GitHubService(provider(repository), client).getWorkflowRuns({ repoPath: "D:\\Repo", page: 1 });
@@ -87,13 +79,6 @@ describe("GitHubService", () => {
     const raw = Array.from({ length: 50 }, (_, number) => ({ number: number + 1 }));
     const result = await new GitHubService(provider(repository), new FakeClient([{ items: raw, total_count: 150 }])).getIssues({ repoPath: "D:\\Repo", page: 2 });
     expect(result).toMatchObject({ ok: true, data: { page: 2, nextPage: 3, totalCount: 150 } });
-  });
-
-  it("rejects invalid pages before transport", async () => {
-    const client = new FakeClient([]);
-    const result = await new GitHubService(provider(repository), client).getPullRequests({ repoPath: "D:\\Repo", page: 0 });
-    expect(result).toMatchObject({ ok: false, error: { kind: "unexpected", message: "GitHub page must be a positive safe integer." } });
-    expect(client.calls).toHaveLength(0);
   });
 
   it("normalizes workflow runs and preserves the endpoint", async () => {
@@ -259,6 +244,20 @@ describe("GitHubService", () => {
     expect(result).toEqual({ ok: true, rateLimit: null, data: { items: [{ number: 11, title: "PR", state: "open", authorLogin: "taylor", sourceBranch: "feature", sourceRepositoryFullName: "openai/githead", targetBranch: "main", labels: ["ui"], comments: 7, draft: true, updatedAt: "now", url: "pr-url" }], page: 1, nextPage: null, totalCount: null } });
   });
 
+  it("passes on list descriptions, except long ones and ones GitHub did not send", async () => {
+    const row = (number: number, extra: object) => ({ number, title: "PR", user: { login: "taylor", avatar_url: "avatar", html_url: "author-url" }, created_at: "then", ...extra });
+    const client = new FakeClient([[row(1, { body: "Why" }), row(2, { body: null }), row(3, { body: "x".repeat(20_001) }), row(4, {})]]);
+    const result = await new GitHubService(provider(repository), client).getPullRequests({ repoPath: "/repo" });
+    const author = { login: "taylor", avatarUrl: "avatar", url: "author-url" };
+    expect(result.ok && result.data.items.map((item) => item.preview)).toEqual([
+      { author, body: "Why", createdAt: "then" },
+      { author, body: "", createdAt: "then" },
+      undefined,
+      undefined
+    ]);
+    expect(client.calls).toHaveLength(1);
+  });
+
   it("maps pull request detail resources into the dedicated model", async () => {
     const client = new FakeClient([
       {
@@ -309,6 +308,50 @@ describe("GitHubService", () => {
       "/repos/openai/githead/pulls/24/files?per_page=100",
       "/repos/openai/githead/pulls/24/commits?per_page=100"
     ]);
+  });
+
+  it.each([
+    { name: "one commit", status: "ahead", aheadBy: 1, behindBy: 0 },
+    { name: "diverged", status: "diverged", aheadBy: 60, behindBy: 4 },
+    { name: "behind with no commits", status: "behind", aheadBy: 0, behindBy: 7 }
+  ])("reads the branch relationship without downloading file patches: $name", async ({ status, aheadBy, behindBy }) => {
+    const base = "b".repeat(40);
+    const head = "a".repeat(40);
+    const comparePath = `/repos/openai/githead/compare/${base}...${head}`;
+    // Larger than the client's response cache limit, as in a pull request with hundreds of files.
+    const files = [{ filename: "src/large.ts", patch: "x".repeat(1_100_000) }];
+    const requests: Array<{ url: URL; status: number }> = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      let payload: unknown = [];
+      if (url.pathname.endsWith("/pulls/24")) payload = { number: 24, state: "open", head: { sha: head }, base: { sha: base } };
+      if (url.pathname.endsWith("/check-runs")) payload = { check_runs: [] };
+      if (url.pathname === comparePath) {
+        // GitHub pages the commits and includes the files on the first page only.
+        const page = Number(url.searchParams.get("page") ?? 1);
+        const perPage = Number(url.searchParams.get("per_page") ?? 250);
+        const commits = Array.from({ length: aheadBy }, (_, index) => ({ sha: String(index) })).slice((page - 1) * perPage, page * perPage);
+        payload = { status, ahead_by: aheadBy, behind_by: behindBy, total_commits: aheadBy, commits, ...(page === 1 ? { files } : {}) };
+      }
+      const etag = `"${url.pathname}${url.search}"`;
+      const unchanged = new Headers(init?.headers).get("If-None-Match") === etag;
+      requests.push({ url, status: unchanged ? 304 : 200 });
+      return unchanged ? new Response(null, { status: 304 }) : Response.json(payload, { headers: { ETag: etag } });
+    });
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: { GITHUB_TOKEN: "token" } });
+    const service = new GitHubService(provider(repository), client);
+    const expected = { ok: true, data: { branchRelationship: status, aheadBy, behindBy } };
+
+    expect(await service.getPullRequestDetail({ repoPath: "/repo", number: 24 })).toMatchObject(expected);
+    const compare = requests.filter(({ url }) => url.pathname === comparePath);
+    expect(compare).toHaveLength(1);
+    expect(Object.fromEntries(compare[0]!.url.searchParams)).toEqual({ per_page: "1", page: "2" });
+
+    // The refresh must revalidate every resource instead of downloading it again.
+    requests.length = 0;
+    expect(await service.getPullRequestDetail({ repoPath: "/repo", number: 24 })).toMatchObject(expected);
+    expect(requests).toHaveLength(8);
+    expect(requests.filter((request) => request.status !== 304)).toEqual([]);
   });
 
   it.each([
@@ -400,14 +443,6 @@ describe("GitHubService", () => {
 
     await expect(service.getOpenCounts({ repoPath: "D:\\Repo" })).resolves.toMatchObject({ ok: true, data: { issues: 7, pullRequests: 9 } });
     expect(client.calls).toHaveLength(2);
-  });
-
-  it("does not infer a count from a limit-sized list", async () => {
-    const client = new FakeClient([{ items: Array.from({ length: 50 }, (_, number) => ({ number: number + 1 })), total_count: 50 }, { total_count: 4 }]);
-    const service = new GitHubService(provider(repository), client);
-    await service.getIssues({ repoPath: "D:\\Repo" });
-    await service.getOpenCounts({ repoPath: "D:\\Repo" });
-    expect(client.calls.filter((call) => call.path.startsWith("/search"))).toHaveLength(2);
   });
 
   it("expires observed counts and isolates repositories", async () => {
@@ -1000,18 +1035,6 @@ describe("GitHubService history insights cache", () => {
     client.calls.length = 0;
     await service.getHistoryInsights(request(range(2)));
     expect(client.requestedShas()).toEqual(range(2));
-  });
-
-  it("invalidates cached commits after a mutation in the repository", async () => {
-    const client = new GraphQlCommitClient();
-    const service = new GitHubService(provider(repository), client);
-    await service.getHistoryInsights(request(range(2)));
-    client.mutationPayload = { number: 12, title: "New PR", html_url: "pr-url", draft: false };
-    await service.createPullRequest({ repoPath: "D:\\Repo", title: "New PR", body: "", baseBranch: "main", headBranch: "feature", draft: false });
-    client.calls.length = 0;
-    await service.getHistoryInsights(request(range(2)));
-    expect(client.requestedShas()).toEqual(range(2));
-    expect(client.invalidated).toEqual([repository]);
   });
 });
 

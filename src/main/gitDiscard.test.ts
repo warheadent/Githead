@@ -18,11 +18,10 @@ async function fixture() {
   const git = async (...args: string[]) => {
     const result = await runner.run("git", ["-C", repoPath, ...args]);
     expect(result.exitCode, result.stderr).toBe(0);
+    return result;
   };
   await git("init");
   await git("config", "core.autocrlf", "false");
-  await git("config", "user.name", "Discard Test");
-  await git("config", "user.email", "discard@example.test");
   await fs.writeFile(path.join(repoPath, "file.txt"), "original\n");
   await git("add", ".");
   await git("commit", "-m", "initial");
@@ -95,6 +94,42 @@ it("discards only the literal path when a file name looks like a glob", async ()
   expect((await service.revertFileChanges({ ...request, expectedSnapshot })).exitCode).toBe(0);
   expect(await fs.readFile(path.join(repoPath, "Tex[1].txt"), "utf8")).toBe("original\n");
   expect(await fs.readFile(path.join(repoPath, "Tex1.txt"), "utf8")).toBe("changed\n");
+});
+
+it("resets only the literal path when a file name looks like a glob", async () => {
+  const { repoPath, git, service } = await fixture();
+  // As a pathspec, `[id].ts` also matches `i.ts`.
+  await fs.writeFile(path.join(repoPath, "i.ts"), "original\n");
+  await git("add", ".");
+  await git("commit", "-m", "sibling without the glob-like name");
+  await fs.writeFile(path.join(repoPath, "i.ts"), "unsaved work\n");
+  const hash = (await git("rev-parse", "HEAD")).stdout.trim();
+
+  const missing = await service.resetFilesToCommit({ repoPath, hash, paths: ["[id].ts"] });
+
+  expect(missing.exitCode).not.toBe(0);
+  expect(await fs.readFile(path.join(repoPath, "i.ts"), "utf8")).toBe("unsaved work\n");
+});
+
+it("shows only the literal path's changes when a file name looks like a glob", async () => {
+  const { repoPath, git, service } = await fixture();
+  const names = ["Tex[1].txt", "Tex1.txt"];
+  for (const name of names) await fs.writeFile(path.join(repoPath, name), "original\n");
+  await git("add", ".");
+  await git("commit", "-m", "glob-like names");
+  for (const name of names) await fs.writeFile(path.join(repoPath, name), `changed ${name}\n`);
+
+  const unstaged = await service.getFileDiff({ repoPath, path: "Tex[1].txt", side: "unstaged" });
+  await git("add", ".");
+  const staged = await service.getFileDiff({ repoPath, path: "Tex[1].txt", side: "staged" });
+  await git("commit", "-m", "change both");
+  const hash = (await git("rev-parse", "HEAD")).stdout.trim();
+  const committed = await service.getCommitFileDiff({ repoPath, hash, path: "Tex[1].txt" });
+
+  for (const diff of [unstaged, staged, committed]) {
+    expect(diff.text).toContain("+changed Tex[1].txt");
+    expect(diff.text).not.toContain("changed Tex1.txt");
+  }
 });
 
 it("detects a deleted file", async () => {

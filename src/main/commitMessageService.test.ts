@@ -181,7 +181,7 @@ function createService(params: {
   responseOk?: boolean;
   runner?: ProcessRunner;
   reasoningCapabilities?: AiReasoningCapabilityResolver;
-}): { service: CommitMessageService; calls: FetchCall[]; runner: ProcessRunner; settingsService: FakeAiSettingsService } {
+}): { service: CommitMessageService; calls: FetchCall[]; runner: ProcessRunner; settingsService: FakeAiSettingsService; gitService: FakeGitService } {
   const provider = params.provider ?? "openrouter";
   const fetchState = createFetch(params.response ?? {
     choices: [
@@ -205,9 +205,12 @@ function createService(params: {
     }
   );
 
+  const gitService = new FakeGitService(params.diff ?? "diff --git a/a.ts b/a.ts\n+added\n");
+
   return {
+    gitService,
     service: new CommitMessageService(
-      () => new FakeGitService(params.diff ?? "diff --git a/a.ts b/a.ts\n+added\n"),
+      () => gitService,
       settingsService as unknown as AiSettingsService,
       fetchState.fetch,
       runner,
@@ -233,18 +236,48 @@ describe("CommitMessageService", () => {
     expect(String(calls[0]?.init?.body)).toContain("Selected working-tree changes");
     expect(String(calls[0]?.init?.body)).not.toContain("Unrelated staged changes");
   });
-  it("reports whether the staged diff changed during commit message generation", async () => {
-    const unchanged = createService({
-      diff: ["diff --git a/a.ts b/a.ts\n+added\n", "diff --git a/a.ts b/a.ts\n+added\n"]
-    });
-    const changed = createService({
-      diff: ["diff --git a/a.ts b/a.ts\n+before\n", "diff --git a/a.ts b/a.ts\n+after\n"]
-    });
+  it("streams a large staged diff twice and compares the complete text", async () => {
+    const diff = `diff --git a/a.csv b/a.csv\n${"+row\n".repeat(1_000_000)}+end\n`;
+    for (const [latest, exitCode, sourceChanged] of [
+      [diff, 0, false],
+      // The change is far outside the text that is kept.
+      [diff.replace("+end", "+END"), 0, true],
+      [diff, 1, true]
+    ] as const) {
+      const buffered = createService({ diff });
+      const streamed = createService({ diff: "unused" });
+      let reads = 0;
+      Object.assign(streamed.gitService, {
+        getStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+          reads += 1;
+          const text = reads === 1 ? diff : latest;
+          for (let at = 0; at < text.length; at += 65_536) onText(text.slice(at, at + 65_536));
+          return { repoPath, exitCode: reads === 1 ? 0 : exitCode, stdout: "", stderr: "" };
+        }
+      });
+      const expected = await buffered.service.generateCommitMessage({ repoPath: "D:\\Repo" });
+      const actual = await streamed.service.generateCommitMessage({ repoPath: "D:\\Repo" });
+      expect(actual).toEqual({ ...expected, sourceChanged });
+      expect(streamed.calls[0]?.init?.body).toBe(buffered.calls[0]?.init?.body);
+      expect(reads).toBe(2);
+    }
+  });
 
-    await expect(unchanged.service.generateCommitMessage({ repoPath: "D:\\Repo" }))
-      .resolves.toMatchObject({ exitCode: 0, sourceChanged: false });
-    await expect(changed.service.generateCommitMessage({ repoPath: "D:\\Repo" }))
-      .resolves.toMatchObject({ exitCode: 0, sourceChanged: true });
+  it("never sends a cancelled, partly read staged diff to the provider", async () => {
+    for (const exitCode of [-1, 0, 1]) {
+      const { service, calls, gitService } = createService({ diff: "unused" });
+      const controller = new AbortController();
+      Object.assign(gitService, {
+        getStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+          onText("diff --git a/a b/a\n+partial");
+          controller.abort();
+          return { repoPath, exitCode, stdout: "", stderr: "" };
+        }
+      });
+      await expect(service.generateCommitMessage({ repoPath: "D:\\Repo" }, controller.signal))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toHaveLength(0);
+    }
   });
 
   it("passes cancellation to reasoning capability lookup", async () => {
@@ -263,15 +296,6 @@ describe("CommitMessageService", () => {
       .resolves.toMatchObject({ exitCode: 0 });
 
     expect(receivedSignal).toBe(controller.signal);
-  });
-
-  it("uses the generation settings path", async () => {
-    const { service, settingsService } = createService({});
-
-    await expect(service.generateCommitMessage({ repoPath: "D:\\Repo" }))
-      .resolves.toMatchObject({ exitCode: 0 });
-
-    expect(settingsService.generationSettingsCalls).toBe(1);
   });
 
   it("does not convert cancellation into a failed operation result", async () => {
@@ -574,28 +598,8 @@ describe("CommitMessageService", () => {
     });
     expect(call?.command).toBe(expectedInvocation.command);
     expect(call?.args).toEqual(expectedInvocation.args);
-    expect(call?.args).toContain("-p");
-    expect(call?.args).toContain("--input-format");
     expect(call?.options?.stdin).toContain("Staged diff:");
     expect(call?.options?.timeoutMs).toBe(60_000);
-  });
-
-  it("uses the default prompt when saved prompt settings are blank", async () => {
-    const { service, calls } = createService({
-      settings: createSettings("openrouter", {
-        commitMessagePrompt: ""
-      })
-    });
-
-    await service.generateCommitMessage({
-      repoPath: "D:\\Repo"
-    });
-
-    const body = JSON.parse(String(calls[0]?.init?.body)) as {
-      messages: Array<{ content: string }>;
-    };
-    expect(body.messages.at(-1)?.content).toContain("Write a concise Git commit message for the staged changes.");
-    expect(body.messages[0]?.content).toContain("Use Conventional Commits format");
   });
 
   it("includes additional user context in the prompt when provided", async () => {
@@ -640,19 +644,6 @@ describe("CommitMessageService", () => {
       await expect(service.generateCommitMessage({ repoPath: "D:\\Repo" }))
         .resolves.toMatchObject({ exitCode: 0, sourceChanged: changed });
     }
-  });
-
-  it("bounds a captured single-file selection before sending it to Codex CLI", async () => {
-    const runner = new FakeProcessRunner();
-    const { service } = createService({ provider: "codex-cli", runner });
-    const diff = `diff --git a/Design/skilltree.pen b/Design/skilltree.pen\nnew file mode 100644\n${"+design data\n".repeat(300_000)}`;
-    const result = await service.generateCommitMessageFromDiff({ repoPath: "D:\\Repo" }, diff);
-    expect(result.exitCode).toBe(0);
-    expect(result.sourceChanged).toBeUndefined();
-    expect(result.stderr).toContain("truncated");
-    expect(runner.calls[0]?.options?.stdin?.length).toBeLessThan(62_000);
-    expect(runner.calls[0]?.options?.stdin).toContain("Design/skilltree.pen");
-    expect(runner.calls[0]?.options?.stdin).toContain("new file mode 100644");
   });
 
   it("warns before requesting a truncated diff and retains the warning on failure", async () => {

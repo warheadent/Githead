@@ -56,16 +56,17 @@ export interface DiffLineChangeCounts {
   deletions: number;
 }
 
-type DiffLineVisitor = (kind: DiffRowKind, line: string, oldLine: number | null, newLine: number | null) => void;
+/** `patchLine` is `line` with the carriage return that a CRLF file's content keeps in a patch. */
+type DiffLineVisitor = (kind: DiffRowKind, line: string, oldLine: number | null, newLine: number | null, patchLine: string) => void;
 
 export function parseUnifiedDiff(text: string, notices: string[] = []): DiffRow[] {
   const rows: DiffRow[] = [];
 
-  classifyUnifiedDiffLines(text, (kind, line, oldLine, newLine) => {
+  classifyUnifiedDiffLines(text, (kind, line, oldLine, newLine, patchLine) => {
     if (kind === "add" || kind === "delete") {
-      rows.push(createRow(kind, oldLine, newLine, kind === "add" ? "+" : "-", line.slice(1), line));
+      rows.push(createRow(kind, oldLine, newLine, kind === "add" ? "+" : "-", line.slice(1), patchLine));
     } else if (kind === "context") {
-      rows.push(createRow(kind, oldLine, newLine, "", line.startsWith(" ") ? line.slice(1) : line, line));
+      rows.push(createRow(kind, oldLine, newLine, "", line.startsWith(" ") ? line.slice(1) : line, patchLine));
     } else {
       rows.push(createRow(kind, null, null, "", line, line));
     }
@@ -125,48 +126,49 @@ function classifyUnifiedDiffLines(text: string, visit: DiffLineVisitor): void {
     let end = text.indexOf("\n", start);
     const nextStart = end === -1 ? length : end + 1;
     if (end === -1) end = length;
-    if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
-    const line = text.slice(start, end);
+    const hasCarriageReturn = end > start && text.charCodeAt(end - 1) === 13;
+    const line = text.slice(start, hasCarriageReturn ? end - 1 : end);
+    const patchLine = hasCarriageReturn ? text.slice(start, end) : line;
     start = nextStart;
 
     const hunk = parseHunkHeader(line);
     if (hunk) {
       hunkState = hunk;
-      visit("hunk", line, null, null);
+      visit("hunk", line, null, null, line);
       continue;
     }
 
     if (line.startsWith("diff --git ")) {
       hunkState = null;
-      visit("file", line, null, null);
+      visit("file", line, null, null, line);
       continue;
     }
 
     if (!hunkState || isFileHeaderLine(line, hunkState)) {
-      visit("meta", line, null, null);
+      visit("meta", line, null, null, line);
       continue;
     }
 
     if (line.startsWith("+")) {
-      visit("add", line, null, hunkState.newLine);
+      visit("add", line, null, hunkState.newLine, patchLine);
       hunkState.newLine += 1;
       hunkState.newRemaining -= 1;
       continue;
     }
 
     if (line.startsWith("-")) {
-      visit("delete", line, hunkState.oldLine, null);
+      visit("delete", line, hunkState.oldLine, null, patchLine);
       hunkState.oldLine += 1;
       hunkState.oldRemaining -= 1;
       continue;
     }
 
     if (line.startsWith("\\")) {
-      visit("notice", line, null, null);
+      visit("notice", line, null, null, line);
       continue;
     }
 
-    visit("context", line, hunkState.oldLine, hunkState.newLine);
+    visit("context", line, hunkState.oldLine, hunkState.newLine, patchLine);
     hunkState.oldLine += 1;
     hunkState.newLine += 1;
     hunkState.oldRemaining -= 1;
@@ -339,7 +341,7 @@ export function createLinePatch(
         if (row.patchLine) contentLines.push(row.patchLine);
         newCount += 1;
       } else if (normalizeNewFile) {
-        contentLines.push(` ${row.text}`);
+        contentLines.push(asContextLine(row));
         oldCount += 1;
         newCount += 1;
       }
@@ -352,7 +354,7 @@ export function createLinePatch(
         if (row.patchLine) contentLines.push(row.patchLine);
         oldCount += 1;
       } else if (!preserveOneDeletedLine) {
-        contentLines.push(` ${row.text}`);
+        contentLines.push(asContextLine(row));
         oldCount += 1;
         newCount += 1;
       }
@@ -386,6 +388,11 @@ export function createLinePatch(
     partialHeader,
     ...contentLines
   ]);
+}
+
+/** Turns an unselected added or deleted row into context, keeping its original line ending. */
+function asContextLine(row: DiffRow): string {
+  return ` ${row.patchLine ? row.patchLine.slice(1) : row.text}`;
 }
 
 export function isTechnicalFileHeader(row: DiffRow): boolean {

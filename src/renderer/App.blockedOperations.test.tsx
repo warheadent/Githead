@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createCommit, createCommitDetails, createRunResult,
   createStatusFile, createSummary, createRepositoryOperationState, defer, githead,
-  openBranchSwitcher, openQuickSwitcher, openSettings, repoPath, repositoryOption, repositoryRecents, waitForRepositoryWorkspace
+  openBranchSwitcher, openQuickSwitcher, openSettings, repoPath, repositoryOption, repositoryRecents, switchToRepository, waitForRepositoryWorkspace
 } from "./AppTestHarness";
 import { App } from "./App";
 
@@ -103,6 +103,101 @@ describe("unrelated tasks during Git operations", { timeout: 20_000 }, () => {
     await fetch.finish();
   });
 
+  it("stages one selection at a time during fetch and leaves the fetch running", async () => {
+    const files = ["a.txt", "b.txt"].map((name) => createStatusFile(name, { isUnstaged: true, worktreeStatus: "M" }));
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files }));
+    const staging = defer<Awaited<ReturnType<typeof githead.stageFiles>>>();
+    vi.mocked(githead.stageFiles).mockReturnValueOnce(staging.promise);
+    const fetch = await startFetch();
+    const button = (name: string) => screen.getByRole("button", { name });
+    expect(button("Discard changes in a.txt").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button("Stage a.txt"));
+    await waitFor(() => expect(githead.stageFiles).toHaveBeenCalledOnce());
+    expect(button("Stage b.txt").hasAttribute("disabled")).toBe(true);
+
+    // The Cancel button still belongs to the fetch.
+    fireEvent.click(button("Cancel"));
+    await waitFor(() => expect(githead.cancelGitOperation).toHaveBeenCalledOnce());
+    expect(githead.cancelGitOperation).toHaveBeenCalledWith({ operationId: fetch.operationId });
+
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
+      createStatusFile("a.txt", { isStaged: true, indexStatus: "M" }), files[1]!
+    ] }));
+    await act(async () => { staging.resolve({ repoPath, exitCode: 0, stdout: "", stderr: "" }); });
+    expect(await screen.findByRole("button", { name: "Unstage a.txt" })).toBeTruthy();
+    expect(button("Stage b.txt").hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: /^Fetch/ }).hasAttribute("disabled")).toBe(true);
+    await fetch.finish();
+    expect(button("Unstage a.txt")).toBeTruthy();
+  });
+
+  it("keeps a staging that outlasts the fetch running and cancellable", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("a.txt", { isUnstaged: true, worktreeStatus: "M" })] }));
+    const pending = defer<Awaited<ReturnType<typeof githead.runGitAction>>>();
+    const staging = defer<Awaited<ReturnType<typeof githead.stageFiles>>>();
+    vi.mocked(githead.runGitAction).mockReturnValueOnce(pending.promise);
+    vi.mocked(githead.stageFiles).mockReturnValueOnce(staging.promise);
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    fireEvent.click(screen.getByRole("button", { name: /^Fetch/ }));
+    await waitFor(() => expect(githead.runGitAction).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Stage a.txt" }));
+    await waitFor(() => expect(githead.stageFiles).toHaveBeenCalledOnce());
+    await act(async () => { pending.resolve(createRunResult("fetch")); await pending.promise; });
+    expect(screen.getByRole("button", { name: /^Fetch/ }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Stage a.txt" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(githead.cancelGitOperation).toHaveBeenCalledWith({ operationId: vi.mocked(githead.stageFiles).mock.calls[0]![0].operationId }));
+    await act(async () => { staging.resolve({ repoPath, exitCode: 0, stdout: "", stderr: "" }); });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Fetch/ }).hasAttribute("disabled")).toBe(false));
+  });
+
+  it("cancels both the fetch and the staging when Back returns to another repository", async () => {
+    const otherRepo = "D:\\OtherRepo";
+    vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, otherRepo));
+    vi.mocked(githead.addRepoRecent).mockResolvedValue(repositoryRecents(repoPath, otherRepo));
+    vi.mocked(githead.getRepoSummary).mockImplementation(async (path) => createSummary({ repoPath: path,
+      files: [createStatusFile(path === repoPath ? "a.txt" : "other.txt", { isUnstaged: true, worktreeStatus: "M" })] }));
+    const pending = defer<Awaited<ReturnType<typeof githead.runGitAction>>>();
+    const staging = defer<Awaited<ReturnType<typeof githead.stageFiles>>>();
+    vi.mocked(githead.runGitAction).mockReturnValueOnce(pending.promise);
+    vi.mocked(githead.stageFiles).mockReturnValueOnce(staging.promise);
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await switchToRepository(otherRepo);
+    const stageOther = await screen.findByRole("button", { name: "Stage other.txt" });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Fetch/ }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: /^Fetch/ }));
+    await waitFor(() => expect(githead.runGitAction).toHaveBeenCalledOnce());
+    fireEvent.click(stageOther);
+    await waitFor(() => expect(githead.stageFiles).toHaveBeenCalledOnce());
+
+    window.history.back();
+    expect((await screen.findByRole("button", { name: "Stage a.txt" })).hasAttribute("disabled")).toBe(false);
+    for (const call of [vi.mocked(githead.runGitAction).mock.calls[0]!, vi.mocked(githead.stageFiles).mock.calls[0]!]) {
+      expect(githead.cancelGitOperation).toHaveBeenCalledWith({ operationId: call[0].operationId });
+    }
+    // Late answers do not touch the repository that is open now.
+    await act(async () => {
+      staging.resolve({ repoPath: otherRepo, exitCode: 1, stdout: "", stderr: "late failure" });
+      pending.resolve(createRunResult("fetch"));
+    });
+    expect(screen.queryByText(/late failure/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Stage a.txt" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it.each(["Push", "Pull"])("keeps staging disabled during %s", async (name) => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ ahead: 1, behind: 1, files: [createStatusFile("a.txt", { isUnstaged: true, worktreeStatus: "M" })] }));
+    const pending = defer<Awaited<ReturnType<typeof githead.runGitAction>>>();
+    vi.mocked(githead.runGitAction).mockReturnValueOnce(pending.promise);
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    fireEvent.click(screen.getAllByRole("button", { name: new RegExp(`^${name}`) })[0]!);
+    await waitFor(() => expect(githead.runGitAction).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "Stage a.txt" }).hasAttribute("disabled")).toBe(true);
+    await act(async () => { pending.resolve(createRunResult(name.toLowerCase() as "push" | "pull")); });
+  });
+
   it("copies status file paths while mutations remain disabled", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("sample.txt", { isUnstaged: true, worktreeStatus: "M" })] }));
@@ -198,7 +293,7 @@ describe("unrelated tasks during Git operations", { timeout: 20_000 }, () => {
     vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, otherRepo));
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ operationState: createRepositoryOperationState("merge") }));
     render(<App />);
-    await screen.findByText("Finish this merge");
+    await screen.findByText("Merging into feature/recovery");
     expect(await openSettings()).toBeTruthy();
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Settings" }), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());

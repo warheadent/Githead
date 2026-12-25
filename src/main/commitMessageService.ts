@@ -20,8 +20,8 @@ import {
 import {
   createCommitMessageSystemPrompt,
   createCommitMessageUserPrompt,
-  normalizeGeneratedMessage,
-  prepareMessageDiff
+  MessageDiffReader,
+  normalizeGeneratedMessage
 } from "./commitMessagePromptBuilder";
 import type { ProcessRunner } from "./processRunner";
 import type { VcsService } from "./vcsService";
@@ -82,13 +82,14 @@ export class CommitMessageService {
 
       const service = await this.resolveService(request.repoPath);
       const target = request.stashSelection ? "stash" : "commit";
+      const reader = new MessageDiffReader();
       const [diffResult, recentCommits] = await Promise.all([
         selectedDiff !== undefined
           ? Promise.resolve({ repoPath: request.repoPath, exitCode: 0, stdout: selectedDiff, stderr: "" })
           : request.stashSelection
           ? service.getStashDiff?.(request.repoPath, request.stashSelection)
             ?? Promise.resolve(createFailure(request.repoPath, "Stash message generation is not available for this repository."))
-          : service.getStagedDiff(request.repoPath),
+          : service.getStagedDiff(request.repoPath, (text) => reader.write(text)),
         target === "commit" && settings.sourceControlWritingStyle.mode === "repo_conventions"
           ? service.getCommitHistory?.({ repoPath: request.repoPath, limit: 12, scope: "all" }).catch(() => [])
             ?? Promise.resolve([])
@@ -99,8 +100,10 @@ export class CommitMessageService {
         return diffResult;
       }
 
-      const diff = diffResult.stdout.trim();
-      if (!diff) {
+      // Empty when the diff was streamed.
+      reader.write(diffResult.stdout);
+      const promptDiff = reader.finish();
+      if (!promptDiff.text) {
         return createFailure(request.repoPath, target === "stash"
           ? "The selected stash scope has no changes."
           : "Stage changes before generating a commit message.");
@@ -115,7 +118,6 @@ export class CommitMessageService {
       );
       throwIfAborted(signal);
       const systemPrompt = createCommitMessageSystemPrompt(settings.sourceControlWritingStyle, target);
-      const promptDiff = prepareMessageDiff(diff);
       const userPrompt = createCommitMessageUserPrompt(
         settings.commitMessagePrompt,
         promptDiff.text,
@@ -154,7 +156,7 @@ export class CommitMessageService {
       }
 
       const sourceChanged = target === "commit" && selectedDiff === undefined
-        ? await hasStagedDiffChanged(service, request.repoPath, diff, signal)
+        ? await hasStagedDiffChanged(service, request.repoPath, promptDiff.digest, signal)
         : undefined;
 
       return {
@@ -182,14 +184,16 @@ export class CommitMessageService {
 async function hasStagedDiffChanged(
   service: ChangeDiffProvider,
   repoPath: string,
-  startingDiff: string,
+  startingDigest: string,
   signal?: AbortSignal
 ): Promise<boolean> {
   throwIfAborted(signal);
   try {
-    const latestDiff = await service.getStagedDiff(repoPath);
+    const reader = new MessageDiffReader();
+    const latestDiff = await service.getStagedDiff(repoPath, (text) => reader.write(text));
     throwIfAborted(signal);
-    return latestDiff.exitCode !== 0 || latestDiff.stdout.trim() !== startingDiff;
+    reader.write(latestDiff.stdout);
+    return latestDiff.exitCode !== 0 || reader.finish().digest !== startingDigest;
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? error;
     return true;

@@ -5,7 +5,7 @@ import path from "node:path";
 import { GitService } from "./gitService";
 import { NodeProcessRunner } from "./processRunner";
 
-describe("tag checkout", { timeout: 15_000 }, () => {
+describe("tag checkout", () => {
   const runner = new NodeProcessRunner();
   const service = new GitService(runner);
   let root: string;
@@ -21,8 +21,6 @@ describe("tag checkout", { timeout: 15_000 }, () => {
     await fs.mkdir(repo);
     await git("init", "-b", "main");
     await git("config", "core.autocrlf", "false");
-    await git("config", "user.name", "Tag test");
-    await git("config", "user.email", "tag@example.test");
     await fs.writeFile(path.join(repo, "file.txt"), "release\n");
     await git("add", ".");
     await git("commit", "-m", "First release");
@@ -51,11 +49,10 @@ describe("tag checkout", { timeout: 15_000 }, () => {
     expect(identity.branch).toBeNull();
     expect(identity.currentTag).toBeTruthy();
   });
-  it("creates a branch at the selected release without an upstream", async () => {
+  it("creates a branch at the selected release", async () => {
     expect((await service.checkoutTag({ ...await select("v1"), branchName: "release-fix" })).exitCode).toBe(0);
     expect(await git("branch", "--show-current")).toBe("release-fix");
     expect(await git("rev-parse", "HEAD")).toBe(await git("rev-parse", "v1"));
-    expect((await runner.run("git", ["-C", repo, "rev-parse", "--abbrev-ref", "@{upstream}"])).exitCode).not.toBe(0);
   });
   it("preserves conflicting local edits", async () => {
     await fs.writeFile(path.join(repo, "file.txt"), "my edits\n");

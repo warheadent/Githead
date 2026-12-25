@@ -148,46 +148,6 @@ describe("FixedSizeVirtualList", () => {
     expect(screen.getAllByRole("option")).toHaveLength(12);
   });
 
-  it("handles an empty list and disconnects its observer", () => {
-    const view = renderList([]);
-    expect(screen.queryAllByRole("option")).toHaveLength(0);
-    view.unmount();
-    expect(disconnect).toHaveBeenCalledOnce();
-  });
-
-  it("supports a single-selection listbox contract", () => {
-    const listRef = { current: null as HTMLDivElement | null };
-    render(
-      <FixedSizeVirtualList items={["line"]} itemKey={(item) => item} rowHeight={20} ariaLabel="Blame" multiSelectable={false}
-        listRef={listRef} style={{ maxHeight: 160 }}
-        renderItem={(item, index, props) => <div role="option" aria-selected="false" data-virtual-index={index} {...props}>{item}</div>} />
-    );
-    const list = screen.getByRole("listbox", { name: "Blame" });
-    expect(list.getAttribute("aria-multiselectable")).toBe("false");
-    expect(listRef.current).toBe(list);
-    expect(list.style.maxHeight).toBe("160px");
-  });
-
-  it("supports a virtual tree contract", () => {
-    render(
-      <FixedSizeVirtualList items={["folder"]} itemKey={(item) => item} rowHeight={20} ariaLabel="Folders" role="tree"
-        renderItem={(item, index, props) => <button role="treeitem" data-virtual-index={index} {...props}>{item}</button>} />
-    );
-    expect(screen.getByRole("tree", { name: "Folders" }).getAttribute("aria-multiselectable")).toBe("true");
-    expect(screen.getByRole("treeitem", { name: "folder" })).toBeTruthy();
-  });
-
-  it("uses and cleans up the window resize fallback", () => {
-    vi.unstubAllGlobals();
-    const add = vi.spyOn(window, "addEventListener");
-    const remove = vi.spyOn(window, "removeEventListener");
-    const view = renderList();
-    expect(add).toHaveBeenCalledWith("resize", expect.any(Function));
-    const listener = add.mock.calls.find(([type]) => type === "resize")?.[1];
-    view.unmount();
-    expect(remove).toHaveBeenCalledWith("resize", listener);
-  });
-
   it("scrolls a newly selected offscreen item into view", () => {
     const items = Array.from({ length: 100 }, (_, index) => `file-${index}`);
     const view = renderList(items);

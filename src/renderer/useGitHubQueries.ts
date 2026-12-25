@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { GitHubFailure, GitHubIssue, GitHubIssueDetail, GitHubIssueQuery, GitHubOpenCounts, GitHubPage, GitHubPullRequest, GitHubPullRequestDetail, GitHubPullRequestQuery, GitHubViewer, GitHubWorkflowRun, GitHubWorkflowRunDetail, GitHubWorkflowRunQuery } from "../shared/types";
-import { createGitHubQueryStore, getGitHubQueryKey, type GitHubQueryDescriptor, type GitHubQueryParams, type GitHubQuerySnapshot, type GitHubRepositoryScope, type GitHubResource } from "./githubQueryStore";
+import { createGitHubQueryStore, getGitHubQueryKey, isSameData, type GitHubQueryDescriptor, type GitHubQueryParams, type GitHubQuerySnapshot, type GitHubRepositoryScope, type GitHubResource } from "./githubQueryStore";
 import { useGitHubAutoRefresh } from "./useGitHubAutoRefresh";
+import { useRelativeDate } from "./useRelativeDate";
 
 const GITHUB_LIST_REFRESH_INTERVAL_MS = 30_000;
 const MAX_GITHUB_LIST_REFRESH_INTERVAL_MS = 60_000;
@@ -55,6 +56,16 @@ export const gitHubQueryStore = createGitHubQueryStore({
   }
 });
 
+/** Runs a GitHub change. Its outcome can be unknown, so no list read before it finished is shown again later. */
+export async function runGitHubChange<T>(change: Promise<T>): Promise<T> {
+  try {
+    return await change;
+  } finally {
+    // Every repository, because another clone can show the same pull requests, issues and runs.
+    for (const resource of ["workflowRuns", "pullRequests", "issues"] as const) gitHubQueryStore.invalidate({ resource });
+  }
+}
+
 const workflowRunKey = (item: GitHubWorkflowRun): string => item.id;
 const pullRequestKey = (item: GitHubPullRequest): number => item.number;
 const issueKey = (item: GitHubIssue): number => item.number;
@@ -64,7 +75,9 @@ function descriptor(repository: GitHubRepositoryScope | null, resource: GitHubRe
   return repository ? { repository, resource, params } : null;
 }
 function useSnapshot<T>(value: GitHubQueryDescriptor | null): GitHubQuerySnapshot<T> {
-  const subscribe = useCallback((listener: () => void) => value ? gitHubQueryStore.subscribe(value, listener) : () => undefined, [value]);
+  // Clearing drops the entries, so listen to the new one afterwards.
+  const clearCount = gitHubQueryStore.getClearCount();
+  const subscribe = useCallback((listener: () => void) => value ? gitHubQueryStore.subscribe(value, listener) : () => undefined, [value, clearCount]);
   const getSnapshot = useCallback(() => value ? gitHubQueryStore.getSnapshot<T>(value) : EMPTY, [value]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
@@ -106,12 +119,15 @@ export function useGitHubDetail<T extends GitHubPullRequestDetail | GitHubIssueD
     if (!value) return;
     await gitHubQueryStore.refresh<T>(value);
   }, [key]);
+  const poll = useCallback(async () => { if (value) await gitHubQueryStore.refresh<T>(value, true); }, [key]);
+  // The details show how long ago the item changed, and a quiet poll does not render them.
+  useRelativeDate(snapshot.data?.updatedAt ?? "");
 
   useGitHubAutoRefresh({
     enabled: autoRefresh && Boolean(value),
     intervalMs: GITHUB_DETAIL_REFRESH_INTERVAL_MS,
     refreshing: snapshot.status === "loading" || snapshot.status === "refreshing",
-    refresh
+    refresh: poll
   });
 
   return { ...snapshot, refresh };
@@ -142,6 +158,8 @@ export function useGitHubWorkflowRunDetail(
     if (!value) return;
     await gitHubQueryStore.refresh<GitHubWorkflowRunDetail>(value);
   }, [key]);
+  const poll = useCallback(async () => { if (value) await gitHubQueryStore.refresh<GitHubWorkflowRunDetail>(value, true); }, [key]);
+  useRelativeDate(snapshot.data?.updatedAt ?? "");
 
   useGitHubAutoRefresh({
     enabled: autoRefresh && Boolean(value),
@@ -149,7 +167,7 @@ export function useGitHubWorkflowRunDetail(
       ? GITHUB_DETAIL_REFRESH_INTERVAL_MS
       : ACTIVE_WORKFLOW_REFRESH_INTERVAL_MS,
     refreshing: snapshot.status === "loading" || snapshot.status === "refreshing",
-    refresh
+    refresh: poll
   });
 
   return { ...snapshot, refresh };
@@ -162,6 +180,8 @@ export function useGitHubQueries(
 ) {
   const stableRepository = useMemo(() => repository ? { repoPath: repository.repoPath, githubFullName: repository.githubFullName } : null,
     [repository?.repoPath, repository?.githubFullName]);
+  // An account change must reach the screen at once, whatever else renders.
+  useSyncExternalStore(gitHubQueryStore.onClear, gitHubQueryStore.getClearCount);
   const descriptors = useMemo(() => ({ openCounts: descriptor(stableRepository, "openCounts"), viewer: descriptor(stableRepository, "viewer") }), [stableRepository]);
   const workflows = usePagedQuery<GitHubWorkflowRun>(stableRepository, "workflowRuns", workflowRunKey, queries?.workflows);
   const counts = useSnapshot<ResourceData["openCounts"]>(descriptors.openCounts);
@@ -190,10 +210,10 @@ export function useGitHubQueries(
     if (!stableRepository || !activeQuery) return;
     const openCounts = { repository: stableRepository, resource: "openCounts" as const, params: {} };
     await Promise.allSettled([
-      activeQuery.refresh(),
-      gitHubQueryStore.refresh<ResourceData["openCounts"]>(openCounts)
+      activeQuery.poll(),
+      gitHubQueryStore.refresh<ResourceData["openCounts"]>(openCounts, true)
     ]);
-  }, [activeQuery?.refresh, stableRepository]);
+  }, [activeQuery?.poll, stableRepository]);
   useGitHubAutoRefresh({
     enabled: Boolean(stableRepository && activeQuery),
     intervalMs: activeQuery?.status === "error" || counts.status === "error"
@@ -213,6 +233,7 @@ interface PagedSnapshot<T> extends GitHubQuerySnapshot<T[]> {
   loadingMore: boolean;
   loadMore: () => Promise<void>;
   refresh: () => Promise<void>;
+  poll: () => Promise<void>;
   ensure: () => Promise<void>;
 }
 type PagedState<T> = GitHubQuerySnapshot<T[]> & Pick<PagedSnapshot<T>, "nextPage" | "totalCount" | "loadingMore">;
@@ -221,44 +242,60 @@ function usePagedQuery<T>(repository: GitHubRepositoryScope | null, resource: Pa
   const [snapshot, setSnapshot] = useState<PagedState<T>>({ status: "idle", data: undefined, error: "", failure: null, updatedAt: null, isStale: true, nextPage: null, totalCount: null, loadingMore: false });
   const generation = useRef(0);
   const busy = useRef(false);
+  const polling = useRef(false);
+  const shown = useRef(snapshot);
+  shown.current = snapshot;
   const lastLoadedPage = useRef(1);
   const canonicalQuery = canonicalPageQuery(resource, query);
   const queryKey = JSON.stringify(canonicalQuery);
-  const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${queryKey}` : "";
-  useEffect(() => {
-    generation.current += 1;
-    busy.current = false;
-    lastLoadedPage.current = 1;
-    setSnapshot({ status: "idle", data: undefined, error: "", failure: null, updatedAt: null, isStale: true, nextPage: null, totalCount: null, loadingMore: false });
-    return () => { generation.current += 1; };
-  }, [repositoryKey]);
+  const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${gitHubQueryStore.getClearCount()}\0${queryKey}` : "";
   const pageDescriptor = useCallback((page: number): GitHubQueryDescriptor | null => repository ? {
     repository,
     resource,
     params: { page, ...(Object.keys(canonicalQuery).length ? { query: canonicalQuery } : {}) }
   } : null, [repositoryKey, resource, queryKey]);
+  useEffect(() => {
+    generation.current += 1;
+    busy.current = false;
+    lastLoadedPage.current = 1;
+    // Show page 1 of a list seen earlier until the usual request replaces it. A failed read or a change made
+    // in Githead marks the entry stale, and then the list starts empty.
+    const first = pageDescriptor(1);
+    const stored = first ? gitHubQueryStore.getSnapshot<GitHubPage<T>>(first) : null;
+    const known = stored && !stored.isStale && stored.data?.items.length ? stored.data : null;
+    setSnapshot({ status: "idle", data: known?.items, error: "", failure: null, updatedAt: known ? stored!.updatedAt : null, isStale: true, nextPage: known?.nextPage ?? null, totalCount: known?.totalCount ?? null, loadingMore: false });
+    return () => { generation.current += 1; };
+  }, [repositoryKey]);
 
-  const request = useCallback(async (page: number, replace: boolean) => {
+  const request = useCallback(async (page: number, replace: boolean, background = false) => {
     const value = pageDescriptor(page);
-    if (!value || busy.current) return;
+    // A quiet poll leaves the buttons enabled, so what the user asks for replaces it.
+    if (!value || (busy.current && (background || !polling.current))) return;
     busy.current = true;
+    polling.current = background;
     const requestGeneration = ++generation.current;
     const lastPage = replace ? lastLoadedPage.current : page;
-    setSnapshot((current) => ({ ...current, status: current.data === undefined ? "loading" : "refreshing", loadingMore: !replace, error: "", failure: null }));
+    // A poll over good rows says nothing until it has a different result or a failure.
+    const quiet = background && shown.current.status === "success";
+    if (!quiet) setSnapshot((current) => ({ ...current, status: current.data === undefined ? "loading" : "refreshing", loadingMore: !replace, error: "", failure: null }));
     try {
-      let result = await gitHubQueryStore.refresh<GitHubPage<T>>(value);
+      let result = await gitHubQueryStore.refresh<GitHubPage<T>>(value, background);
       if (generation.current !== requestGeneration) return;
       const totalCount = result.totalCount;
       const items = [...result.items];
       while (result.nextPage !== null && result.nextPage > result.page && result.nextPage <= lastPage) {
         const nextValue = pageDescriptor(result.nextPage);
         if (!nextValue) return;
-        result = await gitHubQueryStore.refresh<GitHubPage<T>>(nextValue);
+        result = await gitHubQueryStore.refresh<GitHubPage<T>>(nextValue, background);
         if (generation.current !== requestGeneration) return;
         items.push(...result.items);
       }
       lastLoadedPage.current = result.page;
-      setSnapshot((current) => ({ status: "success", data: mergeItems(replace ? [] : current.data ?? [], items, keyOf), error: "", failure: null, updatedAt: Date.now(), isStale: false, nextPage: result.nextPage, totalCount, loadingMore: false }));
+      const known = shown.current;
+      const merged = mergeItems(replace ? [] : known.data ?? [], items, keyOf);
+      const same = isSameData(known.data, merged);
+      if (quiet && same && known.nextPage === result.nextPage && known.totalCount === totalCount) return;
+      setSnapshot({ status: "success", data: same ? known.data : merged, error: "", failure: null, updatedAt: Date.now(), isStale: false, nextPage: result.nextPage, totalCount, loadingMore: false });
     } catch (error) {
       if (generation.current !== requestGeneration) return;
       setSnapshot((current) => ({
@@ -275,11 +312,14 @@ function usePagedQuery<T>(repository: GitHubRepositoryScope | null, resource: Pa
   }, [pageDescriptor, keyOf]);
   const loadMore = useCallback(async () => { if (snapshot.nextPage !== null) await request(snapshot.nextPage, false); }, [request, snapshot.nextPage]);
   const refresh = useCallback(() => request(1, true), [request]);
+  const poll = useCallback(() => request(1, true, true), [request]);
+  // Nothing has been requested for this repository and query yet, even if known rows are shown.
+  const idle = snapshot.status === "idle";
   const ensure = useCallback(async () => {
     const value = pageDescriptor(1);
-    if (value && (snapshot.data === undefined || gitHubQueryStore.getSnapshot(value).isStale)) await request(1, true);
-  }, [pageDescriptor, request, snapshot.data]);
-  return { ...snapshot, loadMore, refresh, ensure };
+    if (value && (idle || snapshot.data === undefined || gitHubQueryStore.getSnapshot(value).isStale)) await request(1, true);
+  }, [pageDescriptor, request, idle, snapshot.data]);
+  return { ...snapshot, loadMore, refresh, poll, ensure };
 }
 
 function canonicalPageQuery(resource: PagedResource, query: GitHubWorkflowRunQuery | GitHubPullRequestQuery | GitHubIssueQuery | undefined): Record<string, unknown> {

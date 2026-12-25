@@ -19,8 +19,6 @@ describe("submodule refresh with real Git", () => {
       for (const location of [repo, child]) {
         await fs.mkdir(location);
         git(location, ["init", "-q"]);
-        git(location, ["config", "user.name", "Githead Test"]);
-        git(location, ["config", "user.email", "githead@example.test"]);
         git(location, ["commit", "--allow-empty", "-qm", "Initial"]);
       }
       const recorded = git(child, ["rev-parse", "HEAD"]);
@@ -76,8 +74,6 @@ describe("submodule refresh with real Git", () => {
       for (const location of [repo, child]) {
         await fs.mkdir(location);
         git(location, ["init", "-q"]);
-        git(location, ["config", "user.name", "Githead Test"]);
-        git(location, ["config", "user.email", "githead@example.test"]);
       }
       await fs.writeFile(path.join(child, "tracked.txt"), "one\n");
       git(child, ["add", "."]);

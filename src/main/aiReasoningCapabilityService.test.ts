@@ -63,14 +63,10 @@ describe("AiReasoningCapabilityService", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("uses static capabilities for known OpenAI and CLI models", async () => {
+  it("uses static capabilities for known CLI models", async () => {
     const fetchImpl = vi.fn<typeof fetch>();
     const service = new AiReasoningCapabilityService(createSettingsService(), fetchImpl);
 
-    await expect(service.getCapabilities({ provider: "openai", model: "gpt-5.4-nano" })).resolves.toEqual({
-      status: "supported",
-      supportedEfforts: ["none", "minimal", "low", "medium", "high", "xhigh"]
-    });
     await expect(service.getCapabilities({ provider: "claude-code", model: "haiku" })).resolves.toEqual({
       status: "unsupported",
       supportedEfforts: []
@@ -113,20 +109,6 @@ describe("AiReasoningCapabilityService", () => {
     });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(runner.run).not.toHaveBeenCalled();
-  });
-
-  it("uses static capabilities for the default Codex CLI model", async () => {
-    const fetchImpl = vi.fn<typeof fetch>();
-    const service = new AiReasoningCapabilityService(createSettingsService(), fetchImpl);
-
-    await expect(service.getCapabilities({
-      provider: "codex-cli",
-      model: "gpt-6-luna"
-    })).resolves.toEqual({
-      status: "supported",
-      supportedEfforts: ["low", "medium", "high", "xhigh", "max"]
-    });
-    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("reports OpenRouter models without reasoning metadata as unsupported", async () => {

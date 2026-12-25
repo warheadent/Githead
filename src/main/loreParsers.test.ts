@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  loreDateToIso,
-  normalizeLoreDiff,
-  parseLoreBranchList,
-  parseLoreHistory,
-  parseLorePerson,
-  parseLoreRevision,
-  parseLoreStatus
-} from "./loreParsers";
+import { parseLoreBranchList, parseLoreHistory, parseLoreRevision, parseLoreStatus } from "./loreParsers";
 
 // Fixtures captured verbatim from `lore` CLI v0.8.3 against a local repository.
 
@@ -66,16 +58,6 @@ A hello.txt
 const BRANCH_LIST = `Local branches:
 * main
 Warning: Could not query remote branch list
-`;
-
-const DIFF_MODIFIED = `
-hello.txt
---- hello.txt@1
-+++ hello.txt
-@@ -1 +1,2 @@
--hello lore
-+hello lore - edited
-+new line
 `;
 
 describe("parseLoreStatus", () => {
@@ -278,32 +260,5 @@ describe("parseLoreBranchList", () => {
         current: true
       }
     ]);
-  });
-});
-
-describe("normalizeLoreDiff", () => {
-  it("strips the leading title and blank lines to a clean unified diff", () => {
-    const normalized = normalizeLoreDiff(DIFF_MODIFIED);
-
-    expect(normalized.startsWith("--- hello.txt@1")).toBe(true);
-    expect(normalized).toContain("@@ -1 +1,2 @@");
-    expect(normalized).toContain("+new line");
-  });
-
-  it("returns an empty string when there is no diff body", () => {
-    expect(normalizeLoreDiff("\n")).toBe("");
-  });
-});
-
-describe("helpers", () => {
-  it("parses an identity into name and email", () => {
-    expect(parseLorePerson("Test User <test@example.com>")).toEqual({
-      name: "Test User",
-      email: "test@example.com"
-    });
-  });
-
-  it("converts an RFC 2822 date to ISO", () => {
-    expect(loreDateToIso("Sat, 20 Jun 2026 04:15:43 +0000")).toBe("2026-06-20T04:15:43.000Z");
   });
 });

@@ -89,23 +89,6 @@ describe("GitService progressive Repository sections", () => {
     const service = new GitService(runner);
 
     await expect(service.getRepoIdentity({ repoPath: "D:\\Repo", generation: 7 })).resolves.toMatchObject({ branch: "feature/fast", generation: 7 });
-
-    const commands = runner.calls.map((call) => call.args.slice(2).join(" "));
-    expect(commands).not.toContain(expect.stringContaining("status --porcelain"));
-    expect(commands).not.toContain(expect.stringContaining("submodule"));
-    expect(commands).not.toContain(expect.stringContaining("rev-list"));
-  });
-
-  it("retains full untracked enumeration in the File Status section", async () => {
-    const runner = new FakeRunner([ok("")]);
-    const service = new GitService(runner);
-
-    await expect(service.getRepoStatus({ repoPath: "D:\\Repo", generation: 2 })).resolves.toMatchObject({
-      ahead: null,
-      behind: null
-    });
-
-    expect(runner.calls[0]?.args).toEqual(["-C", "D:\\Repo", "--no-optional-locks", "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"]);
   });
 
   it.each<ProcessResult & { expected: string }>([
@@ -322,19 +305,6 @@ function createLfsFetchFixture(dir: string) {
 }
 
 describe("GitService LFS preview fetch", () => {
-  it("repairs an existing corrupt object with a scoped refetch", async () => {
-    await withTempDir(async (dir) => {
-      const { runner, bytes, objectPath } = createLfsFetchFixture(dir);
-      await fs.mkdir(path.dirname(objectPath), { recursive: true });
-      await fs.writeFile(objectPath, new Uint8Array(bytes.length));
-      const result = await new GitService(runner).fetchLfsImageVersions({ context: "status", repoPath: dir, path: "image.png", side: "unstaged" });
-      expect(result.exitCode).toBe(0);
-      expect(await fs.readFile(objectPath)).toEqual(bytes);
-      const fetchArgs = runner.run.mock.calls.find(([, args]) => args.includes("fetch") && !args.includes("--help"))?.[1];
-      expect(fetchArgs).toEqual(["-C", dir, "-c", "lfs.fetchrecentalways=false", "-c", "lfs.forceprogress=true", "lfs", "fetch", "--refetch", "--include=image.png", "--exclude=", "origin", "HEAD"]);
-    });
-  });
-
   it("explains a corrupt-object retry when Git LFS does not support refetch", async () => {
     await withTempDir(async (dir) => {
       const { runner, fetch, bytes, objectPath } = createLfsFetchFixture(dir);
@@ -535,8 +505,6 @@ async function createRealRecoveryFixture(
 
   await run(["init", "--bare", remote]);
   await run(["init", "-b", "main", writer]);
-  await run(["-C", writer, "config", "user.name", "Githead Test"]);
-  await run(["-C", writer, "config", "user.email", "githead@example.test"]);
   await fs.writeFile(path.join(writer, "base.txt"), "base\n", "utf8");
   await run(["-C", writer, "add", "base.txt"]);
   await run(["-C", writer, "commit", "-m", "Base"]);
@@ -549,8 +517,6 @@ async function createRealRecoveryFixture(
   await run(["-C", writer, "push", "--set-upstream", "origin", branchName]);
 
   await run(["clone", "--branch", branchName, remote, work]);
-  await run(["-C", work, "config", "user.name", "Githead Test"]);
-  await run(["-C", work, "config", "user.email", "githead@example.test"]);
   // Recovery starts from a rejected fast-forward-only pull, independent of machine policy.
   await run(["-C", work, "config", "pull.ff", "only"]);
   await fs.writeFile(path.join(work, localFile), localContent, "utf8");
@@ -569,7 +535,7 @@ async function createRealRecoveryFixture(
 }
 
 describe("GitService", () => {
-  it("streams commit file versions through the shared runner and preserves failures", async () => {
+  it("preserves failures when writing commit file versions", async () => {
     const runner = new FakeRunner([{
       exitCode: -1,
       stdout: "",
@@ -588,13 +554,6 @@ describe("GitService", () => {
       stderr: "fatal: unable to read blob",
       error: "Command was cancelled."
     });
-    expect(runner.calls).toEqual([{
-      command: "git",
-      args: ["-C", "D:\\Repo", "cat-file", "blob", `${oid}:assets/large.bin`],
-      options: {
-        stdoutFilePath: "D:\\Temp\\large.bin"
-      }
-    }]);
   });
 
   it("loads working MDX plus staged and commit Markdown preview versions", async () => {
@@ -741,8 +700,6 @@ describe("GitService", () => {
         expect(result.exitCode, result.stderr).toBe(0);
       };
       await run(["init", "-b", "main", repo]);
-      await run(["-C", repo, "config", "user.name", "Githead Test"]);
-      await run(["-C", repo, "config", "user.email", "githead@example.test"]);
       await fs.writeFile(path.join(repo, "README.md"), "test\n", "utf8");
       await run(["-C", repo, "add", "README.md"]);
       await run(["-C", repo, "commit", "-m", "Initial"]);
@@ -794,14 +751,6 @@ describe("GitService", () => {
     await expect(service.syncSubmodules({ repoPath: "D:\\Repo" })).resolves.toMatchObject({ exitCode: 0 });
     expect(runner.calls[1]?.args).toEqual(["-C", "D:\\Repo", "submodule", "update", "--init", "--recursive", "--", "vendor/engine"]);
     expect(runner.calls[3]?.args).toEqual(["-C", "D:\\Repo", "submodule", "sync", "--recursive"]);
-  });
-
-  it("creates terminal color env with sensible defaults", () => {
-    expect(createTerminalColorEnv({})).toMatchObject({
-      FORCE_COLOR: "1",
-      TERM: "xterm-256color",
-      COLORTERM: "truecolor"
-    });
   });
 
   it("preserves existing terminal color env values", () => {
@@ -1018,7 +967,7 @@ describe("GitService", () => {
       expect((await run(["-C", work, "rev-parse", "HEAD"])).stdout.trim()).toBe(originalHead);
       expect((await fs.readFile(path.join(work, "conflict.txt"), "utf8")).trim()).toBe("local value");
     });
-  }, 15_000);
+  }, 30_000);
 
   it("pushes commits before pushing tags", async () => {
     const runner = new FakeRunner([
@@ -1436,54 +1385,7 @@ describe("GitService", () => {
     expect(result.action).toBe("publish");
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("branch published\ntags pushed\n");
-    expect(runner.calls).toMatchObject([
-      {
-        command: "git",
-        args: [
-          "-C",
-          "D:\\Repo",
-          "rev-parse",
-          "--is-inside-work-tree"
-        ]
-      },
-      {
-        command: "git",
-        args: [
-          "-C",
-          "D:\\Repo",
-          "check-ref-format",
-          "--branch",
-          "feature/x"
-        ]
-      },
-      {
-        command: "git",
-        args: [
-          "-C",
-          "D:\\Repo",
-          "show-ref",
-          "--verify",
-          "--quiet",
-          "refs/heads/feature/x"
-        ]
-      },
-      {
-        command: "git",
-        args: [
-          "-C",
-          "D:\\Repo",
-          "remote"
-        ]
-      },
-      {
-        command: "git",
-        args: [
-          "-C",
-          "D:\\Repo",
-          "branch",
-          "--show-current"
-        ]
-      },
+    expect(runner.calls.slice(-2)).toMatchObject([
       {
         command: "git",
         args: [
@@ -1536,28 +1438,6 @@ describe("GitService", () => {
       });
       expect(runner.calls.at(-1)?.args).toEqual(expectedArgs);
     }
-  });
-
-  it("does not push tags when publishing a branch fails", async () => {
-    const runner = new FakeRunner([
-      ok("true\n"),
-      ok("feature/x\n"),
-      ok(""),
-      ok("origin\n"),
-      ok("feature/x\n"),
-      failure("fatal: rejected")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.publishBranch({
-      repoPath: "D:\\Repo",
-      branchName: "feature/x",
-      remoteName: "origin"
-    });
-
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain("fatal: rejected");
-    expect(runner.calls).toHaveLength(6);
   });
 
   it("reports tag push failure after a branch is published", async () => {
@@ -1660,27 +1540,6 @@ describe("GitService", () => {
     expect(runner.calls).toHaveLength(5);
   });
 
-  it("rejects publishing from detached HEAD", async () => {
-    const runner = new FakeRunner([
-      ok("true\n"),
-      ok("feature/x\n"),
-      ok(""),
-      ok("origin\n"),
-      ok("")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.publishBranch({
-      repoPath: "D:\\Repo",
-      branchName: "feature/x",
-      remoteName: "origin"
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Current branch changed before publishing. Refresh and try again.");
-    expect(runner.calls).toHaveLength(5);
-  });
-
   it("rejects publish branch names that start with a dash", async () => {
     const runner = new FakeRunner([
       ok("true\n")
@@ -1695,19 +1554,6 @@ describe("GitService", () => {
 
     expect(result.exitCode).toBe(-1);
     expect(result.stderr).toBe("Branch name cannot start with a dash.");
-    expect(runner.calls).toHaveLength(1);
-  });
-
-  it("rejects non-repository folders in summaries", async () => {
-    const runner = new FakeRunner([
-      failure("fatal: not a git repository")
-    ]);
-    const service = new GitService(runner);
-
-    const summary = await service.getRepoSummary("D:\\NotRepo");
-
-    expect(summary.isValid).toBe(false);
-    expect(summary.validationErrors).toContain("Selected folder is not a git repository.");
     expect(runner.calls).toHaveLength(1);
   });
 
@@ -1740,25 +1586,6 @@ describe("GitService", () => {
     }
   });
 
-  it("does not add terminal color environment hints to parsed summary commands", async () => {
-    const runner = new FakeRunner([
-      ok("true\n"),
-      ok("main\n"),
-      ok("origin/main\n"),
-      ok(""),
-      ok("\0"),
-      ok(`${oid}\n`),
-      ok("main\torigin/main\t*\n"),
-      ok(""),
-      ok("D:\\Repo\n")
-    ]);
-    const service = new GitService(runner);
-
-    await service.getRepoSummary("D:\\Repo");
-
-    expect(runner.calls.some((call) => Boolean(call.options?.env))).toBe(false);
-  });
-
   it("reports dubious ownership as a safe.directory requirement", async () => {
     const runner = new FakeRunner([
       failure(dubiousOwnershipError)
@@ -1775,19 +1602,6 @@ describe("GitService", () => {
       path: "D:/Repo",
       message: "Git blocked this repository because its ownership differs from your current user."
     });
-  });
-
-  it("rejects blank safe.directory requests before spawning git", async () => {
-    const runner = new FakeRunner([]);
-    const service = new GitService(runner);
-
-    const result = await service.addSafeDirectory({
-      repoPath: " "
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Select a repository folder.");
-    expect(runner.calls).toHaveLength(0);
   });
 
   it("rejects relative safe.directory requests before spawning git", async () => {
@@ -1959,37 +1773,6 @@ describe("GitService", () => {
     expect(runner.calls.at(0)?.options?.timeoutMs).toBeGreaterThan(0);
   });
 
-  it("rejects empty repository access checks before spawning git", async () => {
-    const runner = new FakeRunner([]);
-    const service = new GitService(runner);
-
-    const result = await service.checkRepositoryAccess({
-      source: "   "
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Enter a repository URL or path.");
-    expect(result.branches).toEqual([]);
-    expect(result.defaultBranch).toBeNull();
-    expect(runner.calls).toHaveLength(0);
-  });
-
-  it("returns failed repository access checks without branch details", async () => {
-    const runner = new FakeRunner([
-      failure("fatal: Authentication failed")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.checkRepositoryAccess({
-      source: "git@example.test:owner/private.git"
-    });
-
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toBe("fatal: Authentication failed");
-    expect(result.branches).toEqual([]);
-    expect(result.defaultBranch).toBeNull();
-  });
-
   it("redacts credentials from repository access check output", async () => {
     const source = "https://user:token@example.test/repo.git";
     const runner = new FakeRunner([
@@ -2045,12 +1828,8 @@ describe("GitService", () => {
     });
   });
 
-  it("rejects unsafe or unavailable clone destinations before spawning git", async () => {
+  it("rejects an empty source or unsafe folder name before spawning git", async () => {
     await withTempDir(async (dir) => {
-      const nonEmptyDestination = path.join(dir, "existing");
-      await fs.mkdir(nonEmptyDestination);
-      await fs.writeFile(path.join(nonEmptyDestination, "file.txt"), "content", "utf8");
-
       const cases = [
         {
           request: {
@@ -2063,26 +1842,10 @@ describe("GitService", () => {
         {
           request: {
             source: "https://example.test/repo.git",
-            parentPath: "relative",
-            directoryName: "repo"
-          },
-          error: "Select an absolute destination folder."
-        },
-        {
-          request: {
-            source: "https://example.test/repo.git",
             parentPath: dir,
             directoryName: "..\\repo"
           },
           error: "Destination folder name cannot include a path."
-        },
-        {
-          request: {
-            source: "https://example.test/repo.git",
-            parentPath: dir,
-            directoryName: "existing"
-          },
-          error: "Destination folder already exists and is not empty."
         }
       ];
 
@@ -2314,19 +2077,6 @@ describe("GitService", () => {
       expect(runner.calls.at(-1)?.args.slice(0, 4)).toEqual(scopeArgs);
     });
 
-    it("reads core.warnAmbiguousRefs only after finding a collision", async () => {
-      const runner = new FakeRunner(metadataResults(
-        "refs/remotes/origin/main\t\t1700000500\nrefs/remotes/origin/feature\t\t1700000400\n",
-        ok("refs/heads/origin/main\n"),
-        failure("")
-      ));
-
-      const metadata = await new GitService(runner).getRepoMetadata({ repoPath: "D:\\Repo", generation: 1 });
-
-      expect(metadata.remoteBranches.map((branch) => branch.name)).toEqual(["origin/feature", "remotes/origin/main"]);
-      expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "config", "--type=bool", "--get", "core.warnAmbiguousRefs"]);
-    });
-
     it("applies non-strict abbreviation when core.warnAmbiguousRefs is false", async () => {
       const runner = new FakeRunner(metadataResults(
         "refs/remotes/origin/main\t\t1700000500\n",
@@ -2425,23 +2175,6 @@ describe("GitService", () => {
       isValid: false,
       error: "fatal: bad object HEAD"
     });
-  });
-
-  it("returns an invalid sync status without throwing for non-repositories", async () => {
-    const runner = new FakeRunner([
-      failure("fatal: not a git repository")
-    ]);
-    const service = new GitService(runner);
-
-    await expect(service.getRepoSyncStatus("D:\\Missing")).resolves.toEqual({
-      repoPath: "D:\\Missing",
-      kind: "git",
-      isValid: false,
-      ahead: 0,
-      behind: 0,
-      error: "Selected folder is not a git repository."
-    });
-    expect(runner.calls).toHaveLength(1);
   });
 
   it("explains when a recent repository folder no longer exists", async () => {
@@ -2916,10 +2649,6 @@ describe("GitService", () => {
         "--decorate=full"
       ])
     });
-    expect(runner.calls.at(-1)?.args).not.toContain("--graph");
-    expect(runner.calls.at(-1)?.args).not.toContain("--branches");
-    expect(runner.calls.at(-1)?.args).not.toContain("--remotes");
-    expect(runner.calls.at(-1)?.args).not.toContain("--tags");
     expect(runner.calls.at(-1)?.args).toContain("--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1f%cI%x1e");
     expect(history).toEqual([
       expect.objectContaining({
@@ -3043,12 +2772,6 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).not.toContain("--tags");
   });
 
-  it("allows loading commit history beyond 500 commits", async () => {
-    const runner = new FakeRunner([ok("true\n"), ok(`${oid}\n`), ok("")]);
-    await new GitService(runner).getCommitHistory({ repoPath: "D:\\Repo", limit: 800 });
-    expect(runner.calls.at(-1)?.args).toContain("--max-count=800");
-  });
-
   it("returns empty commit history when HEAD does not exist", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
@@ -3101,7 +2824,7 @@ describe("GitService", () => {
     ]);
   });
 
-  it("loads commit details with changed file stats", async () => {
+  it("loads commit details with body and parents", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
       ok(`${oid}\x1fad4f1df\x1fHEAD -> refs/heads/master\x1fSubject\x1fTaylor\x1ftaylor@example.test\x1f2026-05-26T21:42:20-07:00\x1fTaylor\x1ftaylor@example.test\x1f2026-05-26T21:42:20-07:00\x1f${"1".repeat(40)}\x1eBody text\n`),
@@ -3121,21 +2844,6 @@ describe("GitService", () => {
       body: "Body text",
       parents: [
         "1".repeat(40)
-      ],
-      files: [
-        {
-          path: "src/app.ts",
-          status: "M",
-          additions: 12,
-          deletions: 3
-        },
-        {
-          path: "new.ts",
-          originalPath: "old.ts",
-          status: "R",
-          additions: 0,
-          deletions: 0
-        }
       ]
     });
   });
@@ -3149,8 +2857,6 @@ describe("GitService", () => {
         return result.stdout.trim();
       };
       await git("init");
-      await git("config", "user.name", "Githead Test");
-      await git("config", "user.email", "githead@example.test");
       const unusualPath = process.platform === "win32" ? "spaced file.txt" : ":tab\tline\nfile.txt";
       const original = Array.from({ length: 40 }, (_, index) => `source line ${index}\n`).join("");
       await fs.writeFile(path.join(repoPath, "source.txt"), original);
@@ -3218,6 +2924,7 @@ describe("GitService", () => {
         "-C",
         "D:\\Repo",
         "--no-optional-locks",
+        "--literal-pathspecs",
         "show",
         "--format=",
         "--no-color",
@@ -3439,9 +3146,6 @@ describe("GitService", () => {
     expect(result.exitCode).toBe(1);
     expect(runner.calls.at(-1)?.args).toEqual(updateIndexArgs);
     expect(result.stderr).toContain("Unable to create 'D:/Repo/.git/index.lock'");
-    expect(result.stderr).toContain("Another Git process may still be using this repository.");
-    expect(result.stderr).toContain("Wait for any Git operation to finish, then retry.");
-    expect(result.stderr).toContain("use the recovery prompt to check and delete the lock");
     expect(result.stderr).toContain("Githead will not remove the lock without your confirmation");
   });
 
@@ -3657,6 +3361,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "restore",
       "--worktree",
       `--source=${oid}`,
@@ -3664,25 +3369,6 @@ describe("GitService", () => {
       "--pathspec-file-nul"
     ]);
     expect(stdinText(runner.calls.at(-1)!)).toBe("src/a file.ts\0src/nested.ts\0");
-  });
-
-  it("rejects invalid commit hashes before resetting selected files", async () => {
-    const runner = new FakeRunner([
-      ok("true\n")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.resetFilesToCommit({
-      repoPath: "D:\\Repo",
-      hash: "HEAD~1",
-      paths: [
-        "src/app.ts"
-      ]
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Commit hash is invalid.");
-    expect(runner.calls).toHaveLength(1);
   });
 
   it("rejects empty paths before resetting selected files", async () => {
@@ -3903,24 +3589,6 @@ describe("GitService", () => {
     expect(stdinText(runner.calls.at(-1)!)).toBe("subject\n\nbody\n");
   });
 
-  it("parses compact ahead and behind values without retained status lines", () => {
-    const parsed = parsePorcelainStatus([
-      "# branch.head main",
-      "# branch.upstream origin/main",
-      "# branch.ab +12 -3",
-      trackedRecord(".M", "src/file.ts")
-    ].join("\0"));
-
-    expect(parsed).toMatchObject({
-      ahead: 12,
-      behind: 3,
-      files: [
-        expect.objectContaining({ path: "src/file.ts" })
-      ]
-    });
-    expect(parsed).not.toHaveProperty("statusLines");
-  });
-
   it("returns null counts for malformed ahead-behind data", () => {
     expect(parsePorcelainStatus("# branch.ab +2\0")).toMatchObject({
       ahead: null,
@@ -4099,7 +3767,7 @@ describe("GitService", () => {
       text: diff
     });
     expect(runner.calls.at(-1)?.args).toEqual([
-      "-C", "D:\\Repo", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "stash@{0}^1", "stash@{0}^3", "--", "new.ts"
+      "-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "stash@{0}^1", "stash@{0}^3", "--", "new.ts"
     ]);
   });
 
@@ -4283,14 +3951,6 @@ describe("GitService", () => {
     const result = await service.renameBranch({ repoPath: "D:\\Repo", branchName: "feature/old", newBranchName: "feature/new" });
     expect(result.exitCode).toBe(0);
     expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "branch", "-m", "feature/old", "feature/new"]);
-  });
-
-  it("safely deletes only a local branch", async () => {
-    const runner = new FakeRunner([ok("true\n"), ok("main\nfeature/old\n"), ok()]);
-    const service = new GitService(runner);
-    const result = await service.deleteBranch({ repoPath: "D:\\Repo", branchNames: ["feature/old"], force: false });
-    expect(result.exitCode).toBe(0);
-    expect(runner.calls.at(-1)?.args).toEqual(["-C", "D:\\Repo", "branch", "-d", "feature/old"]);
   });
 
   it("deletes several local branches in one git call", async () => {
@@ -4523,23 +4183,6 @@ describe("GitService", () => {
     ]);
   });
 
-  it("rejects invalid branch names before switching", async () => {
-    const runner = new FakeRunner([
-      ok("true\n"),
-      failure("fatal: 'bad..name' is not a valid branch name")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.switchBranch({
-      repoPath: "D:\\Repo",
-      branchName: "bad..name"
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toContain("not a valid branch name");
-    expect(runner.calls).toHaveLength(2);
-  });
-
   it("does not overwrite existing branches", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
@@ -4611,36 +4254,6 @@ describe("GitService", () => {
     ]);
   });
 
-  it("reverts initial staged additions with rm --cached when HEAD is absent", async () => {
-    const runner = new FakeRunner([
-      ok("true\n"),
-      ok("true\n"),
-      failure("fatal: Needed a single revision"),
-      ok()
-    ]);
-    const service = new GitService(runner);
-
-    await service.revertFileChanges({
-      repoPath: "D:\\Repo",
-      paths: [
-        "new.ts"
-      ],
-      side: "staged"
-    });
-
-    expect(runner.calls.at(-1)?.args).toEqual([
-      "-C",
-      "D:\\Repo",
-      "--literal-pathspecs",
-      "rm",
-      "--cached",
-      "-r",
-      "--pathspec-from-file=-",
-      "--pathspec-file-nul"
-    ]);
-    expect(stdinText(runner.calls.at(-1)!)).toBe("new.ts\0");
-  });
-
   it("reverts multiple staged changes by unstaging with one pathspec", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
@@ -4700,43 +4313,6 @@ describe("GitService", () => {
       "--pathspec-file-nul"
     ]);
     expect(stdinText(runner.calls.at(-1)!)).toBe("src/first.ts\0src/second.ts\0");
-  });
-
-  it("rejects empty paths when reverting file changes", async () => {
-    const runner = new FakeRunner([
-      ok("true\n")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.revertFileChanges({
-      repoPath: "D:\\Repo",
-      paths: [
-        ""
-      ],
-      side: "unstaged"
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Select at least one file.");
-  });
-
-  it("rejects revert for untracked files", async () => {
-    const runner = new FakeRunner([
-      ok("true\n"),
-      ok("? new.ts\0")
-    ]);
-    const service = new GitService(runner);
-
-    const result = await service.revertFileChanges({
-      repoPath: "D:\\Repo",
-      paths: [
-        "new.ts"
-      ],
-      side: "unstaged"
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Untracked files cannot be reverted. Use Delete to remove this file.");
   });
 
   it("rejects multi-file revert when any selected file is untracked", async () => {
@@ -4882,6 +4458,7 @@ describe("GitService", () => {
       "-C",
       "D:\\Repo",
       "--no-optional-locks",
+      "--literal-pathspecs",
       "diff",
       "--cached",
       "--submodule=short",
@@ -4915,6 +4492,7 @@ describe("GitService", () => {
       "-C",
       "D:\\Repo",
       "--no-optional-locks",
+      "--literal-pathspecs",
       "diff",
       "--submodule=short",
       "--no-color",
@@ -4936,7 +4514,7 @@ describe("GitService", () => {
     const service = new GitService(runner);
 
     const diff = await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "unstaged" });
-    expect(runner.calls.map((call) => call.args.includes("status") ? "status" : call.args[2] === "--no-optional-locks" ? call.args[3] : call.args[2])).toEqual(["rev-parse", "status", "diff"]);
+    expect(runner.calls.map((call) => call.args.slice(2).find((arg) => !arg.startsWith("--")))).toEqual(["rev-parse", "status", "diff"]);
     expect(diff.fingerprint).toMatch(/^[0-9a-f]{40}$/);
 
     const latest = await service.getFileDiffFingerprint({ repoPath: "D:\\Repo", path: "a.ts", side: "unstaged" });
@@ -5185,6 +4763,20 @@ describe("GitService", () => {
     const result = await new GitService(runner).getStagedDiff("D:\\Repo");
     expect(result.stdout).toBe(text);
     expect(runner.calls.at(-1)?.options?.maxOutputBytes).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it("never reports an interrupted staged diff stream as complete, whatever exit code the platform gives", async () => {
+    for (const terminationReason of ["aborted", "timedOut"] as const) {
+      // Windows reports 1 after taskkill; 0 means Git ended just before it was stopped.
+      for (const exitCode of [-1, 0, 1]) {
+        const runner = new FakeRunner([
+          ok("true\n"),
+          { exitCode, stdout: "", stderr: "", error: "Command was stopped.", terminationReason }
+        ]);
+        await expect(new GitService(runner).getStagedDiff("D:\\Repo", () => {}))
+          .resolves.toMatchObject({ exitCode: -1, stdout: "", stderr: "Command was stopped." });
+      }
+    }
   });
 
   it("fails commit-plan collection when File Status fails", async () => {

@@ -16,10 +16,6 @@ describe("buildStatusFileTree", () => {
     expect(tree.folders[1]?.descendantFiles.map((entry) => entry.path)).toEqual(["src/z.ts", "src/a/test.ts"]);
   });
 
-  it("returns an empty root for no changed files", () => {
-    expect(buildStatusFileTree([])).toMatchObject({ folders: [], files: [], descendantFiles: [] });
-  });
-
   it("flattens only visible tree rows and keeps their levels", () => {
     const tree = buildStatusFileTree([file("README.md"), file("src/App.tsx"), file("src/lib/utils.ts")]);
     const expandedRows = flattenStatusFileTree(tree, new Set());

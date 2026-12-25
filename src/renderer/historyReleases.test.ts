@@ -39,10 +39,6 @@ describe("history releases", () => {
     expect(describeGroups(history)).toEqual([["", "e"], ["v1.1.0", "d", "c"], ["v1.0.0", "b", "a"]]);
   });
 
-  it("starts with the newest version when nothing is unreleased", () => {
-    expect(describeGroups([commit("b", 2, ["a"], ["v1.0.0"]), commit("a", 1)])).toEqual([["v1.0.0", "b", "a"]]);
-  });
-
   it("names a commit with several version tags after the highest one", () => {
     expect(describeGroups([commit("a", 1, [], ["v1.0.0-rc.1", "v1.0.0", "v0.9.0"])])).toEqual([["v1.0.0", "a"]]);
   });

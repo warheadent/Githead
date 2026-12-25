@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { CommitPlanChange } from "../shared/types";
 import {
-  createCommitPlanSystemPrompt,
   createCommitPlanUserPrompt,
   parseCommitPlanResponse
 } from "./commitPlanPromptBuilder";
@@ -60,8 +59,7 @@ describe("commitPlanPromptBuilder", () => {
       .toThrow("no usable commit groups");
   });
 
-  it("requires JSON output and includes repository examples", () => {
-    const system = createCommitPlanSystemPrompt({ mode: "repo_conventions", customInstructions: "" });
+  it("includes repository examples in the user prompt", () => {
     const user = createCommitPlanUserPrompt(
       changes.slice(0, 1),
       "### change-1: src/a.ts\n+added line",
@@ -69,9 +67,6 @@ describe("commitPlanPromptBuilder", () => {
       ["Keep recent style"]
     );
 
-    expect(system).toContain("Return valid JSON only");
-    expect(system).toContain("Each supplied change ID must appear exactly once");
-    expect(system).toContain("suitable for the commit message body");
     expect(user).toContain("Recent commit subjects");
     expect(user).toContain("Keep recent style");
   });

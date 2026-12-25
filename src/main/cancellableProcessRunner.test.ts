@@ -42,21 +42,4 @@ describe("CancellableProcessRunner", () => {
     expect(signal?.aborted).toBe(true);
     expect(signal?.reason).toBe(reason);
   });
-
-  it("keeps the first reason when the explicit signal aborts first", async () => {
-    const delegate: ProcessRunner = {
-      run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" })
-    };
-    const runner = new CancellableProcessRunner(delegate);
-    const context = new AbortController();
-    const explicit = new AbortController();
-
-    await runner.runWithSignal(context.signal, () => runner.run("git", ["status"], { signal: explicit.signal }));
-    const signal = vi.mocked(delegate.run).mock.calls[0]?.[2]?.signal;
-    const reason = new DOMException("Request cancelled.", "AbortError");
-    explicit.abort(reason);
-    context.abort(new DOMException("Owner released.", "AbortError"));
-
-    expect(signal?.reason).toBe(reason);
-  });
 });

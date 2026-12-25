@@ -1,3 +1,4 @@
+import { EarlyRemoteCheck, type RemoteCheckLease } from "./earlyRemoteCheck";
 import { gitSyncArgs } from "./gitSyncConfig";
 import type { GitTagListRequest, GitTagCheckoutRequest, GitCheckoutTag } from "../shared/types";
 import { isVersionTag } from "../shared/versionTag";
@@ -135,7 +136,9 @@ import { resolveScriptAction } from "./scriptParameters";
 import { buildScriptInputArguments, formatInvocation, serializeConfiguredActionForComparison } from "../shared/scriptActions";
 import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import { mapWithConcurrency } from "./asyncMap";
+import { createUnstageParser } from "./gitUnstagePlan";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
+import { canMatchListedPaths, createRecordParser, DISCARD_LISTING_MIN_PATHS, type GitRecordParser } from "./gitDiscardListing";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { mapRepoSyncStatuses } from "./repoSyncStatus";
@@ -153,6 +156,7 @@ import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFin
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
+import { readLargeUntrackedFileDiff } from "./gitLargeNewFileDiff";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
@@ -194,6 +198,8 @@ interface CommitRemotePreflightReady {
   stdout: string;
   /** Set when the remote could not be reached and the last fetched upstream was used. */
   warning?: string;
+  /** True when a recent check stood in for asking the remote now. */
+  reusedLease: boolean;
 }
 
 interface CommitRemotePreflightBlocked {
@@ -207,14 +213,6 @@ interface CommitRemotePreflightBlocked {
 }
 
 type CommitRemotePreflightResult = CommitRemotePreflightReady | CommitRemotePreflightBlocked;
-
-interface RemoteCheckLease {
-  branchName: string;
-  upstreamName: string;
-  remoteName: string;
-  upstreamOid: string;
-  checkedAt: number;
-}
 
 export interface GitBranchRangeRequest {
   repoPath: string;
@@ -304,6 +302,7 @@ const DIFF_TEXT_LIMIT = 250_000;
 const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
 /** Working-tree files hashed at once for a discard snapshot. */
 const DISCARD_SNAPSHOT_HASH_CONCURRENCY = 8;
+const DISCARD_CHECK_FAILED = "Unable to check the selected files before discard.";
 // Keep status pathspec arguments well below CreateProcessW's command-line
 // limit. The cost estimate allows room for quoting and the fixed Git args.
 const GIT_STATUS_PATHSPEC_CHARACTER_BUDGET = 12_000;
@@ -316,9 +315,24 @@ const STAGE_PATHSPEC_READ_LIMIT = 32;
  * update-index wins: 100 paths 46 vs 62 ms, 500 paths 52 vs 170 ms.
  */
 export const STAGE_UPDATE_INDEX_MIN_PATHS = 100;
+/**
+ * Below about this many paths, `git restore --staged` costs no more than the
+ * listings that let update-index do its work. Both sides grow with the index
+ * size, so the break-even count barely depends on it.
+ */
+export const UNSTAGE_UPDATE_INDEX_MIN_PATHS = 1_000;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
 const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
+
+interface DiscardListing {
+  /** The selected paths, sorted. */
+  paths: string[];
+  /** `ls-files --stage` records. */
+  index: string[];
+  /** `diff --raw` records. */
+  diff: string[];
+}
 
 interface RepoReadContext {
   repoKey: string;
@@ -346,6 +360,7 @@ function isGitAttributesPath(filePath: string): boolean {
 
 export class GitService {
   private readonly remoteCheckLeases = new Map<string, RemoteCheckLease>();
+  private readonly earlyRemoteCheck: EarlyRemoteCheck;
   private readonly submoduleCheckoutSnapshots = new Map<string, { configText: string; statuses: SubmoduleCheckoutStatuses }>();
   private readonly operationRecovery: GitOperationRecoveryService;
   private readonly integration: GitIntegrationService;
@@ -364,6 +379,7 @@ export class GitService {
     this.indexRefresh = indexRefresh;
     if (indexRefresh) runner = observeWorkingTreeRewrites(runner, (repoPath) => indexRefresh.workingTreeRewritten(repoPath));
     this.runner = trackProcessInterruptions(runner);
+    this.earlyRemoteCheck = new EarlyRemoteCheck(this.runner, this.remoteCheckLeases);
     this.immutableReads = options.immutableReadCache ?? new ImmutableReadCache();
     this.historyPages = options.historyPageCache ?? new CommitHistoryPageCache();
     this.historyCommitGraph = options.historyCommitGraph;
@@ -477,6 +493,27 @@ export class GitService {
 
   resolveMutationScope(repoPath: string): Promise<string> {
     return this.operationRecovery.resolveMutationScope(repoPath);
+  }
+
+  /**
+   * Whether staging may run beside `git fetch`. Fetch itself never writes the
+   * index, but the hooks it can run might, and its automatic gc keeps newly
+   * staged objects only through the default expiry. False on any doubt.
+   */
+  async fetchLeavesIndexAlone(repoPath: string): Promise<boolean> {
+    const [config, hooksPath] = await Promise.all([
+      this.runGit(repoPath, ["config", "--get-regexp", "^(hook\\..*\\.event|gc\\.pruneexpire)$"]),
+      this.runGit(repoPath, ["rev-parse", "--git-path", "hooks"])
+    ]);
+    // Exit code 1 means that no such key is set.
+    if (config.exitCode !== 1 || config.error || hooksPath.exitCode !== 0) return false;
+    try {
+      const hooks = await fs.readdir(path.resolve(repoPath, hooksPath.stdout.replace(/\r?\n$/u, "")));
+      return !hooks.some((name) => /^(reference-transaction|pre-auto-gc)(\.exe)?$/iu.test(name));
+    } catch (error) {
+      // No hooks folder, or hooks turned off with a path such as /dev/null.
+      return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+    }
   }
 
   /**
@@ -1663,6 +1700,7 @@ export class GitService {
     }
 
     return this.runGitOperation(request.repoPath, [
+      "--literal-pathspecs",
       "restore",
       "--worktree",
       `--source=${hashResult.hash}`,
@@ -1835,17 +1873,23 @@ export class GitService {
     const parser = createParser(new Set(requested));
     if (requested.length === 0) return parser.finish();
     const batches = chunkGitStatusPaths(pathspecs);
-    let streamed = false;
-    const result = await this.runner.run("git", [
-      "-C",
-      repoPath,
-      "--no-optional-locks",
+    return this.streamGitListing(repoPath, [
       "--literal-pathspecs",
       "ls-files",
       "-z",
       ...args,
       ...(batches.length === 1 ? ["--", ...batches[0]!] : [])
-    ], {
+    ], parser);
+  }
+
+  /** Streams a read-only Git listing of any size into `parser`. Returns null on failure. */
+  private async streamGitListing<T>(
+    repoPath: string,
+    args: string[],
+    parser: { push(text: string): void; finish(): T }
+  ): Promise<T | null> {
+    let streamed = false;
+    const result = await this.runner.run("git", ["-C", repoPath, "--no-optional-locks", ...args], {
       streamStdout: true,
       onOutput: ({ stream, text }) => {
         if (stream !== "stdout") return;
@@ -1889,7 +1933,65 @@ export class GitService {
         "--pathspec-file-nul"
       ];
 
-    return this.runGitOperation(request.repoPath, ["--literal-pathspecs", ...args], paths);
+    const bulk = paths.length >= UNSTAGE_UPDATE_INDEX_MIN_PATHS;
+    const remaining = bulk && headResult.exitCode === 0
+      ? await this.unstageAllButOne(request.repoPath, paths, headResult.stdout.trim())
+      : paths;
+    // Matching thousands of pathspecs can take minutes on a large index, so
+    // bulk selections have no per-command timeout. The repository operation's
+    // signal still cancels them.
+    return this.runGitOperation(request.repoPath, ["--literal-pathspecs", ...args], remaining, undefined,
+      bulk ? { timeoutMs: 0 } : undefined);
+  }
+
+  /**
+   * Speeds up a bulk unstage and returns the paths `git restore --staged` must
+   * still handle: one path when the others are done, or all of them when the
+   * fast write does not apply or anything is in doubt. `git restore` matches
+   * every index and tree entry against every pathspec, which grows with
+   * repository size times selection size; `git update-index --index-info`
+   * looks each path up directly.
+   *
+   * The closing `git restore` reports errors and runs the hooks, once, after
+   * everything is unstaged, so hooks are off here. (Only Git 2.54 cannot turn
+   * off a post-index-change hook set in config, so it runs that hook once
+   * more.) update-index reads the
+   * index again under its lock and touches only the selected paths, so a file
+   * another program stages after the listing stays staged. If HEAD moved,
+   * `git restore` repeats every path with the new HEAD.
+   */
+  private async unstageAllButOne(repoPath: string, paths: string[], head: string): Promise<string[]> {
+    if (!paths.every((filePath) => isPlainStagePath(filePath))) return paths;
+    const position = ["rev-parse", "--show-prefix", "HEAD"];
+    const [start, config, entries, records] = await Promise.all([
+      this.runGit(repoPath, position),
+      this.readStageConfig(repoPath),
+      this.readStageListing(repoPath, [], paths, ["--stage", "-v"], createStageIndexParser),
+      this.streamGitListing(repoPath, ["diff-index", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", head, "--"], createUnstageParser(new Set(paths)))
+    ]);
+    // The prefix is empty at the worktree root. Elsewhere pathspecs are
+    // relative, but --index-info paths are not. With core.ignoreStat,
+    // update-index would mark the entries it writes assume-unchanged.
+    if (!/^\r?\n[0-9a-f]+\r?\n$/u.test(start.stdout) || start.stdout.trim() !== head) return paths;
+    if (!config || config.sparseCheckout || config.ignoreStat || !entries || !records) return paths;
+    // Skip-worktree and assume-unchanged entries need `git restore`.
+    if ([...entries.values()].some((entry) => !entry.plain)) return paths;
+
+    const last = paths.at(-1)!;
+    records.delete(last);
+    const result = await this.runGitOperation(repoPath, [
+      "-c",
+      `core.hooksPath=${devNull}`,
+      "-c",
+      "hook.post-index-change.enabled=false",
+      "update-index",
+      "-z",
+      "--index-info"
+    ], undefined, [...records.values()].join(""), { timeoutMs: 0 });
+    // update-index writes nothing when it fails, and warns about a path it skips.
+    if (result.exitCode !== 0 || result.stderr) return paths;
+    const end = await this.runGit(repoPath, position);
+    return end.stdout === start.stdout ? [last] : paths;
   }
 
   async stageHunk(request: GitHunkRequest): Promise<GitOperationResult> {
@@ -1967,6 +2069,11 @@ export class GitService {
     return result;
   }
 
+  /** Checks the upstream before the user commits. See {@link EarlyRemoteCheck}. */
+  prepareRemoteCheck(repoPath: string, leaseDurationMs: number): Promise<void> {
+    return this.earlyRemoteCheck.run(repoPath, remoteCheckLeaseKey(repoPath), leaseDurationMs);
+  }
+
   private async checkRemoteBeforeCommit(
     repoPath: string,
     onOutput: GitOutputHandler | undefined,
@@ -1977,7 +2084,7 @@ export class GitService {
     const branchResult = await this.runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
     const branchName = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "";
     const readyWithoutUpstream: CommitRemotePreflightReady = {
-      ready: true, runId, branchName: branchName || null, ahead: null, behind: null, stdout: ""
+      ready: true, runId, branchName: branchName || null, ahead: null, behind: null, stdout: "", reusedLease: false
     };
     if (!branchName) {
       return requireRemoteUpstream
@@ -2042,9 +2149,14 @@ export class GitService {
       && lease.upstreamOid === upstreamOid;
     let fetchStdout = "";
     let warning: string | undefined;
+    const unreachableWarning = `Githead could not check ${validatedFetchRemote.remoteName} for new commits. It compared with the last fetched ${upstreamName} instead.`;
 
     if (canReuseLease) {
       onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", "Using a recent remote check before creating a commit.\n"));
+    } else if (!requireRemoteUpstream
+      && this.earlyRemoteCheck.timedOutRecently(leaseKey, branchName, upstreamName, validatedFetchRemote.remoteName, leaseDurationMs)) {
+      warning = unreachableWarning;
+      onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", `${warning}\n`));
     } else {
       onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", "Checking the remote before creating a commit.\n"));
       const timeoutMs = requireRemoteUpstream ? NETWORK_OPERATION_TIMEOUT_MS : COMMIT_REMOTE_CHECK_TIMEOUT_MS;
@@ -2078,7 +2190,7 @@ export class GitService {
             { branchName, stdout: fetchResult.stdout }
           );
         }
-        warning = `Githead could not check ${validatedFetchRemote.remoteName} for new commits. It compared with the last fetched ${upstreamName} instead.`;
+        warning = unreachableWarning;
         onOutput?.(this.createOutputEvent(runId, "commit-remote-check", "system", `${warning}\n`));
       }
       fetchStdout = fetchResult.stdout;
@@ -2136,6 +2248,7 @@ export class GitService {
       ahead: counts.ahead,
       behind: counts.behind,
       stdout: fetchStdout,
+      reusedLease: canReuseLease,
       ...(warning ? { warning } : {})
     };
   }
@@ -2194,12 +2307,10 @@ export class GitService {
       return createCommitAndPushFailure(request.repoPath, "preflight-failed", "Enter a commit message.");
     }
 
-    const preflight = await this.checkRemoteBeforeCommit(
-      request.repoPath,
-      onOutput,
-      true,
-      pushOptions.remoteCheckLeaseDurationMs ?? 0
-    );
+    // A recent check covers the upstream, so it can only stand in when the push goes there too.
+    const requestedLeaseMs = pushOptions.remoteCheckLeaseDurationMs ?? 0;
+    const pushesToUpstream = requestedLeaseMs > 0 && await this.pushesToUpstream(request.repoPath);
+    const preflight = await this.checkRemoteBeforeCommit(request.repoPath, onOutput, true, pushesToUpstream ? requestedLeaseMs : 0);
     if (!preflight.ready) {
       return createCommitAndPushFailure(request.repoPath, preflight.outcome, preflight.stderr, preflight);
     }
@@ -2223,6 +2334,12 @@ export class GitService {
       ["push", "--dry-run", "--porcelain", "--no-verify", pushRemote.remoteName],
       onOutput
     );
+    // The dry run asks the remote. If the push is refused, forced, or would create the branch, the recent
+    // check is out of date. Nothing is committed yet, so start over with a real one.
+    if (preflight.reusedLease && dryRunResult.terminationReason !== "aborted" && dryRunResult.terminationReason !== "timedOut"
+      && (dryRunResult.exitCode !== 0 || /^[*+]\t[^\t]*:refs\/heads\//mu.test(dryRunResult.stdout))) {
+      return this.commitAndPush(request, onOutput, { ...pushOptions, remoteCheckLeaseDurationMs: 0 }, createCommit);
+    }
     if (dryRunResult.exitCode !== 0) {
       const remoteAhead = isNonFastForwardPushError(dryRunResult);
       const message = remoteAhead
@@ -2265,12 +2382,19 @@ export class GitService {
     const headResult = await this.runGit(request.repoPath, ["rev-parse", "--verify", "HEAD"]);
     const headOid = headResult.exitCode === 0 ? headResult.stdout.trim() : "";
     onOutput?.(this.createOutputEvent(runId, "commit-and-push", "system", "Commit created. Pushing the branch.\n"));
+    const pushStartedAt = Date.now();
     const pushResult = await this.runPush(
       { repoPath: request.repoPath, action: "push" },
       runId,
       onOutput,
       pushOptions
     );
+    const leaseKey = remoteCheckLeaseKey(request.repoPath);
+    const lease = this.remoteCheckLeases.get(leaseKey);
+    if (pushesToUpstream && lease && pushResult.push.branchSucceeded) {
+      // The remote just accepted this commit. Should the upstream ref say otherwise, the lease does not match it.
+      this.remoteCheckLeases.set(leaseKey, { ...lease, upstreamOid: headOid, checkedAt: pushStartedAt });
+    }
     const stdout = `${fetchStdout}${dryRunResult.stdout}${commitResult.stdout}${pushResult.stdout}`;
     if (pushResult.exitCode === 0) {
       return {
@@ -3765,7 +3889,8 @@ export class GitService {
     });
   }
 
-  async getStagedDiff(repoPath: string): Promise<GitOperationResult> {
+  /** With `onText`, the diff is delivered only through it, in chunks, and is complete when the exit code is 0. */
+  async getStagedDiff(repoPath: string, onText?: (text: string) => void): Promise<GitOperationResult> {
     const validation = await this.validateRepo(repoPath);
     if (!validation.isValid) {
       return this.createOperationFailure(repoPath, validation.validationErrors.join(" "));
@@ -3777,7 +3902,7 @@ export class GitService {
       "--no-color",
       "--no-ext-diff",
       "--no-textconv"
-    ], undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER });
+    ], undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER, onStdoutText: onText });
   }
 
   async getBranchRangeContext(request: GitBranchRangeRequest): Promise<GitBranchRangeContext> {
@@ -3830,33 +3955,106 @@ export class GitService {
   async getDiscardSnapshot(request: GitFileChangesRequest): Promise<string> {
     const pathsResult = sanitizeRepoPaths(request.paths);
     if ("error" in pathsResult) throw new Error(pathsResult.error);
+    return this.createDiscardSnapshot(request, await this.readDiscardListing(request, pathsResult.paths));
+  }
+
+  private async createDiscardSnapshot(request: GitFileChangesRequest, listing: DiscardListing): Promise<string> {
     // Every part of the snapshot has a fixed size per file, so large binary files fit the git
     // output limit. The raw diff records modes, deletions, type changes, and HEAD and index
     // blobs; the working tree, which Git leaves unhashed in a raw diff, is hashed directly.
-    // Literal pathspecs keep a name such as `a*.txt` from also matching `ab.txt`.
-    const paths = [...pathsResult.paths].sort();
+    const { paths } = listing;
     const hash = createHash("sha256").update(JSON.stringify([request.side, paths]));
-    for (const batch of chunkGitStatusPaths(paths)) {
-      const commands = [
-        ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...batch],
-        ["--literal-pathspecs", "diff", ...(request.side === "staged" ? ["--cached"] : []),
-          "--raw", "-z", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff",
-          "--ignore-submodules=none", "--", ...batch]
-      ];
-      for (const args of commands) {
-        const result = await this.runGit(request.repoPath, args);
-        if (result.exitCode !== 0 || result.stdoutTruncated || result.exceededLimit) {
-          throw new Error(result.stderr.trim() || "Unable to check the selected files before discard.");
-        }
-        hash.update("\0").update(result.stdout);
-      }
-    }
+    // The dialog and the confirmation may read the same files in different ways, so order and
+    // batches do not matter.
+    for (const records of [listing.index, listing.diff]) hash.update("\0").update(JSON.stringify([...new Set(records)].sort()));
     if (request.side === "unstaged") {
       const identities = await mapWithConcurrency(paths, DISCARD_SNAPSHOT_HASH_CONCURRENCY,
         (filePath) => readWorktreeIdentity(request.repoPath, filePath, { fullContent: true }));
       for (const identity of identities) hash.update("\0").update(identity);
     }
     return hash.digest("hex");
+  }
+
+  /** Reads the index entries and the raw diff of the selected files. */
+  private async readDiscardListing({ repoPath, side }: GitFileChangesRequest, selectedPaths: string[]): Promise<DiscardListing> {
+    const paths = [...selectedPaths].sort();
+    const diffArgs = ["diff", ...(side === "staged" ? ["--cached"] : []), "--raw", "-z", "--relative", "--no-abbrev", "--no-renames", "--no-color", "--no-ext-diff"];
+    const whole = await this.readWholeDiscardListing(repoPath, side, paths, diffArgs);
+    if (whole) return whole;
+
+    const index: string[] = [];
+    const diff: string[] = [];
+    // Literal pathspecs keep a name such as `a*.txt` from also matching `ab.txt`.
+    for (const batch of chunkGitStatusPaths(paths)) {
+      for (const [args, size, records] of [
+        [["ls-files", "--stage", "-z"], 1, index],
+        [[...diffArgs, "--ignore-submodules=none"], 2, diff]
+      ] as const) {
+        const result = await this.runGit(repoPath, ["--literal-pathspecs", ...args, "--", ...batch]);
+        const parser = createRecordParser(size, (record) => records.push(record), () => true);
+        parser.push(result.stdout);
+        if (result.exitCode !== 0 || result.stdoutTruncated || result.exceededLimit || !parser.finish()) {
+          throw new Error(result.stderr.trim() || DISCARD_CHECK_FAILED);
+        }
+      }
+    }
+    return { paths, index, diff };
+  }
+
+  /**
+   * Reads each listing of a large selection once. Returns null when the listings must be limited to
+   * the selected paths instead, which is also the answer to every doubt or failure.
+   *
+   * The listings only feed the snapshot, which is compared and never allows a discard by itself: the
+   * status check and `git restore` still decide. The diff must fail when Git cannot read the original
+   * of an edited file, so it is the same `git diff`. Git opens a file, or its original, only when the
+   * file looks changed. Other changed files are excluded, so they are not opened.
+   */
+  private async readWholeDiscardListing(repoPath: string, side: GitDiffSide, paths: string[], diffArgs: string[]): Promise<DiscardListing | null> {
+    if (paths.length < DISCARD_LISTING_MIN_PATHS || !canMatchListedPaths(paths)) return null;
+    const selected = new Set(paths);
+    const found = new Set<string>();
+    const index: string[] = [];
+    const diff: string[] = [];
+    const others: string[] = [];
+    const [indexRead, othersRead] = await Promise.all([
+      this.streamGitRecords(repoPath, ["ls-files", "--stage", "-z"], createRecordParser(1, (record) => {
+        const filePath = record.slice(record.indexOf("\t") + 1);
+        // Submodules, which start with this mode, need the per-path commands.
+        if (!selected.has(filePath) || record.startsWith("160000 ")) return;
+        found.add(filePath);
+        index.push(record);
+      }, () => true)),
+      side === "staged" || this.streamGitRecords(repoPath, ["--no-optional-locks", "diff-files", "--name-only", "-z", "--relative", "--ignore-submodules=all"],
+        createRecordParser(1, (filePath) => { if (!selected.has(filePath)) others.push(filePath); }, () => true))
+    ]);
+    // Every selected path must be a file in the index. The others must fit one command line; there are
+    // many, for example, after a tool touched the whole repository.
+    if (!indexRead || !othersRead || found.size !== paths.length || chunkGitStatusPaths(others).length > 1) return null;
+    // Excluding `a` excludes `a/b` too. The index can hold both while `a` is in conflict.
+    if (others.some((other) => paths.some((filePath) => filePath.startsWith(`${other}/`)))) return null;
+    const diffRead = await this.streamGitRecords(repoPath, [
+      ...diffArgs, "--ignore-submodules=all", "--", ".", ...others.map((filePath) => `:(exclude,literal)${filePath}`)
+    ], createRecordParser(2, (record, filePath) => {
+      if (selected.has(filePath)) diff.push(record);
+    }, () => true));
+    return diffRead ? { paths, index, diff } : null;
+  }
+
+  /** Streams one listing. Null when Git fails or its output is incomplete. */
+  private async streamGitRecords<T>(repoPath: string, args: string[], parser: GitRecordParser<T>): Promise<T | null> {
+    let streamed = false;
+    const result = await this.runner.run("git", ["-C", repoPath, ...args], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => {
+        if (stream !== "stdout") return;
+        streamed = true;
+        parser.push(text);
+      }
+    });
+    if (result.exitCode !== 0 || result.error || result.stdoutTruncated || result.exceededLimit) return null;
+    if (!streamed && result.stdout) parser.push(result.stdout);
+    return parser.finish();
   }
 
   async revertFileChanges(request: GitFileChangesRequest): Promise<GitOperationResult> {
@@ -3876,7 +4074,7 @@ export class GitService {
           return this.createOperationFailure(request.repoPath, "The selected files changed. Review the files and try discarding again.");
         }
       } catch (error) {
-        return this.createOperationFailure(request.repoPath, error instanceof Error ? error.message : "Unable to check the selected files before discard.");
+        return this.createOperationFailure(request.repoPath, error instanceof Error ? error.message : DISCARD_CHECK_FAILED);
       }
     }
 
@@ -4736,12 +4934,15 @@ export class GitService {
    * Runs a diff command whose output is shown in a diff viewer. Diffs are
    * read-only, so `--no-optional-locks` keeps Git from taking index.lock to
    * write back a refreshed index, which would contend with other commands.
+   * Callers pass file paths, so `--literal-pathspecs` keeps a name such as
+   * `[id].ts` from also matching `i.ts`.
    */
   private runGitDiff(repoPath: string, args: string[]): Promise<ProcessResult> {
     return this.runner.run("git", [
       "-C",
       repoPath,
       "--no-optional-locks",
+      "--literal-pathspecs",
       ...args
     ], diffViewRunOptions());
   }
@@ -5096,6 +5297,8 @@ export class GitService {
     submoduleShort = false
   ): Promise<ProcessResult> {
     if (statusFile?.indexStatus === "?") {
+      const largeFileDiff = await readLargeUntrackedFileDiff(this.runner, repoPath, filePath, diffViewRunOptions({ cwd: repoPath }), DIFF_OUTPUT_LIMIT_BYTES);
+      if (largeFileDiff) return largeFileDiff;
       const result = await this.runner.run("git", [
         "diff",
         "--no-index",
@@ -5590,6 +5793,12 @@ export class GitService {
     );
   }
 
+  private async pushesToUpstream(repoPath: string): Promise<boolean> {
+    const result = await this.runGit(repoPath, ["rev-parse", "--symbolic-full-name", "@{upstream}", "@{push}"]);
+    const [upstream, push] = splitLines(result.stdout);
+    return result.exitCode === 0 && Boolean(upstream) && upstream === push;
+  }
+
   private async resolveOrdinaryPushRemote(
     repoPath: string
   ): Promise<{ remoteName: string } | { error: string }> {
@@ -5813,11 +6022,12 @@ export class GitService {
     args: string[],
     paths?: string[],
     stdin?: string,
-    options?: { timeoutMs?: number; onOutput?: GitOutputHandler | undefined; maxOutputBytes?: number; env?: NodeJS.ProcessEnv }
+    options?: { timeoutMs?: number; onOutput?: GitOutputHandler | undefined; onStdoutText?: ((text: string) => void) | undefined; maxOutputBytes?: number; env?: NodeJS.ProcessEnv }
   ): Promise<GitOperationResult> {
     const input = paths ? createPathspecInput(paths) : stdin;
     const runId = randomUUID();
-    const result = await this.runGit(repoPath, args, options?.onOutput
+    const onStdoutText = options?.onStdoutText;
+    const result = onStdoutText ? await this.streamGitStdout(repoPath, args, onStdoutText) : await this.runGit(repoPath, args, options?.onOutput
       ? (output) => options.onOutput?.(this.createOutputEvent(runId, args.slice(0, 2).join("-"), output.stream, output.text))
       : undefined, input, options?.env, options?.timeoutMs, options?.maxOutputBytes);
     const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
@@ -5830,6 +6040,16 @@ export class GitService {
       stderr: appendIndexLockGuidance(stderr),
       ...(errorKind && errorKind !== "process-failure" ? { errorKind } : {})
     };
+  }
+
+  private async streamGitStdout(repoPath: string, args: string[], onText: (text: string) => void): Promise<ProcessResult> {
+    const result = await this.runner.run("git", ["-C", repoPath, ...args], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => { if (stream === "stdout") onText(text); }
+    });
+    // A stopped command can report any exit code: 1 after taskkill on Windows,
+    // or 0 when Git ended just before the signal. Its text can be incomplete.
+    return (result.terminationReason ?? "exited") === "exited" ? result : { ...result, exitCode: -1 };
   }
 
   private createOperationFailure(repoPath: string, message: string): GitOperationResult {

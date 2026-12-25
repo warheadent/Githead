@@ -24,6 +24,7 @@ import type {
   GitHubPullRequestTemplate,
   GitHubPullRequestDetail,
   GitHubPullRequestDetailRequest,
+  GitHubPullRequestPreview,
   GitHubPullRequestMergeRequest,
   GitHubPullRequestReviewRequest,
   GitHubPullRequestsRequest,
@@ -42,7 +43,7 @@ import type {
   GitHubWorkflowAnalyticsRequest,
   GitHubViewer
 } from "../shared/types";
-import { GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
+import { GitHubAuthTimeoutError, GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { emptyGitHubIssueTemplates, parseGitHubIssueTemplate, parseGitHubIssueTemplateConfig } from "./githubIssueTemplates";
 import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath, hasIssueSearchFilters, hasPullRequestSearchFilters } from "./githubQuery";
@@ -190,6 +191,9 @@ interface GitHubGraphQlResponse {
   data?: { repository?: Record<string, unknown> | null } | null;
   errors?: Array<{ message?: string }>;
 }
+
+/** Rows with a longer description leave it out, so that loaded lists stay small. It then appears with the details. */
+const PREVIEW_BODY_MAX_LENGTH = 20_000;
 
 export class GitHubService {
   private readonly observedOpenCounts = new Map<string, Partial<Record<GitHubOpenKind, ObservedOpenCount>>>();
@@ -591,6 +595,7 @@ export class GitHubService {
           title: normalizeText(pullRequest.title, "(no title)"),
           state: normalizeText(pullRequest.state, "open"),
           authorLogin: normalizeText(pullRequest.user?.login, "-"),
+          ...(pullRequest.body !== undefined && (pullRequest.body?.length ?? 0) <= PREVIEW_BODY_MAX_LENGTH ? { preview: mapPullRequestPreview(pullRequest) } : {}),
           sourceBranch: normalizeText(pullRequest.head?.ref, ""),
           sourceRepositoryFullName: normalizeText(pullRequest.head?.repo?.full_name, ""),
           targetBranch: normalizeText(pullRequest.base?.ref, ""),
@@ -633,7 +638,8 @@ export class GitHubService {
         ? this.client.requestJson<unknown>(repository, `${prefix}/commits/${encodePath(sourceSha)}/check-runs?per_page=100`, readRequest)
         : Promise.resolve(null),
       sourceSha && targetSha
-        ? this.client.requestJson<unknown>(repository, `${prefix}/compare/${encodePath(targetSha)}...${encodePath(sourceSha)}`, readRequest)
+        // Only status, ahead_by and behind_by are used. GitHub sends the file patches on page 1 only.
+        ? this.client.requestJson<unknown>(repository, `${prefix}/compare/${encodePath(targetSha)}...${encodePath(sourceSha)}?per_page=1&page=2`, readRequest)
         : Promise.resolve(null)
     ]);
 
@@ -661,9 +667,7 @@ export class GitHubService {
       title: normalizeText(pullRequest.title, "(no title)"),
       displayState,
       draft: pullRequest.draft === true,
-      author: mapUser(pullRequest.user),
-      body: pullRequest.body ?? "",
-      createdAt: normalizeText(pullRequest.created_at, ""),
+      ...mapPullRequestPreview(pullRequest),
       updatedAt: normalizeText(pullRequest.updated_at, ""),
       mergedAt: pullRequest.merged_at?.trim() || null,
       url: normalizeText(pullRequest.html_url, `${repository.webUrl}/pull/${number}`),
@@ -1306,6 +1310,10 @@ function finiteNumber(value: unknown, fallback: number): number {
   return Number.isFinite(value) ? Number(value) : fallback;
 }
 
+function mapPullRequestPreview(pullRequest: GitHubApiPullRequest): GitHubPullRequestPreview {
+  return { author: mapUser(pullRequest.user), body: pullRequest.body ?? "", createdAt: normalizeText(pullRequest.created_at, "") };
+}
+
 function mapUser(value: unknown): GitHubPullRequestDetail["author"] {
   const user = asRecord(value);
   return {
@@ -1472,7 +1480,8 @@ export function classifyError(error: unknown, source: GitHubFailure["source"], m
   const offline = /enotfound|econnreset|network|fetch failed|offline/.test(lower);
   const transient = (httpError !== null && [408, 502, 503, 504].includes(httpError.status)) || /\b(408|502|503|504)\b|temporar/.test(lower);
   const responseAmbiguous = error instanceof GitHubResponseBodyError || error instanceof GitHubMutationResponseError;
-  const outcomeUnknown = mutation && (cancelled || timeout || offline || transient || responseAmbiguous || lower.includes("outcome is unknown"));
+  // Each mutation is a single request, so one that never got its credentials changed nothing.
+  const outcomeUnknown = mutation && !(error instanceof GitHubAuthTimeoutError) && (cancelled || timeout || offline || transient || responseAmbiguous || lower.includes("outcome is unknown"));
   const kind: GitHubFailure["kind"] = cancelled ? "cancelled" : timeout ? "timeout" : rateLimited ? "rateLimited"
     : authentication ? "authentication" : authorization ? "authorization" : notFound ? "notFound"
     : validation ? "validation" : offline ? "offline" : transient ? "transient" : "unexpected";

@@ -225,11 +225,16 @@ export interface GitHubIssue {
   url: string;
 }
 
+/** The description part of a pull request, which the list response already contains. */
+export type GitHubPullRequestPreview = Pick<GitHubPullRequestDetail, "author" | "body" | "createdAt">;
+
 export interface GitHubPullRequest {
   number: number;
   title: string;
   state: string;
   authorLogin: string;
+  /** Shown until the details load. Missing when the description is too long to keep for every row. */
+  preview?: GitHubPullRequestPreview;
   sourceBranch: string;
   sourceRepositoryFullName: string;
   targetBranch: string;
@@ -676,6 +681,8 @@ export interface RepoSummary {
   ahead: number | null;
   behind: number | null;
   files: GitStatusFile[];
+  /** Set by the renderer while no file status is known: an empty `files` then does not mean a clean working tree. */
+  statusUnread?: { error: string | null } | null;
   operationState: GitRepositoryOperationState | null;
   submodules?: GitSubmodule[];
   statusTruncation?: GitStatusTruncation | null;
@@ -1313,7 +1320,8 @@ export interface GitAmendPreview {
   stagedFiles: GitAmendStagedFile[];
   indexFingerprint: string;
   upstream: string | null;
-  publication: "published" | "local-ahead" | "local" | "unknown";
+  /** "unchecked": Git could not read which fetched remote refs contain the commit. */
+  publication: "published" | "local-ahead" | "local" | "unknown" | "unchecked";
   publishedRefs: string[];
   blockingReasons: string[];
   recoveryPoints: GitAmendRecoveryPoint[];
@@ -2928,6 +2936,8 @@ export interface GitheadApi {
   unstageHunk(request: CoordinatedRequest<GitHunkRequest>): Promise<GitOperationResult>;
   commitChanges(request: CoordinatedRequest<GitCommitRequest>): Promise<GitOperationResult>;
   commitWithRemoteCheck(request: CoordinatedRequest<GitCommitRequest>): Promise<GitCommitWithRemoteCheckResult>;
+  /** Checks the upstream in the background, before the commit that needs the answer. It never asks for input or reports a failure. */
+  prepareRemoteCheck(request: CoordinatedRequest<{ repoPath: string }>): Promise<void>;
   commitAndPush(request: CoordinatedRequest<GitCommitRequest>): Promise<GitCommitAndPushResult>;
   undoCommitAndKeepStaged(request: CoordinatedRequest<GitUndoCommitRequest>): Promise<GitOperationResult>;
   getAmendPreview(request: GitAmendPreviewRequest): Promise<GitAmendPreviewResult>;

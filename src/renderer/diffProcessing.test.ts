@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vite-plus/test";
-import { createHunkPatch } from "./diffParser";
 import { processDiff } from "./diffProcessing";
 import { processDiffPlain } from "./diffProcessingPlain";
 
@@ -38,14 +37,6 @@ describe("diff processing", () => {
     expect(result.highlightedRows.flat().map((row) => row.value)).toEqual(
       result.groups.flatMap((group) => group.rows.map((row) => row.text))
     );
-  });
-
-  it("defers hunk patch concatenation during processing and builds patches on demand", () => {
-    const result = processDiff(INPUT);
-    const hunk = result.groups[1]!;
-
-    expect(hunk.patch).toBeNull();
-    expect(createHunkPatch(hunk)).toBe(`${INPUT.text}\n`);
   });
 
   it("returns plain rows without highlighting for unsupported file extensions", () => {

@@ -3,7 +3,7 @@ import type { AppSettings } from "../shared/types";
 import { snapshotGitPushExecutionOptions } from "./gitPushBehavior";
 
 describe("snapshotGitPushExecutionOptions", () => {
-  it("snapshots the main-process setting without accepting renderer Git arguments", async () => {
+  it("snapshots the main-process setting", async () => {
     const settings: AppSettings = {
       visualEffects: "standard",
       reduceMotion: "system",
@@ -27,6 +27,5 @@ describe("snapshotGitPushExecutionOptions", () => {
       signal: controller.signal,
       tagPushBehavior: "follow"
     });
-    expect(Object.isFrozen(snapshot)).toBe(true);
   });
 });

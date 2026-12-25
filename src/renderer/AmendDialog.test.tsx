@@ -28,7 +28,14 @@ describe("AmendDialog", () => {
     expect(screen.getByText("origin/main")).toBeTruthy();
     expect(screen.getByText("src/amend.ts")).toBeTruthy();
     expect(screen.getByText("Amending this commit rewrites published history. Pushing it again may require Force with Lease.")).toBeTruthy();
-    expect(screen.getByText(/Amend creates a replacement commit with a new commit ID/)).toBeTruthy();
+  });
+
+  it("warns when publication could not be checked", async () => {
+    vi.mocked(githead.getAmendPreview).mockResolvedValue({ outcome: "ready", message: "", preview: preview({ publication: "unchecked" }) });
+    renderDialog();
+    expect((await screen.findByRole("alert")).textContent).toContain("could not check whether this commit is published");
+    expect(screen.getByText("Could not confirm")).toBeTruthy();
+    expect(screen.queryByText(/does not appear in a fetched remote ref/)).toBeNull();
   });
 
   it("sends the typed mode, message, and preview token only after confirmation", async () => {

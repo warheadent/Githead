@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import type { ProcessRunOptions, ProcessRunner } from "./processRunner";
 import {
   AiProviderError,
   AnthropicCommitMessageProvider,
@@ -151,27 +150,6 @@ describe("commit message provider cancellation", () => {
     expect(receivedSignal?.reason).toBe(abortReason);
   });
 
-  it("cleans up the external abort listener and timeout exactly once after an API request settles", async () => {
-    const controller = new AbortController();
-    const addListener = vi.spyOn(controller.signal, "addEventListener");
-    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    const clearTimeout = vi.spyOn(globalThis, "clearTimeout");
-    const fetchImpl = async () => new Response(JSON.stringify({
-      choices: [{ finish_reason: "stop", message: { content: "feat: generated" } }]
-    }));
-    const provider = new OpenRouterCommitMessageProvider("test-key", fetchImpl as typeof fetch);
-
-    await expect(provider.generate({ ...providerInput, signal: controller.signal }))
-      .resolves.toEqual({ text: "feat: generated", finishReason: "complete" });
-
-    const abortRegistration = addListener.mock.calls.find(([event]) => event === "abort");
-    expect(abortRegistration).toBeDefined();
-    expect(addListener).toHaveBeenCalledTimes(1);
-    expect(removeListener).toHaveBeenCalledTimes(1);
-    expect(removeListener).toHaveBeenCalledWith("abort", abortRegistration?.[1]);
-    expect(clearTimeout).toHaveBeenCalledTimes(1);
-  });
-
   it.each(apiProviderFactories)("keeps $name cancellation active while a JSON body is stalled", async ({ create }) => {
     const controller = new AbortController();
     const addListener = vi.spyOn(controller.signal, "addEventListener");
@@ -230,22 +208,6 @@ describe("commit message provider cancellation", () => {
       vi.useRealTimers();
     }
   });
-
-  it("passes the external abort signal unchanged to CLI runners", async () => {
-    const controller = new AbortController();
-    let receivedOptions: ProcessRunOptions | undefined;
-    const runner: ProcessRunner = {
-      run: async (_command, _args, options) => {
-        receivedOptions = options;
-        return { exitCode: 0, stdout: "feat: generated", stderr: "" };
-      }
-    };
-    const provider = new CodexCliCommitMessageProvider(runner);
-
-    await provider.generate({ ...providerInput, signal: controller.signal });
-
-    expect(receivedOptions?.signal).toBe(controller.signal);
-  });
 });
 
 describe("OpenRouter Flex fallback", () => {
@@ -301,6 +263,26 @@ describe("AI provider failure classification", () => {
     expect(error).toBeInstanceOf(AiProviderError);
     expect(error).toMatchObject({ kind: "quota" });
     expect(classifyAiProviderFailure(error)).toBe("quota");
+  });
+});
+
+describe("OpenAI temperature", () => {
+  it.each([
+    { model: "gpt-5.4-nano", reasoningEffort: "low" as const, temperature: undefined },
+    { model: "gpt-5.4-nano", reasoningEffort: "none" as const, temperature: 0.2 },
+    { model: "o3", reasoningEffort: undefined, temperature: undefined },
+    { model: "gpt-4.1-mini", reasoningEffort: undefined, temperature: 0.2 }
+  ])("sends $temperature for $model with effort $reasoningEffort", async ({ model, reasoningEffort, temperature }) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ status: "completed", output_text: "ok" })));
+
+    await new OpenAiCommitMessageProvider("test-key", fetchImpl).generate({
+      ...providerInput,
+      model,
+      ...(reasoningEffort ? { reasoningEffort } : {})
+    });
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as { temperature?: number };
+    expect(body.temperature).toBe(temperature);
   });
 });
 

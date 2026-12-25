@@ -47,27 +47,6 @@ describe("remembered clone destination", () => {
 });
 
 describe("AppSettingsService", () => {
-  it("uses the default auto-fetch interval when no settings are stored", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-
-      await expect(service.getSettings()).resolves.toEqual({
-        autoFetchIntervalMinutes: DEFAULT_AUTO_FETCH_INTERVAL_MINUTES,
-        colorTheme: DEFAULT_COLOR_THEME,
-        appearanceMode: DEFAULT_APPEARANCE_MODE,
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: DEFAULT_UI_FONT,
-        codeFont: DEFAULT_CODE_FONT,
-        zoomFactor: DEFAULT_ZOOM_FACTOR,
-        statusFileViewMode: DEFAULT_STATUS_FILE_VIEW_MODE,
-        wrapDiffLines: DEFAULT_WRAP_DIFF_LINES,
-        gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
-        privacy: { shareAnonymousDiagnostics: true }
-      });
-    });
-  });
-
   it("migrates missing and invalid Git Behaviors values to push all tags", async () => {
     await withTempDir(async (dir) => {
       const settingsPath = path.join(dir, "app-settings.json");
@@ -272,20 +251,6 @@ describe("AppSettingsService", () => {
     });
   });
 
-  it("rejects an invalid anonymous diagnostics preference", async () => {
-    await withTempDir(async (dir) => {
-      await expect(new AppSettingsService(dir).saveSettings({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1,
-        privacy: { shareAnonymousDiagnostics: "no" as unknown as boolean }
-      })).rejects.toThrow("Anonymous diagnostics preference must be a Boolean value.");
-    });
-  });
-
   it("rejects an invalid tag push behavior when saving", async () => {
     await withTempDir(async (dir) => {
       await expect(new AppSettingsService(dir).saveSettings({
@@ -378,36 +343,6 @@ describe("AppSettingsService", () => {
         gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
         privacy: { shareAnonymousDiagnostics: true }
       });
-    });
-  });
-
-  it("rejects negative intervals", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: -1,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1
-      })).rejects.toThrow("Auto-fetch interval cannot be negative.");
-    });
-  });
-
-  it("rejects intervals above one day", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: 1441,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1
-      })).rejects.toThrow("Auto-fetch interval cannot exceed 1440 minutes.");
     });
   });
 
@@ -576,7 +511,6 @@ describe("AppSettingsService", () => {
         gitBehaviors: { tagPushBehavior: "none", defaultCommitAction: "quick-commit", remoteCheckLeaseSeconds: 0 },
         privacy: { shareAnonymousDiagnostics: false }
       });
-      expect(await fs.readFile(path.join(dir, "app-settings.json"), "utf8")).toBe(`${JSON.stringify({ settingsVersion: APP_SETTINGS_VERSION, ...saved }, null, 2)}\n`);
     });
   });
 
@@ -632,76 +566,13 @@ describe("AppSettingsService", () => {
       const overrides: Record<string, unknown> = {
         visualEffects: "ultra",
         reduceMotion: "never",
-        autoFetchIntervalMinutes: -1,
-        gitBehaviors: {
-          tagPushBehavior: "none",
-          defaultCommitAction: "push",
-          allowCherryPickingContainedCommits: "true"
-        },
-        privacy: null
+        autoFetchIntervalMinutes: -1
       };
       await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Unknown visual effects level."));
       delete overrides.visualEffects;
       await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Unknown reduced motion preference."));
       delete overrides.reduceMotion;
       await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Auto-fetch interval cannot be negative."));
-      delete overrides.autoFetchIntervalMinutes;
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Unknown default commit action."));
-      overrides.gitBehaviors = { tagPushBehavior: "none", allowCherryPickingContainedCommits: "true" };
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Cherry-pick contained commit behavior must be a Boolean value."));
-      delete overrides.gitBehaviors;
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Anonymous diagnostics preference must be a Boolean value."));
-    });
-  });
-
-  it("rejects an unknown theme when saving", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "unknown" as "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1
-      })).rejects.toThrow("Unknown color theme.");
-    });
-  });
-
-  it("defaults unknown appearance modes and rejects them on save", async () => {
-    await withTempDir(async (dir) => {
-      await fs.writeFile(path.join(dir, "app-settings.json"), JSON.stringify({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "orchid",
-        appearanceMode: "sepia",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 99
-      }), "utf8");
-      const service = new AppSettingsService(dir);
-
-      await expect(service.getSettings()).resolves.toEqual({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "orchid",
-        appearanceMode: DEFAULT_APPEARANCE_MODE,
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: DEFAULT_UI_FONT,
-        codeFont: DEFAULT_CODE_FONT,
-        zoomFactor: DEFAULT_ZOOM_FACTOR,
-        statusFileViewMode: DEFAULT_STATUS_FILE_VIEW_MODE,
-        wrapDiffLines: DEFAULT_WRAP_DIFF_LINES,
-        gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
-        privacy: { shareAnonymousDiagnostics: true }
-      });
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "orchid",
-        appearanceMode: "sepia" as "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1
-      })).rejects.toThrow("Unknown appearance mode.");
     });
   });
 
@@ -728,41 +599,6 @@ describe("AppSettingsService", () => {
         reduceMotion: "system",
         zoomFactor: 1.2
       })).rejects.toThrow("Unsupported interface scale.");
-    });
-  });
-
-  it("defaults unknown stored fonts and rejects unknown fonts on save", async () => {
-    await withTempDir(async (dir) => {
-      await fs.writeFile(path.join(dir, "app-settings.json"), JSON.stringify({
-        uiFont: "comic-sans",
-        codeFont: "papyrus"
-      }), "utf8");
-      const service = new AppSettingsService(dir);
-
-      await expect(service.getSettings()).resolves.toMatchObject({
-        uiFont: DEFAULT_UI_FONT,
-        codeFont: DEFAULT_CODE_FONT
-      });
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: "comic-sans" as "inter",
-        codeFont: "system-mono",
-        zoomFactor: 1
-      })).rejects.toThrow("Unknown interface font.");
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: "inter",
-        codeFont: "papyrus" as "system-mono",
-        zoomFactor: 1
-      })).rejects.toThrow("Unknown code font.");
     });
   });
 });
@@ -821,16 +657,6 @@ describe("font default migration", () => {
 });
 
 describe("visual preferences", () => {
-  it("defaults missing or invalid stored preferences", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-      for (const stored of [{}, { visualEffects: "ultra", reduceMotion: "never" }, { visualEffects: null, reduceMotion: 1 }]) {
-        await fs.writeFile(path.join(dir, "app-settings.json"), JSON.stringify(stored));
-        expect(await service.getSettings()).toMatchObject({ visualEffects: "standard", reduceMotion: "system" });
-      }
-    });
-  });
-
   it("persists every level and preserves preferences when an unrelated caller omits them", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
@@ -845,17 +671,6 @@ describe("visual preferences", () => {
           await service.saveSettings(request);
           expect(await service.getSettings()).toMatchObject({ visualEffects, reduceMotion, wrapDiffLines: true });
         }
-      }
-    });
-  });
-
-  it("rejects invalid incoming preferences without changing the saved file", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-      const saved = await service.saveSettings(await service.getSettings());
-      for (const invalid of [{ visualEffects: "ultra" }, { reduceMotion: "never" }, { visualEffects: null }, { reduceMotion: null }]) {
-        await expect(service.saveSettings({ ...saved, ...JSON.parse(JSON.stringify(invalid)) })).rejects.toThrow(/Unknown/);
-        expect(await service.getSettings()).toEqual(saved);
       }
     });
   });

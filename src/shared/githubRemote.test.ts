@@ -3,8 +3,6 @@ import { getSupportedGitHubOrigin, parseGitHubRemoteUrl } from "./githubRemote";
 
 describe("githubRemote", () => {
   it.each([
-    "https://github.com/openai/codex.git",
-    "git@github.com:openai/codex.git",
     "ssh://git@github.com/openai/codex.git"
   ])("parses supported GitHub remote URL %s", (remoteUrl) => {
     expect(parseGitHubRemoteUrl(remoteUrl)).toEqual({

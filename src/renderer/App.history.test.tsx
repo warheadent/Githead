@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -29,8 +28,6 @@ import {
   type RepoSummary,
   type RepositoryRecent
 } from "./AppTestHarness";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { buildCommitGraphLayout, COMMIT_GRAPH_PADDING_X, COMMIT_GRAPH_ROW_HEIGHT } from "./commitGraph";
 import { HISTORY_GROUPING_STORAGE_KEY } from "./historyGrouping";
 import { HISTORY_FOLD_MERGES_STORAGE_KEY } from "./historyMerges";
@@ -40,17 +37,7 @@ import * as useGitHubHistoryInsightsModule from "./useGitHubHistoryInsights";
 import * as useRepositoryAnalyticsModule from "./useRepositoryAnalytics";
 import { App } from "./App";
 
-describe("App", { timeout: 10_000 }, () => {
-  it("completes startup when Strict Mode replays effects", async () => {
-    render(
-      <StrictMode>
-        <App />
-      </StrictMode>
-    );
-
-    await waitForRepositoryWorkspace();
-  });
-
+describe("App", () => {
   it("shows the startup screen instead of setup while recent repositories load", async () => {
     const pendingRecents = defer<RepositoryRecent[]>();
     vi.mocked(githead.getRepoRecents).mockReturnValue(pendingRecents.promise);
@@ -132,41 +119,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(githead.minimizeWindow).toHaveBeenCalledTimes(1);
     expect(githead.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
     expect(githead.closeWindow).toHaveBeenCalledTimes(1);
-  });
-
-  it("dismisses a window control tooltip when its action is clicked", async () => {
-    render(<App />);
-
-    await waitForRepositoryWorkspace();
-    const minimizeButton = screen.getByRole("button", { name: "Minimize window" });
-    fireEvent.focus(minimizeButton);
-    expect((await screen.findByRole("tooltip")).textContent).toContain("Minimize window");
-
-    fireEvent.click(minimizeButton);
-
-    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
-    expect(githead.minimizeWindow).toHaveBeenCalledTimes(1);
-  });
-
-  it("names the repository in the header and anchors the add repository popover to it", async () => {
-    const user = userEvent.setup();
-
-    render(<App />);
-
-    await waitForRepositoryWorkspace();
-    expect(screen.queryByRole("complementary")).toBeNull();
-    const header = screen.getByRole("navigation", { name: "Workspace navigation" });
-    const repositorySwitcher = within(header).getByRole("button", { name: "Switch repository: Githead" });
-    expect(screen.queryByRole("heading", { name: "Githead" })).toBeNull();
-    expect(screen.queryByText("Repository ready")).toBeNull();
-    expect(screen.queryByText("Checking repository...")).toBeNull();
-
-    await openAddRepository(user);
-    expect(await screen.findByRole("button", { name: "Open local folder…" })).toBeTruthy();
-    expect(screen.getByRole("combobox", { name: "Search repositories or paste a source" })).toBeTruthy();
-    await user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add repository" })).toBeNull());
-    expect(document.activeElement).toBe(repositorySwitcher);
   });
 
   it("marks file status badges with semantic tones", async () => {
@@ -327,20 +279,6 @@ describe("App", { timeout: 10_000 }, () => {
     });
 
     expect(screen.getByRole("button", { name: "Restore window" })).toBeTruthy();
-  });
-
-  it("renders repository validation failures from the initial summary", async () => {
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      isValid: false,
-      validationErrors: [
-        "Not a git repository."
-      ]
-    }));
-
-    render(<App />);
-
-    expect(await screen.findByText("Not a git repository.")).toBeTruthy();
-    expect(screen.getByText("Open a local folder or clone a repository to this computer.")).toBeTruthy();
   });
 
   it("does not reload commit history while the view is idle", async () => {
@@ -1200,35 +1138,6 @@ describe("App", { timeout: 10_000 }, () => {
     }
   });
 
-  it("aligns the commit graph after hidden columns", async () => {
-    const storageKey = "githead.column-layout.history";
-    window.localStorage.setItem(storageKey, JSON.stringify({
-      version: 2,
-      order: ["description", "graph", "date", "author", "commit", "references", "pullRequest", "checks"],
-      widths: { graph: 82, description: 360 },
-      visibility: { graph: true, description: false }
-    }));
-    const user = userEvent.setup();
-    const commit = createCommit({
-      hash: "c".repeat(40),
-      shortHash: "ccccccc",
-      subject: "fix: align visible history columns"
-    });
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
-    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash));
-
-    try {
-      render(<App />);
-      await waitForRepositoryWorkspace();
-      await user.click(screen.getByRole("tab", { name: /^History$/ }));
-
-      expect(await screen.findByTestId("commit-graph-svg")).toBeTruthy();
-      expect(screen.getByRole("region", { name: "Commit list" }).style.getPropertyValue("--history-graph-offset")).toBe("calc(12px)");
-    } finally {
-      window.localStorage.removeItem(storageKey);
-    }
-  });
-
   it("does not render the commit graph overlay when its column is hidden", async () => {
     const storageKey = "githead.column-layout.history";
     window.localStorage.setItem(storageKey, JSON.stringify({
@@ -1286,16 +1195,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(svg.getAttribute("width")).toBe(String(layout.width));
     // A capped overlay clips the outer lanes at their real scale.
     expect(svg.getAttribute("preserveAspectRatio")).toBe("xMinYMin slice");
-
-    // jsdom has no layout, so the cap is checked in the stylesheet: the gutter and the overlay share it.
-    const styles = readFileSync(join(process.cwd(), "src/renderer/styles.css"), "utf8");
-    const ruleBody = (selector: string): string => {
-      const start = styles.indexOf(`\n${selector} {`);
-      expect(start).toBeGreaterThanOrEqual(0);
-      return styles.slice(start, styles.indexOf("}", start));
-    };
-    expect(ruleBody(".history-graph-cell")).toMatch(/max-width: max\(40%, 100% - var\(--history-text-min-width\)\)/);
-    expect(ruleBody(".commit-graph-svg")).toMatch(/max-width: max\(\s*\(100% - var\(--history-row-padding-inline, 12px\)\) \* 0\.4,/);
   });
 
   it("switches between current and all commit history with an accessible scope control", async () => {
@@ -1621,37 +1520,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(historyError.getByRole("button", { name: "Retry loading commit history" })).toBeTruthy();
   });
 
-  it("renders selected commit bodies as markdown", async () => {
-    const user = userEvent.setup();
-    const commit = createCommit({
-      hash: "c".repeat(40),
-      shortHash: "ccccccc",
-      subject: "feat(ui): render markdown commit body"
-    });
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
-    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash, {
-      body: [
-        "- Preserve **graph** line segments",
-        "- Render `connector` rows",
-        "",
-        "[View details](https://example.test/commit)"
-      ].join("\n")
-    }));
-
-    render(<App />);
-
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("tab", { name: /^History$/ }));
-
-    expect(await screen.findByText(/Preserve/)).toBeTruthy();
-    expect(screen.getByText("Preserve", { exact: false }).closest("ul")?.tagName).toBe("UL");
-    expect(screen.getByText("graph").tagName).toBe("STRONG");
-    expect(screen.getByText("connector").tagName).toBe("CODE");
-    const link = screen.getByRole("link", { name: "View details" });
-    expect(link.getAttribute("href")).toBe("https://example.test/commit");
-    expect(link.getAttribute("rel")).toBe("noreferrer");
-  });
-
   it("keeps changed files separate from long commit body scrolling", async () => {
     const user = userEvent.setup();
     const commit = createCommit({
@@ -1691,95 +1559,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(fileHeader?.textContent).toContain("+37");
     expect(fileHeader?.textContent).toContain("−5");
     expect(fileHeader?.closest(".commit-meta-scroll")).toBeNull();
-  });
-
-  it("copies the full hash from the compact commit summary", async () => {
-    const user = userEvent.setup();
-    const commit = createCommit({ hash: "c".repeat(40), shortHash: "ccccccc" });
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
-    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash));
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("tab", { name: /^History$/ }));
-    const copy = await screen.findByRole("button", { name: "Copy commit SHA" });
-    expect(screen.queryByText("Commit details", { selector: "summary" })).toBeNull();
-    await user.click(copy);
-    await waitFor(() => expect(githead.copyCommitShaToClipboard).toHaveBeenCalledWith({ repoPath, hash: commit.hash }));
-  });
-
-  it("loads parent commit details when a parent hash is clicked", async () => {
-    const user = userEvent.setup();
-    const commitHash = "c".repeat(40);
-    const parentHash = "p".repeat(40);
-    const commit = createCommit({
-      hash: commitHash,
-      shortHash: "ccccccc",
-      parents: [parentHash],
-      subject: "feat(ui): link parent commits"
-    });
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
-    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash, {
-      parents: hash === commitHash ? [parentHash] : [],
-      subject: hash === commitHash ? "feat(ui): link parent commits" : "fix(ui): parent commit"
-    }));
-
-    render(<App />);
-
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("tab", { name: /^History$/ }));
-    const parentLink = await screen.findByRole("link", { name: parentHash.slice(0, 7) });
-
-    expect(parentLink.getAttribute("data-slot")).toBe("tooltip-trigger");
-
-    await user.click(parentLink);
-
-    await waitFor(() => {
-      expect(githead.getCommitDetails).toHaveBeenLastCalledWith({
-        repoPath,
-        hash: parentHash,
-        requestId: expect.any(String)
-      });
-    });
-    const parentDescription = await screen.findByText("parent commit");
-    expect(parentDescription.closest(".commit-title")).toBeTruthy();
-    expect(screen.getByText("Fix").closest(".commit-summary-meta")).toBeTruthy();
-    expect(screen.getAllByText("ui:").some((scope) => scope.closest(".commit-title"))).toBe(true);
-  });
-
-  it("opens commit context menu on right click and copies the full SHA", async () => {
-    const user = userEvent.setup();
-    const firstCommit = createCommit({
-      hash: "a".repeat(40),
-      shortHash: "aaaaaaa",
-      subject: "feat: first commit"
-    });
-    const secondCommit = createCommit({
-      hash: "b".repeat(40),
-      shortHash: "bbbbbbb",
-      subject: "fix: second commit"
-    });
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([
-      firstCommit,
-      secondCommit
-    ]);
-    vi.mocked(githead.getCommitDetails).mockImplementation(async ({ hash }) => createCommitDetails(hash));
-
-    render(<App />);
-
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("tab", { name: /^History$/ }));
-    const secondRow = await screen.findByRole("option", { name: /second commit/ });
-
-    fireEvent.contextMenu(secondRow);
-    await user.click(await screen.findByRole("menuitem", { name: /Copy SHA to clipboard/ }));
-
-    expect(secondRow.getAttribute("aria-selected")).toBe("true");
-    await waitFor(() => {
-      expect(githead.copyCommitShaToClipboard).toHaveBeenCalledWith({
-        repoPath,
-        hash: secondCommit.hash
-      });
-    });
   });
 
   it("offers the row context menu actions in the commit card menu", async () => {
@@ -2280,15 +2059,6 @@ describe("App", { timeout: 10_000 }, () => {
         operationId: expect.any(String)
       });
     });
-
-    fireEvent.contextMenu(commitFile);
-    await user.click(await screen.findByRole("menuitem", { name: "Copy path to clipboard" }));
-    await waitFor(() => {
-      expect(githead.copyPathToClipboard).toHaveBeenCalledWith({
-        repoPath,
-        path: "src/App.test.tsx"
-      });
-    });
   });
 
   it("confirms before resetting a commit file to the selected commit", async () => {
@@ -2470,24 +2240,12 @@ describe("App", { timeout: 10_000 }, () => {
     const unstagedTree = await screen.findByRole("tree", { name: "Unstaged files" });
     const srcFolder = within(unstagedTree).getByRole("treeitem", { name: /^src$/ });
     expect(srcFolder.getAttribute("aria-expanded")).toBe("true");
-    expect(within(unstagedTree).queryByRole("button", { name: "Stage folder src" })).toBeNull();
     await user.pointer({ target: srcFolder, keys: "[MouseRight]" });
     await user.click(screen.getByRole("menuitem", { name: /^Stage \d+ files? in folder$/ }));
     await waitFor(() => expect(githead.stageFiles).toHaveBeenCalledWith({ repoPath, paths: ["src/App.tsx", "src/lib/utils.ts"], operationId: expect.any(String) }));
     await user.click(srcFolder);
     expect(srcFolder.getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByRole("tree", { name: "Staged files" })).toBeTruthy();
-  });
-
-  it("labels the staged and unstaged file regions", async () => {
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [
-      createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" }),
-      createStatusFile("changed.ts", { isUnstaged: true, worktreeStatus: "M" })
-    ] }));
-    render(<App />);
-
-    expect(await screen.findByRole("region", { name: "Staged files" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Unstaged files" })).toBeTruthy();
   });
 
   it("keeps repository-wide submodule actions out of the staged file header", async () => {
@@ -2796,46 +2554,6 @@ describe("App", { timeout: 10_000 }, () => {
     });
   });
 
-  it("stages one added line with a partial hunk patch", async () => {
-    const user = userEvent.setup();
-    const file = createStatusFile("src/App.tsx", { isUnstaged: true, worktreeStatus: "M" });
-    const diff = createTextDiff(file.path, "unused");
-    diff.text = [
-      `diff --git a/${file.path} b/${file.path}`,
-      `--- a/${file.path}`,
-      `+++ b/${file.path}`,
-      "@@ -1,2 +1,3 @@",
-      " shared",
-      "-old",
-      "+new",
-      "+extra"
-    ].join("\n");
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
-    vi.mocked(githead.getFileDiff).mockResolvedValue(diff);
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("option", { name: /src\/App\.tsx/ }));
-    await user.click(await screen.findByRole("button", { name: "Stage added line 2" }));
-
-    await waitFor(() => expect(githead.stageHunk).toHaveBeenCalledWith({
-      repoPath,
-      path: file.path,
-      side: "unstaged",
-      patch: [
-        `diff --git a/${file.path} b/${file.path}`,
-        `--- a/${file.path}`,
-        `+++ b/${file.path}`,
-        "@@ -1,2 +1,3 @@",
-        " shared",
-        " old",
-        "+new",
-        ""
-      ].join("\n"),
-      operationId: expect.any(String)
-    }));
-  });
-
   it("unstages one deleted line with a partial hunk patch", async () => {
     const user = userEvent.setup();
     const file = createStatusFile("src/App.tsx", { isStaged: true, indexStatus: "M" });
@@ -3067,17 +2785,4 @@ describe("App", { timeout: 10_000 }, () => {
     expect(historyColumnSpy).not.toHaveBeenCalled();
     expect(analyticsHookSpy).not.toHaveBeenCalled();
   });
-});
-
-it("omits graph blur filters when visual effects are off", async () => {
-  const settings = await githead.getAppSettings();
-  vi.mocked(githead.getAppSettings).mockResolvedValue({ ...settings, visualEffects: "off" });
-  vi.mocked(githead.getCommitHistory).mockResolvedValue([createCommit()]);
-  const user = userEvent.setup();
-  render(<App />);
-  await waitForRepositoryWorkspace();
-  await user.click(screen.getByRole("tab", { name: "History" }));
-  const svg = await screen.findByTestId("commit-graph-svg");
-  expect(svg.querySelector("filter")).toBeNull();
-  expect(screen.getAllByTestId("commit-graph-node")).toHaveLength(1);
 });

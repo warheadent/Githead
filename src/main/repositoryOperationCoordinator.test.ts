@@ -1,10 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import path from "node:path";
-import {
-  DuplicateRepositoryOperationIdError,
-  RepositoryOperationCoordinator,
-  repositoryOperationOwnerId
-} from "./repositoryOperationCoordinator";
+import { DuplicateRepositoryOperationIdError, RepositoryOperationCoordinator } from "./repositoryOperationCoordinator";
 
 describe("RepositoryOperationCoordinator", () => {
   it("keeps operations without a deadline running until cancellation", async () => {
@@ -47,6 +43,44 @@ describe("RepositoryOperationCoordinator", () => {
     await expect(coordinator.run(operationOptions("checkout-after", repoPath), async () => "ok")).resolves.toEqual({ started: true, value: "ok" });
   });
 
+  it("lets only the listed pairs of operations share a repository, in either order", async () => {
+    const kinds = ["exclusive", "remote-sync", "fetch", "actions-config", "index", "read"] as const;
+    const beside = new Set(["actions-config+remote-sync", "actions-config+fetch", "index+fetch"]);
+    const repoPath = path.resolve("Repo");
+    for (const first of kinds) {
+      for (const second of kinds) {
+        const coordinator = new RepositoryOperationCoordinator();
+        let finishFirst!: () => void;
+        const running = coordinator.run({ ...operationOptions("first", repoPath), access: first },
+          () => new Promise<void>((resolve) => { finishFirst = resolve; }));
+        const allowed = first === "read" || second === "read" || beside.has(`${first}+${second}`) || beside.has(`${second}+${first}`);
+        const result = await coordinator.run({ ...operationOptions("second", repoPath), access: second }, async () => "ran");
+        expect(result, `${second} during ${first}`).toEqual(allowed ? { started: true, value: "ran" } : { started: false });
+        finishFirst();
+        await running;
+      }
+    }
+  });
+
+  it("refuses a fetch that turns out to be unsafe beside staging that already started", async () => {
+    const coordinator = new RepositoryOperationCoordinator();
+    const repoPath = path.resolve("Repo");
+    const commonDir = path.join(repoPath, ".git");
+    let finishAccess!: (access: "remote-sync") => void;
+    let finishStaging!: () => void;
+    const fetched = vi.fn(async () => "fetched");
+    const fetch = coordinator.run({ ...operationOptions("fetch", repoPath), access: "fetch", resolveScopePath: async () => commonDir,
+      resolveAccess: () => new Promise((resolve) => { finishAccess = resolve; }) }, fetched);
+    const staging = coordinator.run({ ...operationOptions("stage", repoPath), access: "index", resolveScopePath: async () => commonDir },
+      () => new Promise<void>((resolve) => { finishStaging = resolve; }));
+    await vi.waitFor(() => expect(finishStaging).toBeTypeOf("function"));
+    finishAccess("remote-sync");
+    await expect(fetch).resolves.toEqual({ started: false });
+    expect(fetched).not.toHaveBeenCalled();
+    finishStaging();
+    await staging;
+  });
+
   it("permits snapshot reads during mutation and cancels each request by its own ID", async () => {
     const coordinator = new RepositoryOperationCoordinator();
     const repoPath = path.resolve("Repo");
@@ -62,6 +96,27 @@ describe("RepositoryOperationCoordinator", () => {
     finishMutation();
     await mutation;
     expect(coordinator.isRunning(repoPath)).toBe(false);
+  });
+
+  it("reports recent writes from any scope, but not reads", async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new RepositoryOperationCoordinator();
+      await coordinator.run({ ...operationOptions("read", "Repo"), access: "read" }, async () => {
+        expect(coordinator.wroteWithin(1_000)).toBe(false);
+      });
+      expect(coordinator.wroteWithin(1_000)).toBe(false);
+      const write = { ...operationOptions("write", "Worktree"), resolveScopePath: async () => path.resolve("Shared") };
+      await coordinator.run(write, async () => {
+        expect(coordinator.wroteWithin(1_000)).toBe(true);
+      });
+      vi.advanceTimersByTime(999);
+      expect(coordinator.wroteWithin(1_000)).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(coordinator.wroteWithin(1_000)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("applies access conflicts after resolving linked worktree scopes", async () => {
@@ -96,11 +151,6 @@ describe("RepositoryOperationCoordinator", () => {
     finishAccess("exclusive");
     await vi.waitFor(() => expect(coordinator.isRunning(repoPath)).toBe(false));
     expect(callback).not.toHaveBeenCalled();
-  });
-
-  it("builds collision-safe owner IDs from the WebContents, process, and frame IDs", () => {
-    expect(repositoryOperationOwnerId(1, 23, 4)).toBe("1:23:4");
-    expect(repositoryOperationOwnerId(1, 23, 4)).not.toBe(repositoryOperationOwnerId(12, 3, 4));
   });
 
   it("rejects overlap in one repository while allowing another repository", async () => {
@@ -257,21 +307,6 @@ describe("RepositoryOperationCoordinator", () => {
     vi.useRealTimers();
   });
 
-  it("rejects overlapping work while an aborted callback remains quarantined", async () => {
-    vi.useFakeTimers();
-    const coordinator = new RepositoryOperationCoordinator(25);
-    const first = coordinator.run(operationOptions("quarantined", "D:\\Repo"), () => new Promise<never>(() => undefined));
-    const rejected = expect(first).rejects.toMatchObject({ name: "AbortError" });
-    const overlapping = vi.fn(async () => "overlap");
-
-    coordinator.cancel("quarantined", "owner-1");
-    await vi.advanceTimersByTimeAsync(25);
-    await rejected;
-    await expect(coordinator.run(operationOptions("overlap", "D:\\Repo"), overlapping)).resolves.toEqual({ started: false });
-    expect(overlapping).not.toHaveBeenCalled();
-    vi.useRealTimers();
-  });
-
   it("observes a late rejection and releases quarantine when the callback settles", async () => {
     vi.useFakeTimers();
     const coordinator = new RepositoryOperationCoordinator(25);
@@ -342,21 +377,6 @@ describe("RepositoryOperationCoordinator", () => {
     finishOtherOwner();
     await expect(otherOwner).resolves.toEqual({ started: true, value: undefined });
     vi.useRealTimers();
-  });
-
-  it("rejects a duplicate active operation ID without invoking its callback", async () => {
-    const coordinator = new RepositoryOperationCoordinator();
-    let finishFirst!: () => void;
-    const first = coordinator.run(operationOptions("duplicate", "D:\\Repo"), () => new Promise<void>((resolve) => {
-      finishFirst = resolve;
-    }));
-    const duplicate = vi.fn(async () => "duplicate");
-
-    await expect(coordinator.run(operationOptions("duplicate", "D:\\Other"), duplicate)).rejects.toBeInstanceOf(DuplicateRepositoryOperationIdError);
-    expect(duplicate).not.toHaveBeenCalled();
-
-    finishFirst();
-    await expect(first).resolves.toEqual({ started: true, value: undefined });
   });
 });
 

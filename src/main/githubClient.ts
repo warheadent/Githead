@@ -56,6 +56,14 @@ export class GitHubHttpError extends Error {
   }
 }
 
+/** The wait for credentials ran out. The request that needed them was never sent. */
+export class GitHubAuthTimeoutError extends Error {
+  constructor() {
+    super("GitHub sign-in timed out, so nothing was sent. Check your connection, then try again.");
+    this.name = "GitHubAuthTimeoutError";
+  }
+}
+
 export interface GitHubAppTokenProvider {
   getToken(): Promise<string | null>;
 }
@@ -130,7 +138,7 @@ export class DefaultGitHubClient implements GitHubClient {
       throw new Error("GitHub POST requests cannot use response caching.");
     }
 
-    const auth = await this.resolveAuthStrategy();
+    const auth = await this.resolveAuthStrategy(request.signal);
     request.signal?.throwIfAborted();
     const generation = this.authGeneration;
     const key = this.createKey(generation, repository, method, path);
@@ -168,7 +176,7 @@ export class DefaultGitHubClient implements GitHubClient {
 
   async getConnectionStatus(repository: GitHubRepository | null = null, signal?: AbortSignal): Promise<GitHubConnectionStatus> {
     signal?.throwIfAborted();
-    const auth = await this.resolveAuthStrategy();
+    const auth = await this.resolveAuthStrategy(signal);
     if (auth.kind === "anonymous") {
       return {
         state: "anonymous",
@@ -228,7 +236,13 @@ export class DefaultGitHubClient implements GitHubClient {
     }
   }
 
-  private async resolveAuthStrategy(): Promise<GitHubAuthStrategy> {
+  /** Discovery is shared, so a caller's signal only stops that caller from waiting. */
+  private resolveAuthStrategy(signal?: AbortSignal): Promise<GitHubAuthStrategy> {
+    const strategy = this.resolveSharedAuthStrategy();
+    return signal ? waitForAbortable(strategy, signal) : strategy;
+  }
+
+  private async resolveSharedAuthStrategy(): Promise<GitHubAuthStrategy> {
     if (this.authStrategy) return this.authStrategy;
     if (this.authInFlight) return this.authInFlight;
     const generation = this.authGeneration;
@@ -236,7 +250,7 @@ export class DefaultGitHubClient implements GitHubClient {
     this.authInFlight = inFlight;
     try {
       const strategy = await inFlight;
-      if (generation !== this.authGeneration) return this.resolveAuthStrategy();
+      if (generation !== this.authGeneration) return this.resolveSharedAuthStrategy();
       this.authStrategy = strategy;
       return this.authStrategy;
     } finally {
@@ -308,7 +322,7 @@ export class DefaultGitHubClient implements GitHubClient {
     if (response.status === 401) {
       this.invalidateAuthenticationGeneration(generation);
       if (method === "GET" && !authRetried) {
-        const refreshed = await this.resolveAuthStrategy();
+        const refreshed = await this.resolveAuthStrategy(request.signal);
         request.signal?.throwIfAborted();
         return this.protectToken(this.performRequest(repository, path, request, refreshed, this.authGeneration, true), refreshed);
       }

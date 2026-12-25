@@ -7,7 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { GitService } from "../main/gitService";
 import { createCommitPlanChanges } from "../main/commitPlanChanges";
 import { NodeProcessRunner, type ProcessResult } from "../main/processRunner";
-import { createLinePatch, groupDiffRowsByHunk, parseUnifiedDiff, type DiffRowGroup } from "./diffParser";
+import { createHunkPatch, createLinePatch, groupDiffRowsByHunk, parseUnifiedDiff, type DiffRowGroup } from "./diffParser";
 
 describe("line staging patches", { timeout: 20_000 }, () => {
   it("discards one unstaged hunk while preserving other hunks and the index", async () => {
@@ -195,6 +195,65 @@ describe("line staging patches", { timeout: 20_000 }, () => {
       expect((await run(["show", ":removed.txt"])).stdout).toBe("two\n");
     });
   });
+
+  it("stages, unstages and discards hunks and lines of a CRLF file without changing its line endings", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      const name = "crlf.txt";
+      const filePath = path.join(repoPath, name);
+      const original = "one\r\ntwo\r\nthree\r\n";
+      const changed = "one\r\nTWO\r\nthree\r\nfour\r\n";
+      await fs.writeFile(filePath, original);
+      await run(["add", name]);
+      await run(["commit", "-m", "Add CRLF fixture"]);
+      await fs.writeFile(filePath, changed);
+      const hunkPatch = async (side: "staged" | "unstaged"): Promise<string> => {
+        const diff = await service.getFileDiff({ repoPath, path: name, side });
+        const hunk = groupDiffRowsByHunk(parseUnifiedDiff(diff.text)).find((group) => group.kind === "hunk")!;
+        expect(hunk.rows.some((row) => row.text.includes("\r"))).toBe(false);
+        return createHunkPatch(hunk)!;
+      };
+      const indexText = async (): Promise<string> => (await run(["show", `:${name}`])).stdout;
+
+      const staged = await service.stageHunk({ repoPath, path: name, side: "unstaged", patch: await hunkPatch("unstaged") });
+      expect(staged.exitCode, staged.stderr).toBe(0);
+      expect(await indexText()).toBe(changed);
+
+      const unstaged = await service.unstageHunk({ repoPath, path: name, side: "staged", patch: await hunkPatch("staged") });
+      expect(unstaged.exitCode, unstaged.stderr).toBe(0);
+      expect(await indexText()).toBe(original);
+
+      const line = await linePatch(run, ["diff", "--", name], "four", "unstaged");
+      const stagedLine = await service.stageHunk({ repoPath, path: name, side: "unstaged", patch: line });
+      expect(stagedLine.exitCode, stagedLine.stderr).toBe(0);
+      expect(await indexText()).toBe("one\r\ntwo\r\nthree\r\nfour\r\n");
+
+      const discarded = await service.discardHunk({ repoPath, path: name, side: "unstaged", patch: await hunkPatch("unstaged") });
+      expect(discarded.exitCode, discarded.stderr).toBe(0);
+      expect(await fs.readFile(filePath, "utf8")).toBe("one\r\ntwo\r\nthree\r\nfour\r\n");
+    });
+  });
+
+  it("keeps CRLF when staging a new file by hunk and when committing selected hunks", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      await fs.writeFile(path.join(repoPath, "new.txt"), "first\r\nsecond\r\n");
+      const newDiff = await service.getFileDiff({ repoPath, path: "new.txt", side: "unstaged" });
+      const newHunk = groupDiffRowsByHunk(parseUnifiedDiff(newDiff.text)).find((group) => group.kind === "hunk")!;
+      const staged = await service.stageHunk({ repoPath, path: "new.txt", side: "unstaged", patch: createHunkPatch(newHunk)! });
+      expect(staged.exitCode, staged.stderr).toBe(0);
+      expect((await run(["show", ":new.txt"])).stdout).toBe("first\r\nsecond\r\n");
+      await run(["commit", "-m", "Add CRLF fixture"]);
+
+      await fs.writeFile(path.join(repoPath, "new.txt"), "FIRST\r\nsecond\r\n");
+      const changes = createCommitPlanChanges([await service.getFileDiff({ repoPath, path: "new.txt", side: "unstaged" })], "hunk");
+      const result = await service.quickCommitFiles({
+        repoPath,
+        changes: [{ path: "new.txt", kind: "hunk", fingerprint: changes[0]!.fingerprint }],
+        message: "fix: update CRLF hunk"
+      });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect((await run(["show", "HEAD:new.txt"])).stdout).toBe("FIRST\r\nsecond\r\n");
+    });
+  });
 });
 
 interface RepositoryFixture {
@@ -217,8 +276,6 @@ async function withRepository(callback: (fixture: RepositoryFixture) => Promise<
     // These fixtures assert exact LF bytes, regardless of the host Git configuration.
     await run(["config", "core.autocrlf", "false"]);
     await run(["config", "core.eol", "lf"]);
-    await run(["config", "user.name", "Githead Test"]);
-    await run(["config", "user.email", "githead@example.test"]);
     await fs.writeFile(path.join(repoPath, "base.txt"), "base\n", "utf8");
     await run(["add", "base.txt"]);
     await run(["commit", "-m", "Base"]);

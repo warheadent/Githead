@@ -67,9 +67,11 @@ export function MarkdownDocument({ text, repoPath, path, source, diff, refreshin
     if (scroll.current && !current.fragment) scroll.current.scrollTop = current.scroll;
   }, [current, content]);
   const find = useMarkdownFind(root, findOpen ? query : "", content);
+  // Closed panels still hold a query or line that reopening the document resets.
+  const defaultView = history.length === 1 && !findOpen && !query && !outline && !split && !sourceMode && sourceLine === 1 && !notice;
   const openFind = (): void => { setFindOpen(true); requestAnimationFrame(() => search.current?.focus()); };
   const repository = useMemo(() => ({ repoPath, path: current.path, source, revision, onNavigate: navigate }), [repoPath, current.path, source, revision, navigate]);
-  return <div ref={root} className="markdown-document" onKeyDown={(event) => {
+  return <div ref={root} className="markdown-document" data-default-view={defaultView} onKeyDown={(event) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); openFind(); }
     if (event.key === "Escape" && findOpen) { event.preventDefault(); setFindOpen(false); }
   }}>

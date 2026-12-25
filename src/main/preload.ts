@@ -1,3 +1,6 @@
+// Sentry cannot find its own preload script once it is bundled into the main
+// process, so it is loaded here. It connects renderer error reports to the main process.
+import "@sentry/electron/preload";
 import type { GitTagListRequest, GitTagCheckoutRequest } from "../shared/types";
 import { contextBridge, ipcRenderer } from "electron";
 import { IPC_CHANNELS } from "../shared/ipc";
@@ -289,6 +292,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.commitChanges, request) as ReturnType<GitheadApi["commitChanges"]>,
   commitWithRemoteCheck: (request: CoordinatedRequest<GitCommitRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.commitWithRemoteCheck, request) as ReturnType<GitheadApi["commitWithRemoteCheck"]>,
+  prepareRemoteCheck: (request: CoordinatedRequest<{ repoPath: string }>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.prepareRemoteCheck, request) as ReturnType<GitheadApi["prepareRemoteCheck"]>,
   commitAndPush: (request: CoordinatedRequest<GitCommitRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.commitAndPush, request) as ReturnType<GitheadApi["commitAndPush"]>,
   undoCommitAndKeepStaged: (request: CoordinatedRequest<GitUndoCommitRequest>) =>

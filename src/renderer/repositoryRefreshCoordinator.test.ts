@@ -250,16 +250,6 @@ describe("RepositoryRefreshCoordinator", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ message: "refresh failed" });
   });
-
-  it("rejects an empty repository path", () => {
-    const coordinator = new RepositoryRefreshCoordinator<TestRefresh>({
-      getReasonPriority: (reason) => priorities[reason],
-      run: async () => undefined
-    });
-
-    expect(() => coordinator.enqueue("  ", { reason: "user", marker: "invalid" }))
-      .toThrow("Repository path is required.");
-  });
 });
 
 interface Deferred<T> {

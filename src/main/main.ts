@@ -247,6 +247,10 @@ const gitExecutableService = new GitExecutableService(processRunner);
 const loreService = new LoreService(processRunner);
 const vcsRouter = new VcsRouter(gitService, loreService);
 const repositoryOperations = new RepositoryOperationCoordinator();
+// File events for a write can arrive a little after Git exits.
+const APP_WRITE_SETTLE_MS = 1_000;
+let indexRefreshesRunning = 0;
+let indexRefreshFinishedAt = Number.NEGATIVE_INFINITY;
 const gitOutputBatcher = new GitOutputBatcher({
   getBroadcastTargets: () => BrowserWindow.getAllWindows().map((window) => window.webContents)
 });
@@ -577,7 +581,7 @@ ipcMain.handle(IPC_CHANNELS.watchRepoChanges, async (_event, repoPath: string) =
       const admin = await gitService.getWorktreeAdminPaths(repoPath);
       // Metadata watchers are the only source of `.git` changes: the content
       // watcher skips `.git` so staging does not refresh repository metadata.
-      targets.push({ path: admin.gitDir, recursive: false, kind: "metadata" });
+      targets.push({ path: admin.gitDir, recursive: false, kind: "metadata", ownGitDir: true });
       targets.push({ path: admin.commonDir, recursive: false, kind: "metadata" });
       for (const [metadataPath, recursive] of [
         [path.join(admin.commonDir, "refs"), true],
@@ -990,14 +994,14 @@ ipcMain.handle(IPC_CHANNELS.removeGitIndexLock, (event, request: CoordinatedRequ
 ipcMain.handle(IPC_CHANNELS.stageFiles, async (event, request: CoordinatedRequest<GitPathRequest>) => {
   return runExclusiveGitOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).stageFiles(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    indexOperationOptions(event, request.operationId, request.repoPath)
   );
 });
 
 ipcMain.handle(IPC_CHANNELS.unstageFiles, async (event, request: CoordinatedRequest<GitPathRequest>) => {
   return runExclusiveGitOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).unstageFiles(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    indexOperationOptions(event, request.operationId, request.repoPath)
   );
 });
 
@@ -1063,16 +1067,35 @@ ipcMain.handle(IPC_CHANNELS.commitWithRemoteCheck, async (event, request: Coordi
   );
 });
 
+// Read access never blocks or fails an operation the user starts meanwhile. The
+// check is only a head start, so an untrusted repository, a cancellation, or a
+// failure ends it quietly and the commit checks the remote itself.
+ipcMain.handle(IPC_CHANNELS.prepareRemoteCheck, async (event, request: CoordinatedRequest<{ repoPath: string }>): Promise<void> => {
+  const { resolveScopePath: _scope, ...options } = repositoryOperationOptions(event, request.operationId, request.repoPath);
+  await runCoordinatedRepositoryOperation(
+    repositoryOperations,
+    processRunner,
+    { ...options, access: "read" },
+    (signal) => processLanes.runInBackground(async () => {
+      const settings = await getAppSettingsService().getSettings();
+      if (!requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)) return;
+      if (await vcsRouter.resolveKind(request.repoPath) !== "git" || !await isTrustedRepo(request.repoPath)) return;
+      signal.throwIfAborted();
+      await gitService.prepareRemoteCheck(request.repoPath, remoteCheckLeaseDurationMs(settings));
+    }),
+    () => undefined
+  ).catch(() => undefined);
+});
+
 ipcMain.handle(IPC_CHANNELS.commitAndPush, async (event, request: CoordinatedRequest<GitCommitRequest>) => {
   // Only an already-created GitHub service can hold cached History insights.
   return forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, runTrustedExclusiveRepositoryOperation(
     async (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       const settings = await getAppSettingsService().getSettings();
-      const pushOptions = await snapshotGitPushExecutionOptions(
-        () => Promise.resolve(settings),
-        signal
-      );
-      pushOptions.remoteCheckLeaseDurationMs = remoteCheckLeaseDurationMs(settings);
+      const pushOptions = {
+        ...await snapshotGitPushExecutionOptions(() => Promise.resolve(settings), signal),
+        remoteCheckLeaseDurationMs: remoteCheckLeaseDurationMs(settings)
+      };
       return gitService.commitAndPush(request, onOutput, pushOptions);
     }),
     repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true),
@@ -1254,8 +1277,8 @@ ipcMain.handle(IPC_CHANNELS.setBranchUpstream, async (event, request: Coordinate
   );
 });
 
-ipcMain.handle(IPC_CHANNELS.publishBranch, async (event, request: CoordinatedRequest<GitPublishBranchRequest>) => {
-  return runTrustedExclusiveGitOperation(
+ipcMain.handle(IPC_CHANNELS.publishBranch, async (event, request: CoordinatedRequest<GitPublishBranchRequest>): Promise<GitRunResult> => {
+  return runTrustedExclusiveRepositoryOperation<GitRunResult>(
     async (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       const pushOptions = await snapshotGitPushExecutionOptions(
         () => getAppSettingsService().getSettings(),
@@ -1263,7 +1286,14 @@ ipcMain.handle(IPC_CHANNELS.publishBranch, async (event, request: CoordinatedReq
       );
       return (await vcsRouter.serviceForRepo(request.repoPath)).publishBranch(request, onOutput, pushOptions);
     }),
-    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true)
+    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true),
+    (failure) => createGitRunFailure("untrusted", "publish", request.repoPath, failure.stderr),
+    () => createGitRunFailure(
+      "busy",
+      "publish",
+      request.repoPath,
+      "Another git command is already running for this repository."
+    )
   );
 });
 
@@ -1723,9 +1753,12 @@ ipcMain.handle(IPC_CHANNELS.runGitAction, async (event, request: CoordinatedRequ
     }),
     {
       ...repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, request.action === "push"),
-      access: request.action === "fetch" || request.action === "push" ? "remote-sync" : "exclusive",
-      resolveAccess: async () => (request.action === "fetch" || request.action === "push") && await vcsRouter.resolveKind(request.repoPath) === "git"
-        ? "remote-sync" : "exclusive"
+      access: request.action === "fetch" ? "fetch" : request.action === "push" ? "remote-sync" : "exclusive",
+      resolveAccess: async (signal) => {
+        if ((request.action !== "fetch" && request.action !== "push") || await vcsRouter.resolveKind(request.repoPath) !== "git") return "exclusive";
+        return request.action === "fetch" && await processRunner.runWithSignal(signal, () => gitService.fetchLeavesIndexAlone(request.repoPath))
+          ? "fetch" : "remote-sync";
+      }
     },
     (failure) => createGitRunFailure("untrusted", request.action, request.repoPath, failure.stderr),
     () => createGitRunFailure(
@@ -2005,10 +2038,16 @@ async function withOperationProgress(
  * checks keep the refresh from overwriting a concurrent index write.
  */
 async function refreshRepositoryIndex(repoPath: string): Promise<void> {
-  await processRunner.runWithSignal(
-    new AbortController().signal,
-    () => processLanes.runInBackground(() => gitService.refreshIndexStat(repoPath))
-  );
+  indexRefreshesRunning += 1;
+  try {
+    await processRunner.runWithSignal(
+      new AbortController().signal,
+      () => processLanes.runInBackground(() => gitService.refreshIndexStat(repoPath))
+    );
+  } finally {
+    indexRefreshesRunning -= 1;
+    indexRefreshFinishedAt = performance.now();
+  }
 }
 
 function runTrustedExclusiveGitOperation(
@@ -2182,6 +2221,15 @@ function repositoryOperationOptions(
         () => gitService.resolveMutationScope(repoPath)
       )
     } : {})
+  };
+}
+
+/** Staging changes only the index, so in a Git repository it may run beside a fetch. */
+function indexOperationOptions(event: Electron.IpcMainInvokeEvent, operationId: string, repoPath: string): RepositoryOperationOptions {
+  return {
+    ...repositoryOperationOptions(event, operationId, repoPath),
+    access: "index",
+    resolveAccess: async () => await vcsRouter.resolveKind(repoPath) === "git" ? "index" : "exclusive"
   };
 }
 
@@ -2368,7 +2416,10 @@ function getRepositoryAnalyticsSettingsService(): RepositoryAnalyticsSettingsSer
 }
 
 function getRepositoryAnalyticsService(): RepositoryAnalyticsService {
-  repositoryAnalyticsService ??= new RepositoryAnalyticsService(processRunner, { cacheDirectory: path.join(app.getPath("userData"), "analytics-cache") });
+  repositoryAnalyticsService ??= new RepositoryAnalyticsService(processRunner, {
+    cacheDirectory: path.join(app.getPath("userData"), "analytics-cache"),
+    appVersion: app.getVersion()
+  });
   return repositoryAnalyticsService;
 }
 
@@ -2446,7 +2497,10 @@ function getRepoTrustService(): RepoTrustService {
 
 function getRepoWatchService(): RepoWatchService {
   repoWatchService ??= new RepoWatchService({
-    getWindows: () => BrowserWindow.getAllWindows()
+    getWindows: () => BrowserWindow.getAllWindows(),
+    isAppWriting: () => indexRefreshesRunning > 0
+      || performance.now() - indexRefreshFinishedAt < APP_WRITE_SETTLE_MS
+      || repositoryOperations.wroteWithin(APP_WRITE_SETTLE_MS)
   });
   return repoWatchService;
 }

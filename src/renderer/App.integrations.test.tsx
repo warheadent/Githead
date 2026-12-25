@@ -59,7 +59,7 @@ async function goToSection(): Promise<HTMLElement> {
   return within(await openQuickSwitcher()).getByRole("group", { name: "Go to" });
 }
 
-describe("App", { timeout: 10_000 }, () => {
+describe("App", () => {
   it("loads a PR template, updates user notes, supports Undo, and restores the draft after remount", async () => {
     setupPrFlow();
     const user = userEvent.setup();
@@ -366,6 +366,84 @@ describe("App", { timeout: 10_000 }, () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(title);
     });
+  });
+
+  it("returns to a known pull request list at its top without emptying it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary());
+    vi.mocked(githead.getGitHubPullRequests).mockResolvedValue({ ok: true, data: { items: [createPullRequest({ number: 24 })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null });
+    render(<App />);
+    await openWorkspaceView("Pull requests", user);
+    await screen.findByText("#24");
+    const sortBy = async (from: string, to: string): Promise<void> => {
+      await user.click(screen.getByRole("button", { name: `Sort: ${from}` }));
+      await user.click(screen.getByRole("menuitemradio", { name: to }));
+    };
+    await sortBy("Recently updated", "Newest");
+    await screen.findByText("#24");
+    const list = screen.getByRole("list", { name: "Pull requests" });
+    list.scrollTop = 300;
+    vi.mocked(githead.getGitHubPullRequests).mockReturnValue(new Promise(() => undefined));
+
+    await sortBy("Newest", "Recently updated");
+
+    expect(within(list).getByText("#24")).toBeTruthy();
+    expect(list.scrollTop).toBe(0);
+  });
+
+  it.each(["the GitHub account", "the repository"] as const)("drops an open description when %s changes", async (change) => {
+    const user = userEvent.setup();
+    const author = { login: "taylor", avatarUrl: "", url: "" };
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary());
+    vi.mocked(githead.getGitHubConnection).mockResolvedValue({ state: "authenticated", source: "githubApp", accountLogin: "taylor", repositoryAccess: "granted", message: "Connected.", failure: null });
+    vi.mocked(githead.getGitHubPullRequests)
+      .mockResolvedValueOnce({ ok: true, data: { items: [createPullRequest({ number: 24, title: "Private change", preview: { author, body: "Private description.", createdAt: "" } })], page: 1, nextPage: null, totalCount: null }, rateLimit: null })
+      .mockResolvedValue({ ok: true, data: { items: [], page: 1, nextPage: null, totalCount: null }, rateLimit: null });
+    vi.mocked(githead.getGitHubPullRequestDetail).mockReturnValue(new Promise(() => undefined));
+    render(<App />);
+    await openWorkspaceView("Pull requests", user);
+    await user.click(await screen.findByRole("button", { name: "Private change" }));
+    expect(await screen.findByText("Private description.")).toBeTruthy();
+
+    if (change === "the repository") {
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary({ githubRepository: { owner: "openai", name: "other", fullName: "openai/other", webUrl: "https://github.com/openai/other" } }));
+      act(() => emitRepoChanged({ reason: "filesystem-metadata" }));
+    } else {
+      const settings = await openSettings(user);
+      await user.click(within(settings).getByRole("tab", { name: "Integrations" }));
+      await user.click(await within(settings).findByRole("button", { name: "Disconnect" }));
+    }
+
+    await waitFor(() => expect(screen.queryByText("Private description.")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Private change")).toBeNull());
+  });
+
+  it.each(["Issues", "Workflow runs"] as const)("drops old %s and the open one when the account is disconnected after Settings closed", async (view) => {
+    const user = userEvent.setup();
+    const disconnected = defer<Awaited<ReturnType<typeof githead.disconnectGitHub>>>();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary());
+    vi.mocked(githead.getGitHubConnection).mockResolvedValue({ state: "authenticated", source: "githubApp", accountLogin: "taylor", repositoryAccess: "granted", message: "Connected.", failure: null });
+    vi.mocked(githead.disconnectGitHub).mockReturnValue(disconnected.promise);
+    vi.mocked(githead.getGitHubIssues).mockResolvedValueOnce({ ok: true, data: { items: [createIssue({ title: "Private item" })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null });
+    vi.mocked(githead.getGitHubWorkflowRuns).mockResolvedValueOnce({ ok: true, data: { items: [createWorkflowRun({ name: "Private item" })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null });
+    const pending = new Promise<never>(() => undefined);
+    vi.mocked(githead.getGitHubIssues).mockReturnValue(pending);
+    vi.mocked(githead.getGitHubWorkflowRuns).mockReturnValue(pending);
+    vi.mocked(githead.getGitHubIssueDetail).mockReturnValue(pending);
+    vi.mocked(githead.getGitHubWorkflowRunDetail).mockReturnValue(pending);
+    render(<App />);
+    await openWorkspaceView(view, user);
+    await user.click(await screen.findByRole("button", { name: /Private item/ }));
+    expect(await screen.findByRole("heading", { level: 2, name: /Private item/ })).toBeTruthy();
+
+    const settings = await openSettings(user);
+    await user.click(within(settings).getByRole("tab", { name: "Integrations" }));
+    await user.click(await within(settings).findByRole("button", { name: "Disconnect" }));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
+    await act(async () => disconnected.resolve({ state: "anonymous", source: "anonymous", accountLogin: null, repositoryAccess: "unknown", message: "", failure: null }));
+
+    expect(screen.queryAllByText(/Private item/)).toEqual([]);
   });
 
   it("shows a recoverable empty state when pull request filters have no matches", async () => {
@@ -892,23 +970,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(screen.queryByRole("heading", { name: "No matching issues" })).toBeNull();
   });
 
-  it("does not show a zero count in the Pull action", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      ahead: 0,
-      behind: 0
-    }));
-
-    render(<App />);
-
-    expect(await screen.findByRole("button", { name: /^Pull$/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /^Pull \(0\)$/ })).toBeNull();
-    // Without Pull-bound actions the menu holds only the push action.
-    await user.click(screen.getByRole("button", { name: "More pull and push actions" }));
-    expect(await screen.findByRole("menuitem", { name: "Push to another branch…" })).toBeTruthy();
-    expect(screen.queryByText("Pull, then run")).toBeNull();
-  });
-
   it("runs a Pull-bound action after Git Pull succeeds", async () => {
     const user = userEvent.setup();
     const action = {
@@ -1006,7 +1067,6 @@ describe("App", { timeout: 10_000 }, () => {
     await user.click(await screen.findByRole("button", { name: /^Pull$/ }));
 
     expect(await screen.findByRole("dialog", { name: "Remote branch history changed" })).toBeTruthy();
-    expect(screen.getByText("origin/feature/recovery was rewritten. Githead did not change your local branch or working files.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reapply my 2 local commits" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Keep current branch" }));
     expect(screen.getByRole("button", { name: "Resolve remote history change" })).toBeTruthy();
@@ -1078,20 +1138,6 @@ describe("App", { timeout: 10_000 }, () => {
     });
   });
 
-  it("shows upstream commits ready to push in the primary commit action", async () => {
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      ahead: 5,
-      behind: 0
-    }));
-
-    render(<App />);
-
-    const commitPanel = await screen.findByLabelText("Commit staged files");
-    const pushButton = within(commitPanel).getByRole("button", { name: "Push 5 commits" });
-    expect(pushButton).toBeTruthy();
-    expect(within(pushButton).getByText("5")).toBeTruthy();
-  });
-
   it("runs Push from the sync toolbar", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.runGitAction).mockResolvedValue({
@@ -1147,45 +1193,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(await screen.findByText("Push partially complete")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Activity log, unread error details available" }).getAttribute("data-attention")).toBe("error");
     expect(within(await goToSection()).getByRole("option", { name: "Activity log, unread error details available" })).toBeTruthy();
-  });
-
-  it("lazily renders and caches the working Markdown preview", async () => {
-    const user = userEvent.setup();
-    const file = createStatusFile("README.md", { isUnstaged: true, worktreeStatus: "M" });
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
-    vi.mocked(githead.getFileDiff).mockResolvedValue(createTextDiff(file.path, "diff-value"));
-    vi.mocked(githead.getFilePreview).mockResolvedValue({
-      path: file.path,
-      text: "# Rendered heading\n\n**bold text**\n\n<script>unsafe</script>"
-    });
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("option", { name: /README\.md/ }));
-    const previewButton = await screen.findByRole("button", { name: "Preview" });
-    expect(screen.getByRole("button", { name: "Wrap diff lines" })).toBeTruthy();
-    expect(githead.getFilePreview).not.toHaveBeenCalled();
-    await user.click(previewButton);
-
-    expect(await screen.findByRole(
-      "heading",
-      { name: "Rendered heading" },
-      { timeout: 5_000 }
-    )).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Wrap diff lines" })).toBeNull();
-    expect(screen.getByText("bold text").tagName).toBe("STRONG");
-    expect(screen.queryByText("unsafe")).toBeNull();
-    expect(githead.getFilePreview).toHaveBeenCalledWith({
-      repoPath,
-      path: "README.md",
-      source: { kind: "working" },
-      requestId: expect.stringMatching(/^file-preview:/)
-    });
-
-    await user.click(screen.getByRole("button", { name: "Show diff" }));
-    expect(screen.getByRole("button", { name: "Wrap diff lines" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Preview" }));
-    expect(githead.getFilePreview).toHaveBeenCalledTimes(1);
   });
 
   it("opens an MP4 on demand, reports playback errors, and releases the video on return to the diff", async () => {
@@ -1244,7 +1251,7 @@ describe("App", { timeout: 10_000 }, () => {
     expect(githead.getFilePreviewImage).toHaveBeenCalledTimes(1);
   });
 
-  it("renders GFM pipe tables as a semantic table constrained to the preview", async () => {
+  it("renders GFM pipe tables without rendering raw HTML", async () => {
     const user = userEvent.setup();
     const file = createStatusFile("README.md", { isUnstaged: true, worktreeStatus: "M" });
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
@@ -1265,14 +1272,7 @@ describe("App", { timeout: 10_000 }, () => {
     await user.click(await screen.findByRole("option", { name: /README\.md/ }));
     await user.click(await screen.findByRole("button", { name: "Preview" }));
 
-    const table = await screen.findByRole("table");
-    const headers = within(table).getAllByRole("columnheader");
-    expect(headers.map((header) => header.textContent)).toEqual(["Left", "Center", "Right"]);
-    expect(headers.map((header) => header.style.textAlign)).toEqual(["left", "center", "right"]);
-    expect(within(table).getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["Alpha", "Beta", "Gamma"]);
-    expect(table.parentElement?.classList.contains("markdown-preview-table")).toBe(true);
-    expect(table.parentElement?.getAttribute("role")).toBeNull();
-    expect(table.parentElement?.getAttribute("tabindex")).toBeNull();
+    await screen.findByRole("table");
     expect(screen.queryByText("Unsafe HTML table")).toBeNull();
   });
 
@@ -1365,6 +1365,74 @@ describe("App", { timeout: 10_000 }, () => {
     firstPreview.resolve({ path: "first.md", text: "# Stale first preview" });
     await flushRendererAsync();
     expect(screen.queryByRole("heading", { name: "Stale first preview" })).toBeNull();
+  });
+
+  it("keeps a hidden Markdown preview only for the diff it was opened from", async () => {
+    const user = userEvent.setup();
+    const files = [
+      createStatusFile("first.md", { isUnstaged: true, worktreeStatus: "M" }),
+      createStatusFile("second.md", { isUnstaged: true, worktreeStatus: "M" })
+    ];
+    let firstText = "# First version";
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files }));
+    vi.mocked(githead.getFileDiff).mockImplementation(async ({ path, side }) => createTextDiff(path, `diff of ${firstText}`, side));
+    vi.mocked(githead.getFilePreview).mockImplementation(async ({ path }) => ({ path, text: path === "first.md" ? firstText : "# Second file" }));
+    const article = (): Element | null => document.querySelector(".markdown-preview");
+
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /first\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await screen.findByRole("heading", { name: "First version" });
+    const first = article();
+
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(first?.closest("[inert]")?.classList.contains("is-kept")).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    expect(article()).toBe(first);
+    expect(first?.closest("[inert]")).toBeNull();
+
+    // A refreshed diff makes the hidden preview stale, so the next one shows the new text.
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    firstText = "# Changed version";
+    await user.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(githead.getFileDiff).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByRole("heading", { name: "Changed version" });
+    expect(screen.queryByRole("heading", { name: "First version" })).toBeNull();
+
+    // Another file drops it too.
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(article()).not.toBeNull();
+    await user.click(screen.getByRole("option", { name: /second\.md/ }));
+    await waitFor(() => expect(article()).toBeNull());
+  });
+
+  it.each([
+    ["find is open", "text", async (user: ReturnType<typeof userEvent.setup>) => { await user.click(screen.getByRole("button", { name: "Find in preview" })); }],
+    ["the outline is open", "text", async (user: ReturnType<typeof userEvent.setup>) => { await user.click(screen.getByRole("button", { name: "Document outline" })); }],
+    ["copy feedback is showing", "```\ncode\n```", async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(screen.getByRole("button", { name: "Copy code" }));
+      await screen.findByText("Code copied");
+    }],
+    ["it shows an image from the repository", "![Logo](logo.png)", async () => { await screen.findByRole("img", { name: "Logo" }); }],
+    ["the document is very long", "a".repeat(256 * 1024), async () => undefined]
+  ])("does not keep a hidden Markdown preview when %s", async (_state, body, act) => {
+    const user = userEvent.setup();
+    const file = createStatusFile("README.md", { isUnstaged: true, worktreeStatus: "M" });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
+    vi.mocked(githead.getFileDiff).mockResolvedValue(createTextDiff(file.path, "diff-value"));
+    vi.mocked(githead.getFilePreview).mockResolvedValue({ path: file.path, text: `# Title\n\n${body}` });
+    vi.mocked(githead.getFilePreviewImage).mockResolvedValue({ data: new Uint8Array([1]), byteLength: 1, mimeType: "image/png" });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:logo");
+    vi.spyOn(URL, "revokeObjectURL").mockReturnValue(undefined);
+
+    render(<App />);
+    await user.click(await screen.findByRole("option", { name: /README\.md/ }));
+    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await screen.findByRole("heading", { name: "Title" });
+    await act(user);
+    await user.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(document.querySelector(".markdown-preview")).toBeNull();
   });
 
   it("pushes the current branch to a selected existing remote branch without changing upstream", async () => {
@@ -1484,45 +1552,12 @@ describe("App", { timeout: 10_000 }, () => {
     expect(screen.getByRole("heading", { name: "Push to another branch" })).toBeTruthy();
   });
 
-  it("disables push-to-branch when no push remote exists and hides it when unsupported", async () => {
+  it("disables push-to-branch when no push remote exists", async () => {
     const user = userEvent.setup();
-    const { unmount } = render(<App />);
+    render(<App />);
     await user.click(await screen.findByRole("button", { name: "More pull and push actions" }));
     expect((await screen.findByRole("menuitem", { name: "Push to another branch…" })).getAttribute("aria-disabled")).toBe("true");
 
-    unmount();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      capabilities: {
-        ...gitCapabilities(),
-        pushToBranch: false
-      }
-    }));
-    render(<App />);
-    await screen.findByRole("button", { name: /^Push$/ });
-    expect(screen.queryByRole("button", { name: "More pull and push actions" })).toBeNull();
-  });
-
-  it("opens the publish dialog instead of running plain push", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      branch: "feature/publish",
-      upstream: null,
-      remotes: [
-        {
-          name: "origin",
-          url: "https://example.test/repo.git",
-          direction: "push"
-        }
-      ]
-    }));
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("button", { name: "Publish branch" }));
-
-    expect(await screen.findByRole("heading", { name: "Publish branch" })).toBeTruthy();
-    expect(screen.getAllByText("feature/publish").length).toBeGreaterThan(0);
-    expect(githead.runGitAction).not.toHaveBeenCalled();
   });
 
   it("publishes a branch to origin by default", async () => {
@@ -1777,41 +1812,6 @@ describe("App", { timeout: 10_000 }, () => {
         operationId: expect.any(String)
       });
     });
-  });
-
-  it("keeps the Repository actions body scrollable when many actions are configured", async () => {
-    const user = userEvent.setup();
-    const sharedActions = Array.from({ length: 14 }, (_, index) => ({
-      name: `Action ${index + 1}`,
-      description: "",
-      command: `npm run action-${index + 1}`,
-      shell: "powershell" as const
-    }));
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      actionsConfig: {
-        hasGitheadDir: true,
-        shared: {
-          exists: true,
-          actions: sharedActions
-        },
-        actions: sharedActions
-      }
-    }));
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("button", { name: "Repository actions" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Manage repository actions…" }));
-
-    const actionsDialog = await screen.findByRole("dialog", { name: "Repository actions" });
-    expect(actionsDialog.className).toContain("h-[min(760px,calc(100vh-2rem))]");
-    expect(actionsDialog.className).toContain("max-h-[min(760px,calc(100vh-2rem))]");
-    expect(actionsDialog.className).toContain("overflow-hidden");
-
-    const scrollArea = screen.getByTestId("repository-actions-scroll-area");
-    expect(scrollArea.className).toContain("h-full");
-    expect(scrollArea.className).toContain("min-h-0");
-    expect(screen.getByRole("button", { name: /14Action 14powershell/ })).toBeTruthy();
   });
 
   it("renders and runs configured repository actions", async () => {

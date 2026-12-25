@@ -1,10 +1,98 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
+import { useEffect } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createIssue, createPullRequest, createPullRequestDetail, createWorkflowRun, createWorkflowRunDetail, defer, githead, repoPath } from "./AppTestHarness";
-import { useGitHubDetail, useGitHubQueries, useGitHubWorkflowRunDetail } from "./useGitHubQueries";
+import { gitHubQueryStore, runGitHubChange, useGitHubDetail, useGitHubQueries, useGitHubWorkflowRunDetail } from "./useGitHubQueries";
 
 const repository = { repoPath, githubFullName: "openai/githead" };
+
+describe("returning to a GitHub list", () => {
+  const lists = [
+    { resource: "pullRequests", result: "pullRequests", query: "pullRequests", method: "getGitHubPullRequests", item: (id: number) => createPullRequest({ number: id }) },
+    { resource: "issues", result: "issues", query: "issues", method: "getGitHubIssues", item: (id: number) => createIssue({ number: id }) },
+    { resource: "workflowRuns", result: "workflows", query: "workflows", method: "getGitHubWorkflowRuns", item: (id: number) => createWorkflowRun({ id: String(id) }) }
+  ] as const;
+  const page = (items: unknown[], nextPage: number | null = null, totalCount = items.length): never =>
+    ({ ok: true, data: { items, page: 1, nextPage, totalCount }, rateLimit: null }) as never;
+  /** Shows one list the way App does: it asks for the list whenever `ensure` changes. */
+  function renderList(list: (typeof lists)[number]) {
+    return renderHook(({ scope, filter }: { scope: typeof repository | null; filter: string }) => {
+      const github = useGitHubQueries(scope, { [list.query]: { label: filter || undefined } });
+      useEffect(() => { void github.ensure(list.resource); }, [github.ensure]);
+      return github[list.result];
+    }, { initialProps: { scope: repository as typeof repository | null, filter: "" } });
+  }
+
+  it.each(lists)("shows known $resource while the same request runs, and only for the same repository and filter", async (list) => {
+    const read = vi.mocked(githead[list.method]);
+    const other = { repoPath: `${repoPath}-other`, githubFullName: "openai/other" };
+    read.mockResolvedValueOnce(page([list.item(1)], 2, 60));
+    const { result, rerender } = renderList(list);
+    await act(async () => undefined);
+    expect(result.current).toMatchObject({ status: "success", data: [list.item(1)] });
+
+    read.mockResolvedValueOnce(page([list.item(2)]));
+    rerender({ scope: repository, filter: "bug" });
+    expect(result.current).toMatchObject({ status: "loading", data: undefined, totalCount: null });
+    await act(async () => undefined);
+    read.mockResolvedValueOnce(page([list.item(3)]));
+    rerender({ scope: other, filter: "" });
+    expect(result.current).toMatchObject({ status: "loading", data: undefined });
+    await act(async () => undefined);
+    expect(read).toHaveBeenCalledTimes(3);
+
+    const pending = defer<never>();
+    read.mockReturnValueOnce(pending.promise);
+    rerender({ scope: repository, filter: "" });
+    expect(result.current).toMatchObject({ status: "refreshing", data: [list.item(1)], isStale: true, nextPage: 2, totalCount: 60 });
+    await act(async () => pending.resolve(page([list.item(4), list.item(1)], 2, 61)));
+    expect(result.current).toMatchObject({ status: "success", data: [list.item(4), list.item(1)], isStale: false, nextPage: 2, totalCount: 61 });
+    expect(read).toHaveBeenCalledTimes(4);
+
+    read.mockRejectedValueOnce(new Error("Offline"));
+    rerender({ scope: repository, filter: "bug" });
+    await act(async () => undefined);
+    expect(result.current).toMatchObject({ status: "error", error: "Offline", data: [list.item(2)], isStale: true });
+    expect(read).toHaveBeenCalledTimes(5);
+  });
+
+  it("does not show a list again after a GitHub change, even when its answer was still on the way", async () => {
+    const [list] = lists;
+    const read = vi.mocked(githead.getGitHubPullRequests);
+    read.mockResolvedValueOnce(page([list.item(1)]));
+    const { result, rerender } = renderList(list);
+    await act(async () => undefined);
+    const early = defer<never>();
+    read.mockReturnValueOnce(early.promise);
+    rerender({ scope: repository, filter: "bug" });
+    read.mockResolvedValue(page([]));
+    rerender({ scope: repository, filter: "other" });
+
+    await act(() => expect(runGitHubChange(Promise.reject(new Error("Unknown outcome")))).rejects.toThrow("Unknown outcome"));
+    await act(async () => early.resolve(page([list.item(2)])));
+    read.mockReturnValue(new Promise<never>(() => undefined));
+
+    for (const filter of ["", "bug"]) {
+      rerender({ scope: repository, filter });
+      expect(result.current).toMatchObject({ status: "loading", data: undefined });
+    }
+  });
+
+  it("does not show a list again after the account changes", async () => {
+    const [list] = lists;
+    vi.mocked(githead.getGitHubPullRequests).mockResolvedValue(page([list.item(1)]));
+    const { result, rerender } = renderList(list);
+    await act(async () => undefined);
+    rerender({ scope: null, filter: "" });
+    expect(result.current.data).toBeUndefined();
+
+    gitHubQueryStore.clear();
+    rerender({ scope: repository, filter: "" });
+
+    expect(result.current).toMatchObject({ status: "loading", data: undefined });
+  });
+});
 
 describe("GitHub query polling", () => {
   it("refreshes all loaded pull request pages and replaces the list only after they finish", async () => {
@@ -26,7 +114,7 @@ describe("GitHub query polling", () => {
     await act(() => vi.advanceTimersByTimeAsync(30_000));
 
     expect(vi.mocked(githead.getGitHubPullRequests).mock.calls.map(([request]) => request.page)).toEqual([1, 2, 1, 2]);
-    expect(result.current.pullRequests).toMatchObject({ status: "refreshing", data: [first, second], nextPage: 3, totalCount: 3 });
+    expect(result.current.pullRequests).toMatchObject({ status: "success", data: [first, second], nextPage: 3, totalCount: 3 });
 
     await act(async () => { pending.resolve({ ok: true, data: { items: [created, updated], page: 2, nextPage: 3, totalCount: 4 }, rateLimit: null }); });
 
@@ -223,6 +311,58 @@ describe("GitHub query polling", () => {
 
     expect(githead.getGitHubWorkflowRuns).toHaveBeenCalledTimes(1);
     expect(githead.getGitHubOpenCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders nothing for a poll without news, and renders new data, failures and user refreshes", async () => {
+    vi.useFakeTimers();
+    const list = vi.mocked(githead.getGitHubPullRequests);
+    const details = vi.mocked(githead.getGitHubPullRequestDetail);
+    const answers = (title: string, body = "Description"): void => {
+      const preview = { author: { login: "taylor", avatarUrl: "", url: "" }, body, createdAt: "" };
+      // Every answer is a new object, as it is after IPC.
+      list.mockImplementation(async () => ({ ok: true, data: { items: [createPullRequest({ title, preview: structuredClone(preview) })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null }));
+      details.mockImplementation(async () => ({ ok: true, data: createPullRequestDetail({ title, updatedAt: "2020-01-01T00:00:00Z" }), rateLimit: null }));
+    };
+    answers("Old");
+    vi.mocked(githead.getGitHubOpenCounts).mockImplementation(async () => ({ ok: true, data: { pullRequests: 1, issues: 2 }, rateLimit: null }));
+    let renders = 0;
+    const { result } = renderHook(() => {
+      renders += 1;
+      return { github: useGitHubQueries(repository, undefined, "pullRequests"), detail: useGitHubDetail(repository, { itemType: "pullRequest", number: 1 }, true) };
+    });
+    await act(async () => { await Promise.all([result.current.github.ensure("pullRequests"), result.current.github.ensure("openCounts")]); });
+    const { github, detail } = result.current;
+    const [settled, requests] = [renders, list.mock.calls.length];
+
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(list).toHaveBeenCalledTimes(requests + 2);
+    expect(renders).toBe(settled);
+
+    // The user refreshes while a poll is still waiting.
+    list.mockReturnValueOnce(new Promise(() => undefined));
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    act(() => { void result.current.github.refresh("pullRequests"); });
+    expect(result.current.github.pullRequests).toMatchObject({ status: "refreshing", loadingMore: false });
+    await act(async () => undefined);
+    expect(result.current.github.pullRequests.status).toBe("success");
+    expect(result.current.github.pullRequests.data).toBe(github.pullRequests.data);
+    expect(result.current.detail.data).toBe(detail.data);
+
+    answers("New");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(result.current.github.pullRequests.data).toMatchObject([{ title: "New" }]);
+    expect(result.current.detail.data).toMatchObject({ title: "New" });
+
+    answers("New", "Edited description");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(result.current.github.pullRequests.data).toMatchObject([{ title: "New", preview: { body: "Edited description" } }]);
+
+    list.mockRejectedValueOnce(new Error("Offline"));
+    details.mockRejectedValueOnce(new Error("Offline"));
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(result.current).toMatchObject({ github: { pullRequests: { status: "error", error: "Offline" } }, detail: { status: "error", error: "Offline" } });
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(result.current).toMatchObject({ github: { pullRequests: { status: "success", error: "" } }, detail: { status: "success", error: "" } });
   });
 
   it("polls active workflow details quickly, then slows after completion", async () => {

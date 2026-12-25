@@ -6,8 +6,9 @@ import { getRepoPathKey } from "./repositorySnapshotCache";
  *
  * Every repository probe spawns Git, and on Windows a process start can block
  * for seconds, so events on the active repository refresh only its group. A
- * scan of every recent repository runs on a long focus cadence, or when the
- * repository switcher opens and the last scan is older than a short interval.
+ * scan of every recent repository runs when a list of them opens and the last
+ * scan is older than a short interval, or on a long focus cadence while such a
+ * list is on screen.
  */
 export const ACTIVE_GROUP_FOCUS_REFRESH_INTERVAL_MS = 30_000;
 export const ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS = 5 * 60_000;

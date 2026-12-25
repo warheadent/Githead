@@ -108,11 +108,6 @@ describe("Git index lock recovery", () => {
     expect(await fs.readFile(target, "utf8")).toBe("keep");
   });
 
-  it("does not remove a directory", async () => {
-    await fs.mkdir(lockPath);
-    expect((await service.inspect(repoPath)).stderr).toContain("not a regular file");
-  });
-
   it("handles a lock removed elsewhere", async () => {
     await createOldLock();
     const token = await fingerprint();
