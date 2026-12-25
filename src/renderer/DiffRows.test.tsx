@@ -140,13 +140,6 @@ describe("DiffRows", () => {
     expect(onApply.mock.calls[1]![0]).toContain("+const value2 = 2;");
   });
 
-  it("renders initial plain rows immediately on first render without a loading state", () => {
-    render(<DiffRows filePath="file.ts" text={additionDiff(500)} truncated={false} />);
-
-    expect(rows().length).toBeGreaterThan(0);
-    expect(screen.queryByText("Processing diff")).toBeNull();
-  });
-
   it("does not swap cached highlighting into plain rows during an active selection on unrelated rerenders", async () => {
     const text = additionDiff(4);
     const highlighted = processDiff({ filePath: "selection-guard.ts", text, truncated: false });

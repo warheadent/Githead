@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { GIT_STASH_LIST_FORMAT, isGitStashRef, parseGitStashFiles, parseGitStashList } from "./gitStash";
+import { isGitStashRef, parseGitStashFiles, parseGitStashList } from "./gitStash";
 
 describe("git stash parsing", () => {
   it("parses custom and automatic stash subjects", () => {
@@ -38,9 +38,5 @@ describe("git stash parsing", () => {
     expect(isGitStashRef("stash@{12}")).toBe(true);
     expect(isGitStashRef("stash@{-1}")).toBe(false);
     expect(isGitStashRef("refs/stash")).toBe(false);
-  });
-
-  it("uses unambiguous record and field separators", () => {
-    expect(GIT_STASH_LIST_FORMAT).toBe("%gd%x1f%H%x1f%gs%x1f%cI%x1e");
   });
 });

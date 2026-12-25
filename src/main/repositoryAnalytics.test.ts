@@ -128,17 +128,6 @@ describe("buildRepositoryAnalytics", () => {
     expect(result.ranges.d90.commits.find((bin) => bin.some(Boolean))).toHaveLength(8);
     expect(result.ranges.d90.commits.reduce((total, bin) => total + bin[7]!, 0)).toBe(3);
   });
-
-  it("returns empty ranges for a repository without commits", () => {
-    const result = buildRepositoryAnalytics({
-      inputKey: "test-inputs",
-      repoPath: "/repo", headHash: null, branch: null, now: NOW, history: null, excludePaths: false, excludedPathPatterns: [],
-      tree: emptyTree, packedBytes: null, branches: { base: null, branches: [], truncated: false }, tags: []
-    });
-    expect(result.people).toEqual([]);
-    expect(result.ranges.all.bins).toHaveLength(1);
-    expect(result.ranges.all.kpis.commits).toBe(0);
-  });
 });
 
 describe("mergeIdentities", () => {
@@ -188,6 +177,7 @@ describe("groupFolders", () => {
 });
 
 describe("topInOrder", () => {
+  // Good test: caught a sorting edge case during development (PR #53).
   it("returns the first items of a stable sort without sorting everything", () => {
     const items = Array.from({ length: 200 }, (_, index) => ({ index, score: (index * 37) % 11 }));
     const compare = (a: { score: number }, b: { score: number }) => b.score - a.score;

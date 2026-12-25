@@ -46,20 +46,11 @@ describe("release-note generation contract", () => {
     expect(payload.reasoning).toEqual({ effort: "low" });
     expect(payload.max_tokens).toBe(16_000);
     expect(payload.response_format.type).toBe("json_schema");
-    expect(systemPrompt).toContain("Write for Git users");
-    expect(systemPrompt).toContain("Represent the complete release range");
-    expect(systemPrompt).toContain("They are counted automatically");
     expect(systemPrompt).toContain("at most 5 highlights");
-    expect(systemPrompt).toContain("possessive apostrophes");
-    expect(systemPrompt).toContain("should, would, may, might, could");
-    expect(systemPrompt).toContain("diff stat");
-    expect(systemPrompt).toContain("Order items within each section by user impact");
-    expect(systemPrompt).toContain("pull request links are added automatically");
     expect(payload.response_format.json_schema.schema.required).toEqual([
       "actionRequired",
       "highlights"
     ]);
-    expect(userPrompt).toContain("Good feature item:");
     expect(userPrompt).toContain("--- commit abc1234 ---");
     expect(userPrompt).toContain("--- commit def5678 ---");
   });

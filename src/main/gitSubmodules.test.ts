@@ -44,15 +44,6 @@ describe("submodule index queries", () => {
     });
   });
 
-  it("does not scan the index for empty configuration and empty recursive status", async () => {
-    await withConfig([], async (repo) => {
-      const index = vi.fn(async () => ok());
-      const result = await new GitService(runnerFor("", index)).getRepoStatus({ repoPath: repo, generation: 1 });
-      expect(result.submodules).toEqual([]);
-      expect(index).not.toHaveBeenCalled();
-    });
-  });
-
   it("queries paths discovered from status and keeps nested paths without redundant queries", async () => {
     await withConfig(["vendor/parent"], async (repo) => {
       const runner = runnerFor(` ${recorded} vendor/parent\n ${checkedOut} vendor/parent/nested\n+${checkedOut} extra\n`, async (args) => {

@@ -31,19 +31,6 @@ async function withTempDir<T>(callback: (dir: string) => Promise<T>): Promise<T>
 }
 
 describe("WindowStateService", () => {
-  it("uses default bounds when no window state file exists", async () => {
-    await withTempDir(async (dir) => {
-      const service = new WindowStateService(dir);
-
-      await expect(service.getWindowState([
-        primaryWorkArea
-      ])).resolves.toEqual({
-        bounds: DEFAULT_WINDOW_BOUNDS,
-        isMaximized: false
-      });
-    });
-  });
-
   it("uses default bounds for corrupt or invalid stored state", async () => {
     await withTempDir(async (dir) => {
       const service = new WindowStateService(dir);

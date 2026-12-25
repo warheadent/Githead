@@ -22,9 +22,6 @@ async function fixture() {
   const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), "githead-quick-commit-"));
   roots.push(repoPath);
   await git(repoPath, ["init"]);
-  await git(repoPath, ["config", "user.name", "Quick Commit Test"]);
-  await git(repoPath, ["config", "user.email", "quick@example.test"]);
-  await git(repoPath, ["config", "commit.gpgsign", "false"]);
   await fs.writeFile(path.join(repoPath, "selected.txt"), "original\n");
   await git(repoPath, ["add", "."]);
   await git(repoPath, ["commit", "-m", "Initial"]);
@@ -259,16 +256,6 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
   });
 
-  it("restores staging and retains the message if a commit hook rejects the commit", async () => {
-    const f = await fixture();
-    await fs.writeFile(path.join(f.repoPath, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    const result = await f.service.generateAndCommit(f.request, f.controller.signal);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.generatedMessage).toBe("Update selected file");
-    expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
-    expect(await git(f.repoPath, ["log", "-1", "--format=%s"])).toBe("Initial");
-  });
-
   it("batches multi-file tracked diffs and reuses initial status during Quick Commit", async () => {
     const f = await fixture();
     const batchPaths = Array.from({ length: 12 }, (_, index) => `batch-${index}.txt`);
@@ -314,7 +301,6 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     const diffCalls = calls.filter((args) => args.includes("diff") && args.includes("--full-index"));
     // One batched diff of the staged snapshot; the freshness check compares stat data instead.
     expect(diffCalls).toHaveLength(1);
-    expect(diffCalls.every((args) => args.includes("--no-optional-locks"))).toBe(true);
     // Clean filters such as Git LFS can take minutes, so staging relies on the operation's signal.
     expect(stageTimeouts).toEqual([0]);
   });

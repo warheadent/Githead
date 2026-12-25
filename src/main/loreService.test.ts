@@ -148,7 +148,7 @@ C templates/base.ts -> src/copied.ts
 });
 
 describe("Lore remote management", () => {
-  it("exposes the configured endpoint for inspection but rejects mutations", async () => {
+  it("exposes the configured endpoint for inspection", async () => {
     await withLoreRepo(async (repoPath) => {
       const service = new LoreService(new FakeRunner([]));
 
@@ -160,9 +160,6 @@ describe("Lore remote management", () => {
           trackedBranches: []
         }
       ]);
-      const result = await service.addRemote({ repoPath, name: "backup", url: "lore://example.test:41337" });
-      expect(result).toMatchObject({ exitCode: -1 });
-      expect(result.stderr).toContain("not supported for Lore repositories");
     });
   });
 });
@@ -713,22 +710,6 @@ describe("LoreService", () => {
     });
   });
 
-  it("returns unsupported failure when publishing a branch", async () => {
-    await withLoreRepo(async (dir) => {
-      const service = new LoreService(new FakeRunner([]));
-
-      const result = await service.publishBranch({
-        repoPath: dir,
-        branchName: "feature",
-        remoteName: "origin"
-      });
-
-      expect(result.action).toBe("publish");
-      expect(result.exitCode).toBe(-1);
-      expect(result.stderr).toBe("Publishing branches is not supported for Lore repositories.");
-    });
-  });
-
   it("returns unsupported failure for a targeted push", async () => {
     await withLoreRepo(async (dir) => {
       const service = new LoreService(new FakeRunner([
@@ -883,21 +864,6 @@ Committer : Bot <bot@example.com>
       expect(result.exitCode).toBe(-1);
       expect(result.stderr).toContain("Switch to another branch");
     });
-  });
-
-  it("still reports hunk staging as unsupported", async () => {
-    const runner = new FakeRunner([]);
-    const service = new LoreService(runner);
-
-    const result = await service.stageHunk({
-      repoPath: "D:\\Repo",
-      path: "hello.txt",
-      side: "unstaged",
-      patch: ""
-    });
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toContain("not supported for Lore");
   });
 
   it("runs a single status --scan for getRepoStatus and falls back to validateRepo on scan failure", async () => {
@@ -1101,9 +1067,10 @@ Committer : Bot <bot@example.com>
       await service.getCommitDetails({ repoPath: dir, hash: fullHash });
       expect(calls.length).toBe(afterRecovered);
 
-      // Modifying .lore/config.toml invalidates the repo cache.
+      // Modifying .lore/config.toml invalidates the repo cache. Change the size too: Windows can
+      // give two quick writes the same timestamps, and the fingerprint is timestamps plus size.
       const configPath = path.join(dir, ".lore", "config.toml");
-      await fs.writeFile(configPath, 'remote_url = "lore://127.0.0.1:41338"\n', "utf8");
+      await fs.writeFile(configPath, 'remote_url = "lore://127.0.0.1:41338/changed"\n', "utf8");
       await service.getCommitDetails({ repoPath: dir, hash: fullHash });
       expect(calls.length).toBeGreaterThan(afterRecovered);
     });

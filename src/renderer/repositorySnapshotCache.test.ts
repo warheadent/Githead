@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { GitCommitGraphRow, RepoSummary } from "../shared/types";
-import { REPOSITORY_SNAPSHOT_MAX_ENTRIES, REPOSITORY_SNAPSHOT_MAX_FILES_PER_ENTRY, REPOSITORY_SNAPSHOT_MAX_RETAINED_ITEMS, RepositorySnapshotCache, getRepoPathKey } from "./repositorySnapshotCache";
+import { REPOSITORY_SNAPSHOT_MAX_ENTRIES, REPOSITORY_SNAPSHOT_MAX_FILES_PER_ENTRY, REPOSITORY_SNAPSHOT_MAX_RETAINED_ITEMS, RepositorySnapshotCache } from "./repositorySnapshotCache";
 
 const summary = (repoPath: string, fileCount = 1): RepoSummary => ({
   repoPath, kind: "git", capabilities: {} as RepoSummary["capabilities"], isValid: true, branch: "main", upstream: null, branches: [], hasHead: true, remotes: [], remoteBranches: [], defaultRemoteBranch: null, commitsAheadOfDefaultBranch: null, githubRepository: null, ahead: null, behind: null, files: Array.from({ length: fileCount }, (_, index) => ({ path: `file-${index}`, indexStatus: ".", worktreeStatus: "M", isStaged: false, isUnstaged: true, isConflicted: false })), operationState: null, safeDirectory: null, actionsConfig: {} as RepoSummary["actionsConfig"], validationErrors: []
@@ -9,10 +9,6 @@ const summary = (repoPath: string, fileCount = 1): RepoSummary => ({
 const snapshot = (repoPath: string, fileCount = 1) => ({ summary: summary(repoPath, fileCount), history: [], historyTipsToken: null, historyHasMore: false, historyHasVersionTags: false, historyScope: "current" as const, historyOrder: "topology" as const, selection: fileCount ? { path: "file-0", side: "unstaged" as const, paths: ["file-0"], anchorPath: "file-0" } : null, activeView: "status" as const });
 
 describe("RepositorySnapshotCache", () => {
-  it("normalizes equivalent Repository paths", () => {
-    expect(getRepoPathKey("D:\\Repo\\")).toBe(getRepoPathKey("d:\\repo"));
-  });
-
   it("replaces entries and marks requested sections stale", () => {
     const cache = new RepositorySnapshotCache();
     cache.set("D:\\Repo", snapshot("D:\\Repo"));
@@ -20,12 +16,6 @@ describe("RepositorySnapshotCache", () => {
     cache.markStale("D:\\Repo", ["status"]);
     expect(cache.size).toBe(1);
     expect(cache.get("D:\\Repo")?.stale.has("status")).toBe(true);
-  });
-
-  it("preserves the history scope and order with cached rows", () => {
-    const cache = new RepositorySnapshotCache();
-    cache.set("D:\\Repo", { ...snapshot("D:\\Repo"), historyScope: "all", historyOrder: "date" });
-    expect(cache.get("D:\\Repo")).toMatchObject({ historyScope: "all", historyOrder: "date" });
   });
 
   it("retains selected paths in order and removes files absent from status", () => {

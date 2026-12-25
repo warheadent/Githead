@@ -1063,6 +1063,26 @@ ipcMain.handle(IPC_CHANNELS.commitWithRemoteCheck, async (event, request: Coordi
   );
 });
 
+// Read access never blocks or fails an operation the user starts meanwhile. The
+// check is only a head start, so an untrusted repository, a cancellation, or a
+// failure ends it quietly and the commit checks the remote itself.
+ipcMain.handle(IPC_CHANNELS.prepareRemoteCheck, async (event, request: CoordinatedRequest<{ repoPath: string }>): Promise<void> => {
+  const { resolveScopePath: _scope, ...options } = repositoryOperationOptions(event, request.operationId, request.repoPath);
+  await runCoordinatedRepositoryOperation(
+    repositoryOperations,
+    processRunner,
+    { ...options, access: "read" },
+    (signal) => processLanes.runInBackground(async () => {
+      const settings = await getAppSettingsService().getSettings();
+      if (!requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)) return;
+      if (await vcsRouter.resolveKind(request.repoPath) !== "git" || !await isTrustedRepo(request.repoPath)) return;
+      signal.throwIfAborted();
+      await gitService.prepareRemoteCheck(request.repoPath, remoteCheckLeaseDurationMs(settings));
+    }),
+    () => undefined
+  ).catch(() => undefined);
+});
+
 ipcMain.handle(IPC_CHANNELS.commitAndPush, async (event, request: CoordinatedRequest<GitCommitRequest>) => {
   // Only an already-created GitHub service can hold cached History insights.
   return forgetUnpublishedHistoryAfterPush(githubService, request.repoPath, runTrustedExclusiveRepositoryOperation(
