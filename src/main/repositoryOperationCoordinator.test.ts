@@ -60,6 +60,27 @@ describe("RepositoryOperationCoordinator", () => {
     expect(coordinator.isRunning(repoPath)).toBe(false);
   });
 
+  it("reports recent writes from any scope, but not reads", async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new RepositoryOperationCoordinator();
+      await coordinator.run({ ...operationOptions("read", "Repo"), access: "read" }, async () => {
+        expect(coordinator.wroteWithin(1_000)).toBe(false);
+      });
+      expect(coordinator.wroteWithin(1_000)).toBe(false);
+      const write = { ...operationOptions("write", "Worktree"), resolveScopePath: async () => path.resolve("Shared") };
+      await coordinator.run(write, async () => {
+        expect(coordinator.wroteWithin(1_000)).toBe(true);
+      });
+      vi.advanceTimersByTime(999);
+      expect(coordinator.wroteWithin(1_000)).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(coordinator.wroteWithin(1_000)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("applies access conflicts after resolving linked worktree scopes", async () => {
     const coordinator = new RepositoryOperationCoordinator();
     const commonDir = path.resolve("Shared", ".git");
