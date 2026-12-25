@@ -32,8 +32,14 @@ export class AsyncRecursiveWatcher extends EventEmitter {
   /** Resolves once the initial walk has finished (or the watcher closed). */
   readonly ready: Promise<void>;
   private readonly watchers = new Map<string, FSWatcher>();
-  private readonly pending: Array<{ relativePath: string; initial: boolean }> = [];
+  /** Watched directories by parent, so a subtree is found without scanning every watch. */
+  private readonly children = new Map<string, Set<string>>();
+  private readonly pending: Array<{ relativePath: string; watcher: FSWatcher | undefined; initial: boolean; replaced: boolean }> = [];
   private active = 0;
+  private unreconciled: string[] = [];
+  private reconciling = false;
+  /** Directories whose watch may follow a directory that is no longer at this path. */
+  private readonly suspects = new Set<string>();
   private closed = false;
   private resolveReady: (() => void) | null = null;
 
@@ -56,7 +62,10 @@ export class AsyncRecursiveWatcher extends EventEmitter {
     this.closed = true;
     for (const watcher of this.watchers.values()) closeQuietly(watcher);
     this.watchers.clear();
+    this.children.clear();
     this.pending.length = 0;
+    this.unreconciled = [];
+    this.suspects.clear();
     this.settleReady();
     this.emit("close");
   }
@@ -91,14 +100,23 @@ export class AsyncRecursiveWatcher extends EventEmitter {
       this.emit("error", error);
     });
     this.watchers.set(relativePath, watcher);
+    if (!relativePath) return;
+    const parent = parentOf(relativePath);
+    const siblings = this.children.get(parent);
+    if (siblings) siblings.add(relativePath);
+    else this.children.set(parent, new Set([relativePath]));
   }
 
   /** Returns false when the directory vanished before it could be watched. */
   private tryWatchDirectory(relativePath: string): boolean {
+    const previous = this.watchers.get(relativePath);
     try {
       this.watchDirectory(relativePath);
+      // Closed last: both share one OS watch if the directory is the same, so no event is lost.
+      if (previous) closeQuietly(previous);
       return true;
     } catch (error) {
+      this.forget(relativePath);
       if (isMissingPathError(error as NodeJS.ErrnoException)) return false;
       // For example ENOSPC when the inotify watch limit is reached.
       this.emit("error", error);
@@ -117,18 +135,45 @@ export class AsyncRecursiveWatcher extends EventEmitter {
     const relativePath = joinRelative(directory, filename.toString());
     if (this.options.ignore?.(relativePath)) return;
     this.listener(eventType, relativePath);
-    if (eventType === "rename") void this.reconcile(relativePath);
+    if (eventType !== "rename") return;
+    // Already watched, so it was removed or moved, and another directory may be there now.
+    if (this.watchers.has(relativePath)) this.suspects.add(relativePath);
+    else this.unreconciled.push(relativePath);
+    void this.pumpReconcile();
+  }
+
+  /**
+   * Checks entries one at a time, in the order reported. A large delete reports
+   * tens of thousands at once, which would otherwise block the main process.
+   * Suspects go first: once a removed directory is forgotten, the entries
+   * reported below it need no check.
+   */
+  private async pumpReconcile(): Promise<void> {
+    if (this.reconciling) return;
+    this.reconciling = true;
+    try {
+      for (let next = 0; next < this.unreconciled.length || this.suspects.size; ) {
+        const [suspect] = this.suspects;
+        if (suspect !== undefined) this.suspects.delete(suspect);
+        const relativePath = suspect ?? this.unreconciled[next++]!;
+        // Without a watched parent the entry is gone, or is found when its parent is scanned.
+        if (this.watchers.has(parentOf(relativePath))) await this.reconcile(relativePath, suspect !== undefined);
+      }
+    } finally {
+      this.unreconciled = [];
+      this.reconciling = false;
+    }
   }
 
   /** A rename means an entry appeared, vanished, or changed type. */
-  private async reconcile(relativePath: string): Promise<void> {
+  private async reconcile(relativePath: string, suspect: boolean): Promise<void> {
     let isDirectory: boolean | null;
     try {
       isDirectory = (await lstat(path.join(this.root, relativePath))).isDirectory();
     } catch {
       isDirectory = null;
     }
-    if (this.closed) return;
+    if (this.closed || !this.watchers.has(parentOf(relativePath))) return;
     if (this.options.ignore?.(relativePath)) {
       if (this.watchers.has(relativePath)) this.forget(relativePath);
       return;
@@ -138,20 +183,22 @@ export class AsyncRecursiveWatcher extends EventEmitter {
       if (watched) this.forget(relativePath);
       return;
     }
-    if (watched || !this.tryWatchDirectory(relativePath)) return;
-    this.enqueue(relativePath, false);
+    if ((watched && !suspect) || !this.tryWatchDirectory(relativePath)) return;
+    this.enqueue(relativePath, false, suspect);
   }
 
-  private enqueue(relativePath: string, initial: boolean): void {
-    this.pending.push({ relativePath, initial });
+  private enqueue(relativePath: string, initial: boolean, replaced = false): void {
+    this.pending.push({ relativePath, watcher: this.watchers.get(relativePath), initial, replaced });
     this.pump();
   }
 
   private pump(): void {
     while (!this.closed && this.active < SCAN_CONCURRENCY && this.pending.length) {
       const job = this.pending.pop()!;
+      // Forgotten since it was queued; if it is watched again, that queued its own scan.
+      if (this.watchers.get(job.relativePath) !== job.watcher) continue;
       this.active += 1;
-      void this.scan(job.relativePath, job.initial).finally(() => {
+      void this.scan(job.relativePath, job.initial, job.replaced).finally(() => {
         this.active -= 1;
         this.pump();
         if (!this.active && !this.pending.length) this.settleReady();
@@ -159,7 +206,7 @@ export class AsyncRecursiveWatcher extends EventEmitter {
     }
   }
 
-  private async scan(directory: string, initial: boolean): Promise<void> {
+  private async scan(directory: string, initial: boolean, replaced: boolean): Promise<void> {
     if (this.closed || !this.watchers.has(directory)) return;
     if (directory && this.options.ignore?.(directory)) {
       this.forget(directory);
@@ -171,7 +218,7 @@ export class AsyncRecursiveWatcher extends EventEmitter {
     } catch (error) {
       if (this.closed || !this.watchers.has(directory)) return;
       if (isMissingPathError(error as NodeJS.ErrnoException)) {
-        if (directory) this.forget(directory);
+        if (directory) this.recheck(directory);
         else this.emit("error", error);
       } else {
         this.emit("error", error);
@@ -181,6 +228,10 @@ export class AsyncRecursiveWatcher extends EventEmitter {
     // The directory may have been removed or the watcher closed meanwhile.
     if (this.closed || !this.watchers.has(directory)) return;
     const ignore = this.options.ignore;
+    if (replaced) {
+      const found = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => joinRelative(directory, entry.name)));
+      for (const child of this.children.get(directory) ?? []) if (!found.has(child)) this.recheck(child);
+    }
     for (const entry of entries) {
       if (this.closed) return;
       const relativePath = joinRelative(directory, entry.name);
@@ -190,30 +241,27 @@ export class AsyncRecursiveWatcher extends EventEmitter {
         if (ignore?.(relativePath)) continue;
       }
       if (!initial) this.listener("rename", relativePath);
-      if (!isDirectory || this.watchers.has(relativePath)) continue;
-      if (this.tryWatchDirectory(relativePath)) this.enqueue(relativePath, initial);
+      if (!isDirectory || (this.watchers.has(relativePath) && !replaced)) continue;
+      if (this.tryWatchDirectory(relativePath)) this.enqueue(relativePath, initial, replaced);
     }
   }
 
+  /** A listing can be outdated by the time it arrives, so look again instead of forgetting. */
+  private recheck(directory: string): void {
+    this.suspects.add(directory);
+    void this.pumpReconcile();
+  }
+
   private forget(relativePath: string): void {
-    const prefix = relativePath + path.sep;
-    for (const [key, watcher] of this.watchers) {
-      if (key === relativePath || key.startsWith(prefix)) {
-        closeQuietly(watcher);
-        this.watchers.delete(key);
-      }
+    this.children.get(parentOf(relativePath))?.delete(relativePath);
+    const subtree = [relativePath];
+    for (const directory of subtree) {
+      for (const child of this.children.get(directory) ?? []) subtree.push(child);
+      this.children.delete(directory);
+      const watcher = this.watchers.get(directory);
+      if (watcher) closeQuietly(watcher);
+      this.watchers.delete(directory);
     }
-    if (this.pending.length) {
-      let write = 0;
-      for (let read = 0; read < this.pending.length; read++) {
-        const job = this.pending[read]!;
-        if (job.relativePath !== relativePath && !job.relativePath.startsWith(prefix)) {
-          this.pending[write++] = job;
-        }
-      }
-      this.pending.length = write;
-    }
-    if (!this.active && !this.pending.length) this.settleReady();
   }
 
   private settleReady(): void {
@@ -225,6 +273,10 @@ export class AsyncRecursiveWatcher extends EventEmitter {
 
 function joinRelative(directory: string, name: string): string {
   return directory ? directory + path.sep + name : name;
+}
+
+function parentOf(relativePath: string): string {
+  return relativePath.slice(0, Math.max(0, relativePath.lastIndexOf(path.sep)));
 }
 
 function normalizeRelativeWatchPath(relativePath: string): string {
