@@ -107,8 +107,10 @@ export function unattendedRemoteEnvironment(
   // GIT_SSH names a program that takes no extra options.
   if (!configuredCommand && baseEnv.GIT_SSH) return null;
   const command = configuredCommand || "ssh";
-  if (!/^(?:auto|ssh)$/iu.test(variant) || !isOpenSshCommand(command)) return null;
-  return { ...env, GIT_SSH_COMMAND: `${command} -o BatchMode=yes` };
+  const program = openSshProgram(command);
+  if (!/^(?:auto|ssh)$/iu.test(variant) || !program) return null;
+  // SSH keeps the first value it reads for an option, so ours goes before the user's.
+  return { ...env, GIT_SSH_COMMAND: `${program} -o BatchMode=yes${command.slice(program.length)}` };
 }
 
 function remoteTransport(url: string): "plain" | "ssh" | "other" {
@@ -120,8 +122,9 @@ function remoteTransport(url: string): "plain" | "ssh" | "other" {
   return /^[^/\\]+:/u.test(url) ? "ssh" : "plain";
 }
 
-function isOpenSshCommand(command: string): boolean {
-  const match = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/u.exec(command);
+/** The leading program of an SSH command as written, with any quotes, or null when it is not OpenSSH. */
+function openSshProgram(command: string): string | null {
+  const match = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))(?=\s|$)/u.exec(command);
   const program = match?.[1] ?? match?.[2] ?? match?.[3] ?? "";
-  return /^ssh(?:\.exe)?$/iu.test(program.split(/[\\/]/u).at(-1) ?? "");
+  return match && /^ssh(?:\.exe)?$/iu.test(program.split(/[\\/]/u).at(-1) ?? "") ? match[0] : null;
 }

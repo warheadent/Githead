@@ -69,9 +69,10 @@ describe("unattended remote environment", () => {
 
   it.each([
     [{}, {}, "ssh -o BatchMode=yes"],
-    [{ command: "ssh -i ~/.ssh/work" }, {}, "ssh -i ~/.ssh/work -o BatchMode=yes"],
+    [{ command: "ssh -i ~/.ssh/work" }, {}, "ssh -o BatchMode=yes -i ~/.ssh/work"],
+    [{ command: "ssh -o BatchMode=no" }, {}, "ssh -o BatchMode=yes -o BatchMode=no"],
     [{ command: "\"C:/Program Files/OpenSSH/ssh.exe\"" }, {}, "\"C:/Program Files/OpenSSH/ssh.exe\" -o BatchMode=yes"],
-    [{ command: "ssh -4" }, { GIT_SSH_COMMAND: "/opt/ssh -6" }, "/opt/ssh -6 -o BatchMode=yes"]
+    [{ command: "ssh -4" }, { GIT_SSH_COMMAND: "/opt/ssh -6" }, "/opt/ssh -o BatchMode=yes -6"]
   ])("runs SSH in batch mode with %j and %j", (config, env, expected) => {
     for (const url of ["git@example.test:app.git", "ssh://git@example.test/app.git"]) {
       expect(unattendedRemoteEnvironment(url, config, env)?.GIT_SSH_COMMAND).toBe(expected);
