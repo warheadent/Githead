@@ -71,6 +71,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -7940,6 +7941,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     void reorderRepositories(repoPaths);
   }, [reorderRepositories]);
 
+  const openRemoteFromSwitcher = useCallback((repoPath: string): void => {
+    void openRepositoryRemote(repoPath);
+  }, [openRepositoryRemote]);
+
   // Row actions of the switcher's repository rows. Their dialogs mount beside the workspace dialogs, never inside the
   // switcher, and every action that opens one closes the switcher first.
   const switcherRepositoryActions = useRepositoryRowActions({
@@ -7950,7 +7955,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     onRemove: removeRepositoryFromSwitcher,
     onRecover: recoverRecentRepo,
     onShowInExplorer: showRepositoryInExplorerFromSwitcher,
-    onOpenRemote: (repoPath) => { void openRepositoryRemote(repoPath); },
+    onOpenRemote: openRemoteFromSwitcher,
     onOpenRepositorySettings: setRepositorySettingsPath,
     onRemoveWorktree: removeWorktreeFromSwitcher,
     onReorder: reorderRepositoriesFromSwitcher,
@@ -10824,7 +10829,7 @@ function StatusView({
   const discardCurrent = Boolean(discardTarget && !discardError && !discardChecking);
   const repoPath = summary?.repoPath ?? "";
   const repositoryKind = summary?.kind;
-  const handleContextAction = useCallback((file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, explicitPaths?: string[]): void => {
+  const runContextAction = (file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, explicitPaths?: string[]): void => {
     const paths = explicitPaths ?? getContextActionPaths(matchingSelection, file, side);
     if (kind === "revert") {
       // A mixed selection discards the files that can be discarded and leaves the rest.
@@ -10840,7 +10845,12 @@ function StatusView({
       if (kind === "toggle-stage") expectSelectionMove(side === "staged" ? "unstaged" : "staged", paths);
       onContextAction(file, side, kind, paths);
     }
-  }, [expectSelectionMove, matchingSelection, onContextAction, repoPath, repositoryKind, repositoryStatusVersion, stagedFiles, unstagedFiles]);
+  };
+  // The rows get one function that never changes, so a new selection or status version does not render them all.
+  // It always runs the action of the latest committed render.
+  const runContextActionRef = useRef(runContextAction);
+  useLayoutEffect(() => { runContextActionRef.current = runContextAction; });
+  const handleContextAction = useCallback<typeof runContextAction>((...args) => runContextActionRef.current(...args), []);
   const selectedFile = selection
     ? (selection.side === "staged" ? stagedFiles : unstagedFiles).find((file) => file.path === selection.path) ?? null
     : null;
@@ -11190,9 +11200,12 @@ const FileGroup = memo(function FileGroup({
     }
     return files.map((file) => file.path);
   }, [files, treeRows, viewMode]);
-  const selectVisibleFile = (file: GitStatusFile, selectedSide: GitDiffSide, modifiers: FileSelectionModifiers): void => {
-    onSelectFile(file, selectedSide, { ...modifiers, orderedPaths });
-  };
+  // Read when a row is used, so filtering the list does not render the rows that stay.
+  const orderedPathsRef = useRef(orderedPaths);
+  useLayoutEffect(() => { orderedPathsRef.current = orderedPaths; }, [orderedPaths]);
+  const selectVisibleFile = useCallback((file: GitStatusFile, selectedSide: GitDiffSide, modifiers: FileSelectionModifiers): void => {
+    onSelectFile(file, selectedSide, { ...modifiers, orderedPaths: orderedPathsRef.current });
+  }, [onSelectFile]);
   const navigateToFile = (file: GitStatusFile, event: KeyboardEvent<HTMLDivElement>): void => {
     if (!event.ctrlKey && !event.metaKey) {
       selectVisibleFile(file, side, { extendRange: event.shiftKey, selectAll: false, toggle: false });
@@ -11497,24 +11510,7 @@ function StatusTruncationNotice({ truncation }: { truncation: GitStatusTruncatio
   );
 }
 
-function FileRow({
-  file,
-  side,
-  selected,
-  selectedCount,
-  stageCount,
-  discardCount,
-  disabled,
-  recoveryMode,
-  onSelectFile,
-  onOpenFile,
-  onStageFiles,
-  onUnstageFiles,
-  onContextAction,
-  treeLevel,
-  virtualIndex,
-  virtualRowProps
-}: {
+interface FileRowProps {
   file: GitStatusFile;
   side: GitDiffSide;
   selected: boolean;
@@ -11532,7 +11528,33 @@ function FileRow({
   treeLevel?: number | undefined;
   virtualIndex?: number;
   virtualRowProps?: VirtualRowProps;
-}): ReactNode {
+}
+
+/** Compares every prop, so a new one cannot be missed. The list builds a new position object each time, so that one is compared by value. */
+function areFileRowPropsEqual(previous: FileRowProps, next: FileRowProps): boolean {
+  return (Object.keys(next) as Array<keyof FileRowProps>).every((key) => key === "virtualRowProps"
+    ? Boolean(previous.virtualRowProps && next.virtualRowProps && areVirtualRowPropsEqual(previous.virtualRowProps, next.virtualRowProps))
+    : Object.is(previous[key], next[key]));
+}
+
+const FileRow = memo(function FileRow({
+  file,
+  side,
+  selected,
+  selectedCount,
+  stageCount,
+  discardCount,
+  disabled,
+  recoveryMode,
+  onSelectFile,
+  onOpenFile,
+  onStageFiles,
+  onUnstageFiles,
+  onContextAction,
+  treeLevel,
+  virtualIndex,
+  virtualRowProps
+}: FileRowProps): ReactNode {
   const actionLabel = side === "unstaged" ? "Stage" : "Unstage";
   const deleted = isDeletedOnSide(file, side);
   // The row buttons act on this file only. A selected file moves its selection to the other side.
@@ -11663,7 +11685,7 @@ function FileRow({
       </ContextMenuContent>
     </ContextMenu>
   );
-}
+}, areFileRowPropsEqual);
 
 /**
  * A row hover action. It is out of the tab order: the row is one stop in the list, and the context
