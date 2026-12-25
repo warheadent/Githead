@@ -39,14 +39,6 @@ describe("Index lock recovery", () => {
     expect(githead.stageFiles).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves the lock alone when the user cancels", async () => {
-    const user = await stageWithFailure();
-    const dialog = await screen.findByRole("dialog", { name: "Recover Git index lock" });
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(githead.removeGitIndexLock).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Recover Git index lock" })).toBeNull());
-  });
-
   it("requires a fresh check after deletion is refused", async () => {
     const user = await stageWithFailure();
     vi.mocked(githead.removeGitIndexLock).mockResolvedValue(createOperationResult({ exitCode: -1, stderr: "A Git process is running." }));

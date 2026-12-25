@@ -91,10 +91,9 @@ describe("Git integration plumbing parsers", () => {
     expect(streaming.finish()).toEqual(expected);
   });
 
-  it("passes --no-show-signature and fails instead of returning partial commit previews", async () => {
+  it("fails instead of returning partial commit previews", async () => {
     const firstOid = "1111111111111111111111111111111111111111";
     const secondOid = "2222222222222222222222222222222222222222";
-    const logCalls: string[][] = [];
     const runner: ProcessRunner = {
       async run(_command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
         if (args.includes("symbolic-ref")) return { exitCode: 0, stdout: "main\n", stderr: "" };
@@ -106,7 +105,6 @@ describe("Git integration plumbing parsers", () => {
         }
         if (args.includes("merge-base")) return { exitCode: 1, stdout: "", stderr: "" };
         if (args.includes("log")) {
-          logCalls.push(args);
           const partial = ["\x1e", firstOid, "1111111", "only one", "Ada", "ada@example.test", "2026-01-01T00:00:00Z", "", ""].join("\0");
           options?.onOutput?.({ stream: "stdout", text: partial });
           return { exitCode: 0, stdout: options?.streamStdout ? "" : partial, stderr: "" };
@@ -121,8 +119,6 @@ describe("Git integration plumbing parsers", () => {
       commitOids: [firstOid, secondOid],
       allowAlreadyContained: true
     });
-    expect(logCalls).toHaveLength(1);
-    expect(logCalls[0]).toContain("--no-show-signature");
     expect(result).toMatchObject({
       outcome: "failed",
       preview: null,

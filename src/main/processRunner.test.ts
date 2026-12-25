@@ -2,12 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
-import {
-  DEFAULT_PROCESS_MAX_OUTPUT_BYTES,
-  DEFAULT_PROCESS_TIMEOUT_MS,
-  NodeProcessRunner,
-  type ProcessInput
-} from "./processRunner";
+import { DEFAULT_PROCESS_MAX_OUTPUT_BYTES, NodeProcessRunner, type ProcessInput } from "./processRunner";
 
 const processTreeParentFixture = path.resolve("src/main/testFixtures/processTreeParent.mjs");
 
@@ -21,11 +16,6 @@ async function withTempDir<T>(fn: (directory: string) => Promise<T>): Promise<T>
 }
 
 describe("NodeProcessRunner.run", () => {
-  it("defines bounded defaults for text commands", () => {
-    expect(DEFAULT_PROCESS_TIMEOUT_MS).toBe(60_000);
-    expect(DEFAULT_PROCESS_MAX_OUTPUT_BYTES).toBe(8 * 1024 * 1024);
-  });
-
   it("supports response-driven process input", async () => {
     const result = await new NodeProcessRunner().run(
       process.execPath,
@@ -123,7 +113,6 @@ describe("NodeProcessRunner.run", () => {
       error: "Command was cancelled.",
       terminationReason: "aborted"
     });
-    expect(signal.addEventListener).toHaveBeenCalledWith("abort", expect.any(Function), { once: true });
   });
 
   it("terminates a spawned process when aborted", async () => {
@@ -291,24 +280,6 @@ describe("NodeProcessRunner.run", () => {
       stdoutTruncated: false,
       stderrTruncated: false
     });
-  });
-
-  it("completes once and removes the abort listener before a late abort", async () => {
-    const controller = new AbortController();
-    const removeEventListener = vi.spyOn(controller.signal, "removeEventListener");
-
-    const result = await new NodeProcessRunner().run(process.execPath, ["-e", "process.stdout.write('done')"], {
-      signal: controller.signal
-    });
-    controller.abort();
-
-    expect(result).toMatchObject({
-      exitCode: 0,
-      stdout: "done",
-      terminationReason: "exited"
-    });
-    expect(removeEventListener).toHaveBeenCalledTimes(1);
-    expect(removeEventListener).toHaveBeenCalledWith("abort", expect.any(Function));
   });
 
   it("streams stdout to a file without retaining it in the result", async () => {

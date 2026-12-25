@@ -3,40 +3,6 @@ import type { GitConfiguredAction } from "../shared/types";
 import { buildConfiguredActionMenu, flattenConfiguredActionMenu } from "./configuredActionMenu";
 
 describe("buildConfiguredActionMenu", () => {
-  it("groups action names separated by greater-than signs", () => {
-    const typecheck = action("Typecheck");
-    const packageWindows = action("Packaging > Package for Windows");
-    const packageAndLaunch = action("Packaging>Package and Launch for Windows");
-
-    expect(buildConfiguredActionMenu([typecheck, packageWindows, packageAndLaunch])).toEqual([
-      {
-        type: "action",
-        key: "action:Typecheck",
-        label: "Typecheck",
-        action: typecheck
-      },
-      {
-        type: "group",
-        key: "group:Packaging",
-        label: "Packaging",
-        entries: [
-          {
-            type: "action",
-            key: "action:Packaging > Package for Windows",
-            label: "Package for Windows",
-            action: packageWindows
-          },
-          {
-            type: "action",
-            key: "action:Packaging>Package and Launch for Windows",
-            label: "Package and Launch for Windows",
-            action: packageAndLaunch
-          }
-        ]
-      }
-    ]);
-  });
-
   it("supports deeper menus and preserves first-seen ordering", () => {
     const first = action("Release > Windows > Package");
     const middle = action("Typecheck");

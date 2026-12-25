@@ -15,8 +15,6 @@ async function withRepo(run: (repo: string, git: (args: string[]) => string) => 
   const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: gitEnv });
   try {
     git(["init", "-q", "-b", "main"]);
-    git(["config", "user.email", "test@example.com"]);
-    git(["config", "user.name", "Test"]);
     await fs.writeFile(path.join(repo, "a.txt"), "a\n");
     await fs.writeFile(path.join(repo, "b.txt"), "b\n");
     git(["add", "."]);

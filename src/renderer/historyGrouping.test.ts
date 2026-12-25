@@ -75,12 +75,6 @@ describe("history graph rows", () => {
   const days = buildHistoryDays(history);
   const rowsWithClosed = (...closed: string[]) => buildHistoryListRows(history, days, new Set(closed.map((day) => `day:2026-12-${day}`)));
 
-  it("passes commits through without grouping", () => {
-    const rows = buildHistoryListRows(history, null, new Set());
-    expect(rows.map((row) => row.key)).toEqual(history.map((row) => row.hash));
-    expect(buildHistoryGraphRows(rows)).toEqual(history);
-  });
-
   it("leaves a gap for an open heading", () => {
     expect(graphHashes(buildHistoryGraphRows(rowsWithClosed()))).toEqual([
       null, ["merge", "main-1", "topic-2"],

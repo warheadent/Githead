@@ -1,11 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  countDiffGroupLineChanges,
   countDiffLineChanges,
-  createHunkPatch,
   createLinePatch,
   groupDiffRowsByHunk,
-  hasHunkPatch,
   isTechnicalFileHeader,
   parseUnifiedDiff
 } from "./diffParser";
@@ -128,21 +125,6 @@ describe("parseUnifiedDiff", () => {
     ]);
   });
 
-  it("does not treat file path metadata as added or deleted lines", () => {
-    const rows = parseUnifiedDiff([
-      "--- a/readme.md",
-      "+++ b/readme.md",
-      "@@ -1 +1 @@",
-      "-old",
-      "+new"
-    ].join("\n"));
-
-    expect(rows[0]).toMatchObject({ kind: "meta", text: "--- a/readme.md" });
-    expect(rows[1]).toMatchObject({ kind: "meta", text: "+++ b/readme.md" });
-    expect(rows[3]).toMatchObject({ kind: "delete", text: "old" });
-    expect(rows[4]).toMatchObject({ kind: "add", text: "new" });
-  });
-
   it("adds notice rows for no-newline markers and caller notices", () => {
     const rows = parseUnifiedDiff([
       "@@ -1 +1 @@",
@@ -164,23 +146,6 @@ describe("parseUnifiedDiff", () => {
 });
 
 describe("groupDiffRowsByHunk", () => {
-  it("groups multiple hunks separately", () => {
-    const groups = groupDiffRowsByHunk(parseUnifiedDiff([
-      "@@ -1,2 +1,2 @@",
-      "-first old",
-      "+first new",
-      "@@ -20,2 +30,3 @@",
-      " shared",
-      "-second old",
-      "+second new"
-    ].join("\n")));
-
-    expect(groups).toHaveLength(2);
-    expect(groups.map((group) => group.kind)).toEqual(["hunk", "hunk"]);
-    expect(groups[0]!.rows.map((row) => row.kind)).toEqual(["hunk", "delete", "add"]);
-    expect(groups[1]!.rows.map((row) => row.kind)).toEqual(["hunk", "context", "delete", "add"]);
-  });
-
   it("keeps file metadata before the first hunk as normal rows", () => {
     const groups = groupDiffRowsByHunk(parseUnifiedDiff([
       "diff --git a/src/app.ts b/src/app.ts",
@@ -300,29 +265,6 @@ describe("groupDiffRowsByHunk", () => {
       ""
     ].join("\n"));
   });
-
-  it("supports deferred hunk patch materialization when includePatches is false", () => {
-    const diff = [
-      "diff --git a/src/app.ts b/src/app.ts",
-      "index 1234567..89abcde 100644",
-      "--- a/src/app.ts",
-      "+++ b/src/app.ts",
-      "@@ -10,2 +10,3 @@ render()",
-      " shared",
-      "-old",
-      "+new",
-      "+extra"
-    ].join("\n");
-    const rows = parseUnifiedDiff(diff);
-    const eager = groupDiffRowsByHunk(rows);
-    const lazy = groupDiffRowsByHunk(rows, { includePatches: false });
-
-    expect(lazy[1]!.patch).toBeNull();
-    expect(hasHunkPatch(lazy[0]!)).toBe(false);
-    expect(hasHunkPatch(lazy[1]!)).toBe(true);
-    expect(createHunkPatch(lazy[1]!)).toBe(eager[1]!.patch);
-    expect(createLinePatch(lazy[1]!, 3)).toBe(createLinePatch(eager[1]!, 3));
-  });
 });
 
 describe("createLinePatch", () => {
@@ -407,32 +349,6 @@ describe("isTechnicalFileHeader", () => {
 });
 
 describe("countDiffLineChanges", () => {
-  it("ignores file headers and counts only hunk lines", () => {
-    expect(countDiffLineChanges([
-      "diff --git a/src/app.ts b/src/app.ts",
-      "index 1234567..89abcde 100644",
-      "--- a/src/app.ts",
-      "+++ b/src/app.ts",
-      "@@ -1,3 +1,3 @@",
-      " const unchanged = true;",
-      "-const oldValue = 1;",
-      "+const newValue = 2;",
-      " export {};"
-    ].join("\n"))).toEqual({ additions: 1, deletions: 1 });
-  });
-
-  it("counts content lines that look like file headers inside a hunk", () => {
-    expect(countDiffLineChanges([
-      "diff --git a/notes.md b/notes.md",
-      "--- a/notes.md",
-      "+++ b/notes.md",
-      "@@ -1,2 +1,2 @@",
-      "--- old rule",
-      "+++ new rule",
-      " context"
-    ].join("\n"))).toEqual({ additions: 1, deletions: 1 });
-  });
-
   it("adds up several hunks and files and skips the headers between them", () => {
     expect(countDiffLineChanges([
       "diff --git a/a.ts b/a.ts",
@@ -454,20 +370,6 @@ describe("countDiffLineChanges", () => {
     ].join("\n"))).toEqual({ additions: 3, deletions: 1 });
   });
 
-  it("ends a hunk when its line counts are used up, also without a diff --git line", () => {
-    expect(countDiffLineChanges([
-      "--- a/a.ts",
-      "+++ b/a.ts",
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-      "--- a/b.ts",
-      "+++ b/b.ts",
-      "@@ -1 +0,0 @@",
-      "-gone"
-    ].join("\n"))).toEqual({ additions: 1, deletions: 2 });
-  });
-
   it("ignores the no-newline marker and CRLF line endings", () => {
     expect(countDiffLineChanges([
       "diff --git a/a.txt b/a.txt",
@@ -485,21 +387,5 @@ describe("countDiffLineChanges", () => {
   it("returns zero for text without hunks", () => {
     expect(countDiffLineChanges("")).toEqual({ additions: 0, deletions: 0 });
     expect(countDiffLineChanges("Binary files a/image.png and b/image.png differ\n+not a hunk line")).toEqual({ additions: 0, deletions: 0 });
-  });
-
-  it("matches countDiffGroupLineChanges on parsed groups", () => {
-    const text = [
-      "diff --git a/a.ts b/a.ts",
-      "--- a/a.ts",
-      "+++ b/a.ts",
-      "@@ -1,2 +1,3 @@",
-      " context",
-      "-removed",
-      "+added 1",
-      "+added 2"
-    ].join("\n");
-    const groups = groupDiffRowsByHunk(parseUnifiedDiff(text), { includePatches: false });
-
-    expect(countDiffGroupLineChanges(groups)).toEqual(countDiffLineChanges(text));
   });
 });

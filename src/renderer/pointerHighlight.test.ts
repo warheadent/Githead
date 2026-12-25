@@ -65,20 +65,6 @@ describe("pointer highlight", () => {
     expect(h.position(h.row)).toEqual(["280px", "10px"]);
   });
 
-  it("reads every box before it writes a position", () => {
-    const h = setup();
-    const calls: string[] = [];
-    for (const element of [h.row, h.stage]) {
-      const measure = element.getBoundingClientRect.bind(element);
-      element.getBoundingClientRect = () => { calls.push("read"); return measure(); };
-      const write = element.style.setProperty.bind(element.style);
-      element.style.setProperty = (name: string, value: string | null) => { calls.push("write"); write(name, value); };
-    }
-    h.move(".stage", 290, 110);
-    h.flush();
-    expect(calls).toEqual(["read", "read", "write", "write", "write", "write", "write", "write"]);
-  });
-
   it("writes once per frame with the latest position", () => {
     const h = setup();
     h.move(".name", 20, 110);

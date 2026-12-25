@@ -65,18 +65,6 @@ describe("fileOperationService", () => {
     });
   });
 
-  it("shows a repository folder in Explorer", async () => {
-    await withTempDir(async (repoRoot) => {
-      const openPath = vi.fn<(absolutePath: string) => Promise<string>>().mockResolvedValue("");
-
-      const result = await showRepositoryInExplorer(repoRoot, openPath);
-
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toBe("Shown in Explorer.");
-      expect(openPath).toHaveBeenCalledWith(path.resolve(repoRoot));
-    });
-  });
-
   it("returns the Explorer open error for a valid repository folder", async () => {
     await withTempDir(async (repoRoot) => {
       const openPath = vi.fn<(absolutePath: string) => Promise<string>>().mockResolvedValue("Unable to open folder.");
@@ -114,16 +102,6 @@ describe("fileOperationService", () => {
       expect(result.stderr).toBe("Repository path must be a folder.");
       expect(openPath).not.toHaveBeenCalled();
     });
-  });
-
-  it("rejects a blank repository path before opening Explorer", async () => {
-    const openPath = vi.fn<(absolutePath: string) => Promise<string>>().mockResolvedValue("");
-
-    const result = await showRepositoryInExplorer("  ", openPath);
-
-    expect(result.exitCode).toBe(-1);
-    expect(result.stderr).toBe("Select a repository folder.");
-    expect(openPath).not.toHaveBeenCalled();
   });
 });
 

@@ -14,7 +14,10 @@ export default defineConfig({
     "process.env": "process.env",
     __SENTRY_DSN__: JSON.stringify(sentryBuildConfig.dsn),
     __SENTRY_ENVIRONMENT__: JSON.stringify(sentryBuildConfig.environment),
-    __SENTRY_RELEASE__: JSON.stringify(sentryBuildConfig.release)
+    __SENTRY_RELEASE__: JSON.stringify(sentryBuildConfig.release),
+    // Leaves out Sentry's tracing hooks for server libraries such as database clients.
+    // Githead uses none of those libraries and records no traces.
+    __SENTRY_CHANNEL_INJECTION__: "false"
   },
   build: {
     target: "node24",
@@ -23,6 +26,8 @@ export default defineConfig({
     sourcemap: buildSourceMaps,
     reportCompressedSize: false,
     minify: false,
+    // Bundled packages do not ship their own license files, so list them in one file.
+    license: { fileName: "third-party-licenses.md" },
     rollupOptions: {
       input: {
         bootstrap: path.resolve(__dirname, "src/main/bootstrap.ts"),
@@ -31,8 +36,10 @@ export default defineConfig({
         "process-host": path.resolve(__dirname, "src/main/processHost.ts"),
         "workspace-trust-preload": path.resolve(__dirname, "src/main/workspaceTrustPreload.ts")
       },
+      // Sentry is bundled on purpose. Loading its several hundred separate files
+      // took longer than the rest of the main process startup code.
       external: (id) =>
-        id === "electron" || id === "electron-updater" || id.startsWith("@sentry/") || nodeModules.has(id),
+        id === "electron" || id === "electron-updater" || nodeModules.has(id),
       output: {
         format: "cjs",
         entryFileNames: "[name].js",

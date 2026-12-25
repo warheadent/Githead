@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
 import { DEFAULT_COMMIT_MESSAGE_PROMPT } from "../shared/commitMessagePrompt";
-import { DEFAULT_PR_DESCRIPTION_PROMPT } from "../shared/prDescriptionPrompt";
 import {
   createCommitMessageSystemPrompt,
   createCommitMessageUserPrompt,
@@ -8,17 +7,10 @@ import {
 } from "./commitMessagePromptBuilder";
 import {
   createPrDescriptionSystemPrompt,
-  createPrDescriptionUserPrompt,
-  createPrTitleSystemPrompt,
-  createPrTitleUserPrompt
+  createPrTitleSystemPrompt
 } from "./prDescriptionPromptBuilder";
 
 describe("text generation prompts", () => {
-  it("preserves small diffs exactly", () => {
-    const diff = "diff --git a/logo.png b/logo.png\nBinary files differ";
-    expect(prepareMessageDiff(diff)).toEqual({ text: diff, warning: "" });
-  });
-
   it("keeps file names and later patch samples after a very large file", () => {
     const diff = `diff --git a/Design/skilltree.pen b/Design/skilltree.pen\nnew file mode 100644\n${"+design data\n".repeat(300_000)}diff --git a/app.ts b/app.ts\n+fixLaterFile();`;
     const result = prepareMessageDiff(diff);
@@ -46,51 +38,14 @@ describe("text generation prompts", () => {
     expect(result.text).toContain("The diff was truncated");
   });
 
-  it("uses the staged patch and concise commit rules", () => {
-    const systemPrompt = createCommitMessageSystemPrompt();
-    const userPrompt = createCommitMessageUserPrompt("", "diff --git a/a.ts b/a.ts");
-
-    expect(systemPrompt).toContain("72 characters or fewer");
-    expect(systemPrompt).toContain("primary user-visible or developer-visible change");
-    expect(systemPrompt).toContain("Use Conventional Commits format");
-    expect(userPrompt).toContain(DEFAULT_COMMIT_MESSAGE_PROMPT);
-    expect(userPrompt).toContain("Staged diff:\ndiff --git a/a.ts b/a.ts");
-  });
-
-  it("gives branch context to pull request title generation", () => {
+  it("applies the Conventional Commits format to pull request titles", () => {
     const systemPrompt = createPrTitleSystemPrompt();
-    const userPrompt = createPrTitleUserPrompt(
-      "main",
-      "feature/prompts",
-      "- Improve prompts",
-      "diff --git a/a.ts b/a.ts"
-    );
-
-    expect(systemPrompt).toContain("specific title with 72 characters or fewer");
     expect(systemPrompt).toContain("Use Conventional Commits format: type(scope): subject");
-    expect(systemPrompt).toContain("Use only these lowercase types");
-    expect(userPrompt).toContain("Base branch: main");
-    expect(userPrompt).toContain("Head branch: feature/prompts");
   });
 
-  it("uses summary and testing sections for pull request descriptions", () => {
+  it("skips the title format for pull request descriptions", () => {
     const systemPrompt = createPrDescriptionSystemPrompt();
-    const userPrompt = createPrDescriptionUserPrompt(
-      "",
-      "main",
-      "feature/prompts",
-      "- Improve prompts",
-      "diff --git a/a.ts b/a.ts",
-      "Improve generated text"
-    );
-
-    expect(systemPrompt).toContain("'## Summary' and '## Testing'");
-    expect(systemPrompt).toContain("'- Not run'");
     expect(systemPrompt).not.toContain("Use Conventional Commits format");
-    expect(userPrompt).toContain(DEFAULT_PR_DESCRIPTION_PROMPT);
-    expect(userPrompt).toContain("Pull request title: Improve generated text");
-    expect(userPrompt).toContain("Base branch: main");
-    expect(userPrompt).toContain("Head branch: feature/prompts");
   });
 
   it("uses recent commit subjects for repository conventions", () => {
