@@ -55,6 +55,16 @@ export const gitHubQueryStore = createGitHubQueryStore({
   }
 });
 
+/** Runs a GitHub change. Its outcome can be unknown, so no list read before it finished is shown again later. */
+export async function runGitHubChange<T>(change: Promise<T>): Promise<T> {
+  try {
+    return await change;
+  } finally {
+    // Every repository, because another clone can show the same pull requests, issues and runs.
+    for (const resource of ["workflowRuns", "pullRequests", "issues"] as const) gitHubQueryStore.invalidate({ resource });
+  }
+}
+
 const workflowRunKey = (item: GitHubWorkflowRun): string => item.id;
 const pullRequestKey = (item: GitHubPullRequest): number => item.number;
 const issueKey = (item: GitHubIssue): number => item.number;
@@ -225,18 +235,23 @@ function usePagedQuery<T>(repository: GitHubRepositoryScope | null, resource: Pa
   const canonicalQuery = canonicalPageQuery(resource, query);
   const queryKey = JSON.stringify(canonicalQuery);
   const repositoryKey = repository ? `${repository.repoPath}\0${repository.githubFullName}\0${queryKey}` : "";
-  useEffect(() => {
-    generation.current += 1;
-    busy.current = false;
-    lastLoadedPage.current = 1;
-    setSnapshot({ status: "idle", data: undefined, error: "", failure: null, updatedAt: null, isStale: true, nextPage: null, totalCount: null, loadingMore: false });
-    return () => { generation.current += 1; };
-  }, [repositoryKey]);
   const pageDescriptor = useCallback((page: number): GitHubQueryDescriptor | null => repository ? {
     repository,
     resource,
     params: { page, ...(Object.keys(canonicalQuery).length ? { query: canonicalQuery } : {}) }
   } : null, [repositoryKey, resource, queryKey]);
+  useEffect(() => {
+    generation.current += 1;
+    busy.current = false;
+    lastLoadedPage.current = 1;
+    // Show page 1 of a list seen earlier until the usual request replaces it. A failed read or a change made
+    // in Githead marks the entry stale, and then the list starts empty.
+    const first = pageDescriptor(1);
+    const stored = first ? gitHubQueryStore.getSnapshot<GitHubPage<T>>(first) : null;
+    const known = stored && !stored.isStale && stored.data?.items.length ? stored.data : null;
+    setSnapshot({ status: "idle", data: known?.items, error: "", failure: null, updatedAt: known ? stored!.updatedAt : null, isStale: true, nextPage: known?.nextPage ?? null, totalCount: known?.totalCount ?? null, loadingMore: false });
+    return () => { generation.current += 1; };
+  }, [repositoryKey]);
 
   const request = useCallback(async (page: number, replace: boolean) => {
     const value = pageDescriptor(page);
@@ -275,10 +290,12 @@ function usePagedQuery<T>(repository: GitHubRepositoryScope | null, resource: Pa
   }, [pageDescriptor, keyOf]);
   const loadMore = useCallback(async () => { if (snapshot.nextPage !== null) await request(snapshot.nextPage, false); }, [request, snapshot.nextPage]);
   const refresh = useCallback(() => request(1, true), [request]);
+  // Nothing has been requested for this repository and query yet, even if known rows are shown.
+  const idle = snapshot.status === "idle";
   const ensure = useCallback(async () => {
     const value = pageDescriptor(1);
-    if (value && (snapshot.data === undefined || gitHubQueryStore.getSnapshot(value).isStale)) await request(1, true);
-  }, [pageDescriptor, request, snapshot.data]);
+    if (value && (idle || snapshot.data === undefined || gitHubQueryStore.getSnapshot(value).isStale)) await request(1, true);
+  }, [pageDescriptor, request, idle, snapshot.data]);
   return { ...snapshot, loadMore, refresh, ensure };
 }
 

@@ -26,6 +26,7 @@ interface Entry {
   snapshot: GitHubQuerySnapshot<unknown>;
   listeners: Set<() => void>;
   generation: number;
+  invalidations: number;
   inFlight: Promise<unknown> | undefined;
   interrupt: (() => void) | undefined;
   lastAccess: number;
@@ -76,7 +77,7 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
     const key = getGitHubQueryKey(descriptor);
     let entry = entries.get(key);
     if (!entry) {
-      entry = { descriptor, snapshot: IDLE, listeners: new Set(), generation: 0, inFlight: undefined, interrupt: undefined, lastAccess: now() };
+      entry = { descriptor, snapshot: IDLE, listeners: new Set(), generation: 0, invalidations: 0, inFlight: undefined, interrupt: undefined, lastAccess: now() };
       entries.set(key, entry);
       cleanup();
     }
@@ -101,6 +102,7 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
       entry.interrupt = undefined;
     }
     const generation = ++entry.generation;
+    const invalidations = entry.invalidations;
     entry.snapshot = { ...entry.snapshot, status: entry.snapshot.data === undefined ? "loading" : "refreshing", error: "", failure: null };
     notify(entry);
     const loader = options.loaders[descriptor.resource];
@@ -117,7 +119,7 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
     entry.interrupt = running.interrupt;
     void promise.then((data) => {
       if (!disposed && entries.get(getGitHubQueryKey(descriptor)) === entry && entry.generation === generation && entry.inFlight === promise) {
-        entry.snapshot = { status: "success", data, error: "", failure: null, updatedAt: now(), isStale: false };
+        entry.snapshot = { status: "success", data, error: "", failure: null, updatedAt: now(), isStale: entry.invalidations !== invalidations };
         entry.inFlight = undefined; entry.interrupt = undefined; touch(entry); notify(entry); cleanup();
       }
     }, (error) => {
@@ -153,7 +155,14 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
       touch(entry);
       notify(entry);
     },
-    invalidate(matcher: GitHubQueryMatcher): void { for (const entry of entries.values()) if (matches(entry, matcher) && !entry.snapshot.isStale) { entry.snapshot = { ...entry.snapshot, isStale: true }; notify(entry); } },
+    invalidate(matcher: GitHubQueryMatcher): void {
+      for (const entry of entries.values()) {
+        if (!matches(entry, matcher)) continue;
+        // An answer already on its way can predate the change.
+        entry.invalidations += 1;
+        if (!entry.snapshot.isStale) { entry.snapshot = { ...entry.snapshot, isStale: true }; notify(entry); }
+      }
+    },
     clearRepository(repository: GitHubRepositoryScope): void { for (const [key, entry] of entries) if (matches(entry, { repository })) { entry.generation++; entry.interrupt?.(); entries.delete(key); } },
     clear(): void { for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); } entries.clear(); },
     dispose(): void { disposed = true; for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); entry.listeners.clear(); } entries.clear(); }

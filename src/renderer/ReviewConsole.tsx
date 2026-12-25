@@ -38,7 +38,7 @@ import type {
   GitHubUserSummary
 } from "../shared/types";
 import { DiffRows } from "./DiffRows";
-import { useGitHubDetail, type GitHubDetailSelection } from "./useGitHubQueries";
+import { runGitHubChange, useGitHubDetail, type GitHubDetailSelection } from "./useGitHubQueries";
 import {
   DetailCardHeader,
   FactRow,
@@ -125,7 +125,7 @@ export function ReviewConsole({
     mutationGeneration.current = generation;
     setMutation({ kind, message: mutationLabel(kind), error: "" });
     try {
-      const result = await operation();
+      const result = await runGitHubChange(operation());
       if (generation !== mutationGeneration.current) return;
       if (!result.ok) {
         setMutation({ kind: null, message: "", error: formatMutationError(result.error.message, result.error.outcomeUnknown) });

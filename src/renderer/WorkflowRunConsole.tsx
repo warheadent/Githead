@@ -12,7 +12,7 @@ import {
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import type { GitHubWorkflowJob, GitHubWorkflowRun } from "../shared/types";
-import { useGitHubWorkflowRunDetail } from "./useGitHubQueries";
+import { runGitHubChange, useGitHubWorkflowRunDetail } from "./useGitHubQueries";
 import {
   DetailCardHeader,
   FactRow,
@@ -114,9 +114,9 @@ export function WorkflowRunConsole({
     mutationGeneration.current = generation;
     setMutation({ kind, message: kind === "rerun" ? "Requesting re-run" : "Requesting cancellation", error: "" });
     try {
-      const result = kind === "rerun"
-        ? await window.githead.rerunGitHubWorkflowRun({ repoPath, runId: run.id, operationId: createOperationId(kind) })
-        : await window.githead.cancelGitHubWorkflowRun({ repoPath, runId: run.id, operationId: createOperationId(kind) });
+      const result = await runGitHubChange(kind === "rerun"
+        ? window.githead.rerunGitHubWorkflowRun({ repoPath, runId: run.id, operationId: createOperationId(kind) })
+        : window.githead.cancelGitHubWorkflowRun({ repoPath, runId: run.id, operationId: createOperationId(kind) }));
       if (generation !== mutationGeneration.current) return;
       if (!result.ok) {
         setMutation({

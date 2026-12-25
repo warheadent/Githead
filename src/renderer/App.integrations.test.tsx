@@ -368,6 +368,29 @@ describe("App", () => {
     });
   });
 
+  it("returns to a known pull request list at its top without emptying it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary());
+    vi.mocked(githead.getGitHubPullRequests).mockResolvedValue({ ok: true, data: { items: [createPullRequest({ number: 24 })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null });
+    render(<App />);
+    await openWorkspaceView("Pull requests", user);
+    await screen.findByText("#24");
+    const sortBy = async (from: string, to: string): Promise<void> => {
+      await user.click(screen.getByRole("button", { name: `Sort: ${from}` }));
+      await user.click(screen.getByRole("menuitemradio", { name: to }));
+    };
+    await sortBy("Recently updated", "Newest");
+    await screen.findByText("#24");
+    const list = screen.getByRole("list", { name: "Pull requests" });
+    list.scrollTop = 300;
+    vi.mocked(githead.getGitHubPullRequests).mockReturnValue(new Promise(() => undefined));
+
+    await sortBy("Newest", "Recently updated");
+
+    expect(within(list).getByText("#24")).toBeTruthy();
+    expect(list.scrollTop).toBe(0);
+  });
+
   it("shows a recoverable empty state when pull request filters have no matches", async () => {
     const user = userEvent.setup();
     const item = createPullRequest({ number: 24, title: "Only ready pull request", draft: false });
