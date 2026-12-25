@@ -132,6 +132,9 @@ describe("discard listings with real Git", () => {
       paths: ["a.up", "a.lf", "bin.dat", "deep/er/gone.txt", "was-file", "partly.txt", ...names],
       change: async (repo) => {
         git(repo, ["config", "filter.upper.smudge", "tr a-z A-Z"]);
+        // Without a clean filter that undoes the smudge filter, the restored file would differ from the
+        // index, and Git would notice only when it wrote both in the same second.
+        git(repo, ["config", "filter.upper.clean", "tr A-Z a-z"]);
         for (const name of ["a.up", "a.lf", ...names, "Tex1.txt", "ab.txt", "lead.txt"]) await write(repo, name, "changed\n");
         await write(repo, "bin.dat", Buffer.from([0, 9]));
         await fs.rm(path.join(repo, "deep"), { recursive: true });
