@@ -2924,6 +2924,7 @@ describe("GitService", () => {
         "-C",
         "D:\\Repo",
         "--no-optional-locks",
+        "--literal-pathspecs",
         "show",
         "--format=",
         "--no-color",
@@ -3360,6 +3361,7 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.args).toEqual([
       "-C",
       "D:\\Repo",
+      "--literal-pathspecs",
       "restore",
       "--worktree",
       `--source=${oid}`,
@@ -3765,7 +3767,7 @@ describe("GitService", () => {
       text: diff
     });
     expect(runner.calls.at(-1)?.args).toEqual([
-      "-C", "D:\\Repo", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "stash@{0}^1", "stash@{0}^3", "--", "new.ts"
+      "-C", "D:\\Repo", "--no-optional-locks", "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "stash@{0}^1", "stash@{0}^3", "--", "new.ts"
     ]);
   });
 
@@ -4456,6 +4458,7 @@ describe("GitService", () => {
       "-C",
       "D:\\Repo",
       "--no-optional-locks",
+      "--literal-pathspecs",
       "diff",
       "--cached",
       "--submodule=short",
@@ -4489,6 +4492,7 @@ describe("GitService", () => {
       "-C",
       "D:\\Repo",
       "--no-optional-locks",
+      "--literal-pathspecs",
       "diff",
       "--submodule=short",
       "--no-color",
@@ -4510,7 +4514,7 @@ describe("GitService", () => {
     const service = new GitService(runner);
 
     const diff = await service.getFileDiff({ repoPath: "D:\\Repo", path: "a.ts", side: "unstaged" });
-    expect(runner.calls.map((call) => call.args.includes("status") ? "status" : call.args[2] === "--no-optional-locks" ? call.args[3] : call.args[2])).toEqual(["rev-parse", "status", "diff"]);
+    expect(runner.calls.map((call) => call.args.slice(2).find((arg) => !arg.startsWith("--")))).toEqual(["rev-parse", "status", "diff"]);
     expect(diff.fingerprint).toMatch(/^[0-9a-f]{40}$/);
 
     const latest = await service.getFileDiffFingerprint({ repoPath: "D:\\Repo", path: "a.ts", side: "unstaged" });

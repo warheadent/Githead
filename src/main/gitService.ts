@@ -1668,6 +1668,7 @@ export class GitService {
     }
 
     return this.runGitOperation(request.repoPath, [
+      "--literal-pathspecs",
       "restore",
       "--worktree",
       `--source=${hashResult.hash}`,
@@ -4828,12 +4829,15 @@ export class GitService {
    * Runs a diff command whose output is shown in a diff viewer. Diffs are
    * read-only, so `--no-optional-locks` keeps Git from taking index.lock to
    * write back a refreshed index, which would contend with other commands.
+   * Callers pass file paths, so `--literal-pathspecs` keeps a name such as
+   * `[id].ts` from also matching `i.ts`.
    */
   private runGitDiff(repoPath: string, args: string[]): Promise<ProcessResult> {
     return this.runner.run("git", [
       "-C",
       repoPath,
       "--no-optional-locks",
+      "--literal-pathspecs",
       ...args
     ], diffViewRunOptions());
   }
