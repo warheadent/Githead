@@ -1,18 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BinaryProcessResult, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 
-const operationSignals = new AsyncLocalStorage<AbortSignal>();
-
-/** The signal of the operation this call chain runs in, for waits that are not a process. */
-export function currentOperationSignal(): AbortSignal | undefined {
-  return operationSignals.getStore();
-}
-
 export class CancellableProcessRunner implements ProcessRunner {
+  private readonly signals = new AsyncLocalStorage<AbortSignal>();
+
   constructor(private readonly delegate: ProcessRunner) {}
 
   runWithSignal<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
-    return operationSignals.run(signal, operation);
+    return this.signals.run(signal, operation);
   }
 
   run(command: string, args: string[], options: ProcessRunOptions = {}): Promise<ProcessResult> {
@@ -27,7 +22,7 @@ export class CancellableProcessRunner implements ProcessRunner {
   }
 
   private withContextSignal<T extends ProcessRunOptions>(options: T): T {
-    const signal = combineAbortSignals(options.signal, operationSignals.getStore());
+    const signal = combineAbortSignals(options.signal, this.signals.getStore());
     return signal ? { ...options, signal } : options;
   }
 }

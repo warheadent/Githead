@@ -24,10 +24,19 @@ describe("Remote check before a commit", { timeout: 15_000 }, () => {
     const message = await renderComposer({ files: staged });
     expect(githead.prepareRemoteCheck).not.toHaveBeenCalled();
 
-    await user.click(message);
-    expect(githead.prepareRemoteCheck).toHaveBeenCalledWith({ repoPath, operationId: expect.any(String) });
     await user.type(message, "fix: a longer message");
     expect(githead.prepareRemoteCheck).toHaveBeenCalledTimes(1);
+    expect(githead.prepareRemoteCheck).toHaveBeenCalledWith({ repoPath, operationId: expect.any(String) });
+  });
+
+  it("asks again for the next message, so a remote that recovered is noticed", async () => {
+    const user = userEvent.setup();
+    const message = await renderComposer({ files: staged });
+    await user.type(message, "a");
+    await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
+    await waitFor(() => expect(message).toHaveProperty("value", ""));
+    await user.type(message, "b");
+    expect(githead.prepareRemoteCheck).toHaveBeenCalledTimes(2);
   });
 
   it("asks again while the user keeps typing for a long time", async () => {

@@ -5816,6 +5816,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (result.exitCode === 0) {
+      // The next message asks the remote again, so a remote that recovered is noticed.
+      if (remoteCheckRequestRef.current) remoteCheckRequestRef.current.requestedAt = 0;
       commitMessageStore.set("");
       updateState({
         commitMessageSuggestion: null,
@@ -14416,7 +14418,6 @@ function CommitPanel({
           value={commitMessage}
           rows={3}
           placeholder="Summarize staged changes..."
-          onFocus={onCommitIntent}
           onChange={(event) => onCommitMessageChange(event.target.value)}
         />
         {commitMessageSuggestion ? (
