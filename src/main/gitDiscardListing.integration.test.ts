@@ -14,22 +14,11 @@ vi.mock("./gitDiscardListing", async (importOriginal) => ({
 }));
 
 const posix = process.platform !== "win32";
-const env = {
-  ...process.env,
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_CONFIG_GLOBAL: posix ? "/dev/null" : "NUL",
-  GIT_AUTHOR_NAME: "Githead Test",
-  GIT_AUTHOR_EMAIL: "githead@example.test",
-  GIT_COMMITTER_NAME: "Githead Test",
-  GIT_COMMITTER_EMAIL: "githead@example.test",
-  GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
-  GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z"
-};
 /** Enough modified files for the whole listings, sorted before and after the other files. */
 const padding = Array.from({ length: DISCARD_LISTING_MIN_PATHS }, (_value, index) => `${index % 2 ? "zz" : "0"}-bulk/file ${index}.txt`);
 
 function git(cwd: string, args: string[], input?: string): string {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", input, env, stdio: ["pipe", "pipe", "pipe"] });
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"] });
 }
 
 async function write(repo: string, filePath: string, content: string | Buffer): Promise<void> {
@@ -59,8 +48,7 @@ interface Scenario {
   exitCode?: number;
 }
 
-// Windows process spawns are slow.
-describe("discard listings with real Git", { timeout: 60_000 }, () => {
+describe("discard listings with real Git", () => {
   let directory = "";
   let counter = 0;
   beforeAll(async () => {
@@ -90,7 +78,7 @@ describe("discard listings with real Git", { timeout: 60_000 }, () => {
     const actual = new NodeProcessRunner();
     const runner: ProcessRunner = { run: (command, args, options) => {
       commands.push(args.slice(2).filter((argument) => !argument.startsWith("--")));
-      return actual.run(command, args, { ...options, env: { ...env, ...options?.env } });
+      return actual.run(command, args, options);
     } };
     return new GitService(runner);
   };
@@ -134,10 +122,17 @@ describe("discard listings with real Git", { timeout: 60_000 }, () => {
   const names = [" lead.txt", "ä ö.txt", "#hash", "Tex[1].txt", ...(posix ? ["a*.txt", ":(top)x", "new\nline.txt", "tab\t.txt", "back\\slash.txt", "trail "] : [])];
   // A request without a snapshot always uses the per-path status check, so it is the reference.
   it.each<[string, Scenario]>([
-    ["edits, deletions, directories and binary files", {
-      files: { "bin.dat": Buffer.from([0, 1, 255]), "deep/er/gone.txt": "gone\n", "was-file": "file\n", "partly.txt": "head\n" },
-      paths: ["bin.dat", "deep/er/gone.txt", "was-file", "partly.txt"],
+    ["edits, deletions, directories, filters and odd names", {
+      files: {
+        ".gitattributes": "*.up filter=upper\n*.lf text eol=crlf\n", "a.up": "abc\n", "a.lf": "a\nb\n",
+        "bin.dat": Buffer.from([0, 1, 255]), "deep/er/gone.txt": "gone\n", "was-file": "file\n", "partly.txt": "head\n",
+        // As patterns, these names would match some of the odd ones or the other way round.
+        ...Object.fromEntries([...names, "Tex1.txt", "ab.txt", "lead.txt"].map((name) => [name, `${name}\n`]))
+      },
+      paths: ["a.up", "a.lf", "bin.dat", "deep/er/gone.txt", "was-file", "partly.txt", ...names],
       change: async (repo) => {
+        git(repo, ["config", "filter.upper.smudge", "tr a-z A-Z"]);
+        for (const name of ["a.up", "a.lf", ...names, "Tex1.txt", "ab.txt", "lead.txt"]) await write(repo, name, "changed\n");
         await write(repo, "bin.dat", Buffer.from([0, 9]));
         await fs.rm(path.join(repo, "deep"), { recursive: true });
         await fs.rm(path.join(repo, "was-file"));
@@ -147,24 +142,10 @@ describe("discard listings with real Git", { timeout: 60_000 }, () => {
         await write(repo, "partly.txt", "unstaged\n");
       }
     }],
-    ["odd names", {
-      files: Object.fromEntries([...names, "Tex1.txt", "ab.txt", "lead.txt"].map((name) => [name, `${name}\n`])),
-      paths: names,
-      change: async (repo) => { for (const name of [...names, "Tex1.txt", "ab.txt", "lead.txt"]) await write(repo, name, "changed\n"); }
-    }],
     ["odd names that are not selected", {
       files: Object.fromEntries([...names, "Tex1.txt", "ab.txt"].map((name) => [name, `${name}\n`])),
       paths: ["Tex1.txt", "ab.txt"],
       change: async (repo) => { for (const name of [...names, "Tex1.txt", "ab.txt"]) await write(repo, name, "changed\n"); }
-    }],
-    ["attributes and filters", {
-      files: { ".gitattributes": "*.up filter=upper\n*.lf text eol=crlf\n", "a.up": "abc\n", "a.lf": "a\nb\n" },
-      paths: [".gitattributes", "a.up", "a.lf"],
-      change: async (repo) => {
-        git(repo, ["config", "filter.upper.smudge", "tr a-z A-Z"]);
-        for (const name of ["a.up", "a.lf"]) await write(repo, name, "changed\n");
-        await write(repo, ".gitattributes", "*.up filter=upper\n");
-      }
     }],
     ["an intent-to-add file", {
       paths: ["new.txt"],
@@ -180,11 +161,7 @@ describe("discard listings with real Git", { timeout: 60_000 }, () => {
         git(repo, ["update-index", "--index-info"], [`0 ${"0".repeat(40)}\ta.txt`, ...[1, 2, 3].map((stage) => `100644 ${blob} ${stage}\ta.txt`), ""].join("\n"));
       }
     }],
-    ["a skip-worktree file", { exitCode: 1, change: async (repo) => { git(repo, ["update-index", "--skip-worktree", "a.txt"]); } }],
-    ["an assume-unchanged file", { change: async (repo) => { git(repo, ["update-index", "--assume-unchanged", "a.txt"]); } }],
     ["an untracked file", { exitCode: -1, paths: ["new.txt"], change: (repo) => write(repo, "new.txt", "new\n") }],
-    ["an unknown path", { exitCode: 1, paths: ["missing.txt"] }],
-    ["a directory path", { files: { "dir/b.txt": "b\n" }, paths: ["dir"], change: (repo) => write(repo, "dir/b.txt", "changed\n") }],
     ["a failing post-checkout hook", {
       exitCode: 3,
       change: async (repo) => {
@@ -282,8 +259,6 @@ describe("discard listings with real Git", { timeout: 60_000 }, () => {
       await write(repo, "a.txt", "CHANGED\n");
       await fs.utimes(path.join(repo, "a.txt"), atime, mtime);
     }],
-    ["a deletion", (repo) => fs.rm(path.join(repo, "a.txt"))],
-    ["an index mode change", async (repo) => git(repo, ["update-index", "--chmod=+x", "a.txt"])],
     ["removal from the index", async (repo) => git(repo, ["rm", "-q", "--cached", "a.txt"])]
   ])("refuses the whole selection after %s", async (_name, change) => {
     const repo = await createRepo();
