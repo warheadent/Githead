@@ -154,6 +154,7 @@ import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFin
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
+import { readLargeUntrackedFileDiff } from "./gitLargeNewFileDiff";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
@@ -5101,6 +5102,8 @@ export class GitService {
     submoduleShort = false
   ): Promise<ProcessResult> {
     if (statusFile?.indexStatus === "?") {
+      const largeFileDiff = await readLargeUntrackedFileDiff(this.runner, repoPath, filePath, diffViewRunOptions({ cwd: repoPath }), DIFF_OUTPUT_LIMIT_BYTES);
+      if (largeFileDiff) return largeFileDiff;
       const result = await this.runner.run("git", [
         "diff",
         "--no-index",
