@@ -1273,8 +1273,8 @@ ipcMain.handle(IPC_CHANNELS.setBranchUpstream, async (event, request: Coordinate
   );
 });
 
-ipcMain.handle(IPC_CHANNELS.publishBranch, async (event, request: CoordinatedRequest<GitPublishBranchRequest>) => {
-  return runTrustedExclusiveGitOperation(
+ipcMain.handle(IPC_CHANNELS.publishBranch, async (event, request: CoordinatedRequest<GitPublishBranchRequest>): Promise<GitRunResult> => {
+  return runTrustedExclusiveRepositoryOperation<GitRunResult>(
     async (signal) => withOwnedGitOutput(event, request.repoPath, async (onOutput) => {
       const pushOptions = await snapshotGitPushExecutionOptions(
         () => getAppSettingsService().getSettings(),
@@ -1282,7 +1282,14 @@ ipcMain.handle(IPC_CHANNELS.publishBranch, async (event, request: CoordinatedReq
       );
       return (await vcsRouter.serviceForRepo(request.repoPath)).publishBranch(request, onOutput, pushOptions);
     }),
-    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true)
+    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS, true),
+    (failure) => createGitRunFailure("untrusted", "publish", request.repoPath, failure.stderr),
+    () => createGitRunFailure(
+      "busy",
+      "publish",
+      request.repoPath,
+      "Another git command is already running for this repository."
+    )
   );
 });
 
