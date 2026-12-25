@@ -136,6 +136,7 @@ import { resolveScriptAction } from "./scriptParameters";
 import { buildScriptInputArguments, formatInvocation, serializeConfiguredActionForComparison } from "../shared/scriptActions";
 import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanChange } from "./commitPlanChanges";
 import { mapWithConcurrency } from "./asyncMap";
+import { createUnstageParser } from "./gitUnstagePlan";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
@@ -310,6 +311,12 @@ const STAGE_PATHSPEC_READ_LIMIT = 32;
  * update-index wins: 100 paths 46 vs 62 ms, 500 paths 52 vs 170 ms.
  */
 export const STAGE_UPDATE_INDEX_MIN_PATHS = 100;
+/**
+ * Below about this many paths, `git restore --staged` costs no more than the
+ * listings that let update-index do its work. Both sides grow with the index
+ * size, so the break-even count barely depends on it.
+ */
+export const UNSTAGE_UPDATE_INDEX_MIN_PATHS = 1_000;
 const REPOSITORY_ACCESS_CHECK_TIMEOUT_MS = 30_000;
 const INDEX_REFRESH_TIMEOUT_MS = 120_000;
 const SUBMODULE_CHECKOUT_SNAPSHOT_LIMIT = 16;
@@ -1831,17 +1838,23 @@ export class GitService {
     const parser = createParser(new Set(requested));
     if (requested.length === 0) return parser.finish();
     const batches = chunkGitStatusPaths(pathspecs);
-    let streamed = false;
-    const result = await this.runner.run("git", [
-      "-C",
-      repoPath,
-      "--no-optional-locks",
+    return this.streamGitListing(repoPath, [
       "--literal-pathspecs",
       "ls-files",
       "-z",
       ...args,
       ...(batches.length === 1 ? ["--", ...batches[0]!] : [])
-    ], {
+    ], parser);
+  }
+
+  /** Streams a read-only Git listing of any size into `parser`. Returns null on failure. */
+  private async streamGitListing<T>(
+    repoPath: string,
+    args: string[],
+    parser: { push(text: string): void; finish(): T }
+  ): Promise<T | null> {
+    let streamed = false;
+    const result = await this.runner.run("git", ["-C", repoPath, "--no-optional-locks", ...args], {
       streamStdout: true,
       onOutput: ({ stream, text }) => {
         if (stream !== "stdout") return;
@@ -1885,7 +1898,65 @@ export class GitService {
         "--pathspec-file-nul"
       ];
 
-    return this.runGitOperation(request.repoPath, ["--literal-pathspecs", ...args], paths);
+    const bulk = paths.length >= UNSTAGE_UPDATE_INDEX_MIN_PATHS;
+    const remaining = bulk && headResult.exitCode === 0
+      ? await this.unstageAllButOne(request.repoPath, paths, headResult.stdout.trim())
+      : paths;
+    // Matching thousands of pathspecs can take minutes on a large index, so
+    // bulk selections have no per-command timeout. The repository operation's
+    // signal still cancels them.
+    return this.runGitOperation(request.repoPath, ["--literal-pathspecs", ...args], remaining, undefined,
+      bulk ? { timeoutMs: 0 } : undefined);
+  }
+
+  /**
+   * Speeds up a bulk unstage and returns the paths `git restore --staged` must
+   * still handle: one path when the others are done, or all of them when the
+   * fast write does not apply or anything is in doubt. `git restore` matches
+   * every index and tree entry against every pathspec, which grows with
+   * repository size times selection size; `git update-index --index-info`
+   * looks each path up directly.
+   *
+   * The closing `git restore` reports errors and runs the hooks, once, after
+   * everything is unstaged, so hooks are off here. (Only Git 2.54 cannot turn
+   * off a post-index-change hook set in config, so it runs that hook once
+   * more.) update-index reads the
+   * index again under its lock and touches only the selected paths, so a file
+   * another program stages after the listing stays staged. If HEAD moved,
+   * `git restore` repeats every path with the new HEAD.
+   */
+  private async unstageAllButOne(repoPath: string, paths: string[], head: string): Promise<string[]> {
+    if (!paths.every((filePath) => isPlainStagePath(filePath))) return paths;
+    const position = ["rev-parse", "--show-prefix", "HEAD"];
+    const [start, config, entries, records] = await Promise.all([
+      this.runGit(repoPath, position),
+      this.readStageConfig(repoPath),
+      this.readStageListing(repoPath, [], paths, ["--stage", "-v"], createStageIndexParser),
+      this.streamGitListing(repoPath, ["diff-index", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", head, "--"], createUnstageParser(new Set(paths)))
+    ]);
+    // The prefix is empty at the worktree root. Elsewhere pathspecs are
+    // relative, but --index-info paths are not. With core.ignoreStat,
+    // update-index would mark the entries it writes assume-unchanged.
+    if (!/^\r?\n[0-9a-f]+\r?\n$/u.test(start.stdout) || start.stdout.trim() !== head) return paths;
+    if (!config || config.sparseCheckout || config.ignoreStat || !entries || !records) return paths;
+    // Skip-worktree and assume-unchanged entries need `git restore`.
+    if ([...entries.values()].some((entry) => !entry.plain)) return paths;
+
+    const last = paths.at(-1)!;
+    records.delete(last);
+    const result = await this.runGitOperation(repoPath, [
+      "-c",
+      `core.hooksPath=${devNull}`,
+      "-c",
+      "hook.post-index-change.enabled=false",
+      "update-index",
+      "-z",
+      "--index-info"
+    ], undefined, [...records.values()].join(""), { timeoutMs: 0 });
+    // update-index writes nothing when it fails, and warns about a path it skips.
+    if (result.exitCode !== 0 || result.stderr) return paths;
+    const end = await this.runGit(repoPath, position);
+    return end.stdout === start.stdout ? [last] : paths;
   }
 
   async stageHunk(request: GitHunkRequest): Promise<GitOperationResult> {
