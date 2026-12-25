@@ -151,7 +151,7 @@ import { readGitFileBlame } from "./gitBlame";
 import { GIT_CONFIG_LIST_ARGS, GIT_INDEX_REFRESH_ARGS, indexChecksumUnusable, indexSkipHashEnabled, observeWorkingTreeRewrites, type GitIndexRefreshObserver } from "./gitIndexRefresh";
 import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFingerprint, repoFingerprintPaths, RepoReadContextCache, trackProcessInterruptions, type ImmutableLoadResult, type RepoReadPaths, type StatLike } from "./immutableReadCache";
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
-import { isFailedRead, type HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
+import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
@@ -289,6 +289,15 @@ const emptySummary = (
   validationErrors
 });
 
+/**
+ * Git's report of a commit-graph it could not use, as in "error: commit-graph
+ * signature ... does not match" or "error: improper chunk offset(s) ...".
+ * Matched in English only: the history read keeps the user's locale because
+ * relative dates are localized, so translated messages go undetected here
+ * (the sidecar's checksum check still catches damaged files).
+ */
+const MALFORMED_COMMIT_GRAPH_WARNING = /^(?:error|warning|fatal): (?:.*commit-graph|improper chunk offset)/m;
+
 const DIFF_TEXT_LIMIT = 250_000;
 // UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
 // count still decodes to more than DIFF_TEXT_LIMIT characters.
@@ -361,7 +370,7 @@ export class GitService {
     this.fingerprintStat = options.fingerprintStat;
     this.operationRecovery = operationRecovery ?? new GitOperationRecoveryService(runner);
     this.integration = new GitIntegrationService(runner, this.operationRecovery);
-    this.amend = new GitAmendService(runner, this.operationRecovery, this.historyCommitGraph);
+    this.amend = new GitAmendService(runner, this.operationRecovery);
   }
 
   async getRepoSummary(repoPath: string): Promise<RepoSummary> {
@@ -1384,13 +1393,32 @@ export class GitService {
       "--pretty=format:%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%P%x1f%cI%x1e",
       ...revisions
     ];
+    const failed = (output: ProcessResult) => output.exitCode !== 0 || output.exceededLimit === true
+      || (output.terminationReason !== undefined && output.terminationReason !== "exited");
     const commonDir = context?.paths?.commonDir;
-    const run = (readEnv: NodeJS.ProcessEnv | undefined) => this.runGit(repoPath, args, undefined, undefined, readEnv);
-    const result = commonDir && this.historyCommitGraph
-      ? await this.historyCommitGraph.read(commonDir, env, run)
-      : await run(env);
+    const graph = commonDir && this.historyCommitGraph
+      ? await this.historyCommitGraph.readEnv(commonDir, env)
+      : { env, usesGraph: false };
+    let result = await this.runGit(repoPath, args, undefined, undefined, graph.env);
+    if (graph.usesGraph && commonDir && this.historyCommitGraph) {
+      const exitedWithError = result.exitCode !== 0 && !result.exceededLimit
+        && (result.terminationReason ?? "exited") === "exited";
+      if (exitedWithError) {
+        // The sidecar passed its checksum, but Git still failed while using
+        // it. Retry once without it and drop it if that succeeds. Timeouts,
+        // cancellation, and output limits say nothing about the graph.
+        const retry = await this.runGit(repoPath, args, undefined, undefined, env);
+        if (!failed(retry)) {
+          await this.historyCommitGraph.discard(commonDir);
+          result = retry;
+        }
+      } else if (!failed(result) && MALFORMED_COMMIT_GRAPH_WARNING.test(result.stderr)) {
+        // Git reported a malformed graph and read without it; the rows are fine.
+        await this.historyCommitGraph.discard(commonDir);
+      }
+    }
 
-    if (isFailedRead(result)) {
+    if (failed(result)) {
       const fallback = result.stderr.trim() || result.error || "Unable to read commit history.";
       throw new Error(context ? await this.readFailureMessage(repoPath, context, result, fallback) : fallback);
     }

@@ -1313,7 +1313,8 @@ export interface GitAmendPreview {
   stagedFiles: GitAmendStagedFile[];
   indexFingerprint: string;
   upstream: string | null;
-  publication: "published" | "local-ahead" | "local" | "unknown";
+  /** "unchecked": Git could not read which fetched remote refs contain the commit. */
+  publication: "published" | "local-ahead" | "local" | "unknown" | "unchecked";
   publishedRefs: string[];
   blockingReasons: string[];
   recoveryPoints: GitAmendRecoveryPoint[];

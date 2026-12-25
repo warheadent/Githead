@@ -16,7 +16,6 @@ import type {
   GitRepositoryOperationState
 } from "../shared/types";
 import { createGitAmendCommandPlan, normalizeCommitMessage } from "./gitAmendPlan";
-import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
 import type { ProcessOutput, ProcessResult, ProcessRunner } from "./processRunner";
 
@@ -62,8 +61,7 @@ interface CompletionVerification {
 export class GitAmendService {
   constructor(
     private readonly runner: ProcessRunner,
-    private readonly recovery: GitOperationRecoveryService,
-    private readonly commitGraph?: HistoryCommitGraphSidecar
+    private readonly recovery: GitOperationRecoveryService
   ) {}
 
   async preview(request: GitAmendPreviewRequest): Promise<GitAmendPreviewResult> {
@@ -343,7 +341,7 @@ export class GitAmendService {
     if (!gitDir || !commonDir) throw new Error("Unable to identify the Git worktree.");
 
     const headMetadata = this.readHeadMetadata(repoPath);
-    const [branchResult, head, indexFingerprint, indexTree, stagedResult, stagedCheck, operation, upstreamResult, publishedRefs] = await Promise.all([
+    const [branchResult, head, indexFingerprint, indexTree, stagedResult, stagedCheck, operation, upstreamResult, containingRefs] = await Promise.all([
       this.runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
       headMetadata,
       this.readIndexFingerprint(repoPath),
@@ -362,8 +360,9 @@ export class GitAmendService {
     }
 
     const upstream = upstreamResult.exitCode === 0 ? upstreamResult.stdout.trim() || null : null;
-    let publication: GitAmendPreview["publication"] = publishedRefs.length > 0 ? "published" : upstream ? "unknown" : "local";
-    if (readPublication && publication !== "published" && upstream) {
+    const publishedRefs = containingRefs ?? [];
+    let publication: GitAmendPreview["publication"] = !containingRefs ? "unchecked" : publishedRefs.length > 0 ? "published" : upstream ? "unknown" : "local";
+    if (readPublication && publication === "unknown" && upstream) {
       const counts = await this.runGit(repoPath, ["rev-list", "--left-right", "--count", `${upstream}...HEAD`]);
       if (counts.exitCode === 0) {
         const [, aheadText = "0"] = counts.stdout.trim().split(/\s+/);
@@ -391,41 +390,36 @@ export class GitAmendService {
     };
   }
 
+  /** Lists the fetched remote refs that contain HEAD, or null when Git cannot tell. */
+  private async readPublishedRefs(repoPath: string, commonDir: string, headMetadata: Promise<HeadMetadata>): Promise<string[] | null> {
+    // `--contains` is fast when the repository has a commit-graph. Shallow and grafted histories are left to it too.
+    const useContains = await Promise.all([
+      "objects/info/commit-graph", "objects/info/commit-graphs/commit-graph-chain", "shallow", "info/grafts"
+    ].map((name) => fs.stat(path.resolve(repoPath, commonDir, name)).then(() => true, () => false)));
+    const walked = useContains.includes(true) ? null : await this.walkPublishedRefs(repoPath, (await headMetadata).oid);
+    if (walked) return walked;
+    const contains = await this.runGit(repoPath, ["for-each-ref", "--format=%(refname:short)", "--contains=HEAD", "refs/remotes"]);
+    return contains.exitCode === 0 ? contains.stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean) : null;
+  }
+
   /**
-   * Lists the fetched remote refs that contain HEAD, as `for-each-ref --contains` does.
-   * That command walks history once per ref, which takes seconds with thousands of refs.
-   * One walk finds every remote commit that descends from HEAD, so only ref tips are compared.
-   * `rev-list HEAD --not --remotes` is not a safe shortcut: with skewed commit dates it can
-   * report a published HEAD as unpublished. The graph History keeps speeds up the walk when it exists.
+   * Finds what `for-each-ref --contains` does with one history walk instead of one per ref, which takes
+   * seconds with thousands of refs. Returns null for anything but plain commits, or when a command fails.
+   * `rev-list HEAD --not --remotes` is no substitute: skewed commit dates can make it miss a published HEAD.
    */
-  private async readPublishedRefs(repoPath: string, commonDir: string, headMetadata: Promise<HeadMetadata>): Promise<string[]> {
-    const [head, listing] = await Promise.all([
-      headMetadata,
-      this.runGit(repoPath, ["for-each-ref", "--format=%(objecttype) %(objectname) %(refname:short)", "refs/remotes"])
-    ]);
-    const refs = listing.stdout.split(/\r?\n/).filter(Boolean).map((line) => {
-      const [type = "", oid = "", ...name] = line.split(" ");
-      return { type, oid, name: name.join(" ") };
+  private async walkPublishedRefs(repoPath: string, headOid: string): Promise<string[] | null> {
+    const listing = await this.runGit(repoPath, ["for-each-ref", "--format=%(objecttype) %(objectname) %(refname) %(refname:short)", "refs/remotes", "refs/replace"]);
+    if (listing.exitCode !== 0) return null;
+    const refs = listing.stdout.split(/\r?\n/).filter(Boolean).map((line) => /^commit ([0-9a-f]{40,64}) refs\/remotes\/\S+ (\S+)$/.exec(line));
+    if (refs.includes(null)) return null;
+    if (refs.length === 0) return [];
+    // Walk from the tips just listed, so a fetch between the two commands cannot hide a ref.
+    const walk = await this.runGit(repoPath, ["rev-list", "--ancestry-path", "--stdin"], {
+      stdin: `^${headOid}\n${[...new Set(refs.map((ref) => ref![1]))].join("\n")}\n`
     });
-    if (listing.exitCode === 0 && refs.length === 0) return [];
-    // Tags and unreadable objects under refs/remotes are rare; Git resolves those below.
-    if (listing.exitCode === 0 && refs.every((ref) => ref.type === "commit")) {
-      // Walk from the tips just listed, so a fetch between the two commands cannot hide a ref.
-      const tips = [...new Set(refs.map((ref) => ref.oid))];
-      const walk = (env?: NodeJS.ProcessEnv) => this.runGit(repoPath, ["rev-list", "--ancestry-path", "--stdin"], {
-        stdin: `^${head.oid}\n${tips.join("\n")}\n`,
-        ...(env ? { env } : {})
-      });
-      const descendants = this.commitGraph ? await this.commitGraph.read(commonDir, undefined, walk) : await walk();
-      if (descendants.exitCode === 0) {
-        const containing = new Set(descendants.stdout.split(/\r?\n/)).add(head.oid);
-        return refs.filter((ref) => containing.has(ref.oid)).map((ref) => ref.name);
-      }
-    }
-    const contains = await this.runGit(repoPath, ["for-each-ref", "--format=%(refname:short)", `--contains=${head.oid}`, "refs/remotes"]);
-    return contains.exitCode === 0
-      ? contains.stdout.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)
-      : [];
+    if (walk.exitCode !== 0) return null;
+    const containing = new Set(walk.stdout.split(/\r?\n/)).add(headOid);
+    return refs.filter((ref) => containing.has(ref![1]!)).map((ref) => ref![2]!);
   }
 
   private async readHeadMetadata(repoPath: string): Promise<HeadMetadata> {

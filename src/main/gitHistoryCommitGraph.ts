@@ -44,15 +44,6 @@ export interface HistoryCommitGraphSidecarOptions {
 export type EnsureOutcome = "fresh" | "written" | "notNeeded" | "small" | "failed" | "aborted";
 type GraphCheck = "ok" | "corrupt" | "changed";
 
-/**
- * Git's report of a commit-graph it could not use, as in "error: commit-graph
- * signature ... does not match" or "error: improper chunk offset(s) ...".
- * Matched in English only: the history read keeps the user's locale because
- * relative dates are localized, so translated messages go undetected here
- * (the sidecar's checksum check still catches damaged files).
- */
-const MALFORMED_COMMIT_GRAPH_WARNING = /^(?:error|warning|fatal): (?:.*commit-graph|improper chunk offset)/m;
-
 interface GraphVerification {
   /** Identity of the file that was checked: inode, size, and mtime. */
   stamp: string;
@@ -197,36 +188,6 @@ export class HistoryCommitGraphSidecar {
       await fs.utimes(path.join(objectDir, STATE_FILE), time, time).catch(() => undefined);
     }
     return { env: withAlternateObjectDir(env ?? process.env, objectDir), usesGraph: true };
-  }
-
-  /**
-   * Runs a Git read with the sidecar graph when a sound one exists. Reads again
-   * without it when Git fails because of it. Never writes a graph.
-   */
-  async read(
-    commonDir: string,
-    env: NodeJS.ProcessEnv | undefined,
-    run: (env: NodeJS.ProcessEnv | undefined) => Promise<ProcessResult>
-  ): Promise<ProcessResult> {
-    const graph = await this.readEnv(commonDir, env);
-    const result = await run(graph.env);
-    if (!graph.usesGraph) return result;
-    const exitedWithError = result.exitCode !== 0 && !result.exceededLimit
-      && (result.terminationReason ?? "exited") === "exited";
-    if (exitedWithError) {
-      // The sidecar passed its checksum, but Git still failed while using
-      // it. Retry once without it and drop it if that succeeds. Timeouts,
-      // cancellation, and output limits say nothing about the graph.
-      const retry = await run(env);
-      if (!isFailedRead(retry)) {
-        await this.discard(commonDir);
-        return retry;
-      }
-    } else if (!isFailedRead(result) && MALFORMED_COMMIT_GRAPH_WARNING.test(result.stderr)) {
-      // Git reported a malformed graph and read without it; the output is fine.
-      await this.discard(commonDir);
-    }
-    return result;
   }
 
   /**
@@ -543,11 +504,6 @@ export class HistoryCommitGraphSidecar {
     }
     return state;
   }
-}
-
-export function isFailedRead(output: ProcessResult): boolean {
-  return output.exitCode !== 0 || output.exceededLimit === true
-    || (output.terminationReason !== undefined && output.terminationReason !== "exited");
 }
 
 /**
