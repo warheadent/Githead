@@ -35,6 +35,7 @@ import type {
   GitHubIssueDetail,
   GitHubPullRequest,
   GitHubPullRequestDetail,
+  GitHubPullRequestPreview,
   GitHubUserSummary
 } from "../shared/types";
 import { DiffRows } from "./DiffRows";
@@ -103,6 +104,7 @@ export function ReviewConsole({
   onMergedRef.current = onMerged;
   const itemKey = `${repoPath}\0${githubFullName}\0${selection.itemType}:${selection.item.number}`;
   const pullRequestDetail = selection.itemType === "pullRequest" && detail.data ? detail.data as GitHubPullRequestDetail : null;
+  const preview = selection.itemType === "pullRequest" && !detail.data ? selection.item.preview ?? null : null;
   const issueDetail = selection.itemType === "issue" && detail.data ? detail.data as GitHubIssueDetail : null;
   const titleId = `review-console-title-${selection.itemType}-${selection.item.number}`;
   const externalUrl = detail.data?.url || selection.item.url;
@@ -218,12 +220,16 @@ export function ReviewConsole({
             <TabsTrigger value="checks">Checks{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.checks.length}</span> : null}</TabsTrigger>
             <TabsTrigger value="commits">Commits{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.commitCount}</span> : null}</TabsTrigger>
           </TabsList>
-          <GitHubDetailStatus detail={detail} />
+          {preview && activeTab === "overview" ? null : <GitHubDetailStatus detail={detail} />}
+          {/* One element for the preview and the details, so the description keeps its scroll position and text selection. */}
+          {pullRequestDetail || preview ? (
+            <TabsContent key={itemKey} value="overview" className="review-console-tab-content">
+              <PullRequestOverview detail={pullRequestDetail} preview={preview} loadFailed={detail.status === "error"} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
+            </TabsContent>
+          ) : null}
+          {preview && activeTab === "overview" ? <GitHubDetailStatus detail={detail} preview /> : null}
           {pullRequestDetail ? (
             <>
-              <TabsContent value="overview" className="review-console-tab-content">
-                <PullRequestOverview detail={pullRequestDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
-              </TabsContent>
               <TabsContent value="files" className="review-console-tab-content"><FilesTab detail={pullRequestDetail} /></TabsContent>
               <TabsContent value="checks" className="review-console-tab-content"><ChecksTab checks={pullRequestDetail.checks} onOpenExternalUrl={onOpenExternalUrl} /></TabsContent>
               <TabsContent value="commits" className="review-console-tab-content"><CommitsTab detail={pullRequestDetail} /></TabsContent>
@@ -258,10 +264,10 @@ export function ReviewConsole({
             <>
               <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind)} onClick={() => onCheckout(selection.item)}>Check out</Button>
               <span className="github-detail-footer-spacer" />
-              <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind)} onClick={() => {
+              <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind) || !pullRequestDetail} onClick={() => {
                 void runMutation("approve", () => window.githead.approveGitHubPullRequest({ repoPath, number: selection.item.number, operationId: createOperationId("approve") }));
               }}>{mutation.kind === "approve" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Approve</Button>
-              <TooltipButton type="button" size="sm" disabled={Boolean(mutation.kind) || !pullRequestDetail?.canMerge} tooltip="Merge pull request" disabledTooltip={mutation.kind ? "Wait for the current action to finish." : getMergeDisabledReason(pullRequestDetail)} onClick={() => setConfirmMergeSha(pullRequestDetail?.sourceSha ?? "")}>
+              <TooltipButton type="button" size="sm" disabled={Boolean(mutation.kind) || !pullRequestDetail?.canMerge} tooltip="Merge pull request" disabledTooltip={mutation.kind ? "Wait for the current action to finish." : getMergeDisabledReason(pullRequestDetail, detail.status === "error")} onClick={() => setConfirmMergeSha(pullRequestDetail?.sourceSha ?? "")}>
                 {mutation.kind === "merge" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}
                 {targetBranch ? `Merge into ${targetBranch}` : "Merge"}
               </TooltipButton>
@@ -283,8 +289,11 @@ export function ReviewConsole({
   );
 }
 
-const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentBusy, onSubmitComment }: {
-  detail: GitHubPullRequestDetail;
+const PullRequestOverview = memo(function PullRequestOverview({ detail, preview, loadFailed, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentBusy, onSubmitComment }: {
+  detail: GitHubPullRequestDetail | null;
+  /** Shown until the details load. */
+  preview: GitHubPullRequestPreview | null;
+  loadFailed: boolean;
   itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
   commentDraftRef: React.RefObject<{ itemKey: string; value: string }>;
@@ -292,17 +301,18 @@ const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey,
   commentBusy: boolean;
   onSubmitComment: (body: string, onSuccess: () => void) => void;
 }): ReactNode {
+  const description = detail ?? preview;
   const timeline = useMemo(() => [
-    ...detail.comments.map((commentEntry) => ({ type: "comment" as const, at: commentEntry.createdAt, value: commentEntry })),
-    ...detail.reviews.map((review) => ({ type: "review" as const, at: review.submittedAt, value: review }))
-  ].sort((a, b) => a.at.localeCompare(b.at)), [detail.comments, detail.reviews]);
+    ...(detail?.comments ?? []).map((commentEntry) => ({ type: "comment" as const, at: commentEntry.createdAt, value: commentEntry })),
+    ...(detail?.reviews ?? []).map((review) => ({ type: "review" as const, at: review.submittedAt, value: review }))
+  ].sort((a, b) => a.at.localeCompare(b.at)), [detail?.comments, detail?.reviews]);
   return (
     <div className="github-detail-body review-console-overview">
       <main className="review-console-thread">
-        <article className="review-console-description">
-          <PersonHeader user={detail.author} date={detail.createdAt} />
-          <Markdown text={detail.body || "No description provided."} />
-        </article>
+        {description ? <article className="review-console-description">
+          <PersonHeader user={description.author} date={description.createdAt} />
+          <Markdown text={description.body || "No description provided."} />
+        </article> : null}
         {timeline.map((entry) => entry.type === "comment" ? (
           <article className="review-console-timeline-entry" key={`comment-${entry.value.id}`}>
             <PersonHeader user={entry.value.author} date={entry.value.createdAt} />
@@ -315,9 +325,13 @@ const PullRequestOverview = memo(function PullRequestOverview({ detail, itemKey,
             <div><strong>{entry.value.author.login}</strong> {formatReviewState(entry.value.state)}<span>{formatDateTime(entry.value.submittedAt)}</span>{entry.value.body ? <Markdown text={entry.value.body} /> : null}</div>
           </article>
         ))}
-        <CommentComposer key={itemKey} itemKey={itemKey} inputRef={commentRef} draftRef={commentDraftRef} clearDraftRef={clearCommentDraftRef} busy={commentBusy} onSubmit={onSubmitComment} />
+        {detail ? <CommentComposer key={itemKey} itemKey={itemKey} inputRef={commentRef} draftRef={commentDraftRef} clearDraftRef={clearCommentDraftRef} busy={commentBusy} onSubmit={onSubmitComment} /> : null}
       </main>
-      <MergeReadiness detail={detail} />
+      {detail ? <MergeReadiness detail={detail} /> : (
+        <FactsSidebar label="Merge readiness" heading="Merge readiness">
+          <FactRow label="Overall"><span>{loadFailed ? "Could not load" : "Loading"}</span></FactRow>
+        </FactsSidebar>
+      )}
     </div>
   );
 });
@@ -549,8 +563,8 @@ function formatMergeStatus(status: GitHubPullRequestDetail["mergeStatus"]): stri
   return ({ ready: "Ready to merge", blocked: "Blocked", conflicting: "Conflicts", checking: "Checking", closed: "Closed", merged: "Merged", draft: "Draft" })[status];
 }
 
-function getMergeDisabledReason(detail: GitHubPullRequestDetail | null): string | undefined {
-  if (!detail) return "Mergeability is still loading.";
+function getMergeDisabledReason(detail: GitHubPullRequestDetail | null, loadFailed: boolean): string | undefined {
+  if (!detail) return loadFailed ? "Mergeability could not load." : "Mergeability is still loading.";
   if (detail.canMerge) return undefined;
   if (detail.mergeStatus === "conflicting") return "GitHub reports merge conflicts.";
   return `Merge is unavailable while the pull request is ${formatMergeStatus(detail.mergeStatus).toLowerCase()}.`;

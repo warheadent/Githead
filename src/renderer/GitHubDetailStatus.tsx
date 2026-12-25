@@ -29,13 +29,19 @@ export function GitHubDetailRefreshButton({ detail, label = "Refresh details" }:
   </TooltipButton>;
 }
 
-export function GitHubDetailStatus({ detail, label = "details" }: { detail: DetailQuery; label?: string }): ReactNode {
+export function GitHubDetailStatus({ detail, label = "details", preview = false }: {
+  detail: DetailQuery;
+  label?: string;
+  /** The description is already on screen, so this is a bar below it that does not move the text. */
+  preview?: boolean;
+}): ReactNode {
   if ((detail.status === "loading" || detail.status === "idle") && !detail.data) {
-    return <div className="review-console-loading" role="status" aria-live="polite"><Loader2 className="animate-spin motion-reduce:animate-none" />Loading {label}</div>;
+    return <div className="review-console-loading" data-preview={preview || undefined} role="status" aria-live="polite"><Loader2 className="animate-spin motion-reduce:animate-none" />Loading {label}</div>;
   }
   if (detail.status === "refreshing") return <span className="sr-only" role="status" aria-live="polite">Refreshing {label}</span>;
   if (!detail.error) return null;
   const retry = <Button type="button" variant="outline" size="sm" onClick={() => refreshDetail(detail)}>Retry</Button>;
+  if (preview) return <div className="review-console-stale-error" data-preview role="alert"><span>Could not load comments, reviews, files, checks and commits: {detail.error}</span>{retry}</div>;
   if (!detail.data) return <div className="review-console-load-error" role="alert"><p>{detail.error}</p>{retry}</div>;
   return <div className="review-console-stale-error" role="status"><span>Showing cached {label}. Refresh failed: {detail.error}</span>{retry}</div>;
 }

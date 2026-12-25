@@ -391,6 +391,61 @@ describe("App", () => {
     expect(list.scrollTop).toBe(0);
   });
 
+  it.each(["the GitHub account", "the repository"] as const)("drops an open description when %s changes", async (change) => {
+    const user = userEvent.setup();
+    const author = { login: "taylor", avatarUrl: "", url: "" };
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary());
+    vi.mocked(githead.getGitHubConnection).mockResolvedValue({ state: "authenticated", source: "githubApp", accountLogin: "taylor", repositoryAccess: "granted", message: "Connected.", failure: null });
+    vi.mocked(githead.getGitHubPullRequests)
+      .mockResolvedValueOnce({ ok: true, data: { items: [createPullRequest({ number: 24, title: "Private change", preview: { author, body: "Private description.", createdAt: "" } })], page: 1, nextPage: null, totalCount: null }, rateLimit: null })
+      .mockResolvedValue({ ok: true, data: { items: [], page: 1, nextPage: null, totalCount: null }, rateLimit: null });
+    vi.mocked(githead.getGitHubPullRequestDetail).mockReturnValue(new Promise(() => undefined));
+    render(<App />);
+    await openWorkspaceView("Pull requests", user);
+    await user.click(await screen.findByRole("button", { name: "Private change" }));
+    expect(await screen.findByText("Private description.")).toBeTruthy();
+
+    if (change === "the repository") {
+      vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary({ githubRepository: { owner: "openai", name: "other", fullName: "openai/other", webUrl: "https://github.com/openai/other" } }));
+      act(() => emitRepoChanged({ reason: "filesystem-metadata" }));
+    } else {
+      const settings = await openSettings(user);
+      await user.click(within(settings).getByRole("tab", { name: "Integrations" }));
+      await user.click(await within(settings).findByRole("button", { name: "Disconnect" }));
+    }
+
+    await waitFor(() => expect(screen.queryByText("Private description.")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Private change")).toBeNull());
+  });
+
+  it.each(["Issues", "Workflow runs"] as const)("drops old %s and the open one when the account is disconnected after Settings closed", async (view) => {
+    const user = userEvent.setup();
+    const disconnected = defer<Awaited<ReturnType<typeof githead.disconnectGitHub>>>();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createGitHubSummary());
+    vi.mocked(githead.getGitHubConnection).mockResolvedValue({ state: "authenticated", source: "githubApp", accountLogin: "taylor", repositoryAccess: "granted", message: "Connected.", failure: null });
+    vi.mocked(githead.disconnectGitHub).mockReturnValue(disconnected.promise);
+    vi.mocked(githead.getGitHubIssues).mockResolvedValueOnce({ ok: true, data: { items: [createIssue({ title: "Private item" })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null });
+    vi.mocked(githead.getGitHubWorkflowRuns).mockResolvedValueOnce({ ok: true, data: { items: [createWorkflowRun({ name: "Private item" })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null });
+    const pending = new Promise<never>(() => undefined);
+    vi.mocked(githead.getGitHubIssues).mockReturnValue(pending);
+    vi.mocked(githead.getGitHubWorkflowRuns).mockReturnValue(pending);
+    vi.mocked(githead.getGitHubIssueDetail).mockReturnValue(pending);
+    vi.mocked(githead.getGitHubWorkflowRunDetail).mockReturnValue(pending);
+    render(<App />);
+    await openWorkspaceView(view, user);
+    await user.click(await screen.findByRole("button", { name: /Private item/ }));
+    expect(await screen.findByRole("heading", { level: 2, name: /Private item/ })).toBeTruthy();
+
+    const settings = await openSettings(user);
+    await user.click(within(settings).getByRole("tab", { name: "Integrations" }));
+    await user.click(await within(settings).findByRole("button", { name: "Disconnect" }));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
+    await act(async () => disconnected.resolve({ state: "anonymous", source: "anonymous", accountLogin: null, repositoryAccess: "unknown", message: "", failure: null }));
+
+    expect(screen.queryAllByText(/Private item/)).toEqual([]);
+  });
+
   it("shows a recoverable empty state when pull request filters have no matches", async () => {
     const user = userEvent.setup();
     const item = createPullRequest({ number: 24, title: "Only ready pull request", draft: false });

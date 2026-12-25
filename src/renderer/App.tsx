@@ -552,6 +552,8 @@ interface AppState {
   configuredActionOutcome: ConfiguredActionOutcome | null;
   runningOperation: string | null;
   activeOperation: ActiveRendererOperation | null;
+  /** A stage or unstage running beside a fetch, which keeps `activeOperation`. */
+  stagingBesideFetch: ActiveRendererOperation | null;
   lastResult: GitRunResult | null;
   lastOperationResult: GitOperationResult | null;
   operationButtonFeedback: OperationButtonFeedbackEvent | null;
@@ -766,6 +768,12 @@ function clearActiveRendererOperation(state: AppState, operation: ActiveRenderer
 
   if (operation.kind === "action") {
     next.runningAction = null;
+    if (state.stagingBesideFetch) {
+      // The staging outlasted the fetch, so it is now the running operation.
+      next.activeOperation = state.stagingBesideFetch;
+      next.runningOperation = state.stagingBesideFetch.label;
+      next.stagingBesideFetch = null;
+    }
   } else if (operation.kind === "repo-operation") {
     next.runningOperation = null;
   } else if (operation.kind === "clone") {
@@ -1006,6 +1014,7 @@ const initialState: AppState = {
   configuredActionOutcome: null,
   runningOperation: null,
   activeOperation: null,
+  stagingBesideFetch: null,
   lastResult: null,
   lastOperationResult: null,
   operationButtonFeedback: null,
@@ -2248,10 +2257,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return;
     }
 
+    // Until a first status arrives, a failed read shows its error in place of the file list.
+    const failUnreadStatus = (error: string): void => updateState((current) => current.summary?.statusUnread
+      // Electron puts its own prefix before the message of a failed read.
+      ? { ...current, summary: { ...current.summary, statusUnread: { error: error.replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, "") } } }
+      : current);
+
     if (!options.silent) {
-      updateState({
-        repoLoading: true
-      });
+      updateState((current) => ({
+        ...current,
+        repoLoading: true,
+        summary: current.summary?.statusUnread ? { ...current.summary, statusUnread: { error: null } } : current.summary
+      }));
     }
 
     try {
@@ -2266,7 +2283,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         if (requestId !== requestIds.current.repo || !isSameRepoPath(status.repoPath, stateRef.current.repoPath)) return;
         acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
         refreshSucceeded = true;
-        updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status } }, getFollowSelection()) : current);
+        updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
         loadRestoredDiff();
         return;
       }
@@ -2293,7 +2310,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (!identity.isValid) return;
       if (!(await ensureTrustedRepo(identity.repoPath, () => (
         requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)
-      ), false))) return;
+      ), false))) {
+        if (!signal.aborted && requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
+          failUnreadStatus(stateRef.current.lastOperationResult?.stderr || REPOSITORY_TRUST_REQUIRED_MESSAGE);
+        }
+        return;
+      }
 
       const isRefreshCurrent = (): boolean => !signal.aborted
         && requestId === requestIds.current.repo
@@ -2309,7 +2331,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         // A sync-status scan that started earlier must not overwrite this newer status.
         repoSyncStatusSequence.current.claim([getRepoPathKey(repoPath)], repoSyncStatusSequence.current.next());
         updateState((current) => {
-          const summary = { ...current.summary!, ...section };
+          const summary = { ...current.summary!, ...section, ...("files" in section ? { statusUnread: null } : {}) };
           return reconcileGitHubUiState(reconcileSelection({
             ...current,
             summary,
@@ -2328,6 +2350,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           refreshSucceeded = true;
           loadRestoredDiff();
           return status;
+        }).catch((error: unknown) => {
+          // Show the failure now instead of after a slow metadata read.
+          if (isRefreshCurrent()) failUnreadStatus(error instanceof Error ? error.message : "Unable to read the changed files.");
+          throw error;
         }),
         window.githead.getRepoMetadata({ repoPath, generation: requestId, requestId: repositoryReadRequestId("metadata", requestId) }).then((metadata) => applySection(metadata) ? metadata : null)
       ]);
@@ -2337,6 +2363,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const summary = stateRef.current.summary!;
       lastRepositoryRefreshRef.current = { repoPath, succeeded: Boolean(status && metadata) };
 
+      if (!status && statusResult.status === "fulfilled") failUnreadStatus("Unable to read the changed files.");
       if (!status || !metadata) {
         const error = statusResult.status === "rejected" ? statusResult.reason : metadataResult.status === "rejected" ? metadataResult.reason : null;
         updateState((current) => ({ ...current, lastOperationResult: error ? { repoPath, exitCode: -1, stdout: "", stderr: error instanceof Error ? error.message : "Unable to load a Repository section." } : current.lastOperationResult }));
@@ -2381,6 +2408,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (signal.aborted) return;
       if (requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
         if (!options.statusOnly) lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
+        failUnreadStatus(error instanceof Error ? error.message : "Unable to read the changed files.");
         if (options.preserveWorkspaceOnFailure && stateRef.current.summary?.isValid) {
           updateState((current) => ({
             ...current,
@@ -2613,6 +2641,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       void window.githead.cancelGitOperation({ operationId: remoteCheckRequestRef.current.operationId }).catch(() => undefined);
       remoteCheckRequestRef.current = null;
     }
+    if (changingRepositories && leaving.stagingBesideFetch) {
+      void window.githead.cancelGitOperation({ operationId: leaving.stagingBesideFetch.operationId }).catch(() => undefined);
+    }
     const detachedOperation = leaving.activeOperation;
     if (
       detachedOperation?.cancellable &&
@@ -2653,7 +2684,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         !isSameRepoPath(operation.repoPath, nextRepoPath)
       );
       const base = operationBelongsToLeavingRepo && operation
-        ? clearActiveRendererOperation(current, operation)
+        ? clearActiveRendererOperation({ ...current, stagingBesideFetch: null }, operation)
         : current;
       const reset = resetGitHubUiState(resetHistoryState({
       ...base,
@@ -2993,7 +3024,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, []);
 
   const isActiveOperationCurrent = useCallback((token: number): boolean => (
-    stateRef.current.activeOperation?.token === token
+    stateRef.current.activeOperation?.token === token || stateRef.current.stagingBesideFetch?.token === token
   ), []);
 
   const finishActiveOperation = useCallback((
@@ -3001,6 +3032,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     updater: (state: AppState) => AppState = (current) => current
   ): void => {
     updateState((current) => {
+      if (current.stagingBesideFetch?.token === token) return { ...updater(current), stagingBesideFetch: null };
       const operation = current.activeOperation;
       if (!operation || operation.token !== token) {
         return current;
@@ -3020,6 +3052,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const belongsToCurrentRepository = (repoPath: string): boolean => Boolean(
         repoPath && current.repoPath && isSameRepoPath(repoPath, current.repoPath)
       );
+      const staging = current.stagingBesideFetch;
+      if (staging && missingIds.has(staging.operationId)) {
+        refreshCurrentRepository ||= belongsToCurrentRepository(staging.repoPath);
+        next = { ...next, stagingBesideFetch: null };
+      }
       const active = current.activeOperation;
       if (active && missingIds.has(active.operationId)) {
         refreshCurrentRepository ||= belongsToCurrentRepository(active.repoPath);
@@ -3059,6 +3096,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   const coordinatedOperationKey = [
     ...(state.activeOperation?.coordinated ? [state.activeOperation.operationId] : []),
+    ...(state.stagingBesideFetch ? [state.stagingBesideFetch.operationId] : []),
     ...(state.actionManager.concurrentSaveOperation ? [state.actionManager.concurrentSaveOperation.operationId] : []),
     ...state.configuredActionRuns.map((run) => run.operationId)
   ].join("\0");
@@ -4191,13 +4229,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       awaitRefresh?: boolean;
       /** For operations that can rewrite many files and report progress. */
       showProgress?: boolean;
+      /** The main process lets this operation run beside a fetch. */
+      besideFetch?: boolean;
     } = {}
   ): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
     if ((options.requireValidRepo ?? true) && !current.summary?.isValid) {
       return null;
     }
-    if (isOperationRunning(current)) {
+    const besideFetch = options.besideFetch === true && canStageBesideFetch(current);
+    if (isOperationRunning(current) && !besideFetch) {
       return null;
     }
 
@@ -4211,8 +4252,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     let operationResult: GitOperationResult | null = null;
 
     updateState({
-      activeOperation,
-      runningOperation: label,
+      ...(besideFetch ? { stagingBesideFetch: activeOperation } : { activeOperation, runningOperation: label }),
       lastOperationResult: null,
       ...(options.successFeedback ? { operationButtonFeedback: null } : {})
     });
@@ -5707,7 +5747,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath: stateRef.current.repoPath,
         paths,
         operationId
-      }), { refreshScope: "status" }
+      }), { refreshScope: "status", besideFetch: true }
     );
   }, [runRepoOperation]);
 
@@ -5717,7 +5757,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath: stateRef.current.repoPath,
         paths,
         operationId
-      }), { refreshScope: "status" }
+      }), { refreshScope: "status", besideFetch: true }
     );
   }, [runRepoOperation]);
 
@@ -7833,6 +7873,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const running = isOperationRunning(state);
   const isValid = state.summary?.isValid ?? false;
   const disableActions = running || !isValid;
+  const disableStaging = disableActions && !canStageBesideFetch(state);
   const repositoryOperationActive = Boolean(state.summary?.operationState);
   const disableUnrelatedMutations = disableActions || repositoryOperationActive;
   const primaryCommitAction = getPrimaryCommitAction(state.summary, state.appSettings?.gitBehaviors?.defaultCommitAction);
@@ -8636,6 +8677,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   diffLoading={state.diffLoading}
                   diffChanged={state.diffChanged}
                   disabled={disableActions}
+                  stagingDisabled={disableStaging}
                   recoveryMode={repositoryOperationActive}
                   workspaceMode={statusWorkspaceMode}
                   onWorkspaceModeChange={setStatusWorkspaceMode}
@@ -8649,6 +8691,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   onSelectFile={selectFile}
                   onStageFiles={stageStatusFiles}
                   onUnstageFiles={unstageStatusFiles}
+                  onRetryStatus={() => {
+                    // The new read can wait for a running refresh, so show loading at once.
+                    updateState((current) => current.summary?.statusUnread
+                      ? { ...current, summary: { ...current.summary, statusUnread: { error: null } } }
+                      : current);
+                    void refreshRepo({ reason: "user" });
+                  }}
                   onRefreshDiff={() => {
                     void loadSelectedDiff();
                   }}
@@ -10656,6 +10705,7 @@ function StatusView({
   diffLoading,
   diffChanged,
   disabled,
+  stagingDisabled,
   recoveryMode,
   workspaceMode,
   onWorkspaceModeChange,
@@ -10666,6 +10716,7 @@ function StatusView({
   onSelectFile,
   onStageFiles,
   onUnstageFiles,
+  onRetryStatus,
   onRefreshDiff,
   onDownloadImage,
   onDownloadVideo,
@@ -10691,6 +10742,8 @@ function StatusView({
   diffLoading: boolean;
   diffChanged: boolean;
   disabled: boolean;
+  /** Disables stage and unstage, which stay available during a fetch. */
+  stagingDisabled: boolean;
   recoveryMode: boolean;
   workspaceMode: "files" | "plan";
   onWorkspaceModeChange: (mode: "files" | "plan") => void;
@@ -10701,6 +10754,7 @@ function StatusView({
   onSelectFile: (file: GitStatusFile, side: GitDiffSide, modifiers: FileSelectionModifiers) => void;
   onStageFiles: (paths: string[], selection?: FileSelection) => void;
   onUnstageFiles: (paths: string[], selection?: FileSelection) => void;
+  onRetryStatus: () => void;
   onRefreshDiff: () => void;
   onDownloadImage: () => void;
   onDownloadVideo: DownloadVideo;
@@ -10782,7 +10836,9 @@ function StatusView({
   }, [setCollapseUnstaged, setExpandEmptyUnstaged, unstagedEmpty]);
   const openDetail = useCallback(() => setNarrowDetailOpen(true), []);
   const closeDetail = useCallback(() => setNarrowDetailOpen(false), []);
-  const clean = summary?.isValid && stagedFiles.length === 0 && unstagedFiles.length === 0;
+  // Before the first status arrives, an empty file list says nothing about the working tree.
+  const statusUnread = summary ? summary.statusUnread ?? null : { error: null };
+  const clean = summary?.isValid && !statusUnread && stagedFiles.length === 0 && unstagedFiles.length === 0;
   const [discardTarget, setDiscardTarget] = useState<{
     file: GitStatusFile; side: GitDiffSide; paths: string[]; repoPath: string; version: number;
     snapshot: Promise<string | null> | null;
@@ -10938,7 +10994,19 @@ function StatusView({
         />
       </div>
       {summary?.statusTruncation ? <StatusTruncationNotice truncation={summary.statusTruncation} /> : null}
-      {workspaceMode === "plan" ? (
+      {statusUnread ? (
+        <div className="status-file-scroll">
+          {statusUnread.error === null ? <LoadingState label="Loading changed files" className="h-full" /> : (
+            <EmptyState
+              className="status-clean-state selectable-text"
+              tone="error"
+              role="alert"
+              title={statusUnread.error}
+              action={<Button type="button" variant="outline" size="sm" onClick={onRetryStatus}>Try again</Button>}
+            />
+          )}
+        </div>
+      ) : workspaceMode === "plan" ? (
         <CommitPlanView
           repoPath={repoPath}
           files={unstagedFiles}
@@ -10980,6 +11048,7 @@ function StatusView({
             ready={ready}
             selection={matchingSelection}
             disabled={disabled}
+            stagingDisabled={stagingDisabled}
             recoveryMode={recoveryMode}
             viewMode={viewMode}
             scrollContainer={fileScroller}
@@ -11003,6 +11072,7 @@ function StatusView({
             ready={ready}
             selection={matchingSelection}
             disabled={disabled}
+            stagingDisabled={stagingDisabled}
             recoveryMode={recoveryMode}
             viewMode={viewMode}
             scrollContainer={fileScroller}
@@ -11113,6 +11183,7 @@ const FileGroup = memo(function FileGroup({
   ready,
   selection,
   disabled,
+  stagingDisabled,
   recoveryMode,
   viewMode,
   scrollContainer,
@@ -11139,6 +11210,8 @@ const FileGroup = memo(function FileGroup({
   ready: boolean;
   selection: FileSelection | null;
   disabled: boolean;
+  /** Disables stage and unstage, which stay available during a fetch. */
+  stagingDisabled: boolean;
   recoveryMode: boolean;
   viewMode: StatusFileViewMode;
   /** The list column scroller that both file groups share. Null while its ref is pending. */
@@ -11231,6 +11304,7 @@ const FileGroup = memo(function FileGroup({
         stageCount={selected ? stageableSelectedCount : side === "staged" || canStageStatusFile(file) ? 1 : 0}
         discardCount={selected ? discardableSelectedCount : canDiscardStatusFile(file) ? 1 : 0}
         disabled={disabled}
+        stagingDisabled={stagingDisabled}
         recoveryMode={recoveryMode}
         onSelectFile={selectVisibleFile}
         onOpenFile={onOpenFile}
@@ -11258,7 +11332,7 @@ const FileGroup = memo(function FileGroup({
         <h2 className="status-file-group-title" onClick={onToggle}>{label} <span className="status-file-count">{countLabel}</span></h2>
         <div className="status-file-group-actions">
           {selectionPaths.length > 1 ? (
-            <Button type="button" variant="ghost" size="xs" disabled={disabled || selectionActionPaths.length === 0} onClick={applyToSelection}>
+            <Button type="button" variant="ghost" size="xs" disabled={stagingDisabled || selectionActionPaths.length === 0} onClick={applyToSelection}>
               {fileActionLabel(side === "staged" ? "Unstage" : "Stage", selectionActionPaths.length)}
             </Button>
           ) : null}
@@ -11269,7 +11343,7 @@ const FileGroup = memo(function FileGroup({
               size="icon-xs"
               aria-label={groupActionLabel}
               tooltip={groupActionLabel}
-              disabled={disabled || actionablePaths.length === 0}
+              disabled={stagingDisabled || actionablePaths.length === 0}
               onClick={() => side === "staged" ? onUnstageFiles(actionablePaths) : onStageFiles(actionablePaths)}
             >
               {side === "staged" ? <Minus /> : <Plus />}
@@ -11331,6 +11405,7 @@ const FileGroup = memo(function FileGroup({
                 level={row.level}
                 collapsed={collapsedFolders.has(row.folder.id)}
                 disabled={disabled}
+                stagingDisabled={stagingDisabled}
                 recoveryMode={recoveryMode}
                 virtualIndex={index}
                 virtualRowProps={treeRowProps}
@@ -11364,6 +11439,8 @@ interface StatusFileTreeFolderRowProps {
   level: number;
   collapsed: boolean;
   disabled: boolean;
+  /** Disables stage and unstage, which stay available during a fetch. */
+  stagingDisabled: boolean;
   recoveryMode: boolean;
   virtualIndex: number;
   virtualRowProps: VirtualRowProps;
@@ -11380,6 +11457,7 @@ function areStatusFileTreeFolderRowPropsEqual(
     && previous.level === next.level
     && previous.collapsed === next.collapsed
     && previous.disabled === next.disabled
+    && previous.stagingDisabled === next.stagingDisabled
     && previous.recoveryMode === next.recoveryMode
     && previous.virtualIndex === next.virtualIndex
     && previous.onToggle === next.onToggle
@@ -11391,12 +11469,15 @@ function StatusFileTreeFolderMenuItems({
   folder,
   side,
   disabled,
+  stagingDisabled,
   recoveryMode,
   onContextAction
 }: {
   folder: StatusFileTreeFolder;
   side: GitDiffSide;
   disabled: boolean;
+  /** Disables stage and unstage, which stay available during a fetch. */
+  stagingDisabled: boolean;
   recoveryMode: boolean;
   onContextAction: (file: GitStatusFile, side: GitDiffSide, kind: ContextActionKind, paths?: string[]) => void;
 }): ReactNode {
@@ -11408,7 +11489,7 @@ function StatusFileTreeFolderMenuItems({
   return (
     <>
       <ContextMenuLabel>{folder.id}</ContextMenuLabel>
-      <ContextMenuItem disabled={disabled || actionableFiles.length === 0} onSelect={() => {
+      <ContextMenuItem disabled={stagingDisabled || actionableFiles.length === 0} onSelect={() => {
         const first = actionableFiles[0];
         if (first) onContextAction(first, side, "toggle-stage", actionableFiles.map((file) => file.path));
       }}>
@@ -11447,6 +11528,7 @@ const StatusFileTreeFolderRow = memo(function StatusFileTreeFolderRow({
   level,
   collapsed,
   disabled,
+  stagingDisabled,
   recoveryMode,
   virtualIndex,
   virtualRowProps,
@@ -11469,6 +11551,7 @@ const StatusFileTreeFolderRow = memo(function StatusFileTreeFolderRow({
           folder={folder}
           side={side}
           disabled={disabled}
+          stagingDisabled={stagingDisabled}
           recoveryMode={recoveryMode}
           onContextAction={onContextAction}
         />
@@ -11508,6 +11591,7 @@ function FileRow({
   stageCount,
   discardCount,
   disabled,
+  stagingDisabled,
   recoveryMode,
   onSelectFile,
   onOpenFile,
@@ -11526,6 +11610,8 @@ function FileRow({
   /** How many of the files this menu acts on have changes that can be discarded. */
   discardCount: number;
   disabled: boolean;
+  /** Disables stage and unstage, which stay available during a fetch. */
+  stagingDisabled: boolean;
   recoveryMode: boolean;
   onSelectFile: (file: GitStatusFile, side: GitDiffSide, modifiers: FileSelectionModifiers) => void;
   onOpenFile: () => void;
@@ -11612,7 +11698,7 @@ function FileRow({
               <FileRowActionButton
                 label={`Stage ${file.path}`}
                 tooltip="Stage file"
-                disabled={disabled}
+                disabled={stagingDisabled}
                 onClick={() => onStageFiles([file.path], nextSelection("staged"))}
               >
                 <Plus />
@@ -11621,7 +11707,7 @@ function FileRow({
               <FileRowActionButton
                 label={`Unstage ${file.path}`}
                 tooltip="Unstage file"
-                disabled={disabled}
+                disabled={stagingDisabled}
                 onClick={() => onUnstageFiles([file.path], nextSelection("unstaged"))}
               >
                 <Minus />
@@ -11632,7 +11718,7 @@ function FileRow({
       </ContextMenuTrigger>
       <ContextMenuContent className="w-64">
         <ContextMenuLabel>{selectedCount === 1 ? "1 file selected" : `${selectedCount} files selected`}</ContextMenuLabel>
-        <ContextMenuItem disabled={disabled || stageCount === 0} onSelect={() => onContextAction(file, side, "toggle-stage")}>
+        <ContextMenuItem disabled={stagingDisabled || stageCount === 0} onSelect={() => onContextAction(file, side, "toggle-stage")}>
           <Save />{fileActionLabel(actionLabel, stageCount)}
         </ContextMenuItem>
         <ContextMenuItem disabled={disabled || recoveryMode} onSelect={() => onContextAction(file, side, "stash")}>
@@ -12585,7 +12671,7 @@ function WorkflowRunsView({
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
   const listRef = useGitHubListRef(summary?.repoPath, query);
-  const [selectedRun, setSelectedRun] = useState<GitHubWorkflowRun | null>(null);
+  const [selectedRun, setSelectedRun] = useGitHubSelection<GitHubWorkflowRun>(summary);
   const displayedRuns = useMemo(() => sortLoadedWorkflowRuns(filterLoadedWorkflowRuns(workflowRuns, search), query.sortDirection), [workflowRuns, search, query.sortDirection]);
   const filtered = Boolean(search || query.branch || query.event || query.status);
   const countLabel = loaded ? (search ? `${displayedRuns.length} matches in ${workflowRuns.length} loaded runs` : formatLoadedCount(workflowRuns.length, totalCount, "run", "runs")) : "-";
@@ -12599,10 +12685,8 @@ function WorkflowRunsView({
     else onQueryChange({ ...DEFAULT_WORKFLOW_QUERY });
   };
   useEffect(() => {
-    setSelectedRun(null);
-  }, [summary?.repoPath]);
-  useEffect(() => {
-    setSelectedRun((current) => current ? workflowRuns.find((run) => run.id === current.id) ?? current : null);
+    const latest = selectedRun && workflowRuns.find((run) => run.id === selectedRun.id);
+    if (latest) setSelectedRun(latest);
   }, [workflowRuns]);
   const closeDetail = (): void => {
     const runId = selectedRun?.id;
@@ -12736,6 +12820,15 @@ function focusGitHubRowLater(rowKey: string): void {
   });
 }
 
+/** The open item of a GitHub list. It holds its own data, so it must not outlive its repository or GitHub account. */
+function useGitHubSelection<T>(summary: RepoSummary | null): [T | null, (item: T | null) => void] {
+  const scope = `${summary?.repoPath ?? ""}\0${summary?.githubRepository?.fullName ?? ""}\0${gitHubQueryStore.getClearCount()}`;
+  const [selection, setSelection] = useState<{ scope: string; item: T } | null>(null);
+  useEffect(() => { setSelection(null); }, [scope]);
+  const select = useCallback((item: T | null) => setSelection(item === null ? null : { scope, item }), [scope]);
+  return [selection?.scope === scope ? selection.item : null, select];
+}
+
 /** Starts a GitHub list at the top when its repository or query changes, also when its rows are already known. */
 function useGitHubListRef(repoPath: string | undefined, query: object): RefObject<HTMLDivElement | null> {
   const ref = useRef<HTMLDivElement>(null);
@@ -12820,7 +12913,7 @@ function PullRequestsView({
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
   const listRef = useGitHubListRef(summary?.repoPath, query);
-  const [selectedPullRequest, setSelectedPullRequest] = useState<GitHubPullRequest | null>(null);
+  const [selectedPullRequest, setSelectedPullRequest] = useGitHubSelection<GitHubPullRequest>(summary);
   const filtered = Object.keys(query).some((key) => !["sort", "direction"].includes(key)) || query.sort !== "updated" || query.direction !== "desc";
   const countLabel = loaded ? (filtered && totalCount !== null ? `${totalCount} matching` : formatLoadedCount(pullRequests.length, openCount, "open pull request", "open pull requests")) : "-";
   const activeFilterCount = Object.entries(query).filter(([key, value]) => !["search", "sort", "direction"].includes(key) && value !== undefined && value !== "").length;
@@ -12834,9 +12927,6 @@ function PullRequestsView({
     else if (value === "drafts") onQueryChange({ ...DEFAULT_PULL_REQUEST_QUERY, draft: "draft" });
     else onQueryChange({ ...DEFAULT_PULL_REQUEST_QUERY });
   };
-  useEffect(() => {
-    setSelectedPullRequest(null);
-  }, [summary?.repoPath]);
   const closeDetail = (): void => {
     const number = selectedPullRequest?.number;
     setSelectedPullRequest(null);
@@ -13024,7 +13114,7 @@ function IssuesView({
 }): ReactNode {
   const repository = summary?.githubRepository ?? null;
   const listRef = useGitHubListRef(summary?.repoPath, query);
-  const [selectedIssue, setSelectedIssue] = useState<GitHubIssue | null>(null);
+  const [selectedIssue, setSelectedIssue] = useGitHubSelection<GitHubIssue>(summary);
   const [createIssueDialog, setCreateIssueDialog] = useState<CreateIssueDialogState>(EMPTY_CREATE_ISSUE_DIALOG);
   const createIssueOperationRef = useRef<string | null>(null);
   const createIssueGenerationRef = useRef(0);
@@ -13045,7 +13135,6 @@ function IssuesView({
     else onQueryChange({ ...DEFAULT_ISSUE_QUERY });
   };
   useEffect(() => {
-    setSelectedIssue(null);
     setCreateIssueDialog(EMPTY_CREATE_ISSUE_DIALOG);
     return abandonCreateIssueMutation;
   }, [abandonCreateIssueMutation, summary?.repoPath]);
@@ -15568,6 +15657,7 @@ function createSummaryFromIdentity(identity: RepoIdentitySection): RepoSummary {
     ahead: null,
     behind: null,
     files: [],
+    statusUnread: { error: null },
     operationState: null,
     actionsConfig: createEmptyRendererActionsConfig()
   };
@@ -16280,6 +16370,10 @@ function hasFetchRemote(summary: RepoSummary): boolean {
 }
 
 function getGenerateMessageTitle(state: AppState): string {
+  if (state.summary?.statusUnread) {
+    return "Githead has not read the changed files yet.";
+  }
+
   if (!hasStagedChanges(state.summary)) {
     return "Stage changes before generating a commit message.";
   }
@@ -16333,6 +16427,14 @@ function isOperationRunning(state: AppState): boolean {
     state.gitIdentitySaving ||
     state.actionManager.savingTarget
   );
+}
+
+/** True while a fetch is the only thing running: it never touches the index, so files can be staged and unstaged. */
+function canStageBesideFetch(state: AppState): boolean {
+  return state.summary?.isValid === true && state.summary.kind === "git"
+    && state.activeOperation?.kind === "action" && state.runningAction === "fetch"
+    && !state.stagingBesideFetch
+    && !isOperationRunning({ ...state, activeOperation: null, runningAction: null });
 }
 
 function getAmendDisabledReason(state: AppState): string | null {
