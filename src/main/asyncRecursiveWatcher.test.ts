@@ -269,6 +269,22 @@ describeLinux("AsyncRecursiveWatcher", () => {
     await expectReported("a/x/file.txt");
   });
 
+  it("reports every change around an entry named like its directory", async () => {
+    await mkdir(path.join(root, "foo/sub"), { recursive: true });
+    for (const file of ["foo/foo", "foo/other", "foo/sub/other"]) await writeFile(path.join(root, file), "x");
+    watcher = new AsyncRecursiveWatcher(root, {}, (eventType, filename) => {
+      events.push([eventType, filename]);
+      if (filename !== "foo/foo") return;
+      // Deleted while the first event is handled, so any gap in watching loses them.
+      rmSync(path.join(root, "foo/other"), { force: true });
+      rmSync(path.join(root, "foo/sub/other"), { force: true });
+    });
+    await watcher.ready;
+    rmSync(path.join(root, "foo/foo"));
+    await waitForEvent((filename) => filename === "foo/other");
+    await waitForEvent((filename) => filename === "foo/sub/other");
+  });
+
   it("follows directories renamed within, out of, and into the tree", async () => {
     const outside = await mkdtemp(path.join(tmpdir(), "githead-async-watch-outside-"));
     try {
