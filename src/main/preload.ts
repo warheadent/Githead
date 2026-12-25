@@ -1,3 +1,6 @@
+// Sentry cannot find its own preload script once it is bundled into the main
+// process, so it is loaded here. It connects renderer error reports to the main process.
+import "@sentry/electron/preload";
 import type { GitTagListRequest, GitTagCheckoutRequest } from "../shared/types";
 import { contextBridge, ipcRenderer } from "electron";
 import { IPC_CHANNELS } from "../shared/ipc";
