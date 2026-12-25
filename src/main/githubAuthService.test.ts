@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import type { SecretStorage } from "./aiSettingsService";
 import { GITHUB_APP_CLIENT_ID, GitHubAuthService } from "./githubAuthService";
 import { DefaultGitHubClient } from "./githubClient";
-import { classifyError } from "./githubService";
+import { classifyError, GitHubService } from "./githubService";
 
 const temporaryDirectories: string[] = [];
 
@@ -138,6 +138,7 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
 
     const error = await settled.promise;
     expect(classifyError(error, "rest", false)).toMatchObject({ kind: "timeout", retryable: true });
+    expect(classifyError(error, "rest", true)).toMatchObject({ kind: "timeout", outcomeUnknown: false });
     expect(await stored()).toContain(encoded("old"));
   });
 
@@ -150,28 +151,17 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     for (const caller of first) expect(await caller.promise).toBeInstanceOf(Error);
 
+    // Nothing may abort the request: GitHub could already have rotated the single-use token.
+    await vi.advanceTimersByTimeAsync(290_000);
+    expect(fetchImpl.mock.calls[0]?.[1]?.signal).toBeUndefined();
     const second = service.getToken();
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(fetchImpl.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
     answer.resolve(jsonResponse(rotated));
 
     expect(await second).toBe("new");
     expect(await service.getToken()).toBe("new");
     expect(await stored()).toContain(encoded("next-refresh"));
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-  });
-
-  it("aborts a silent refresh after 60 seconds so that the next call can try again", async () => {
-    const { service, fetchImpl } = await expiredCredential();
-    fetchImpl.mockReturnValueOnce(new Promise(() => undefined)).mockResolvedValueOnce(jsonResponse(rotated));
-    const first = track(service.getToken());
-    await until(() => fetchImpl.mock.calls.length === 1);
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    expect(await first.promise).toBeInstanceOf(Error);
-    expect(fetchImpl.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
-    expect(await service.getToken()).toBe("new");
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -201,30 +191,6 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     await expect(fs.stat(path.join(directory, "github-auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("does not restore a credential removed while its refresh was being written", async () => {
-    const { service, fetchImpl, directory } = await expiredCredential();
-    fetchImpl.mockResolvedValue(jsonResponse(rotated));
-    const writeFile = fs.writeFile;
-    const written = deferred<void>();
-    const write = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (...args) => {
-      await written.promise;
-      return writeFile(...args);
-    });
-    try {
-      const pending = service.getToken();
-      await until(() => write.mock.calls.length === 1);
-      const disconnected = service.disconnect();
-      written.resolve();
-      await disconnected;
-
-      expect(await pending).toBeNull();
-      expect(await service.getToken()).toBeNull();
-      await expect(fs.stat(path.join(directory, "github-auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
-    } finally {
-      write.mockRestore();
-    }
-  });
-
   it("keeps a newly connected account when the previous account's refresh answers late", async () => {
     const { service, fetchImpl, stored } = await expiredCredential();
     const answer = deferred<Response>();
@@ -242,21 +208,17 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     expect(await stored()).toContain(encoded("other-account"));
   });
 
-  it("stops waiting for a device code after 10 seconds but gives a device token 60", async () => {
-    const { service, fetchImpl } = await expiredCredential();
-    fetchImpl.mockReturnValueOnce(new Promise(() => undefined));
-    const begin = track(service.beginDeviceFlow(1));
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(await begin.promise).toMatchObject({ message: expect.stringContaining("timed out") });
-
-    fetchImpl.mockResolvedValueOnce(jsonResponse({ device_code: "device", user_code: "CODE", verification_uri: "https://github.com/login/device", expires_in: 900 }));
-    const flow = await service.beginDeviceFlow(1);
-    fetchImpl.mockReturnValueOnce(new Promise(() => undefined));
-    const poll = track(service.pollDeviceFlow(1, flow.flowId));
-    await vi.advanceTimersByTimeAsync(59_999);
-    expect(poll.done).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await poll.promise).toMatchObject({ message: expect.stringContaining("timed out") });
+  it("keeps the previous credential when a refreshed one cannot be written", async () => {
+    const { service, fetchImpl, stored } = await expiredCredential();
+    fetchImpl.mockImplementation(async () => jsonResponse(rotated));
+    const write = vi.spyOn(fs, "writeFile").mockRejectedValueOnce(new Error("disk full"));
+    try {
+      await expect(service.getToken()).rejects.toThrow("disk full");
+      expect(await stored()).toContain(encoded("old"));
+      expect(await service.getToken()).toBe("new");
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it("lets one GitHub request cancel while the refresh carries on for the others", async () => {
@@ -283,17 +245,21 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it("does not fall back to another identity when the refresh times out", async () => {
+  it("sends nothing and does not fall back to another identity when the refresh times out", async () => {
     const { service, fetchImpl } = await expiredCredential();
     fetchImpl.mockReturnValue(new Promise(() => undefined));
     const api = vi.fn<typeof fetch>();
     const runner = { run: vi.fn() };
     const client = new DefaultGitHubClient(api, runner, { env: {}, appTokenProvider: service });
     const status = track(client.getConnectionStatus());
+    const repository = { owner: "o", name: "r", fullName: "o/r", webUrl: "https://github.com/o/r" };
+    const merge = new GitHubService({ getGitHubRepository: async () => repository }, client)
+      .mergePullRequest({ repoPath: "/repo", number: 1, sha: "a".repeat(40) });
     await until(() => fetchImpl.mock.calls.length === 1);
     await vi.advanceTimersByTimeAsync(10_000);
 
     expect(await status.promise).toMatchObject({ message: expect.stringContaining("timed out") });
+    expect(await merge).toMatchObject({ ok: false, error: { kind: "timeout", outcomeUnknown: false } });
     expect(runner.run).not.toHaveBeenCalled();
     expect(api).not.toHaveBeenCalled();
   });

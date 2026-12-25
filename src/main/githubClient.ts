@@ -56,6 +56,14 @@ export class GitHubHttpError extends Error {
   }
 }
 
+/** The wait for credentials ran out. The request that needed them was never sent. */
+export class GitHubAuthTimeoutError extends Error {
+  constructor() {
+    super("GitHub sign-in timed out, so nothing was sent. Check your connection, then try again.");
+    this.name = "GitHubAuthTimeoutError";
+  }
+}
+
 export interface GitHubAppTokenProvider {
   getToken(): Promise<string | null>;
 }
@@ -521,7 +529,7 @@ async function cancelResponseBody(response: Response, signal: AbortSignal): Prom
   }
 }
 
-export async function waitForAbortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+async function waitForAbortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   let rejectAbort!: (reason?: unknown) => void;
   const aborted = new Promise<never>((_resolve, reject) => {
     rejectAbort = reject;
