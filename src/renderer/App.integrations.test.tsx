@@ -1363,6 +1363,7 @@ describe("App", () => {
       await user.click(screen.getByRole("button", { name: "Copy code" }));
       await screen.findByText("Code copied");
     }],
+    ["it shows an image from the repository", "![Logo](logo.png)", async () => { await screen.findByRole("img", { name: "Logo" }); }],
     ["the document is very long", "a".repeat(256 * 1024), async () => undefined]
   ])("does not keep a hidden Markdown preview when %s", async (_state, body, act) => {
     const user = userEvent.setup();
@@ -1370,6 +1371,9 @@ describe("App", () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [file] }));
     vi.mocked(githead.getFileDiff).mockResolvedValue(createTextDiff(file.path, "diff-value"));
     vi.mocked(githead.getFilePreview).mockResolvedValue({ path: file.path, text: `# Title\n\n${body}` });
+    vi.mocked(githead.getFilePreviewImage).mockResolvedValue({ data: new Uint8Array([1]), byteLength: 1, mimeType: "image/png" });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:logo");
+    vi.spyOn(URL, "revokeObjectURL").mockReturnValue(undefined);
 
     render(<App />);
     await user.click(await screen.findByRole("option", { name: /README\.md/ }));

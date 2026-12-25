@@ -11840,11 +11840,12 @@ const KEPT_PREVIEW_RELEASE_DELAY_MS = 250;
 
 /**
  * A preview is kept only if showing it again looks the same as opening it again, and nothing in it is
- * still running: no diagrams, no pending or failed images, no copy feedback, no wrapped code.
+ * still running: no diagrams, no pending or failed images, no copy feedback, no wrapped code. Images from
+ * the repository, which have blob URLs, can change without changing this file's diff.
  */
 function canKeepMarkdownPreview(output: HTMLElement): boolean {
   return output.querySelector('.markdown-document[data-default-view="true"]') !== null
-    && !output.querySelector('[class^="markdown-mermaid"], .markdown-image-status, .markdown-code-block.is-wrapped, .markdown-code-block > [role="status"]:not(:empty)');
+    && !output.querySelector('[class^="markdown-mermaid"], .markdown-image-status, img[src^="blob:"], .markdown-code-block.is-wrapped, .markdown-code-block > [role="status"]:not(:empty)');
 }
 
 function DiffPanel({
