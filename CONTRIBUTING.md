@@ -39,8 +39,15 @@ vp run build
 
 Test files run in parallel workers. `test-setup.ts` points Git at a test-only
 global configuration, so tests that run real Git do not use your hooks, signing
-or identity settings. CI runs checks, typecheck and build on Linux, and runs the
-tests on Windows in two shards.
+or identity settings. It also gives every repository a test creates a committer
+identity, so tests do not need to set one.
+
+CI runs checks, typecheck, build and all tests on Linux. It also runs every test
+except the component tests (`*.test.tsx`) on Windows. `test-sequencer.vite.ts`
+balances the shards. The Release workflow runs all tests on Windows.
+
+A comment that starts with `Good test:` marks a test that has caught a real
+mistake. Do not delete or weaken it without replacing what it protects.
 
 Tests reuse transformed modules between runs. The test build date stays fixed so
 the cache remains useful. Development and production builds use the current date.

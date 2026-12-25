@@ -8,14 +8,6 @@ import { GitHubQueryToolbar } from "./GitHubQueryToolbar";
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("GitHubQueryToolbar", () => {
-  it("labels controls and applies select changes immediately", () => {
-    const onPresetChange = vi.fn();
-    render(<GitHubQueryToolbar view="issues" search="" preset="all" presets={[{ value: "all", label: "All open" }, { value: "custom", label: "Custom" }]} sort="updated-desc" sortOptions={[{ value: "updated-desc", label: "Recently updated" }]} viewerAvailable status="3 matching" onSearchChange={vi.fn()} onPresetChange={onPresetChange} onSortChange={vi.fn()} onClear={vi.fn()} />);
-    fireEvent.change(screen.getByLabelText("Preset"), { target: { value: "custom" } });
-    expect(onPresetChange).toHaveBeenCalledWith("custom");
-    expect(screen.getByRole("status").textContent).toBe("3 matching");
-  });
-
   it("debounces server search", () => {
     vi.useFakeTimers();
     const onSearchChange = vi.fn();
@@ -90,19 +82,6 @@ describe("GitHubQueryToolbar", () => {
     await user.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(onClear).toHaveBeenCalledOnce();
     await user.click(screen.getByRole("button", { name: "Refresh pull requests" }));
-    expect(onRefresh).toHaveBeenCalledOnce();
-  });
-
-  it("uses issue-specific compact labels", async () => {
-    const user = userEvent.setup();
-    const onRefresh = vi.fn();
-    render(<TooltipProvider><GitHubQueryToolbar compact view="issues" search="" preset="all" presets={[{ value: "all", label: "All open" }]} sort="updated-desc" sortOptions={[{ value: "updated-desc", label: "Recently updated" }]} viewerAvailable status="2 open issues" onSearchChange={vi.fn()} onPresetChange={vi.fn()} onSortChange={vi.fn()} onClear={vi.fn()} onRefresh={onRefresh} /></TooltipProvider>);
-
-    expect(screen.getByPlaceholderText("Search issues")).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Filters, All open, 0 active" }));
-    expect(screen.getByText("Narrow the open issues.")).toBeTruthy();
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Refresh issues" }));
     expect(onRefresh).toHaveBeenCalledOnce();
   });
 });

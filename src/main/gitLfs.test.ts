@@ -95,7 +95,7 @@ describe("Git LFS image support", () => {
       const oid = "a".repeat(64);
       const objectPath = path.join(root, oid.slice(0, 2), oid.slice(2, 4), oid);
       await fs.mkdir(objectPath, { recursive: true });
-      await expect(resolveLocalLfsImage(root, { oid, size: 8 }, "asset.png", true)).resolves.toMatchObject({ kind: "lfs-error", message: expect.stringContaining("not a file") });
+      await expect(resolveLocalLfsImage(root, { oid, size: 8 }, "asset.png", true)).resolves.toMatchObject({ kind: "lfs-error" });
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

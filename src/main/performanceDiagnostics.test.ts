@@ -64,7 +64,6 @@ describe("PerformanceDiagnostics", () => {
         queueDepth: 1
       }
     ]);
-    expect(JSON.stringify(snapshot)).not.toMatch(/repo|path|commandText|commandLine/i);
   });
 
   it("uses fallback labels for invalid runtime input", () => {

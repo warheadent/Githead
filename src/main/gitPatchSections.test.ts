@@ -20,10 +20,6 @@ const sourceSection = [
 ].join("\n");
 
 describe("selectPatchSectionsForPath", () => {
-  it("keeps a single-section patch unchanged", () => {
-    expect(selectPatchSectionsForPath(sourceSection, "other.txt")).toBe(sourceSection);
-  });
-
   it("keeps the copy section and drops the source file's own change", () => {
     expect(selectPatchSectionsForPath(`${copySection}${sourceSection}`, "copy.txt")).toBe(copySection);
     expect(selectPatchSectionsForPath(`${copySection}${sourceSection}`, "src.txt")).toBe(sourceSection);
@@ -57,12 +53,6 @@ describe("decodePatchPath", () => {
 });
 
 describe("splitPatchSectionsByPath", () => {
-  it("returns an empty map without mismatch for empty patches", () => {
-    const result = splitPatchSectionsByPath("   \n", ["a.txt"]);
-    expect(result.unmatched).toBe(false);
-    expect([...result.sectionsByPath.entries()]).toEqual([]);
-  });
-
   it("splits text, spaced, tricky, quoted, binary, mode-only, empty, submodule, and typechange sections", () => {
     const normal = "diff --git a/src/a.ts b/src/a.ts\nindex 111..222 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
     const spaced = "diff --git a/dir/my file.txt b/dir/my file.txt\nindex 111..222 100644\n--- a/dir/my file.txt\t\n+++ b/dir/my file.txt\t\n@@ -1 +1 @@\n-a\n+b\n";

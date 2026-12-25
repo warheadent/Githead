@@ -746,6 +746,9 @@ interface PendingRepoTrustRequest {
   promise: Promise<RepoTrustResult>;
 }
 
+/** Half of the shortest reuse duration, so typing renews a check before it expires. */
+const REMOTE_CHECK_REQUEST_INTERVAL_MS = 15_000;
+
 function createRendererOperationId(token: number): string {
   const uniquePart = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -1200,6 +1203,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const pendingRepoTrustRequestRef = useRef<PendingRepoTrustRequest | null>(null);
   const repoRefreshInFlightRef = useRef(false);
   const autoFetchInFlightRef = useRef(false);
+  const remoteCheckRequestRef = useRef<{ target: string; operationId: string; requestedAt: number } | null>(null);
   const rendererOperationTokenRef = useRef(0);
   const actionManagerSaveTokenRef = useRef(0);
   const [remoteMutationRunning, setRemoteMutationRunning] = useState(false);
@@ -2590,6 +2594,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     if (changingRepositories && leaving.actionManager.concurrentSaveOperation) {
       void window.githead.cancelGitOperation({ operationId: leaving.actionManager.concurrentSaveOperation.operationId }).catch(() => undefined);
+    }
+    if (changingRepositories && remoteCheckRequestRef.current) {
+      void window.githead.cancelGitOperation({ operationId: remoteCheckRequestRef.current.operationId }).catch(() => undefined);
+      remoteCheckRequestRef.current = null;
     }
     const detachedOperation = leaving.activeOperation;
     if (
@@ -5793,6 +5801,29 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       : window.githead.commitChanges({ repoPath, message, operationId });
   }, []);
 
+  /** Starts the remote check while the user writes the message, so Commit does not have to wait for the network. */
+  const prepareRemoteCheck = useCallback((): void => {
+    const current = stateRef.current;
+    const { summary } = current;
+    if (
+      !summary?.isValid
+      || summary.kind !== "git"
+      || !summary.upstream
+      || !canCommitStaged(current)
+      || isOperationRunning(current)
+      || !current.appSettings
+      || !requiresUpToDateUpstreamBeforeCommit(current.appSettings.gitBehaviors)
+      || current.appSettings.gitBehaviors?.remoteCheckLeaseSeconds === 0
+    ) return;
+    const target = `${getRepoPathKey(summary.repoPath)}\0${summary.branch ?? ""}\0${summary.upstream}`;
+    const previous = remoteCheckRequestRef.current;
+    const now = Date.now();
+    if (previous?.target === target && now - previous.requestedAt < REMOTE_CHECK_REQUEST_INTERVAL_MS) return;
+    const operationId = createRendererOperationId(++rendererOperationTokenRef.current);
+    remoteCheckRequestRef.current = { target, operationId, requestedAt: now };
+    void window.githead.prepareRemoteCheck({ repoPath: summary.repoPath, operationId }).catch(() => undefined);
+  }, []);
+
   const commitChanges = useCallback(async (): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
     const message = commitMessageStore.get();
@@ -5821,6 +5852,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (result.exitCode === 0) {
+      // The next message asks the remote again, so a remote that recovered is noticed.
+      if (remoteCheckRequestRef.current) remoteCheckRequestRef.current.requestedAt = 0;
       commitMessageStore.set("");
       updateState({
         commitMessageSuggestion: null,
@@ -8683,6 +8716,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                         });
                       }}
                       onCommitMessageChange={handleCommitMessageChange}
+                      onCommitIntent={prepareRemoteCheck}
                       onApplyCommitMessageSuggestion={handleApplyCommitMessageSuggestion}
                       onDismissCommitMessageSuggestion={handleDismissCommitMessageSuggestion}
                     />
@@ -14299,6 +14333,7 @@ function CommitPanel({
   onGenerateMessage,
   onOpenGenerateWithContext,
   onCommitMessageChange,
+  onCommitIntent,
   onApplyCommitMessageSuggestion,
   onDismissCommitMessageSuggestion
 }: {
@@ -14333,6 +14368,8 @@ function CommitPanel({
   onGenerateMessage: () => void;
   onOpenGenerateWithContext: () => void;
   onCommitMessageChange: (message: string) => void;
+  /** Runs often while the user prepares a commit, so it must be cheap. */
+  onCommitIntent: () => void;
   onApplyCommitMessageSuggestion: () => void;
   onDismissCommitMessageSuggestion: () => void;
 }): ReactNode {
@@ -14342,6 +14379,10 @@ function CommitPanel({
     commitMessageStore.get
   );
   const commitAllowed = canCommitStaged && commitMessage.trim().length > 0;
+  // Covers typing, a generated message, and files staged after the message was written.
+  useEffect(() => {
+    if (commitAllowed) onCommitIntent();
+  }, [commitAllowed, commitMessage, onCommitIntent]);
   const [query] = usePersistentWorkspacePanelState("status-file-query", "");
   const [statusFilter] = usePersistentWorkspacePanelState<StatusFileFilter>("status-file-filter", "all");
   const quickCommitPaths = useMemo(() => getQuickCommitSelectionPaths(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);

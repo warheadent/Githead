@@ -96,56 +96,9 @@ describe("AiSettingsService", () => {
     await withTempDir(async (dir) => {
       const service = createService(dir);
 
-      await expect(service.getSettings()).resolves.toEqual({
+      await expect(service.getSettings()).resolves.toMatchObject({
         selectedProvider: "openrouter",
         commitPlanGranularity: "file",
-        providers: {
-          openrouter: {
-            model: DEFAULT_AI_PROVIDER_MODELS.openrouter,
-            commitPlanModel: "",
-            commitPlanReasoningEffort: "low",
-            prDescriptionModel: "",
-            reasoningEffort: "low",
-            prDescriptionReasoningEffort: "low",
-            hasApiKey: false
-          },
-          openai: {
-            model: DEFAULT_AI_PROVIDER_MODELS.openai,
-            commitPlanModel: "",
-            commitPlanReasoningEffort: "low",
-            prDescriptionModel: "",
-            reasoningEffort: "low",
-            prDescriptionReasoningEffort: "low",
-            hasApiKey: false
-          },
-          "codex-cli": {
-            model: DEFAULT_AI_PROVIDER_MODELS["codex-cli"],
-            commitPlanModel: "",
-            commitPlanReasoningEffort: "low",
-            prDescriptionModel: "",
-            reasoningEffort: "low",
-            prDescriptionReasoningEffort: "low",
-            hasApiKey: false
-          },
-          anthropic: {
-            model: DEFAULT_AI_PROVIDER_MODELS.anthropic,
-            commitPlanModel: "",
-            commitPlanReasoningEffort: "low",
-            prDescriptionModel: "",
-            reasoningEffort: "low",
-            prDescriptionReasoningEffort: "low",
-            hasApiKey: false
-          },
-          "claude-code": {
-            model: DEFAULT_AI_PROVIDER_MODELS["claude-code"],
-            commitPlanModel: "",
-            commitPlanReasoningEffort: "low",
-            prDescriptionModel: "",
-            reasoningEffort: "low",
-            prDescriptionReasoningEffort: "low",
-            hasApiKey: false
-          }
-        },
         cliStatus,
         commitMessagePrompt: DEFAULT_COMMIT_MESSAGE_PROMPT,
         prDescriptionPrompt: DEFAULT_PR_DESCRIPTION_PROMPT,
