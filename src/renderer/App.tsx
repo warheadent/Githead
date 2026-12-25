@@ -2246,10 +2246,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return;
     }
 
+    // Until a first status arrives, a failed read shows its error in place of the file list.
+    const failUnreadStatus = (error: string): void => updateState((current) => current.summary?.statusUnread
+      // Electron puts its own prefix before the message of a failed read.
+      ? { ...current, summary: { ...current.summary, statusUnread: { error: error.replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, "") } } }
+      : current);
+
     if (!options.silent) {
-      updateState({
-        repoLoading: true
-      });
+      updateState((current) => ({
+        ...current,
+        repoLoading: true,
+        summary: current.summary?.statusUnread ? { ...current.summary, statusUnread: { error: null } } : current.summary
+      }));
     }
 
     try {
@@ -2264,7 +2272,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         if (requestId !== requestIds.current.repo || !isSameRepoPath(status.repoPath, stateRef.current.repoPath)) return;
         acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
         refreshSucceeded = true;
-        updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status } }, getFollowSelection()) : current);
+        updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
         loadRestoredDiff();
         return;
       }
@@ -2291,7 +2299,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (!identity.isValid) return;
       if (!(await ensureTrustedRepo(identity.repoPath, () => (
         requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)
-      ), false))) return;
+      ), false))) {
+        if (!signal.aborted && requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
+          failUnreadStatus(stateRef.current.lastOperationResult?.stderr || REPOSITORY_TRUST_REQUIRED_MESSAGE);
+        }
+        return;
+      }
 
       const isRefreshCurrent = (): boolean => !signal.aborted
         && requestId === requestIds.current.repo
@@ -2307,7 +2320,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         // A sync-status scan that started earlier must not overwrite this newer status.
         repoSyncStatusSequence.current.claim([getRepoPathKey(repoPath)], repoSyncStatusSequence.current.next());
         updateState((current) => {
-          const summary = { ...current.summary!, ...section };
+          const summary = { ...current.summary!, ...section, ...("files" in section ? { statusUnread: null } : {}) };
           return reconcileGitHubUiState(reconcileSelection({
             ...current,
             summary,
@@ -2326,6 +2339,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           refreshSucceeded = true;
           loadRestoredDiff();
           return status;
+        }).catch((error: unknown) => {
+          // Show the failure now instead of after a slow metadata read.
+          if (isRefreshCurrent()) failUnreadStatus(error instanceof Error ? error.message : "Unable to read the changed files.");
+          throw error;
         }),
         window.githead.getRepoMetadata({ repoPath, generation: requestId, requestId: repositoryReadRequestId("metadata", requestId) }).then((metadata) => applySection(metadata) ? metadata : null)
       ]);
@@ -2335,6 +2352,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const summary = stateRef.current.summary!;
       lastRepositoryRefreshRef.current = { repoPath, succeeded: Boolean(status && metadata) };
 
+      if (!status && statusResult.status === "fulfilled") failUnreadStatus("Unable to read the changed files.");
       if (!status || !metadata) {
         const error = statusResult.status === "rejected" ? statusResult.reason : metadataResult.status === "rejected" ? metadataResult.reason : null;
         updateState((current) => ({ ...current, lastOperationResult: error ? { repoPath, exitCode: -1, stdout: "", stderr: error instanceof Error ? error.message : "Unable to load a Repository section." } : current.lastOperationResult }));
@@ -2379,6 +2397,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (signal.aborted) return;
       if (requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
         if (!options.statusOnly) lastRepositoryRefreshRef.current = { repoPath, succeeded: false };
+        failUnreadStatus(error instanceof Error ? error.message : "Unable to read the changed files.");
         if (options.preserveWorkspaceOnFailure && stateRef.current.summary?.isValid) {
           updateState((current) => ({
             ...current,
@@ -8646,6 +8665,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   onSelectFile={selectFile}
                   onStageFiles={stageStatusFiles}
                   onUnstageFiles={unstageStatusFiles}
+                  onRetryStatus={() => {
+                    // The new read can wait for a running refresh, so show loading at once.
+                    updateState((current) => current.summary?.statusUnread
+                      ? { ...current, summary: { ...current.summary, statusUnread: { error: null } } }
+                      : current);
+                    void refreshRepo({ reason: "user" });
+                  }}
                   onRefreshDiff={() => {
                     void loadSelectedDiff();
                   }}
@@ -10663,6 +10689,7 @@ function StatusView({
   onSelectFile,
   onStageFiles,
   onUnstageFiles,
+  onRetryStatus,
   onRefreshDiff,
   onDownloadImage,
   onDownloadVideo,
@@ -10698,6 +10725,7 @@ function StatusView({
   onSelectFile: (file: GitStatusFile, side: GitDiffSide, modifiers: FileSelectionModifiers) => void;
   onStageFiles: (paths: string[], selection?: FileSelection) => void;
   onUnstageFiles: (paths: string[], selection?: FileSelection) => void;
+  onRetryStatus: () => void;
   onRefreshDiff: () => void;
   onDownloadImage: () => void;
   onDownloadVideo: DownloadVideo;
@@ -10779,7 +10807,9 @@ function StatusView({
   }, [setCollapseUnstaged, setExpandEmptyUnstaged, unstagedEmpty]);
   const openDetail = useCallback(() => setNarrowDetailOpen(true), []);
   const closeDetail = useCallback(() => setNarrowDetailOpen(false), []);
-  const clean = summary?.isValid && stagedFiles.length === 0 && unstagedFiles.length === 0;
+  // Before the first status arrives, an empty file list says nothing about the working tree.
+  const statusUnread = summary ? summary.statusUnread ?? null : { error: null };
+  const clean = summary?.isValid && !statusUnread && stagedFiles.length === 0 && unstagedFiles.length === 0;
   const [discardTarget, setDiscardTarget] = useState<{
     file: GitStatusFile; side: GitDiffSide; paths: string[]; repoPath: string; version: number;
     snapshot: Promise<string | null> | null;
@@ -10935,7 +10965,19 @@ function StatusView({
         />
       </div>
       {summary?.statusTruncation ? <StatusTruncationNotice truncation={summary.statusTruncation} /> : null}
-      {workspaceMode === "plan" ? (
+      {statusUnread ? (
+        <div className="status-file-scroll">
+          {statusUnread.error === null ? <LoadingState label="Loading changed files" className="h-full" /> : (
+            <EmptyState
+              className="status-clean-state selectable-text"
+              tone="error"
+              role="alert"
+              title={statusUnread.error}
+              action={<Button type="button" variant="outline" size="sm" onClick={onRetryStatus}>Try again</Button>}
+            />
+          )}
+        </div>
+      ) : workspaceMode === "plan" ? (
         <CommitPlanView
           repoPath={repoPath}
           files={unstagedFiles}
@@ -15554,6 +15596,7 @@ function createSummaryFromIdentity(identity: RepoIdentitySection): RepoSummary {
     ahead: null,
     behind: null,
     files: [],
+    statusUnread: { error: null },
     operationState: null,
     actionsConfig: createEmptyRendererActionsConfig()
   };
@@ -16266,6 +16309,10 @@ function hasFetchRemote(summary: RepoSummary): boolean {
 }
 
 function getGenerateMessageTitle(state: AppState): string {
+  if (state.summary?.statusUnread) {
+    return "Githead has not read the changed files yet.";
+  }
+
   if (!hasStagedChanges(state.summary)) {
     return "Stage changes before generating a commit message.";
   }

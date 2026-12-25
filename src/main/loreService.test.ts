@@ -866,11 +866,11 @@ Committer : Bot <bot@example.com>
     });
   });
 
-  it("runs a single status --scan for getRepoStatus and falls back to validateRepo on scan failure", async () => {
+  it("runs a single status --scan for getRepoStatus and reports a failed scan instead of an empty list", async () => {
     await withLoreRepo(async (dir) => {
       const runner = new FakeRunner([
         ok(STATUS_MIXED),
-        // Transient lock on `status --scan` falls back to `lore status`, which succeeds -> empty files.
+        // Transient lock on `status --scan` falls back to `lore status`, which succeeds -> the scan error.
         { exitCode: 1, stdout: "", stderr: "Lock held by another process" },
         ok(STATUS_MIXED),
         // Real corruption fails both `status --scan` and fallback `lore status` -> throws.
@@ -886,16 +886,14 @@ Committer : Bot <bot@example.com>
       expect(runner.calls).toHaveLength(1);
       expect(runner.calls[0]?.args).toEqual(["--repository", dir, "-P", "status", "--scan"]);
 
-      const transient = await service.getRepoStatus({ repoPath: dir, generation: 2 });
-      expect(transient.files).toEqual([]);
+      await expect(service.getRepoStatus({ repoPath: dir, generation: 2 })).rejects.toThrow("Lock held by another process");
       expect(runner.calls).toHaveLength(3);
       expect(runner.calls[2]?.args).toEqual(["--repository", dir, "-P", "status"]);
 
       await expect(service.getRepoStatus({ repoPath: dir, generation: 3 })).rejects.toThrow("Repository corrupted");
       expect(runner.calls).toHaveLength(5);
 
-      const aborted = await service.getRepoStatus({ repoPath: dir, generation: 4 });
-      expect(aborted.files).toEqual([]);
+      await expect(service.getRepoStatus({ repoPath: dir, generation: 4 })).rejects.toThrow("Unable to read repository file status.");
       expect(runner.calls).toHaveLength(6);
     });
   });

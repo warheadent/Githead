@@ -294,7 +294,8 @@ export class LoreService implements VcsService {
           throw new Error(validation.error);
         }
       }
-      return { repoPath: root.rootPath, generation: request.generation, ahead: null, behind: null, files: [], operationState: null };
+      // An empty list would report a clean workspace that nobody read.
+      throw new Error(statusResult.stderr.trim() || statusResult.error || "Unable to read repository file status.");
     }
     this.rememberValidatedContext(request.repoPath, root.rootPath);
     const status = parseLoreStatus(statusResult.stdout);
