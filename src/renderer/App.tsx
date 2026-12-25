@@ -1221,6 +1221,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const allRepositoriesFailedAtRef = useRef<number | null>(null);
   /** Whether a list of saved repositories, with their sync status, is on screen. */
   const repositoryListVisibleRef = useRef(false);
+  /** Repositories in the open repository's group, whose sync status decides the header's incoming dot. */
+  const openGroupRepoPathsRef = useRef<string[]>([]);
+  const focusOpenGroupSyncAtRef = useRef<number | null>(null);
   // Orders overlapping group and sync-status refreshes (see RefreshSequence).
   const repoSyncStatusSequence = useRef(new RefreshSequence());
   /** The launch-time sync pass, until the first group scan has accounted for it. */
@@ -2527,12 +2530,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         reason: "focus"
       });
       const now = Date.now();
-      if (
-        // A closed list rescans when it opens, so only a visible one needs every repository now.
-        repositoryListVisibleRef.current
-        && isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
-        && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS)
-      ) {
+      const listDue = isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
+        && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS);
+      // A closed list rescans when it opens. Until then only the header's incoming dot needs other repositories.
+      if (listDue && !repositoryListVisibleRef.current
+        && isRefreshDue(focusOpenGroupSyncAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)) {
+        focusOpenGroupSyncAtRef.current = now;
+        void loadScopedRepoSyncStatuses(openGroupRepoPathsRef.current);
+      }
+      if (listDue && repositoryListVisibleRef.current) {
         focusActiveGroupRefreshAtRef.current = now;
         // Loading groups also refreshes the sync status of every workspace.
         void loadRepositoryGroups();
@@ -2548,7 +2554,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
     };
-  }, [loadRepositoryGroups, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
+  }, [loadRepositoryGroups, loadScopedRepoSyncStatuses, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
 
   const switchRepo = useCallback(async (repoPath: string, options: { addToRecents?: boolean; recentAnchorPath?: string; location?: WorkspaceLocation } = {}): Promise<void> => {
     const nextRepoPath = repoPath.trim();
@@ -8229,6 +8235,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     running,
     summary: state.summary
   }), [repositoryOrganization.organization, running, state.repoPath, state.repoRecents, state.repoSyncStatuses, state.repositoryGroups, state.summary]);
+  openGroupRepoPathsRef.current = headerRepositoryGroup?.items.map((item) => item.payload.menuPath) ?? [];
   const renderHeaderRepositoryMenuItems = useCallback(
     (): ReactNode => renderSwitcherRepositoryMenuItems(headerRepository.menuPath, headerRepository.menuTarget),
     [headerRepository, renderSwitcherRepositoryMenuItems]
