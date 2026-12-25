@@ -15,8 +15,6 @@ describe("file history with real Git", () => {
     });
     try {
       git("init", "-q");
-      git("config", "user.name", "Githead Test");
-      git("config", "user.email", "githead@example.test");
       git("config", "core.autocrlf", "false");
       await fs.writeFile(path.join(repo, "original name.ts"), "export const value = 1;\n");
       git("add", ".");

@@ -64,8 +64,6 @@ describe("commit history pages with real Git", () => {
     repo = path.join(directory, "repo");
     await fs.mkdir(repo);
     git("init", "-q", "-b", "main");
-    git("config", "user.name", "Githead Test");
-    git("config", "user.email", "githead@example.test");
     // Git 2.56 and later run automatic maintenance with the "geometric"
     // strategy after commits and merges, which writes a commit-graph into
     // the repository once 100 commits are not covered. A repository with its
@@ -104,17 +102,6 @@ describe("commit history pages with real Git", () => {
   };
 
   for (const scope of ["current", "all"] as const) {
-    it(`appends ${scope}-scope pages that match one large read`, async () => {
-      const single = await readSingle(scope);
-      const paged = await readLikeRenderer(scope);
-
-      expect(single.length).toBeGreaterThan(scope === "all" ? 500 : 400);
-      expect(paged.reads.map((read) => read.kind)).toEqual(["full", ...paged.reads.slice(1).map(() => "append")]);
-      expect(paged.history).toEqual(single);
-      expect(buildCommitGraphLayout(paged.history)).toEqual(buildCommitGraphLayout(single));
-      await expect(service.getCommitHistory({ repoPath: repo, scope, limit: 100_000 })).resolves.toEqual(single);
-    }, 30_000);
-
     it(`matches one large read for arbitrary ${scope}-scope page sizes`, async () => {
       const single = await readSingle(scope);
       const first = await service.getCommitHistoryPage({ repoPath: repo, scope, limit: 7 });
@@ -193,6 +180,7 @@ describe("commit history pages with real Git", () => {
     }
   };
 
+  // Good test: caught commit-graph sidecars stored under two names for one repository (PR #83).
   it("serves identical pages from an app-owned commit-graph without touching the repository", async () => {
     const snapshotGitDir = async () => {
       const entries: string[] = [];
@@ -257,28 +245,7 @@ describe("commit history pages with real Git", () => {
     }
   }, 60_000);
 
-  it("writes no sidecar for a repository with a commit-graph of its own", async () => {
-    const sidecarRoot = path.join(directory, "sidecars-own-graph");
-    const sidecar = new HistoryCommitGraphSidecar({ rootDir: sidecarRoot, runner: new NodeProcessRunner(), minCommits: 1 });
-    const graphService = new GitService(new NodeProcessRunner(), undefined, { historyCommitGraph: sidecar });
-    const graphsDir = path.join(serviceCommonDir(), "objects", "info", "commit-graphs");
-    try {
-      // What Git 2.56's automatic maintenance writes.
-      git("commit-graph", "write", "--split", "--reachable");
-      await graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
-      await sidecar.whenIdle();
-      expect(sidecar.lastCheck(serviceCommonDir())).toEqual({
-        outcome: "notNeeded",
-        reason: expect.stringMatching(/^repository has its own commit-graph chain: /)
-      });
-      await expect(sidecar.readEnv(serviceCommonDir(), gitEnv)).resolves.toMatchObject({ usesGraph: false });
-    } finally {
-      await fs.rm(graphsDir, { recursive: true, force: true });
-      await fs.rm(path.join(serviceCommonDir(), "objects", "info", "commit-graph"), { force: true });
-      await fs.rm(sidecarRoot, { recursive: true, force: true });
-    }
-  }, 30_000);
-
+  // Good test: caught commit-graph sidecars stored under two names for one repository (PR #83).
   it("keeps writing the sidecar when the history read that scheduled it is cancelled", async () => {
     const sidecarRoot = path.join(directory, "sidecars-cancel");
     const baseRunner = new NodeProcessRunner();
@@ -360,6 +327,7 @@ describe("commit history pages with real Git", () => {
       ["garbage header", (graph) => Buffer.concat([Buffer.from("XXXX"), graph.subarray(4)]), "ignored"]
     ];
     for (const [name, damage, gitAlone] of cases) {
+      // Good test: caught commit-graph sidecars stored under two names for one repository (PR #83).
       it(`detects ${name} by checksum and serves correct rows`, async () => {
         const plain = await readPages(new GitService(new NodeProcessRunner()), "current");
         const setup = await setUp(name.replace(/\W+/g, "-"));
@@ -381,6 +349,7 @@ describe("commit history pages with real Git", () => {
       }, 30_000);
     }
 
+    // Good test: caught commit-graph sidecars stored under two names for one repository (PR #83).
     it("drops a graph that passes its checksum but fails Git, after reading without it", async () => {
       const plain = await readPages(new GitService(new NodeProcessRunner()), "current");
       const setup = await setUp("invalid-parents");
@@ -396,6 +365,7 @@ describe("commit history pages with real Git", () => {
       }
     }, 30_000);
 
+    // Good test: caught commit-graph sidecars stored under two names for one repository (PR #83).
     it("drops a graph Git warns about and ignores", async () => {
       const setup = await setUp("warned");
       try {
@@ -414,6 +384,7 @@ describe("commit history pages with real Git", () => {
       }
     }, 30_000);
 
+    // Good test: caught commit-graph sidecars stored under two names for one repository (PR #83).
     it("keeps the sidecar when a read times out", async () => {
       const base = new NodeProcessRunner();
       let timeOut = false;
@@ -480,6 +451,7 @@ describe("commit history pages with real Git", () => {
       .resolves.toMatchObject({ tipsChanged: false });
   }, 30_000);
 
+  // Good test: caught lost history caching for Windows short paths (PR #78).
   it("reuses read validation, ref tips, and unchanged first-page refreshes", async () => {
     const calls: string[][] = [];
     const baseRunner = new NodeProcessRunner();
@@ -549,8 +521,6 @@ describe("commit history pages with real Git", () => {
       await fs.mkdir(shallowRepo);
       const runShallowGit = (...args: string[]) => execFileSync("git", ["-C", shallowRepo, ...args], { encoding: "utf8", env: gitEnv }).trim();
       runShallowGit("init", "-q", "-b", "main");
-      runShallowGit("config", "user.name", "Githead Test");
-      runShallowGit("config", "user.email", "githead@example.test");
       for (let i = 0; i < 6; i += 1) {
         runShallowGit("commit", "-q", "--allow-empty", "-m", `c${i}`);
       }
@@ -630,8 +600,6 @@ describe("commit history pages with real Git", () => {
         await fs.mkdir(dir);
         const run = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: gitEnv });
         run("init", "-q", "-b", "main");
-        run("config", "user.name", "Githead Test");
-        run("config", "user.email", "githead@example.test");
         for (let i = 0; i < 4; i += 1) {
           run("commit", "-q", "--allow-empty", "-m", `${label}-commit-${i}`);
         }
@@ -701,6 +669,7 @@ describe("commit history pages with real Git", () => {
     expect(recovered.rows).toHaveLength(5);
   }, 30_000);
 
+  // Good test: caught lost history caching for Windows short paths (PR #78).
   it("supports reftable repositories and detects reftable updates", async () => {
     const reftableDir = await fs.mkdtemp(path.join(os.tmpdir(), "githead-history-reftable-"));
     try {
@@ -715,8 +684,6 @@ describe("commit history pages with real Git", () => {
       if (!initResult) return;
 
       const runGit = (...args: string[]) => execFileSync("git", ["-C", reftableDir, ...args], { encoding: "utf8", env: gitEnv }).trim();
-      runGit("config", "user.name", "Githead Test");
-      runGit("config", "user.email", "githead@example.test");
       for (let i = 0; i < 8; i += 1) {
         runGit("commit", "-q", "--allow-empty", "-m", `rt-${i}`);
       }

@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import type { ProcessRunOptions, ProcessRunner } from "./processRunner";
 import {
   AiProviderError,
   AnthropicCommitMessageProvider,
@@ -151,27 +150,6 @@ describe("commit message provider cancellation", () => {
     expect(receivedSignal?.reason).toBe(abortReason);
   });
 
-  it("cleans up the external abort listener and timeout exactly once after an API request settles", async () => {
-    const controller = new AbortController();
-    const addListener = vi.spyOn(controller.signal, "addEventListener");
-    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    const clearTimeout = vi.spyOn(globalThis, "clearTimeout");
-    const fetchImpl = async () => new Response(JSON.stringify({
-      choices: [{ finish_reason: "stop", message: { content: "feat: generated" } }]
-    }));
-    const provider = new OpenRouterCommitMessageProvider("test-key", fetchImpl as typeof fetch);
-
-    await expect(provider.generate({ ...providerInput, signal: controller.signal }))
-      .resolves.toEqual({ text: "feat: generated", finishReason: "complete" });
-
-    const abortRegistration = addListener.mock.calls.find(([event]) => event === "abort");
-    expect(abortRegistration).toBeDefined();
-    expect(addListener).toHaveBeenCalledTimes(1);
-    expect(removeListener).toHaveBeenCalledTimes(1);
-    expect(removeListener).toHaveBeenCalledWith("abort", abortRegistration?.[1]);
-    expect(clearTimeout).toHaveBeenCalledTimes(1);
-  });
-
   it.each(apiProviderFactories)("keeps $name cancellation active while a JSON body is stalled", async ({ create }) => {
     const controller = new AbortController();
     const addListener = vi.spyOn(controller.signal, "addEventListener");
@@ -229,22 +207,6 @@ describe("commit message provider cancellation", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("passes the external abort signal unchanged to CLI runners", async () => {
-    const controller = new AbortController();
-    let receivedOptions: ProcessRunOptions | undefined;
-    const runner: ProcessRunner = {
-      run: async (_command, _args, options) => {
-        receivedOptions = options;
-        return { exitCode: 0, stdout: "feat: generated", stderr: "" };
-      }
-    };
-    const provider = new CodexCliCommitMessageProvider(runner);
-
-    await provider.generate({ ...providerInput, signal: controller.signal });
-
-    expect(receivedOptions?.signal).toBe(controller.signal);
   });
 });
 

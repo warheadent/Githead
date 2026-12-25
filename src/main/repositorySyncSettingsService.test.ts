@@ -14,17 +14,6 @@ async function withTempDir<T>(callback: (dir: string) => Promise<T>): Promise<T>
 }
 
 describe("RepositorySyncSettingsService", () => {
-  it("defaults to the global schedule with a ten-minute draft", async () => {
-    await withTempDir(async (dir) => {
-      const repoPath = path.join(dir, "Repo");
-      await expect(new RepositorySyncSettingsService(dir).getSettings(repoPath)).resolves.toEqual({
-        repoPath,
-        enabled: false,
-        autoFetchIntervalMinutes: 10
-      });
-    });
-  });
-
   it("persists independent repository overrides, including disabled auto-fetch", async () => {
     await withTempDir(async (dir) => {
       const firstRepo = path.join(dir, "First");

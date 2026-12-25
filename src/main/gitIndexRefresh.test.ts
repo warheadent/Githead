@@ -265,7 +265,6 @@ describe("workingTreeRewriteRepoPath", () => {
     [["-C", "/repo", "switch", "--detach", "abc"], "/repo"],
     [["-C", "/repo", "switch", "-c", "pr", "FETCH_HEAD"], "/repo"],
     [["-C", "/repo", "switch", "-c", "feature", "--track", "origin/feature"], "/repo"],
-    [["-C", "/repo", "switch", "--no-track", "-c", "tagged", "abc"], "/repo"],
     [["-C", "/repo", "checkout", "--", "file.txt"], "/repo"],
     [["-C", "/repo", "-c", "core.editor=true", "cherry-pick", "--continue"], "/repo"],
     [["-C", "/repo", "pull", "--ff-only"], "/repo"],

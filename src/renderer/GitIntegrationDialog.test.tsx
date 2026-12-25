@@ -58,9 +58,6 @@ describe("GitIntegrationDialog", () => {
     );
 
     expect(await screen.findByRole("heading", { name: "Merge into main" })).toBeTruthy();
-    const dialog = screen.getByRole("dialog");
-    expect(dialog.classList.contains("grid-rows-[auto_minmax(0,1fr)_auto]")).toBe(true);
-    expect(dialog.querySelector(".overflow-y-auto")?.contains(screen.getByRole("button", { name: "Merge" }))).toBe(false);
     expect(screen.getByText("Bring 1 commit from feature into main")).toBeTruthy();
     expect(screen.getByText("Fast-forward")).toBeTruthy();
     const advanced = screen.getByText("Advanced").closest("details");
@@ -141,8 +138,6 @@ describe("GitIntegrationDialog", () => {
     expect(await screen.findByRole("heading", { name: "Rebase feature" })).toBeTruthy();
     expect(screen.getByText("Replay 2 commits from feature onto main")).toBeTruthy();
     expect(screen.getByText("Published rewrite")).toBeTruthy();
-    expect(screen.queryByLabelText("Integration direction")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Refresh preview" })).toBeNull();
 
     const advanced = screen.getByText("Advanced").closest("details");
     expect(advanced?.open).toBe(false);

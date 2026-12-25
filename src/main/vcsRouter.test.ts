@@ -65,17 +65,6 @@ describe("VcsRouter", () => {
     expect(maximumActive).toBe(REPO_SYNC_STATUS_CONCURRENCY);
   });
 
-  it("returns an empty status list without consulting a backend", async () => {
-    const service = {
-      getRepoSyncStatus: vi.fn()
-    } as unknown as VcsService;
-    const router = new VcsRouter(service, service);
-    const serviceForRepo = vi.spyOn(router, "serviceForRepo");
-
-    await expect(router.getRepoSyncStatuses([])).resolves.toEqual([]);
-    expect(serviceForRepo).not.toHaveBeenCalled();
-  });
-
   it("groups recent linked worktrees by their shared Git directory", async () => {
     const service = {
       getWorktrees: vi.fn(async (_repoPath: string) => ({

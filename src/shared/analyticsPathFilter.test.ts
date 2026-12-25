@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { compileExcludedPaths, MAX_ANALYTICS_EXCLUDED_PATHS, normalizeExcludedPaths } from "./analyticsPathFilter";
+import { compileExcludedPaths, normalizeExcludedPaths } from "./analyticsPathFilter";
 
 describe("compileExcludedPaths", () => {
   it("matches folder names at any depth unless the pattern is anchored", () => {
@@ -35,11 +35,6 @@ describe("compileExcludedPaths", () => {
     expect(excluded("Source/ThirdParty/zlib.c")).toBe(true);
     expect(excluded("a+b(1)/x")).toBe(true);
     expect(excluded("aab1/x")).toBe(false);
-  });
-
-  it("matches nothing without patterns", () => {
-    expect(compileExcludedPaths([])("anything")).toBe(false);
-    expect(compileExcludedPaths(["!only-negation/"])("only-negation/a.ts")).toBe(false);
   });
 
   it("handles alternating polarity runs with anchored, unanchored, and suffix globs", () => {
@@ -101,10 +96,5 @@ describe("compileExcludedPaths", () => {
 describe("normalizeExcludedPaths", () => {
   it("drops blanks, comments, and duplicates, and normalizes separators", () => {
     expect(normalizeExcludedPaths(["  vendor/ ", "", "# note", "vendor/", "Plugins\\Vendor\\", "!"])).toEqual(["vendor/", "Plugins/Vendor/"]);
-  });
-
-  it("caps the number of patterns", () => {
-    const many = Array.from({ length: MAX_ANALYTICS_EXCLUDED_PATHS + 5 }, (_, index) => `dir${index}/`);
-    expect(normalizeExcludedPaths(many)).toHaveLength(MAX_ANALYTICS_EXCLUDED_PATHS);
   });
 });

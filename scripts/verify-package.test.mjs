@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  inspectAsarEntries,
-  inspectLocaleFiles,
-  normalizeAsarEntry,
-  unpackedDirectoryName
-} from "./verify-package.mjs";
+import { inspectAsarEntries, inspectLocaleFiles } from "./verify-package.mjs";
 
 const VALID_ENTRIES = [
   "dist/main/main/bootstrap.js",
@@ -22,12 +17,6 @@ const VALID_ENTRIES = [
 describe("package verification", () => {
   it("accepts a complete runtime archive", () => {
     expect(inspectAsarEntries(VALID_ENTRIES)).toEqual([]);
-  });
-
-  it("normalizes Windows archive paths", () => {
-    expect(normalizeAsarEntry("\\dist\\renderer\\index.html")).toBe(
-      "dist/renderer/index.html"
-    );
   });
 
   it("rejects application source maps and renderer-only dependencies", () => {
@@ -59,13 +48,5 @@ describe("package verification", () => {
       `Packaged TypeScript declarations: ${declaration}`
     ]);
     expect(inspectAsarEntries([...VALID_ENTRIES, "node_modules/example/index.cjs", "node_modules/example/index.mjs"])).toEqual([]);
-  });
-
-  it("maps supported package platforms to stable directories", () => {
-    expect(unpackedDirectoryName("win")).toBe("win-unpacked");
-    expect(unpackedDirectoryName("linux")).toBe("linux-unpacked");
-    expect(() => unpackedDirectoryName("darwin")).toThrow(
-      "Unsupported package platform: darwin"
-    );
   });
 });

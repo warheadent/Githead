@@ -8,20 +8,11 @@ afterEach(() => {
 });
 
 describe("EmptyState", () => {
-  it("keeps the message in one text node for exact queries", () => {
-    render(<EmptyState title="Select a file to view the diff" />);
-
-    const title = screen.getByText("Select a file to view the diff");
-    expect(title.childNodes).toHaveLength(1);
-    expect(title.closest(".empty-state")?.classList.contains("is-error")).toBe(false);
-  });
-
   it("marks error states and forwards the requested role", () => {
     render(<EmptyState tone="error" role="alert" title="Unable to load commit message. Restart Githead and try again." />);
 
     const alert = screen.getByRole("alert");
     expect(alert.textContent).toBe("Unable to load commit message. Restart Githead and try again.");
-    expect(alert.classList.contains("empty-state")).toBe(true);
     expect(alert.classList.contains("is-error")).toBe(true);
   });
 

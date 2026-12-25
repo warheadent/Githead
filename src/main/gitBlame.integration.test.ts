@@ -15,8 +15,6 @@ describe("compact blame with real Git", () => {
     });
     try {
       git("init", "-q");
-      git("config", "user.name", "Githead Test");
-      git("config", "user.email", "githead@example.test");
       git("config", "core.autocrlf", "false");
       const lines = Array.from({ length: 100 }, (_, index) => `const value${index} = ${index};`);
       await fs.writeFile(path.join(repo, "original.ts"), `${lines.join("\n")}\n`);

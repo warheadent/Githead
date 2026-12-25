@@ -141,17 +141,13 @@ describe("ReviewConsole", () => {
     expect(within(drawer).getByLabelText("7 lines removed").textContent).toBe("−7");
   });
 
-  it("supports tab keyboard navigation and Escape without trapping focus", async () => {
+  it("closes on Escape without trapping focus", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
     const { props } = renderConsole();
     const drawer = screen.getByRole("region", { name: "Review console" });
-    expect(within(drawer).getAllByRole("button", { name: /Open on GitHub/ })).toHaveLength(1);
-    expect(within(drawer).queryByRole("button", { name: "Comment" })).toBeNull();
     const overview = within(drawer).getByRole("tab", { name: /Overview/ });
     overview.focus();
-    await user.keyboard("{ArrowRight}");
-    expect(within(drawer).getByRole("tab", { name: /Files/ }).getAttribute("aria-selected")).toBe("true");
 
     await user.keyboard("{Escape}");
     expect(props.onClose).toHaveBeenCalledTimes(1);

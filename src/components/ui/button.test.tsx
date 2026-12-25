@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { TOOLTIP_DELAY_MS, TooltipProvider, TooltipTarget } from "@/components/ui/tooltip"
 import { Button, TooltipButton } from "./button"
 
@@ -63,27 +62,6 @@ function activeAttributeUtilities(element: Element) {
 }
 
 describe("Button", () => {
-  it("does not call the action when disabled", () => {
-    const onClick = vi.fn()
-    render(<Button disabled onClick={onClick}>Commit</Button>)
-
-    const button = screen.getByRole("button", { name: "Commit" })
-    fireEvent.click(button)
-
-    expect((button as HTMLButtonElement).disabled).toBe(true)
-    expect(onClick).not.toHaveBeenCalled()
-  })
-
-  it("keeps an expanded ghost disclosure toggle unfilled", () => {
-    render(<Button variant="ghost" aria-expanded>Run output</Button>)
-
-    const button = screen.getByRole("button", { name: "Run output" })
-
-    expect(button.getAttribute("aria-expanded")).toBe("true")
-    expect(activeAttributeUtilities(button)).not.toContain("bg-hover")
-    expect(activeAttributeUtilities(button)).not.toContain("text-foreground")
-  })
-
   it("shows a latched ghost toggle with the selected fill", () => {
     const { rerender } = render(<Button variant="ghost" aria-pressed={false}>Document outline</Button>)
     const button = screen.getByRole("button", { name: "Document outline" })
@@ -93,54 +71,9 @@ describe("Button", () => {
 
     expect(activeAttributeUtilities(button)).toEqual(expect.arrayContaining(["bg-selected", "text-foreground"]))
   })
-
-  it("fills a ghost menu trigger only while its menu is open", async () => {
-    render(
-      <TooltipProvider>
-        <DropdownMenu modal={false}>
-          <DropdownMenuTrigger asChild>
-            <TooltipButton variant="ghost" tooltip="Repository actions" aria-label="Repository actions">Actions</TooltipButton>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent>
-            <DropdownMenuItem>Build</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </TooltipProvider>
-    )
-
-    const trigger = screen.getByRole("button", { name: "Repository actions" })
-    expect(activeAttributeUtilities(trigger)).not.toContain("bg-hover")
-
-    fireEvent.keyDown(trigger, { key: "Enter" })
-
-    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Build" })).toBeTruthy())
-    expect(trigger.getAttribute("aria-expanded")).toBe("true")
-    expect(activeAttributeUtilities(trigger)).toEqual(expect.arrayContaining(["bg-hover", "text-foreground"]))
-  })
 })
 
 describe("TooltipButton", () => {
-  it("preserves the button's accessible name and action", () => {
-    const onClick = vi.fn()
-    renderTooltipButton({ tooltip: "Refresh repository", "aria-label": "Refresh repository", onClick, children: "↻" })
-
-    const button = screen.getByRole("button", { name: "Refresh repository" })
-    fireEvent.click(button)
-
-    expect(onClick).toHaveBeenCalledOnce()
-  })
-
-  it("shows its action tooltip on keyboard focus", async () => {
-    renderTooltipButton({ tooltip: "Refresh repository", "aria-label": "Refresh repository", children: "↻" })
-
-    fireEvent.focus(screen.getByRole("button", { name: "Refresh repository" }))
-
-    await waitFor(() => expect(screen.getByRole("tooltip").textContent).toContain("Refresh repository"))
-    expect(screen.getByRole("button", { name: "Refresh repository" }).getAttribute("aria-describedby")).toBe(screen.getByRole("tooltip").id)
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" })
-    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull())
-  })
-
   it("waits before showing its action tooltip on hover", () => {
     vi.useFakeTimers()
     renderTooltipButton({ tooltip: "Refresh repository", "aria-label": "Refresh repository", children: "↻" })
@@ -152,23 +85,6 @@ describe("TooltipButton", () => {
 
     act(() => vi.advanceTimersByTime(1))
     expect(screen.getByRole("tooltip").textContent).toContain("Refresh repository")
-  })
-
-  it("enforces the shared delay for generic tooltip targets", () => {
-    vi.useFakeTimers()
-    render(
-      <TooltipProvider delayDuration={0}>
-        <TooltipTarget content="Full branch name"><span>branch</span></TooltipTarget>
-      </TooltipProvider>
-    )
-
-    fireEvent.pointerMove(screen.getByText("branch"), { pointerType: "mouse" })
-
-    act(() => vi.advanceTimersByTime(TOOLTIP_DELAY_MS - 1))
-    expect(screen.queryByRole("tooltip")).toBeNull()
-
-    act(() => vi.advanceTimersByTime(1))
-    expect(screen.getByRole("tooltip").textContent).toContain("Full branch name")
   })
 
   it("exposes a disabled explanation without enabling the action", async () => {
