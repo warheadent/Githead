@@ -42,7 +42,7 @@ import type {
   GitHubWorkflowAnalyticsRequest,
   GitHubViewer
 } from "../shared/types";
-import { GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
+import { GitHubAuthTimeoutError, GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { emptyGitHubIssueTemplates, parseGitHubIssueTemplate, parseGitHubIssueTemplateConfig } from "./githubIssueTemplates";
 import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath, hasIssueSearchFilters, hasPullRequestSearchFilters } from "./githubQuery";
@@ -1473,7 +1473,8 @@ export function classifyError(error: unknown, source: GitHubFailure["source"], m
   const offline = /enotfound|econnreset|network|fetch failed|offline/.test(lower);
   const transient = (httpError !== null && [408, 502, 503, 504].includes(httpError.status)) || /\b(408|502|503|504)\b|temporar/.test(lower);
   const responseAmbiguous = error instanceof GitHubResponseBodyError || error instanceof GitHubMutationResponseError;
-  const outcomeUnknown = mutation && (cancelled || timeout || offline || transient || responseAmbiguous || lower.includes("outcome is unknown"));
+  // Each mutation is a single request, so one that never got its credentials changed nothing.
+  const outcomeUnknown = mutation && !(error instanceof GitHubAuthTimeoutError) && (cancelled || timeout || offline || transient || responseAmbiguous || lower.includes("outcome is unknown"));
   const kind: GitHubFailure["kind"] = cancelled ? "cancelled" : timeout ? "timeout" : rateLimited ? "rateLimited"
     : authentication ? "authentication" : authorization ? "authorization" : notFound ? "notFound"
     : validation ? "validation" : offline ? "offline" : transient ? "transient" : "unexpected";

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -37,6 +37,10 @@ const CACHE_MAGIC = 0x43414847; // "GHAC" (little-endian)
 const CACHE_HEADER_BYTES = 40;
 const CACHE_FILE_EXTENSION = ".bin.gz";
 const LEGACY_CACHE_FILE_EXTENSION = ".json.gz";
+/** Bump when a saved tree summary or branch drift changes shape or meaning. */
+const SAVED_FORMAT_VERSION = 1;
+const TREE_FILE_EXTENSION = ".tree";
+const DRIFT_FILE_EXTENSION = ".drift";
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const MEMORY_CACHE_ENTRIES = 3;
 const DISK_CACHE_ENTRIES = 20;
@@ -60,6 +64,8 @@ export type AnalyticsProgressReporter = (progress: Omit<RepositoryAnalyticsProgr
 export interface RepositoryAnalyticsServiceOptions {
   /** Folder for persisted history. Persistence is disabled when omitted. */
   cacheDirectory?: string;
+  /** Tree summaries and branch drift are saved only with a version and never reused by another one. */
+  appVersion?: string;
   /** Milliseconds since the epoch. */
   now?: () => number;
   maxCommits?: number;
@@ -67,6 +73,9 @@ export interface RepositoryAnalyticsServiceOptions {
   /** Parallel `git log` processes for history reads. Defaults to the core count minus one, up to six. */
   historyConcurrency?: number;
 }
+
+/** Commits ahead of and behind the base, by branch tip commit. */
+type DriftByTip = Record<string, [ahead: number, behind: number]>;
 
 export interface RepositoryAnalyticsQuery {
   repoPath: string;
@@ -92,7 +101,6 @@ export class RepositoryAnalyticsService {
   private readonly trees = new Map<string, { head: string; summary: TreeSummary }>();
   private readonly results = new Map<string, CachedAnalytics>();
   private readonly pendingWrites = new Map<string, Promise<void>>();
-  private writeSequence = 0;
   private readonly now: () => number;
   private readonly maxCommits: number;
   private readonly maxFileChanges: number;
@@ -137,7 +145,7 @@ export class RepositoryAnalyticsService {
       const [tags, branches] = await Promise.all([
         cached?.tagsKey === tagsKey ? cached.data.tags : this.readTags(repoPath),
         cached?.branchesKey === branchesKey ? cached.data.branches
-          : head ? this.readBranches(repoPath, branch, base) : { base: null, branches: [], truncated: false }
+          : head ? this.loadBranches(repoPath, branch, base, branchesKey) : { base: null, branches: [], truncated: false }
       ]);
       const data = tree ? buildRepositoryAnalytics({
         inputKey: key,
@@ -290,7 +298,11 @@ export class RepositoryAnalyticsService {
     const key = getRepoPathKey(repoPath);
     const cached = this.trees.get(key);
     if (cached?.head === head) return cached.summary;
-    const summary = await this.readTree(repoPath, head);
+    const summary = await this.withSaved<TreeSummary, TreeSummary>(repoPath, TREE_FILE_EXTENSION, head, async (saved) => {
+      if (saved) return { result: saved, save: null };
+      const read = await this.readTree(repoPath, head);
+      return { result: read.summary, save: read.complete ? read.summary : null };
+    });
     this.trees.delete(key);
     this.trees.set(key, { head, summary });
     while (this.trees.size > MEMORY_CACHE_ENTRIES) this.trees.delete(this.trees.keys().next().value!);
@@ -298,7 +310,7 @@ export class RepositoryAnalyticsService {
   }
 
   /** Summarizes the tree at `head`, resolving LFS pointers to the size of the files they stand for. */
-  private async readTree(repoPath: string, head: string): Promise<TreeSummary> {
+  private async readTree(repoPath: string, head: string): Promise<{ summary: TreeSummary; complete: boolean }> {
     const types = new Map<string, AnalyticsFileType & { example: string; exampleBytes: number }>();
     const small: Array<{ path: string; oid: string; size: number }> = [];
     const large: AnalyticsLargeFile[] = [];
@@ -307,6 +319,7 @@ export class RepositoryAnalyticsService {
     let lfsFiles = 0;
     let lfsBytes = 0;
     let gitBytes = 0;
+    let complete = true;
     const record = (filePath: string, gitSize: number, lfsSize: number | null) => {
       files += 1;
       const extension = fileExtension(filePath);
@@ -348,7 +361,10 @@ export class RepositoryAnalyticsService {
       if (space2 !== space1 + 5 || !entry.startsWith("blob", space1 + 1)) return;
       const sizeStart = entry.lastIndexOf(" ", tab - 1);
       if (sizeStart <= space2) return;
-      const bytes = Number(entry.slice(sizeStart + 1, tab)) || 0;
+      const size = Number(entry.slice(sizeStart + 1, tab));
+      // Git prints "BAD" for an object missing from a partial clone. It can arrive later without a new HEAD.
+      if (Number.isNaN(size)) complete = false;
+      const bytes = size || 0;
       const filePath = entry.slice(tab + 1);
       if (bytes >= LFS_POINTER_MIN_BYTES && bytes <= LFS_POINTER_MAX_BYTES) {
         const oidEnd = entry.indexOf(" ", space2 + 1);
@@ -380,7 +396,7 @@ export class RepositoryAnalyticsService {
     const sortedTypes = [...types.values()].sort((a, b) => (b.gitBytes + b.lfsBytes) - (a.gitBytes + a.lfsBytes) || b.files - a.files);
     const rest = sortedTypes.slice(FILE_TYPE_LIMIT);
     const strip = ({ example: _example, exampleBytes: _exampleBytes, ...type }: AnalyticsFileType & { example: string; exampleBytes: number }) => type;
-    return {
+    const summary: TreeSummary = {
       files,
       lfsFiles,
       lfsBytes,
@@ -403,10 +419,24 @@ export class RepositoryAnalyticsService {
       largeFilesOutsideLfs: large.sort((a, b) => b.bytes - a.bytes).slice(0, LARGE_FILE_LIMIT),
       largeFilesOutsideLfsCount: largeCount
     };
+    return { summary, complete };
   }
 
-  private async readBranches(repoPath: string, currentBranch: string | null, base: string | null): Promise<AnalyticsBranches> {
-    const fields = ["%(refname)", "%(refname:short)", "%(committerdate:unix)", "%(symref)"];
+  /** Reuses saved drift only while the base commit and every branch are the same. Names and dates always come from Git. */
+  private async loadBranches(repoPath: string, currentBranch: string | null, base: string | null, branchesKey: string): Promise<AnalyticsBranches> {
+    const baseCommit = base ? (await this.git(repoPath, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`])).stdout.trim() : "";
+    if (!baseCommit) return (await this.readBranches(repoPath, currentBranch, base, null)).result;
+    return this.withSaved<DriftByTip, AnalyticsBranches>(repoPath, DRIFT_FILE_EXTENSION, [branchesKey, baseCommit],
+      (saved) => this.readBranches(repoPath, currentBranch, base, saved));
+  }
+
+  private async readBranches(
+    repoPath: string,
+    currentBranch: string | null,
+    base: string | null,
+    saved: DriftByTip | null
+  ): Promise<{ result: AnalyticsBranches; save: DriftByTip | null }> {
+    const fields = ["%(refname)", "%(refname:short)", "%(committerdate:unix)", "%(symref)", "%(objectname)"];
     const run = (withDrift: boolean) => this.git(repoPath, [
       "for-each-ref",
       "--sort=-committerdate",
@@ -415,7 +445,7 @@ export class RepositoryAnalyticsService {
       "refs/heads",
       "refs/remotes"
     ]);
-    let result = await run(true);
+    let result = await run(!saved);
     let driftInline = Boolean(base);
     if (result.exitCode !== 0 && base) {
       // %(ahead-behind) needs Git 2.41 or later.
@@ -424,10 +454,14 @@ export class RepositoryAnalyticsService {
     }
     if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Unable to read branches.");
     const rows = result.stdout.split("\n").filter(Boolean).map((line) => line.split("\0"));
+    // A branch moved since the saved drift was matched.
+    if (saved && rows.some(([, , , , tip = ""]) => !saved[tip])) return this.readBranches(repoPath, currentBranch, base, null);
+    const tips: DriftByTip = {};
     const branches: AnalyticsBranch[] = [];
-    for (const [ref = "", name = "", time = "", symref = "", drift = ""] of rows.slice(0, BRANCH_LIMIT)) {
-      if (symref || name === base) continue;
-      const [ahead, behind] = drift.split(" ").map((value) => (value === "" ? NaN : Number(value)));
+    for (const [index, [ref = "", name = "", time = "", symref = "", tip = "", drift = ""]] of rows.entries()) {
+      const [ahead, behind] = saved?.[tip] ?? drift.split(" ").map((value) => (value === "" ? NaN : Number(value)));
+      if (Number.isFinite(ahead) && Number.isFinite(behind)) tips[tip] = [ahead!, behind!];
+      if (symref || name === base || index >= BRANCH_LIMIT) continue;
       branches.push({
         name,
         remote: ref.startsWith("refs/remotes/"),
@@ -447,7 +481,10 @@ export class RepositoryAnalyticsService {
         }
       }
     }
-    return { base, branches, truncated: rows.length > BRANCH_LIMIT };
+    return {
+      result: { base, branches, truncated: rows.length > BRANCH_LIMIT },
+      save: !saved && base && driftInline ? tips : null
+    };
   }
 
   /** The remote default branch, else the current upstream, else the current branch. */
@@ -521,9 +558,40 @@ export class RepositoryAnalyticsService {
     while (this.histories.size > MEMORY_CACHE_ENTRIES) this.histories.delete(this.histories.keys().next().value!);
   }
 
-  private cacheFile(key: string): string | null {
+  /**
+   * Runs `read` with the value an earlier session saved for exactly this input
+   * and app version, or null, and saves the value it returns. Any doubt means a
+   * normal read.
+   */
+  private async withSaved<Saved, Result>(
+    repoPath: string,
+    extension: string,
+    input: unknown,
+    read: (saved: Saved | null) => Promise<{ result: Result; save: Saved | null }>
+  ): Promise<Result> {
+    const key = getRepoPathKey(repoPath);
+    const file = this.options.appVersion ? this.cacheFile(key, extension) : null;
+    if (!file || !await this.hasPlainHistory(repoPath)) return (await read(null)).result;
+    const identity = inputKey([SAVED_FORMAT_VERSION, this.options.appVersion, key, input]);
+    const { result, save } = await read(await readSavedValue<Saved>(file, identity));
+    if (save && await this.hasPlainHistory(repoPath)) {
+      const body = JSON.stringify([identity, save]);
+      await this.writeCacheFile(file, async () => `${inputKey(body)}\n${body}`);
+    }
+    return result;
+  }
+
+  /** Whether commit ids alone decide the results. Shallow clones, grafts, and `git replace` can change them under the same ids. */
+  private async hasPlainHistory(repoPath: string): Promise<boolean> {
+    const state = await this.git(repoPath, ["rev-parse", "--is-shallow-repository", "--git-path", "info/grafts", "--glob=refs/replace/*"]);
+    const [shallow, grafts, replacement] = state.stdout.trim().split(/\r?\n/);
+    if (state.exitCode !== 0 || shallow !== "false" || !grafts || replacement) return false;
+    return fs.access(path.resolve(repoPath, grafts)).then(() => false, () => true);
+  }
+
+  private cacheFile(key: string, extension = CACHE_FILE_EXTENSION): string | null {
     if (!this.options.cacheDirectory) return null;
-    return path.join(this.options.cacheDirectory, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}${CACHE_FILE_EXTENSION}`);
+    return path.join(this.options.cacheDirectory, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}${extension}`);
   }
 
   private scheduleDiskCacheWrite(key: string, history: AnalyticsHistory): Promise<void> | null {
@@ -548,27 +616,29 @@ export class RepositoryAnalyticsService {
   }
 
   /** Persists history so the next session can update it incrementally. Failures only cost a full read later. */
-  private async writeDiskCache(key: string, history: AnalyticsHistory): Promise<void> {
-    const file = this.cacheFile(key);
+  private writeDiskCache(key: string, history: AnalyticsHistory): Promise<void> {
+    return this.writeCacheFile(this.cacheFile(key), () => gzipAsync(encodeStoredHistory(key, history), { level: zlibConstants.Z_BEST_SPEED }));
+  }
+
+  private async writeCacheFile(file: string | null, encode: () => Promise<Uint8Array | string>): Promise<void> {
     if (!file || !this.options.cacheDirectory) return;
-    const temporary = `${file}.${process.pid}.${this.writeSequence += 1}.tmp`;
+    const temporary = `${file}.${randomUUID()}.tmp`;
     try {
       await fs.mkdir(this.options.cacheDirectory, { recursive: true });
-      const compressed = await gzipAsync(encodeStoredHistory(key, history), { level: zlibConstants.Z_BEST_SPEED });
-      await fs.writeFile(temporary, compressed);
+      await fs.writeFile(temporary, await encode());
       await fs.rename(temporary, file);
-      await this.pruneDiskCache();
+      for (const extension of [CACHE_FILE_EXTENSION, TREE_FILE_EXTENSION, DRIFT_FILE_EXTENSION]) await this.pruneDiskCache(extension);
     } catch {
       await fs.rm(temporary, { force: true }).catch(() => undefined);
       // Persistence is an optimization.
     }
   }
 
-  private async pruneDiskCache(): Promise<void> {
+  private async pruneDiskCache(extension: string): Promise<void> {
     const directory = this.options.cacheDirectory!;
     const names = await fs.readdir(directory);
     const legacy = names.filter((name) => name.endsWith(LEGACY_CACHE_FILE_EXTENSION));
-    const current = names.filter((name) => name.endsWith(CACHE_FILE_EXTENSION));
+    const current = names.filter((name) => name.endsWith(extension));
     const entries = (await Promise.all(current.map(async (name) => {
       const file = path.join(directory, name);
       try {
@@ -800,6 +870,18 @@ export function fileExtension(filePath: string): string {
 
 function emptyTree(): TreeSummary {
   return { files: 0, lfsFiles: 0, lfsBytes: 0, gitBytes: 0, types: [], otherTypes: null, binaryTypesOutsideLfs: [], largeFilesOutsideLfs: [], largeFilesOutsideLfsCount: 0 };
+}
+
+/** Reads a saved value. The checksum rejects a damaged file, and the identity one saved for other input. */
+async function readSavedValue<T>(file: string, identity: string): Promise<T | null> {
+  try {
+    const [checksum, body = ""] = (await fs.readFile(file, "utf8")).split("\n");
+    if (checksum !== inputKey(body)) return null;
+    const [storedIdentity, value] = JSON.parse(body) as [string, T];
+    return storedIdentity === identity ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function inputKey(value: unknown): string {

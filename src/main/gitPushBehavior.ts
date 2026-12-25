@@ -5,7 +5,7 @@ import type { GitPushExecutionOptions } from "./gitService";
 export async function snapshotGitPushExecutionOptions(
   loadSettings: () => Promise<AppSettings>,
   signal: AbortSignal
-): Promise<GitPushExecutionOptions> {
+): Promise<Readonly<GitPushExecutionOptions>> {
   signal.throwIfAborted();
   const settings = await loadSettings();
   signal.throwIfAborted();
