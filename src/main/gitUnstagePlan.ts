@@ -10,8 +10,8 @@ const FILE_MODES = new Set(["100644", "100755", "120000"]);
  *
  * The result is null when `git restore --staged` must do all the work: a
  * requested path has no ordinary staged file change (unchanged, unknown,
- * unmerged, or a submodule), or a staged change lies beneath
- * it, because a pathspec also covers everything beneath a directory.
+ * unmerged, or a submodule), or a staged change lies beneath it, because a
+ * pathspec also covers everything beneath a directory.
  */
 export function createUnstageParser(requested: ReadonlySet<string>): {
   push(text: string): void;
