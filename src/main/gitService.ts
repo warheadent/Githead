@@ -332,8 +332,6 @@ interface DiscardListing {
   index: string[];
   /** `diff --raw` records. */
   diff: string[];
-  /** Arguments that let one command read all selected files but no other changed file. Null when only their paths can. */
-  scope: string[] | null;
 }
 
 interface RepoReadContext {
@@ -3978,15 +3976,17 @@ export class GitService {
         }
       }
     }
-    return { paths, index, diff, scope: null };
+    return { paths, index, diff };
   }
 
   /**
    * Reads each listing of a large selection once. Returns null when the listings must be limited to
    * the selected paths instead, which is also the answer to every doubt or failure.
    *
-   * Git opens a file, or its original, only when the file looks changed. Changed files that are not
-   * selected are excluded, so these commands open the same files as when they are given the paths.
+   * The listings only feed the snapshot, which is compared and never allows a discard by itself: the
+   * status check and `git restore` still decide. The diff must fail when Git cannot read the original
+   * of an edited file, so it is the same `git diff`. Git opens a file, or its original, only when the
+   * file looks changed. Other changed files are excluded, so they are not opened.
    */
   private async readWholeDiscardListing(repoPath: string, side: GitDiffSide, paths: string[], diffArgs: string[]): Promise<DiscardListing | null> {
     if (paths.length < DISCARD_LISTING_MIN_PATHS || !canMatchListedPaths(paths)) return null;
@@ -4009,11 +4009,14 @@ export class GitService {
     // Every selected path must be a file in the index. The others must fit one command line; there are
     // many, for example, after a tool touched the whole repository.
     if (!indexRead || !othersRead || found.size !== paths.length || chunkGitStatusPaths(others).length > 1) return null;
-    const scope = ["--ignore-submodules=all", "--", ".", ...others.map((filePath) => `:(exclude,literal)${filePath}`)];
-    const diffRead = await this.streamGitRecords(repoPath, [...diffArgs, ...scope], createRecordParser(2, (record, filePath) => {
+    // Excluding `a` excludes `a/b` too. The index can hold both while `a` is in conflict.
+    if (others.some((other) => paths.some((filePath) => filePath.startsWith(`${other}/`)))) return null;
+    const diffRead = await this.streamGitRecords(repoPath, [
+      ...diffArgs, "--ignore-submodules=all", "--", ".", ...others.map((filePath) => `:(exclude,literal)${filePath}`)
+    ], createRecordParser(2, (record, filePath) => {
       if (selected.has(filePath)) diff.push(record);
     }, () => true));
-    return diffRead ? { paths, index, diff, scope } : null;
+    return diffRead ? { paths, index, diff } : null;
   }
 
   /** Streams one listing. Null when Git fails or its output is incomplete. */
@@ -4043,21 +4046,9 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, pathsResult.error);
     }
 
-    // True once Git's status check has passed for a selection of tracked files.
-    let statusChecked = false;
     if (request.expectedSnapshot !== undefined) {
       try {
-        const listing = await this.readDiscardListing(request, pathsResult.paths);
-        // Every file in a whole listing is tracked, so only the status check's own refusals matter, for
-        // example of a damaged HEAD. If it fails, the per-path check below decides.
-        const [snapshot, status] = await Promise.all([
-          this.createDiscardSnapshot(request, listing),
-          listing.scope && request.side === "unstaged"
-            ? this.runGitStatus(request.repoPath, ["--porcelain=v2", "-z", "--untracked-files=no", ...listing.scope], { outputMode: "truncate" })
-            : null
-        ]);
-        statusChecked = status?.exitCode === 0 && !status.error;
-        if (snapshot !== request.expectedSnapshot) {
+        if (await this.getDiscardSnapshot(request) !== request.expectedSnapshot) {
           return this.createOperationFailure(request.repoPath, "The selected files changed. Review the files and try discarding again.");
         }
       } catch (error) {
@@ -4072,7 +4063,7 @@ export class GitService {
       });
     }
 
-    const statusFiles = statusChecked ? [] : await this.getStatusFiles(request.repoPath, pathsResult.paths);
+    const statusFiles = await this.getStatusFiles(request.repoPath, pathsResult.paths);
     if (statusFiles.some((statusFile) => statusFile?.indexStatus === "?")) {
       return this.createOperationFailure(
         request.repoPath,

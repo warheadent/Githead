@@ -116,6 +116,8 @@ describe("discard listings with real Git", () => {
     commands.length = 0;
     expect(await service.revertFileChanges({ ...request, expectedSnapshot })).toMatchObject({ exitCode: 0, stderr: "" });
     expect(commands.map(([name]) => name).sort()).toEqual(["diff", "diff-files", "ls-files", "restore", "rev-parse", "status"]);
+    // The status check is given the selected paths, as for every discard.
+    expect(commands.find(([name]) => name === "status")).toContain("a.txt");
     expect(git(repo, ["status", "--porcelain"]).trim()).toBe("M unselected.txt");
   });
 
@@ -233,6 +235,34 @@ describe("discard listings with real Git", () => {
       await damageOriginal(repo, ":b.txt", (content) => content.subarray(0, content.length - 8));
     } });
     await expectRefusal(repo, ["b.txt"], "corrupt");
+  });
+
+  it("refuses when git status needs a missing original to detect renames", async () => {
+    const pair = (index: number) => [`${"moved-from-".repeat(5)}${index}.txt`, `${"moved-to-".repeat(6)}${index}.txt`] as const;
+    const pairs = Array.from({ length: 100 }, (_value, index) => pair(index));
+    const text = (index: number) => `text ${index}\n`.repeat(30);
+    const repo = await createRepo({ files: Object.fromEntries(pairs.map(([from], index) => [from, text(index)])), change: async (repo) => {
+      git(repo, ["config", "diff.renameLimit", "60"]);
+      for (const [index, [from, to]] of pairs.entries()) {
+        await fs.rm(path.join(repo, from));
+        await write(repo, to, `${text(index)}moved\n`);
+      }
+      git(repo, ["add", "-N", ...pairs.map(([, to]) => to)]);
+      await damageOriginal(repo, `:${pairs[3]![0]}`);
+    } });
+    // One status for the whole repository has too many files to look for renames, so it would allow the discard.
+    git(repo, ["status", "--porcelain"]);
+    await expectRefusal(repo, pairs.flat(), "unable to read");
+  });
+
+  it("checks a selected file inside a path that is also in conflict", async () => {
+    const repo = await createRepo({ files: { "dir/b.txt": "b\n" }, change: async (repo) => {
+      const blob = git(repo, ["hash-object", "-w", "--stdin"], "dir\n").trim();
+      git(repo, ["update-index", "--index-info"], `100644 ${blob} 2\tdir\n`);
+      await write(repo, "dir/b.txt", "changed\n");
+      await damageOriginal(repo, ":dir/b.txt");
+    } });
+    await expectRefusal(repo, ["dir/b.txt"], "unable to read");
   });
 
   it("refuses when git status fails on HEAD or on a setting", async () => {
