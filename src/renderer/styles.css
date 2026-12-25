@@ -5805,6 +5805,17 @@ textarea,
   background: var(--card);
 }
 
+/* The hidden preview keeps its layout, so showing it again is quick. It is inert, and nothing in it is drawn. */
+.markdown-preview-output.is-kept,
+.markdown-preview-output.is-kept + * {
+  grid-area: 2 / 1;
+}
+
+.markdown-preview-output.is-kept {
+  visibility: hidden;
+  content-visibility: hidden;
+}
+
 .markdown-preview {
   max-width: 920px;
   margin: 0 auto;
