@@ -500,6 +500,49 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     expect(git(repo, ["status", "--porcelain"]).trim()).toBe("M a.txt");
   });
 
+  it.each(["HEAD", "HEAD^{tree}"])("discards nothing when the object of %s is missing", async (revision) => {
+    const repo = await changedRepo();
+    const oid = git(repo, ["rev-parse", revision]).trim();
+    await fs.rm(path.join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+    const before = await worktree(repo);
+    await expect(discard(repo, ["a.txt", ...padding])).rejects.toThrow();
+    expect(await worktree(repo)).toEqual(before);
+  });
+
+  it("discards on a branch without commits", async () => {
+    const repo = await changedRepo();
+    git(repo, ["update-ref", "-d", "HEAD"]);
+    expect(await discard(repo, ["a.txt", ...padding])).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(await fs.readFile(path.join(repo, "a.txt"), "utf8")).toBe("a\n");
+  });
+
+  it("does not run the filters of unselected files", async () => {
+    const repo = await changedRepo({ ".gitattributes": "*.up filter=log\n", "other.up": "other\n" });
+    git(repo, ["config", "filter.log.clean", "echo ran >> .git/clean.log; cat"]);
+    await write(repo, "other.up", "edited\n");
+    const commands: Command[] = [];
+    expect(await discard(repo, ["a.txt", ...padding], commands)).toMatchObject({ exitCode: 0 });
+    expect(await exists(path.join(repo, ".git/clean.log"))).toBe(false);
+    expect(commands.map(({ name }) => name)).not.toContain("checkout-index");
+    expect(await fs.readFile(path.join(repo, "other.up"), "utf8")).toBe("edited\n");
+  });
+
+  it.each([["extensions.partialClone", "origin"], ["remote.origin.promisor", "true"]])("reads only the selected files in a partial clone (%s)", async (key, value) => {
+    const repo = await changedRepo();
+    git(repo, ["config", "core.repositoryformatversion", "1"]);
+    git(repo, ["config", "remote.origin.url", "file:///nonexistent"]);
+    git(repo, ["config", key, value]);
+    const diffs: string[][] = [];
+    const service = createService([], (args, options) => {
+      if (args.includes("diff") && !args.includes("--cached")) diffs.push(args);
+      return options;
+    });
+    const request = { repoPath: repo, paths: padding, side: "unstaged" as const };
+    expect(await service.revertFileChanges({ ...request, expectedSnapshot: await service.getDiscardSnapshot(request) })).toMatchObject({ exitCode: 0 });
+    expect(diffs.length).toBeGreaterThan(0);
+    for (const args of diffs) expect(args).toContain(padding[0]);
+  });
+
   it("keeps the snapshot when the index is refreshed between the dialog and the confirmation", async () => {
     const others = Array.from({ length: DISCARD_BULK_MIN_PATHS + 5 }, (_value, index) => `others/${index}.txt`);
     const repo = await changedRepo(Object.fromEntries(others.map((name) => [name, "other\n"])));
@@ -514,7 +557,7 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     expect(commands.map(({ name }) => name)).toContain("checkout-index");
   });
 
-  it.each(["git version 2.29.3", "git version 2.25.1.windows.1", "unexpected"])("uses one git restore when checkout-index may hide errors (%s)", async (version) => {
+  it.each(["git version 2.29.3", "git version 2.35.8", "git version 2.25.1.windows.1", "unexpected"])("uses one git restore when checkout-index is not safe enough (%s)", async (version) => {
     const repo = await changedRepo();
     const commands: Command[] = [];
     const service = createService(commands, undefined, version);
@@ -640,10 +683,10 @@ describe("bulk discard with real Git", { timeout: 60_000 }, () => {
     const service = createService(commands);
     const request = { repoPath: repo, paths: [...many, ...padding], side: "unstaged" as const };
     const expectedSnapshot = await service.getDiscardSnapshot(request);
-    expect(commands.map(({ name }) => name).sort()).toEqual(["diff", "diff-files", "ls-files"]);
+    expect(commands.map(({ name }) => name).sort()).toEqual(["config", "diff", "diff-files", "ls-files"]);
     commands.length = 0;
     expect(await service.revertFileChanges({ ...request, expectedSnapshot })).toMatchObject({ exitCode: 0, stderr: "" });
-    expect(commands.map(({ name }) => name).sort()).toEqual(["check-attr", "checkout-index", "config", "diff", "diff-files", "ls-files", "restore", "rev-parse", "version"]);
+    expect(commands.map(({ name }) => name).sort()).toEqual(["check-attr", "checkout-index", "config", "config", "diff", "diff", "diff-files", "ls-files", "restore", "rev-parse", "version"]);
     expect(commands.at(-1)!.input.split("\0")).toHaveLength(2);
     expect(git(repo, ["status", "--porcelain"])).toBe("");
   });

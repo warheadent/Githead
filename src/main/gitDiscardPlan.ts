@@ -111,23 +111,25 @@ export function pairRawDiffRecords(tokens: readonly string[]): string[] {
   return tokens.flatMap((token, index) => index % 2 ? [] : [`${token}\0${tokens[index + 1] ?? ""}`]);
 }
 
-/** Counts the names in streamed `--name-only -z` output that are not selected. */
-export function createUnselectedCounter(selected: ReadonlySet<string>): GitRecordParser<number> {
-  let count = 0;
+/** Collects the names in streamed `--name-only -z` output that are not selected. */
+export function createUnselectedParser(selected: ReadonlySet<string>): GitRecordParser<string[]> {
+  const names: string[] = [];
   return createNulParser((filePath) => {
-    if (!isSelected(selected, filePath)) count += 1;
-  }, () => count);
+    if (!isSelected(selected, filePath)) names.push(filePath);
+  }, () => names);
 }
 
 /**
- * Before Git 2.30, `checkout-index --stdin` exits 0 even when it could not
- * write a file, from `git version` output. An unknown version counts as old.
+ * Whether `checkout-index --stdin` can replace `git restore`, from `git version`
+ * output. Before Git 2.36 it overwrites a file that was just marked
+ * skip-worktree, and before 2.30 it exits 0 even when it could not write a
+ * file. An unknown version counts as old.
  */
-export function checkoutIndexReportsErrors(versionOutput: string): boolean {
+export function canTrustCheckoutIndex(versionOutput: string): boolean {
   const match = /^git version (\d+)\.(\d+)/.exec(versionOutput);
   if (!match) return false;
   const major = Number(match[1]);
-  return major > 2 || (major === 2 && Number(match[2]) >= 30);
+  return major > 2 || (major === 2 && Number(match[2]) >= 36);
 }
 
 /**
@@ -162,7 +164,7 @@ export function parseHasFilters(output: string, paths: readonly string[]): boole
  * closing `git restore`, which runs the hook after all files are written.
  *
  * Without `direct`, one `git restore` writes the whole selection: for a Git
- * version whose `checkout-index` hides errors, and for filters. A long-running filter
+ * version whose `checkout-index` is not safe enough, and for filters. A long-running filter
  * such as Git LFS can batch its work only there, and a failing required filter
  * stops Git partway, which must leave the same files behind. So does a selection
  * with an attributes file, which changes how the files after it are written.

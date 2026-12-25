@@ -137,7 +137,7 @@ import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanCha
 import { mapWithConcurrency } from "./asyncMap";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
 import {
-  canMatchDiscardPaths, checkoutIndexReportsErrors, createDiscardDiffParser, createDiscardIndexParser, createUnselectedCounter,
+  canMatchDiscardPaths, canTrustCheckoutIndex, createDiscardDiffParser, createDiscardIndexParser, createUnselectedParser,
   DISCARD_BULK_MIN_PATHS, pairRawDiffRecords, parseHasFilters, planBulkDiscard,
   type BulkDiscardPlan, type DiscardListing, type GitRecordParser
 } from "./gitDiscardPlan";
@@ -3875,7 +3875,8 @@ export class GitService {
   /**
    * Reads the index entries and raw diff of a large selection with one pass over the repository
    * each. Returns null when the per-path commands must decide: for a small selection, one that needs
-   * Git's own pathspec matching, or when a listing fails, which may be due to an unselected file.
+   * Git's own pathspec matching, or when reading the whole repository could fail, run filters, or
+   * download because of an unselected file.
    *
    * The diff must be `git diff`, as in the per-path check. It fails when it cannot read the original
    * of an edited file, for example a damaged object or one that a partial clone cannot fetch. The
@@ -3886,19 +3887,35 @@ export class GitService {
     if (paths.length < DISCARD_BULK_MIN_PATHS || !canMatchDiscardPaths(paths)) return null;
     const { repoPath, side } = request;
     const selected = new Set(paths);
-    const [index, unselected] = await Promise.all([
+    const [partialClone, index, unselected] = await Promise.all([
+      this.mayBePartialClone(repoPath),
       this.readDiscardRecords(repoPath, ["ls-files", "--stage", "-v", "-z"], createDiscardIndexParser(selected)),
       side === "unstaged"
-        ? this.readDiscardRecords(repoPath, ["--no-optional-locks", "diff-files", "--name-only", "-z", "--ignore-submodules=all"], createUnselectedCounter(selected))
-        : 0
+        ? this.readDiscardRecords(repoPath, ["--no-optional-locks", "diff-files", "--name-only", "-z", "--ignore-submodules=all"], createUnselectedParser(selected))
+        : []
     ]);
     // `git diff` reads every file whose stat data is stale. With many unselected ones, for example
     // after a tool touched the whole repository, limiting it to the selected paths is faster.
-    if (!index || index.gitlink || unselected === null || unselected > paths.length) return null;
+    if (partialClone || !index || index.gitlink || !unselected || unselected.length > paths.length) return null;
+    // It also runs the clean filter, such as Git LFS, on every changed file that has one.
+    if (unselected.length > 0 && await this.readHasFilters(repoPath, unselected) !== false) return null;
     const diff = await this.readDiscardRecords(repoPath, ["diff", ...discardDiffArgs(side),
       // Unselected submodules are not inspected, and selecting one returned null above.
       `--ignore-submodules=${side === "staged" ? "none" : "all"}`], createDiscardDiffParser(selected));
     return diff && { index, diff };
+  }
+
+  /** In a partial clone, `git diff` may download the originals of unselected files. True when unknown. */
+  private async mayBePartialClone(repoPath: string): Promise<boolean> {
+    const result = await this.runGit(repoPath, ["config", "-z", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.promisor)$"]);
+    // Exit 1 means no key is set.
+    return result.exitCode !== 1 || Boolean(result.error);
+  }
+
+  /** Whether any path has a `filter` attribute. Null when unknown. */
+  private async readHasFilters(repoPath: string, paths: string[]): Promise<boolean | null> {
+    const result = await this.runGit(repoPath, ["check-attr", "-z", "--stdin", "filter"], undefined, createPathspecInput(paths));
+    return result.exitCode !== 0 || result.error || result.stdoutTruncated ? null : parseHasFilters(result.stdout, paths);
   }
 
   /** Streams one listing. Null when Git fails or its output is incomplete. */
@@ -3906,8 +3923,6 @@ export class GitService {
     let streamed = false;
     const result = await this.runner.run("git", ["-C", repoPath, ...args], {
       streamStdout: true,
-      // An unselected file must not start a download. The per-path commands fetch what they need.
-      env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
       onOutput: ({ stream, text }) => {
         if (stream !== "stdout") return;
         streamed = true;
@@ -3925,14 +3940,17 @@ export class GitService {
    */
   private async canCheckOutDiscardDirectly(repoPath: string, paths: string[]): Promise<boolean | null> {
     if (paths.length < DISCARD_BULK_MIN_PATHS || !canMatchDiscardPaths(paths)) return null;
-    const [config, attributes, version] = await Promise.all([
+    const [config, hasFilters, version, head] = await Promise.all([
       this.readStageConfig(repoPath),
-      this.runGit(repoPath, ["check-attr", "-z", "--stdin", "filter"], undefined, createPathspecInput(paths)),
-      this.runGit(repoPath, ["version"])
+      this.readHasFilters(repoPath, paths),
+      this.runGit(repoPath, ["version"]),
+      // The status check that a planned discard skips fails when HEAD is damaged, which must stop the
+      // discard. Like status, this compares HEAD's trees with the index. It also fails on a branch
+      // without commits, where the status check runs as usual.
+      this.readDiscardRecords(repoPath, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--"], createUnselectedParser(new Set()))
     ]);
-    if (!config || config.sparseCheckout || attributes.exitCode !== 0 || attributes.error) return null;
-    const hasFilters = parseHasFilters(attributes.stdout, paths);
-    return hasFilters === null ? null : !hasFilters && version.exitCode === 0 && checkoutIndexReportsErrors(version.stdout);
+    if (!config || config.sparseCheckout || hasFilters === null || !head) return null;
+    return !hasFilters && version.exitCode === 0 && canTrustCheckoutIndex(version.stdout);
   }
 
   async revertFileChanges(request: GitFileChangesRequest): Promise<GitOperationResult> {
