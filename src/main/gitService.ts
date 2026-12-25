@@ -153,7 +153,7 @@ import { ImmutableReadCache, immutableRepoKey, observeInterruptions, readRepoFin
 import { CommitHistoryPageCache, readHistoryRefStoreFingerprintResult, type HistoryTipsSnapshot } from "./gitHistoryPageCache";
 import type { HistoryCommitGraphSidecar } from "./gitHistoryCommitGraph";
 import { isInBackgroundProcessLane } from "./laneProcessRunner";
-import { DIFF_OUTPUT_LIMIT_BYTES, DIFF_TEXT_LIMIT, readLargeStagedNewFileDiff, readLargeUntrackedFileDiff, truncateDiffText } from "./gitLargeNewFileDiff";
+import { readLargeUntrackedFileDiff } from "./gitLargeNewFileDiff";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
@@ -299,6 +299,10 @@ const emptySummary = (
  */
 const MALFORMED_COMMIT_GRAPH_WARNING = /^(?:error|warning|fatal): (?:.*commit-graph|improper chunk offset)/m;
 
+const DIFF_TEXT_LIMIT = 250_000;
+// UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
+// count still decodes to more than DIFF_TEXT_LIMIT characters.
+const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
 /** Working-tree files hashed at once for a discard snapshot. */
 const DISCARD_SNAPSHOT_HASH_CONCURRENCY = 8;
 // Keep status pathspec arguments well below CreateProcessW's command-line
@@ -805,7 +809,7 @@ export class GitService {
       : (await this.getStatusFiles(request.repoPath, [request.path]))[0];
 
     const diffResult = request.side === "staged"
-      ? await readLargeStagedNewFileDiff(this.runner, request.repoPath, request.path, statusResult.stdout) ?? await this.runGitDiff(request.repoPath, [
+      ? await this.runGitDiff(request.repoPath, [
         "diff",
         "--cached",
         "--submodule=short",
@@ -5093,7 +5097,7 @@ export class GitService {
     submoduleShort = false
   ): Promise<ProcessResult> {
     if (statusFile?.indexStatus === "?") {
-      const largeFileDiff = await readLargeUntrackedFileDiff(this.runner, repoPath, filePath);
+      const largeFileDiff = await readLargeUntrackedFileDiff(this.runner, repoPath, filePath, diffViewRunOptions({ cwd: repoPath }), DIFF_OUTPUT_LIMIT_BYTES);
       if (largeFileDiff) return largeFileDiff;
       const result = await this.runner.run("git", [
         "diff",
@@ -7195,6 +7199,19 @@ function normalizeDiffResult(request: GitFileDiffRequest, result: ProcessResult,
     text: truncated ? truncateDiffText(result.stdout, textLimit) : result.stdout,
     ...(truncated ? { truncated } : {})
   };
+}
+
+/**
+ * Cuts truncated diff text at the last complete line when one ends in the
+ * second half of the limit, and never inside a surrogate pair. A single very
+ * long line (minified code) keeps its visible prefix instead.
+ */
+function truncateDiffText(text: string, limit: number): string {
+  const sliced = text.slice(0, limit);
+  const lineEnd = sliced.lastIndexOf("\n");
+  if (lineEnd >= sliced.length / 2) return sliced.slice(0, lineEnd + 1);
+  const lastCode = sliced.charCodeAt(sliced.length - 1);
+  return lastCode >= 0xD800 && lastCode <= 0xDBFF ? sliced.slice(0, -1) : sliced;
 }
 
 function pathStatusArgs(filePath: string): string[] {
