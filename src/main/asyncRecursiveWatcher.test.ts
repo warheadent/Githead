@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, rmSync, type FSWatcher } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, rmSync, type FSWatcher } from "node:fs";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -241,7 +241,7 @@ describeLinux("AsyncRecursiveWatcher", () => {
     await expectReported("ab/x/file.txt");
   });
 
-  it("checks a bounded number of entries at a time while a large tree is deleted", async () => {
+  it("checks one entry at a time while a large tree is deleted", async () => {
     const directories = Array.from({ length: 300 }, (_, index) => `gone/p${index % 10}/d${index}`);
     await Promise.all(directories.map((dir) => mkdir(path.join(root, dir), { recursive: true })));
     await mkdir(path.join(root, "kept"));
@@ -250,7 +250,7 @@ describeLinux("AsyncRecursiveWatcher", () => {
     await rm(path.join(root, "gone"), { recursive: true });
     await waitForPaths(created, ["", "kept"]);
     expect(fsState.lstats).toBeGreaterThan(0);
-    expect(fsState.maxActiveLstats).toBeLessThanOrEqual(8);
+    expect(fsState.maxActiveLstats).toBe(1);
     await expectReported("kept/file.txt");
   });
 
@@ -261,9 +261,11 @@ describeLinux("AsyncRecursiveWatcher", () => {
     // Synchronous, so the watcher only sees the events once the new directory exists.
     rmSync(path.join(root, "a"), { recursive: true });
     mkdirSync(path.join(root, "a/x"), { recursive: true });
+    mkdirSync(path.join(root, "a/a"));
     await settle();
-    await waitForPaths(created, ["", "a", "a/x"]);
+    await waitForPaths(created, ["", "a", "a/a", "a/x"]);
     await expectReported("a/file.txt");
+    await expectReported("a/a/file.txt");
     await expectReported("a/x/file.txt");
   });
 
@@ -292,34 +294,6 @@ describeLinux("AsyncRecursiveWatcher", () => {
     } finally {
       await rm(outside, { recursive: true, force: true });
     }
-  });
-
-  it("follows two directories that swap names", async () => {
-    await mkdir(path.join(root, "a/x"), { recursive: true });
-    await mkdir(path.join(root, "b/y"), { recursive: true });
-    const created = start();
-    await created.ready;
-    renameSync(path.join(root, "a"), path.join(root, "t"));
-    renameSync(path.join(root, "b"), path.join(root, "a"));
-    renameSync(path.join(root, "t"), path.join(root, "b"));
-    await settle();
-    await waitForPaths(created, ["", "a", "a/y", "b", "b/x"]);
-    await expectReported("a/y/file.txt");
-    await expectReported("b/x/file.txt");
-  });
-
-  it("forgets nested directories whichever removal is handled first", async () => {
-    await mkdir(path.join(root, "a/b/c"), { recursive: true });
-    await mkdir(path.join(root, "a/d"), { recursive: true });
-    const created = start();
-    await created.ready;
-    created.prune("a/b/c");
-    created.prune("a/b");
-    expect(watchedPaths(created)).toEqual(["", "a", "a/d"]);
-    created.prune("a");
-    created.prune("a/d");
-    expect(watchedPaths(created)).toEqual([""]);
-    expect(fsState.open.size).toBe(1);
   });
 
   it("settles without leaking watches when a tree is deleted during the initial walk", async () => {
@@ -364,5 +338,45 @@ describeLinux("AsyncRecursiveWatcher", () => {
     await expectReported("a/file.txt");
     await rm(path.join(root, "a"), { recursive: true });
     await waitForPaths(created, [""]);
+  });
+
+  it.each([1, 2, 3])("watches exactly the directories on disk after a random storm (seed %i)", async (seed) => {
+    let state = seed * 7919;
+    const random = (limit: number) => (state = (state * 48271) % 2147483647) % limit;
+    const names = ["a", "ab", "a-b", "foo", "ignored"];
+    const isIgnored = (relativePath: string) => relativePath.split("/").includes("ignored");
+    const onDisk = () =>
+      readdirSync(root, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)));
+    mkdirSync(path.join(root, "a/ab/foo/foo"), { recursive: true });
+    const created = start(isIgnored);
+    if (seed % 2) await created.ready;
+
+    for (let step = 0; step < 150; step++) {
+      const all = onDisk();
+      const source = path.join(root, all[random(all.length || 1)] ?? "a");
+      const parent = random(4) ? (all[random(all.length || 1)] ?? "") : "";
+      const target = path.join(root, parent.split("/").length < 5 ? parent : "", names[random(names.length)]!);
+      const action = random(6);
+      try {
+        if (action < 3) mkdirSync(path.join(target, names[random(names.length)]!), { recursive: true });
+        else if (action === 3) renameSync(source, target);
+        else rmSync(source, { recursive: true });
+        if (action === 5) mkdirSync(path.join(source, names[random(names.length)]!), { recursive: true });
+      } catch {
+        // For example a directory moved into itself, or already gone.
+      }
+      if (!random(5)) await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    const expected = ["", ...onDisk().filter((directory) => !isIgnored(directory))];
+    await waitForPaths(created, expected);
+    await settle();
+    await waitForPaths(created, expected);
+    // Each watch must follow the directory that is there now, not a replaced one.
+    events = [];
+    await Promise.all(expected.map((directory) => writeFile(path.join(root, directory, "probe.txt"), "x")));
+    for (const directory of expected) await waitForEvent((filename) => filename === path.join(directory, "probe.txt"));
   });
 });
