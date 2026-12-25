@@ -1223,8 +1223,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const focusActiveGroupRefreshAtRef = useRef<number | null>(null);
   const allRepositoriesRefreshAtRef = useRef<number | null>(null);
   const allRepositoriesFailedAtRef = useRef<number | null>(null);
+  /** Whether a list of saved repositories, with their sync status, is on screen. */
+  const repositoryListVisibleRef = useRef(false);
+  /** Repositories in the open repository's group, whose sync status decides the header's incoming dot. */
+  const openGroupRepoPathsRef = useRef<string[]>([]);
+  const focusOpenGroupSyncAtRef = useRef<number | null>(null);
   // Orders overlapping group and sync-status refreshes (see RefreshSequence).
   const repoSyncStatusSequence = useRef(new RefreshSequence());
+  /** The launch-time sync pass, until the first group scan has accounted for it. */
+  const startupRepoSyncRef = useRef<{ repoPaths: string[]; statuses: Promise<RepoSyncStatus[]> } | null>(null);
   const repositoryGroupSequence = useRef(new RefreshSequence());
   const updateState = useCallback((updater: AppStateUpdater): void => {
     const base = stateRef.current;
@@ -2031,6 +2038,51 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [updateState]);
 
+  /**
+   * Refreshes sync status for `repoPaths` only, keeping every other
+   * repository's status. Returns the statuses it read, or none on failure.
+   */
+  const loadScopedRepoSyncStatuses = useCallback(async (repoPaths: string[]): Promise<RepoSyncStatus[]> => {
+    if (!repoPaths.length) return [];
+    const seq = repoSyncStatusSequence.current.next();
+    let statuses: RepoSyncStatus[];
+    try {
+      statuses = await window.githead.getRepoSyncStatuses(repoPaths);
+    } catch {
+      return [];
+    }
+    const claimed = claimRepoSyncStatuses(repoSyncStatusSequence.current, statuses, seq);
+    if (!claimed.length) return statuses;
+    updateState((current) => ({
+      ...current,
+      repoSyncStatuses: mergeRepoSyncStatuses(
+        repoPaths,
+        claimed,
+        current.repoSyncStatuses,
+        getRepositoryWorkspacePaths(current.repositoryGroups, current.repoRecents)
+      )
+    }));
+    return statuses;
+  }, [updateState]);
+
+  /**
+   * Completes the launch-time sync pass once groups are known: reads only the
+   * workspaces it did not include, such as linked worktrees, and retries the
+   * ones it could not read.
+   */
+  const completeStartupRepoSync = useCallback(async (
+    startup: { repoPaths: string[]; statuses: Promise<RepoSyncStatus[]> },
+    workspacePaths: string[]
+  ): Promise<void> => {
+    const requested = new Set(startup.repoPaths.map(getRepoPathKey));
+    void loadScopedRepoSyncStatuses(workspacePaths.filter((path) => !requested.has(getRepoPathKey(path))));
+    const read = new Set((await startup.statuses).filter((status) => status.isValid).map((status) => getRepoPathKey(status.repoPath)));
+    void loadScopedRepoSyncStatuses(workspacePaths.filter((path) => {
+      const key = getRepoPathKey(path);
+      return requested.has(key) && !read.has(key);
+    }));
+  }, [loadScopedRepoSyncStatuses]);
+
   const loadRepositoryGroups = useCallback(async (repoPathsOverride?: string[]): Promise<void> => {
     const repoPaths = repoPathsOverride ?? stateRef.current.repoRecents;
     const requestId = ++requestIds.current.repositoryGroups;
@@ -2046,6 +2098,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const startedAt = Date.now();
     allRepositoriesRefreshAtRef.current = startedAt;
     const markScanFailed = (): void => {
+      startupRepoSyncRef.current = null;
       if (allRepositoriesRefreshAtRef.current === startedAt) {
         allRepositoriesRefreshAtRef.current = null;
         allRepositoriesFailedAtRef.current = Date.now();
@@ -2075,40 +2128,17 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoRecents: anchors,
         repoSyncStatuses: pruneRepoSyncStatusMap(getRepositoryWorkspacePaths(groups, anchors), current.repoSyncStatuses)
       }));
-      void loadRepoSyncStatuses(getRepositoryWorkspacePaths(groups, anchors));
+      const workspacePaths = getRepositoryWorkspacePaths(groups, anchors);
+      const startupSync = startupRepoSyncRef.current;
+      startupRepoSyncRef.current = null;
+      void (startupSync ? completeStartupRepoSync(startupSync, workspacePaths) : loadRepoSyncStatuses(workspacePaths));
     } catch {
       if (isCurrent()) {
         markScanFailed();
         updateState({ repositoryGroups: [] });
       }
     }
-  }, [loadRepoSyncStatuses, updateState]);
-
-  /**
-   * Refreshes sync status for `repoPaths` only, keeping every other
-   * repository's status. Used for events on the active repository.
-   */
-  const loadScopedRepoSyncStatuses = useCallback(async (repoPaths: string[]): Promise<void> => {
-    if (!repoPaths.length) return;
-    const seq = repoSyncStatusSequence.current.next();
-    let statuses: RepoSyncStatus[];
-    try {
-      statuses = await window.githead.getRepoSyncStatuses(repoPaths);
-    } catch {
-      return;
-    }
-    const claimed = claimRepoSyncStatuses(repoSyncStatusSequence.current, statuses, seq);
-    if (!claimed.length) return;
-    updateState((current) => ({
-      ...current,
-      repoSyncStatuses: mergeRepoSyncStatuses(
-        repoPaths,
-        claimed,
-        current.repoSyncStatuses,
-        getRepositoryWorkspacePaths(current.repositoryGroups, current.repoRecents)
-      )
-    }));
-  }, [updateState]);
+  }, [completeStartupRepoSync, loadRepoSyncStatuses, updateState]);
 
   /**
    * Refreshes the active repository's group (its worktrees) and the sync
@@ -2504,10 +2534,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         reason: "focus"
       });
       const now = Date.now();
-      if (
-        isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
-        && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS)
-      ) {
+      const listDue = isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
+        && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS);
+      // A closed list rescans when it opens. Until then only the header's incoming dot needs other repositories.
+      if (listDue && !repositoryListVisibleRef.current
+        && isRefreshDue(focusOpenGroupSyncAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)) {
+        focusOpenGroupSyncAtRef.current = now;
+        void loadScopedRepoSyncStatuses(openGroupRepoPathsRef.current);
+      }
+      if (listDue && repositoryListVisibleRef.current) {
         focusActiveGroupRefreshAtRef.current = now;
         // Loading groups also refreshes the sync status of every workspace.
         void loadRepositoryGroups();
@@ -2523,7 +2558,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
     };
-  }, [loadRepositoryGroups, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
+  }, [loadRepositoryGroups, loadScopedRepoSyncStatuses, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
 
   const switchRepo = useCallback(async (repoPath: string, options: { addToRecents?: boolean; recentAnchorPath?: string; location?: WorkspaceLocation } = {}): Promise<void> => {
     const nextRepoPath = repoPath.trim();
@@ -2703,7 +2738,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       setupError: repoRecents.length === 0 ? "" : current.setupError
     }));
 
-    void loadRepoSyncStatuses(repoRecents.map((recent) => recent.anchorPath));
+    const recentPaths = repoRecents.map((recent) => recent.anchorPath);
+    startupRepoSyncRef.current = { repoPaths: recentPaths, statuses: loadScopedRepoSyncStatuses(recentPaths) };
 
     if (repoRecents.length > 0) {
       void refreshRepo({
@@ -2712,7 +2748,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         addToRecents: false
       });
     }
-  }, [loadRepoSyncStatuses, refreshRepo, updateState]);
+  }, [loadScopedRepoSyncStatuses, refreshRepo, updateState]);
 
   const loadAiSettings = useCallback(async (): Promise<void> => {
     try {
@@ -7826,6 +7862,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const activityLogAttentionState = state.activeView === "activity" ? "none" : activityLogAttention;
 
   const [quickSwitcherMode, setQuickSwitcherMode] = useState<QuickSwitcherMode | null>(null);
+  repositoryListVisibleRef.current = state.showSetup || quickSwitcherMode === "all";
   const [quickSwitcherOpenId, setQuickSwitcherOpenId] = useState(0);
   const [showHiddenRepositories, setShowHiddenRepositories] = useState(false);
   const [recentBranches, setRecentBranches] = useState<string[]>([]);
@@ -8231,6 +8268,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     running,
     summary: state.summary
   }), [repositoryOrganization.organization, running, state.repoPath, state.repoRecents, state.repoSyncStatuses, state.repositoryGroups, state.summary]);
+  openGroupRepoPathsRef.current = headerRepositoryGroup?.items.map((item) => item.payload.menuPath) ?? [];
   const renderHeaderRepositoryMenuItems = useCallback(
     (): ReactNode => renderSwitcherRepositoryMenuItems(headerRepository.menuPath, headerRepository.menuTarget),
     [headerRepository, renderSwitcherRepositoryMenuItems]

@@ -37,6 +37,7 @@ import {
   type RepoSummary
 } from "./AppTestHarness";
 import { App } from "./App";
+import { REPOSITORY_ORGANIZATION_KEY } from "./repositoryOrganization";
 
 type User = ReturnType<typeof userEvent.setup>;
 
@@ -584,7 +585,7 @@ describe("App", () => {
       await waitForRepositoryWorkspace();
     };
 
-    it("refreshes only the active repository's group when the window is refocused, and every repository on a long interval", async () => {
+    it("refreshes only the active repository's group when the window is refocused, and every repository once a list of them is open", async () => {
       const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
       try {
         await renderWithRecents();
@@ -605,13 +606,88 @@ describe("App", () => {
         await refocus();
         expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath]]);
 
-        now.mockReturnValue(1_300_000);
+        now.mockReturnValue(9_000_000);
         await refocus();
+        expect(groupRequests().slice(groupScans)).toEqual([[repoPath], [repoPath], [repoPath]]);
+        expect(syncRequests().slice(syncScans)).toEqual([[repoPath], [repoPath], [repoPath]]);
+
+        await openQuickSwitcher();
+        await flushRendererAsync();
+        expect(groupRequests()).toHaveLength(groupScans + 4);
         expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
         expect(syncRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
+
+        now.mockReturnValue(9_300_000);
+        await refocus();
+        expect(groupRequests()).toHaveLength(groupScans + 5);
+        expect(groupRequests().at(-1)).toEqual([repoPath, ...otherRepos]);
       } finally {
         now.mockRestore();
       }
+    });
+
+    it("keeps the header's incoming dot current on focus by reading only the open repository's group", async () => {
+      window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, JSON.stringify({
+        version: 1,
+        projects: [{ id: "tools", name: "Tools" }],
+        repositories: Object.fromEntries([repoPath, otherRepos[0]!].map((path) => [
+          path.toLowerCase(), { projectId: "tools", pinned: false, alias: "", hidden: false }
+        ]))
+      }));
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        await renderWithRecents();
+        const groupScans = groupRequests().length;
+        const syncScans = syncRequests().length;
+        screen.getByRole("button", { name: "Repository group: Tools" });
+
+        // Another program fetched commits for the other repository in the group.
+        vi.mocked(githead.getRepoSyncStatuses).mockImplementation(async (paths) => paths.map((path) =>
+          createRepoSyncStatus({ repoPath: path, behind: path === otherRepos[0] ? 2 : 0 })));
+        now.mockReturnValue(1_300_000);
+        await refocus();
+        screen.getByRole("button", { name: /^Repository group: Tools, other repositories have commits to pull$/ });
+        expect(syncRequests().slice(syncScans)).toContainEqual([repoPath, otherRepos[0]]);
+        expect(syncRequests().slice(syncScans).flat()).not.toContain(otherRepos[1]);
+        expect(groupRequests().slice(groupScans).flat()).toEqual([repoPath]);
+      } finally {
+        now.mockRestore();
+        window.localStorage.removeItem(REPOSITORY_ORGANIZATION_KEY);
+      }
+    });
+
+    it("reads each repository's sync status once at launch and adds linked worktrees after the group scan", async () => {
+      const linked = "D:\\Work\\Linked";
+      const worktree = { head: null, branch: "main", isBare: false, isDetached: false, locked: false, lockReason: null, prunable: false, prunableReason: null };
+      const all = [repoPath, ...otherRepos];
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(...all));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths).map((group) =>
+        group.id === otherRepos[0]
+          ? { ...group, worktrees: [{ ...worktree, path: group.id, isMain: true }, { ...worktree, path: linked, branch: "topic", isMain: false }] }
+          : group));
+      vi.mocked(githead.getRepoSyncStatuses).mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
+      render(<App />);
+      await flushRendererAsync();
+      await waitForRepositoryWorkspace();
+      expect(syncRequests()).toEqual([all, [linked]]);
+    });
+
+    it("retries only the repositories the launch-time sync pass could not read", async () => {
+      vi.mocked(githead.getRepoRecents).mockResolvedValue(repositoryRecents(repoPath, ...otherRepos));
+      vi.mocked(githead.getRepositoryGroups).mockImplementation(async (request) => groupsFor(request.repoPaths));
+      let finish: (statuses: ReturnType<typeof createRepoSyncStatus>[]) => void = () => {};
+      vi.mocked(githead.getRepoSyncStatuses)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+        .mockImplementation(async (paths) => paths.map((path) => createRepoSyncStatus({ repoPath: path })));
+      render(<App />);
+      await flushRendererAsync();
+      await waitForRepositoryWorkspace();
+      expect(syncRequests()).toHaveLength(1);
+      await act(async () => {
+        finish([createRepoSyncStatus({ repoPath }), createRepoSyncStatus({ repoPath: otherRepos[0]! })]);
+      });
+      await flushRendererAsync();
+      expect(syncRequests().slice(1)).toEqual([[otherRepos[1]]]);
     });
 
     it("does not probe other recent repositories when the active repository's refs change", async () => {
