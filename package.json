@@ -102,9 +102,16 @@
   },
   "overrides": {
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    },
     "electron-updater": {
       "semver": "^7.8.6"
-    }
+    },
+    "minimatch@^9.0.3": "^11.0.22",
+    "minimatch@^10.2.5": "^11.0.22",
+    "node-gyp@^12.2.0": "^13.2.0",
+    "tar@^7.5.7": "^8.2.0"
   },
   "build": {
     "appId": "com.githead.gui",
