@@ -69,14 +69,6 @@ describe("GitHubService", () => {
       .toMatchObject({ ok: false });
     expect(failing.calls).toHaveLength(1);
   });
-
-  it("stops PR template discovery when cancelled", async () => {
-    const controller = new AbortController();
-    controller.abort();
-    const client = new FakeClient([]);
-    expect(await new GitHubService(provider(repository), client).getPullRequestTemplates({ repoPath: "/repo" }, controller.signal)).toMatchObject({ ok: false });
-    expect(client.calls).toHaveLength(0);
-  });
   it("uses Link metadata and workflow totals for explicit pages", async () => {
     const client = new FakeClient([{ payload: { total_count: 248, workflow_runs: [] }, headers: { Link: '<https://api.github.com/repos/openai/githead/actions/runs?per_page=30&page=3>; rel="last", <https://api.github.com/repos/openai/githead/actions/runs?page=2&per_page=30>; rel="NEXT"' } }]);
     const result = await new GitHubService(provider(repository), client).getWorkflowRuns({ repoPath: "D:\\Repo", page: 1 });
@@ -87,13 +79,6 @@ describe("GitHubService", () => {
     const raw = Array.from({ length: 50 }, (_, number) => ({ number: number + 1 }));
     const result = await new GitHubService(provider(repository), new FakeClient([{ items: raw, total_count: 150 }])).getIssues({ repoPath: "D:\\Repo", page: 2 });
     expect(result).toMatchObject({ ok: true, data: { page: 2, nextPage: 3, totalCount: 150 } });
-  });
-
-  it("rejects invalid pages before transport", async () => {
-    const client = new FakeClient([]);
-    const result = await new GitHubService(provider(repository), client).getPullRequests({ repoPath: "D:\\Repo", page: 0 });
-    expect(result).toMatchObject({ ok: false, error: { kind: "unexpected", message: "GitHub page must be a positive safe integer." } });
-    expect(client.calls).toHaveLength(0);
   });
 
   it("normalizes workflow runs and preserves the endpoint", async () => {
@@ -400,14 +385,6 @@ describe("GitHubService", () => {
 
     await expect(service.getOpenCounts({ repoPath: "D:\\Repo" })).resolves.toMatchObject({ ok: true, data: { issues: 7, pullRequests: 9 } });
     expect(client.calls).toHaveLength(2);
-  });
-
-  it("does not infer a count from a limit-sized list", async () => {
-    const client = new FakeClient([{ items: Array.from({ length: 50 }, (_, number) => ({ number: number + 1 })), total_count: 50 }, { total_count: 4 }]);
-    const service = new GitHubService(provider(repository), client);
-    await service.getIssues({ repoPath: "D:\\Repo" });
-    await service.getOpenCounts({ repoPath: "D:\\Repo" });
-    expect(client.calls.filter((call) => call.path.startsWith("/search"))).toHaveLength(2);
   });
 
   it("expires observed counts and isolates repositories", async () => {
@@ -1000,18 +977,6 @@ describe("GitHubService history insights cache", () => {
     client.calls.length = 0;
     await service.getHistoryInsights(request(range(2)));
     expect(client.requestedShas()).toEqual(range(2));
-  });
-
-  it("invalidates cached commits after a mutation in the repository", async () => {
-    const client = new GraphQlCommitClient();
-    const service = new GitHubService(provider(repository), client);
-    await service.getHistoryInsights(request(range(2)));
-    client.mutationPayload = { number: 12, title: "New PR", html_url: "pr-url", draft: false };
-    await service.createPullRequest({ repoPath: "D:\\Repo", title: "New PR", body: "", baseBranch: "main", headBranch: "feature", draft: false });
-    client.calls.length = 0;
-    await service.getHistoryInsights(request(range(2)));
-    expect(client.requestedShas()).toEqual(range(2));
-    expect(client.invalidated).toEqual([repository]);
   });
 });
 

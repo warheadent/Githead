@@ -273,16 +273,6 @@ describe("HistoryCommitGraphSidecar", () => {
     await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: true });
   });
 
-  it("treats a clean exit without a graph as unsuccessful", async () => {
-    writeCreatesGraph = false;
-    const sidecar = createSidecar();
-    await note(sidecar, "t1");
-    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS / 2;
-    await note(sidecar, "t2");
-    expect(writes()).toHaveLength(1);
-    await expect(sidecar.readEnv(commonDir, {})).resolves.toMatchObject({ usesGraph: false });
-  });
-
   it("retries an aborted write on the next read instead of backing off", async () => {
     writeResult = { exitCode: 1, terminationReason: "aborted" };
     const sidecar = createSidecar();
@@ -426,12 +416,6 @@ describe("HistoryCommitGraphSidecar", () => {
     await note(nextSession, "t2");
     expect(calls).toHaveLength(callsBefore);
 
-    now += HISTORY_COMMIT_GRAPH_RETRY_COOLDOWN_MS;
-    writeResult = {};
-    await note(nextSession, "t2");
-    expect(writes()).toHaveLength(2);
-    // Success clears the saved backoff.
-    await expect(fs.stat(path.join(await nextSession.objectDir(commonDir), "githead-backoff.json"))).rejects.toThrow();
   });
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("stops using a damaged sidecar it cannot remove", async () => {

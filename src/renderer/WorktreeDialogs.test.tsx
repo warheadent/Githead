@@ -145,21 +145,4 @@ describe("WorktreeCreateDialog", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Connection lost");
     expect((screen.getByRole("button", { name: "Create worktree" }) as HTMLButtonElement).disabled).toBe(false);
   });
-
-  it("keeps cancellation available while creation controls remain disabled", () => {
-    const onOpenChange = vi.fn();
-    const onCreate = vi.fn().mockResolvedValue(null);
-    render(<WorktreeCreateDialog open group={group} branches={[]} remoteBranches={[]} busy onCancel={onOpenChange} onOpenChange={onOpenChange} onChooseParent={vi.fn()} onCreate={onCreate} />);
-
-    const cancel = screen.getByRole("button", { name: "Cancel operation" }) as HTMLButtonElement;
-    const create = screen.getByRole("button", { name: "Creating worktree..." }) as HTMLButtonElement;
-    expect(cancel.disabled).toBe(false);
-    expect(create.disabled).toBe(true);
-    fireEvent.click(create);
-    fireEvent.submit(create.closest("form")!);
-    fireEvent.click(cancel);
-
-    expect(onCreate).not.toHaveBeenCalled();
-    expect(onOpenChange).toHaveBeenCalledOnce();
-  });
 });

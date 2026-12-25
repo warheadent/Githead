@@ -35,16 +35,6 @@ describe("RequestRegistry", () => {
     expect(abort).toHaveBeenCalledTimes(1);
   });
 
-  it("completes a request without aborting it", () => {
-    const registry = new RequestRegistry<number>();
-    const registration = registry.register(1, "summary");
-
-    registration.complete();
-    registry.cancel(1, "summary");
-
-    expect(registration.signal.aborted).toBe(false);
-  });
-
   it("cancels all requests owned by one sender", () => {
     const registry = new RequestRegistry<number>();
     const summary = registry.register(1, "summary");

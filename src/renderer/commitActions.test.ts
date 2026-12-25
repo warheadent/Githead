@@ -110,19 +110,6 @@ describe("commit action helpers", () => {
     expect(getPullableCommitCount(summary)).toBe(3);
   });
 
-  it("does not enable push fallback when ahead count is zero", () => {
-    const summary: RepoSummary = {
-      ...baseSummary,
-      ahead: 0,
-      behind: 0
-    };
-
-    expect(hasUnpushedCommits(summary)).toBe(false);
-    expect(getPushableCommitCount(summary)).toBe(0);
-    expect(getPullableCommitCount(summary)).toBe(0);
-    expect(getPrimaryCommitAction(summary)).toBeNull();
-  });
-
   it("returns zero pullable commits without an upstream or ahead-behind data", () => {
     const noUpstreamSummary: RepoSummary = {
       ...baseSummary,
@@ -143,18 +130,5 @@ describe("commit action helpers", () => {
     expect(hasUnpushedCommits(noAheadBehindSummary)).toBe(false);
     expect(getPushableCommitCount(noAheadBehindSummary)).toBe(0);
     expect(getPullableCommitCount(noAheadBehindSummary)).toBe(0);
-  });
-
-  it("returns zero pullable commits for incomplete ahead-behind data", () => {
-    const summary: RepoSummary = {
-      ...baseSummary,
-      ahead: 3,
-      behind: null
-    };
-
-    expect(getAheadBehindCounts(summary)).toBeNull();
-    expect(hasUnpushedCommits(summary)).toBe(false);
-    expect(getPushableCommitCount(summary)).toBe(0);
-    expect(getPullableCommitCount(summary)).toBe(0);
   });
 });

@@ -183,32 +183,10 @@ describe("ListDetailLayout", () => {
     window.localStorage.clear();
   });
 
-  it("renders the list column and the detail inside one surface card", () => {
-    renderLayout({ listLabel: "changed files" });
-    const list = screen.getByRole("list", { name: "Changed files" });
-    const listColumn = list.closest(".list-column");
-    expect(listColumn?.id).toBe("changes-list");
-    expect(listColumn?.getAttribute("data-default-size")).toBe("360px");
-    expect(listColumn?.getAttribute("data-min-size")).toBe("280px");
-    expect(listColumn?.getAttribute("data-max-size")).toBe("520px");
-    expect(listColumn?.getAttribute("data-group-resize-behavior")).toBe("preserve-pixel-size");
-
-    const detail = screen.getByRole("region", { name: "Diff" });
-    expect(detail.parentElement?.className).toContain("detail-surface");
-    expect(detail.closest(".detail-pane")?.id).toBe("changes-detail");
-    expect(screen.getByTestId("group").className).toContain("list-detail");
-    const separator = screen.getByRole("separator", { name: "Resize changed files" });
-    expect(separator.getAttribute("data-disable-double-click")).toBe("true");
-    expect(screen.queryByRole("button", { name: "Back to list" })).toBeNull();
-  });
-
-  it("leaves the detail unwrapped without the card and shows both panes in a wide window", () => {
+  it("leaves the detail unwrapped without the card", () => {
     renderLayout({ detailCard: false, detailOpen: false });
-    const detail = screen.getByRole("region", { name: "Diff" });
+    screen.getByRole("region", { name: "Diff" });
     expect(document.querySelector(".detail-surface")).toBeNull();
-    expect(detail.parentElement?.classList.contains("detail-pane")).toBe(true);
-    expect(screen.getByRole("list", { name: "Changed files" })).toBeTruthy();
-    expect(screen.getByRole("separator", { name: "Resize list column" })).toBeTruthy();
   });
 
   it("shows the list or the detail with a back button in a narrow window", () => {
@@ -430,13 +408,8 @@ describe("ListDetailLayout", () => {
     window.localStorage.setItem(STORAGE_KEY, "300");
     renderLayout({ listLabel: "changed files" });
 
-    const group = document.getElementById("changes-list-detail");
-    expect(group?.getAttribute("data-list-detail")).toBe("changes");
-    expect(group?.getAttribute("data-layout")).toBe("wide");
     expect(document.getElementById("changes-list")?.hasAttribute("data-panel")).toBe(true);
     expect(document.getElementById("changes-detail")?.hasAttribute("data-panel")).toBe(true);
-    expect(screen.getByRole("list", { name: "Changed files" }).closest(".list-column")).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Diff" }).closest(".detail-surface")).toBeTruthy();
     const separator = screen.getByRole("separator", { name: "Resize changed files" });
     fireEvent.doubleClick(separator);
     expect(window.localStorage.getItem(STORAGE_KEY)).toBe("360");

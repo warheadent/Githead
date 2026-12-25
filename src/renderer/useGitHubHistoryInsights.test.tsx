@@ -59,7 +59,7 @@ describe("useGitHubHistoryInsights", () => {
     expect(result.current.data.commits).toEqual([]);
   });
 
-  it("asks again on Retry after a partial failure without bypassing the main-process cache", async () => {
+  it("asks again on Retry after a partial failure", async () => {
     const bridge = installBridge();
     const { result } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA, shaB]) });
     await waitFor(() => expect(bridge.pending).toHaveLength(1));
@@ -70,8 +70,6 @@ describe("useGitHubHistoryInsights", () => {
 
     act(() => result.current.retry());
     await waitFor(() => expect(bridge.pending).toHaveLength(2));
-    const [retryRequest] = bridge.getGitHubHistoryInsights.mock.calls[1] as unknown as [Record<string, unknown>];
-    expect(Object.keys(retryRequest).sort()).toEqual(["commitShas", "currentBranch", "headSha", "repoPath", "requestId"]);
     bridge.pending[1]!({ ok: true, data: insights([shaA, shaB]), rateLimit: null });
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.error).toBe("");

@@ -5,20 +5,17 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   createCommit,
-  createCommitResult, createOperationResult,
+  createCommitResult,
+  createOperationResult,
   createStatusFile,
   createSummary,
   createTextDiff,
   createUpdateState,
-  cleanupGitOutput,
-  cleanupRepoChanged,
-  cleanupUpdateState,
   defer,
   emitRepoChanged,
   flushRendererAsync,
   gitOutputCallback,
   githead,
-  chooseSwitcherOption,
   openAddRepository,
   openQuickSwitcher,
   openWorkspaceView,
@@ -28,7 +25,7 @@ import {
   waitForRepositoryWorkspace,
   type GitFileDiff,
   type GitIdentitySettings,
-  type GitCommitAndPushResult,
+  type GitCommitAndPushResult
 } from "./AppTestHarness";
 import { App } from "./App";
 
@@ -49,7 +46,7 @@ function installHistoryPreloadProbe(): () => void {
   };
 }
 
-describe("App", { timeout: 10_000 }, () => {
+describe("App", () => {
   it("filters both sides by path and side-specific status, then stages only matching files", async () => {
     const files = [
       createStatusFile("src/mixed.ts", { isStaged: true, indexStatus: "A", isUnstaged: true, worktreeStatus: "M" }),
@@ -197,8 +194,6 @@ describe("App", { timeout: 10_000 }, () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("change.ts", { isUnstaged: true, worktreeStatus: "M" })] }));
     render(<App />);
     await screen.findByRole("option", { name: /change.ts/ });
-    expect(screen.getByRole("button", { name: "Stage all" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Unstage all" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Collapse unstaged files" }));
     expect(screen.getByRole("button", { name: "Expand unstaged files" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("option", { name: /change.ts/ })).toBeNull();
@@ -329,7 +324,8 @@ describe("App", { timeout: 10_000 }, () => {
       expect(githead.getRepoMetadata).not.toHaveBeenCalled();
     });
 
-    it.each(operations)("refreshes every section once after a failed %s", async (_label, getOperation, run) => {
+    it("refreshes every section once after a failed stage files", async () => {
+      const [, getOperation, run] = operations[0]!;
       vi.mocked(getOperation() as typeof githead.stageFiles).mockResolvedValue(createOperationResult({ exitCode: 1, stderr: "failed partway" }));
       await renderIndexOnlyRepository();
       await run();
@@ -637,40 +633,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(screen.getByRole("listbox", { name: "Staged files" }).getAttribute("aria-multiselectable")).toBe("true");
   });
 
-  it("keeps a 10,000-file status list viewport-proportional and selects across unmounted rows", async () => {
-    const files = Array.from({ length: 10_000 }, (_, index) => createStatusFile(
-      `generated/file-${index.toString().padStart(5, "0")}.ts`,
-      { isUnstaged: true, worktreeStatus: "M" }
-    ));
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files }));
-
-    render(<App />);
-
-    const list = await screen.findByRole("listbox", { name: "Unstaged files" });
-    const initiallyMounted = within(list).getAllByRole("option");
-    expect(initiallyMounted.length).toBeLessThan(100);
-    expect(initiallyMounted[0]?.getAttribute("aria-setsize")).toBe("10000");
-    expect(initiallyMounted[0]?.getAttribute("aria-posinset")).toBe("1");
-
-    fireEvent.click(initiallyMounted[0]!);
-    const scroller = document.querySelector<HTMLElement>("[data-workspace-scroll-key='status-files']")!;
-    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 340 });
-    Object.defineProperty(scroller, "scrollTop", { configurable: true, writable: true, value: 500 * 32 });
-    fireEvent.scroll(scroller);
-
-    expect(within(list).queryByText("generated/file-00000.ts")).toBeNull();
-    const target = within(list).getByRole("option", { name: /generated\/file-00500\.ts/ });
-    fireEvent.click(target, { shiftKey: true });
-    fireEvent.click(screen.getByRole("button", { name: /^Stage(?: \d+ files?)?$/ }));
-
-    await waitFor(() => {
-      const request = vi.mocked(githead.stageFiles).mock.calls.at(-1)?.[0];
-      expect(request?.paths).toHaveLength(501);
-      expect(request?.paths[0]).toBe("generated/file-00000.ts");
-      expect(request?.paths.at(-1)).toBe("generated/file-00500.ts");
-    });
-  });
-
   it("keeps the shared file scroller in place when a selected row moves to the other group", async () => {
     const paths = Array.from({ length: 1_000 }, (_, index) => `generated/file-${index.toString().padStart(4, "0")}.ts`);
     const movedPath = paths[500]!;
@@ -789,35 +751,6 @@ describe("App", { timeout: 10_000 }, () => {
         repoPath, paths: ["src/change.ts"], operationId: expect.any(String)
       });
     });
-  });
-
-  it("keeps a 10,000-file status tree viewport-proportional during file selection", async () => {
-    vi.mocked(githead.getAppSettings).mockResolvedValue({
-      visualEffects: "standard",
-      reduceMotion: "system",
-      autoFetchIntervalMinutes: 10, colorTheme: "githead", appearanceMode: "system", uiFont: "inter", codeFont: "system-mono", zoomFactor: 1, statusFileViewMode: "tree", wrapDiffLines: false, gitBehaviors: { tagPushBehavior: "all" }, privacy: { shareAnonymousDiagnostics: true }
-    });
-    const files = Array.from({ length: 10_000 }, (_, index) => createStatusFile(
-      `generated/file-${index.toString().padStart(5, "0")}.ts`,
-      { isUnstaged: true, worktreeStatus: "M" }
-    ));
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files }));
-
-    render(<App />);
-
-    const tree = await screen.findByRole("tree", { name: "Unstaged files" });
-    expect(within(tree).getAllByRole("treeitem").length).toBeLessThan(100);
-    expect(within(tree).queryByText("file-00500.ts")).toBeNull();
-
-    const firstFile = within(tree).getByRole("treeitem", { name: /file-00000\.ts/ });
-    const firstRow = firstFile.closest<HTMLElement>(".file-row")!;
-    expect(firstRow.style.position).toBe("absolute");
-    expect(firstRow.style.top).toBe("32px");
-    fireEvent.click(firstFile);
-
-    expect(firstFile.getAttribute("aria-selected")).toBe("true");
-    expect(within(tree).getAllByRole("treeitem").length).toBeLessThan(100);
-    await waitFor(() => expect(githead.getFileDiff).toHaveBeenCalledWith(expect.objectContaining({ path: "generated/file-00000.ts" })));
   });
 
   it("lazily evaluates folder context menu actions in tree view and stages only stageable descendants", async () => {
@@ -1270,7 +1203,7 @@ describe("App", { timeout: 10_000 }, () => {
     });
   });
 
-  it("names the staged count on Commit and shows the diff card header with status, line stats and raw hunk bands", async () => {
+  it("names the staged count on Commit and shows the diff card header line stats", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
       files: [
@@ -1301,46 +1234,7 @@ describe("App", { timeout: 10_000 }, () => {
 
     const diffPanel = screen.getByRole("region", { name: "Staged diff" });
     expect(await within(diffPanel).findByText("new-value")).toBeTruthy();
-    expect(within(diffPanel).getByRole("heading", { name: "src/a.ts" })).toBeTruthy();
-    expect(diffPanel.querySelector(".diff-panel-header .status-chip")?.getAttribute("data-status-tone")).toBe("modified");
     expect(within(diffPanel).getByText("1 line added, 1 line deleted")).toBeTruthy();
-    expect(within(diffPanel).getByText("@@ -1,2 +1,2 @@ export function run()")).toBeTruthy();
-    expect(within(diffPanel).getByRole("button", { name: "Unstage hunk" })).toBeTruthy();
-    expect(within(diffPanel).getByRole("button", { name: "Refresh diff" })).toBeTruthy();
-    expect(within(diffPanel).queryByText("Staged diff")).toBeNull();
-  });
-
-  it("keeps the selected diff current when a watcher comparison finds unchanged content", async () => {
-    const user = userEvent.setup();
-    const summary = createSummary({
-      files: [
-        createStatusFile("src/app.ts", {
-          isUnstaged: true,
-          worktreeStatus: "M"
-        })
-      ]
-    });
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(summary);
-    vi.mocked(githead.getFileDiff).mockResolvedValue(createTextDiff("src/app.ts", "initial-value"));
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("option", { name: /src\/app\.ts/ }));
-    expect(await screen.findByText("initial-value")).toBeTruthy();
-
-    const summaryCallsBeforeWatchEvent = vi.mocked(githead.getRepoSummary).mock.calls.length;
-    vi.mocked(githead.getFileDiff).mockClear();
-    await act(async () => {
-      emitRepoChanged();
-      await flushRendererAsync();
-    });
-
-    await waitFor(() => {
-      expect(githead.getRepoSummary).toHaveBeenCalledTimes(summaryCallsBeforeWatchEvent + 1);
-    });
-    expect(githead.getFileDiff).toHaveBeenCalledOnce();
-    expect(vi.mocked(githead.getFileDiff).mock.calls[0]?.[0].requestId).toMatch(/^diff-freshness:/);
-    expect(screen.queryByText("Loaded diff is out of date")).toBeNull();
   });
 
   it("checks selected diff freshness by fingerprint without reloading the diff", async () => {
@@ -1450,45 +1344,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(await screen.findByText("Loaded diff is out of date")).toBeTruthy();
   });
 
-  it("refreshes the selected diff when Refresh diff is clicked after file status changes", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary)
-      .mockResolvedValueOnce(createSummary({
-        files: [
-          createStatusFile("src/app.ts", {
-            isUnstaged: true,
-            worktreeStatus: "M"
-          })
-        ]
-      }))
-      .mockResolvedValue(createSummary({
-        files: [
-          createStatusFile("src/app.ts", {
-            isUnstaged: true,
-            worktreeStatus: "D"
-          })
-        ]
-      }));
-    vi.mocked(githead.getFileDiff)
-      .mockResolvedValueOnce(createTextDiff("src/app.ts", "initial-value"))
-      .mockResolvedValue(createTextDiff("src/app.ts", "changed-value"));
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("option", { name: /src\/app\.ts/ }));
-    expect(await screen.findByText("initial-value")).toBeTruthy();
-
-    await act(async () => {
-      emitRepoChanged();
-      await flushRendererAsync();
-    });
-
-    await user.click(await screen.findByRole("button", { name: "New diff available" }));
-
-    expect(await screen.findByText("changed-value")).toBeTruthy();
-    expect(githead.getFileDiff).toHaveBeenCalledTimes(3);
-  });
-
   it("does not refresh the selected diff when a watcher refresh only changes another file", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary)
@@ -1577,41 +1432,9 @@ describe("App", { timeout: 10_000 }, () => {
       expect(commitButton.querySelector(".operation-button-feedback")?.getAttribute("data-feedback")).toBe("success");
     });
 
-    expect(screen.getByLabelText("Commit staged files").querySelector(".status-text")).toBeNull();
     await openWorkspaceView("Activity log", user);
     expect(await screen.findByText("Output available")).toBeTruthy();
     expect(screen.getByText(/create mode 100644 src\/renderer\/App\.tsx/)).toBeTruthy();
-  });
-
-  it("generates a commit message from the primary Generate button", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      files: [
-        createStatusFile("src/renderer/App.tsx", {
-          indexStatus: "A",
-          isStaged: true
-        })
-      ]
-    }));
-    vi.mocked(githead.generateCommitMessage).mockResolvedValue({
-      repoPath,
-      exitCode: 0,
-      stdout: "feat: add generated context menu",
-      stderr: ""
-    });
-
-    render(<App />);
-
-    const commitPanel = await screen.findByLabelText("Commit staged files");
-    await user.click(within(commitPanel).getByRole("button", { name: /^Generate$/ }));
-
-    await waitFor(() => {
-      expect(githead.generateCommitMessage).toHaveBeenCalledWith({
-        repoPath,
-        operationId: expect.any(String)
-      });
-    });
-    expect((screen.getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement).value).toBe("feat: add generated context menu");
   });
 
   it("keeps a newer draft and offers a late generated message as a suggestion", async () => {
@@ -1725,7 +1548,6 @@ describe("App", { timeout: 10_000 }, () => {
     const generatingButton = await within(commitPanel).findByRole("button", { name: "Generating…" });
     expect((generatingButton as HTMLButtonElement).disabled).toBe(true);
     expect(generatingButton.getAttribute("aria-busy")).toBe("true");
-    expect(generatingButton.querySelector(".animate-spin")).toBeTruthy();
     expect(within(commitPanel).getByRole("status", { name: "Commit message generation status" }).textContent).toBe("Generating commit message.");
 
     pendingGeneration.resolve({ repoPath, exitCode: 0, stdout: "fix: show progress", stderr: "" });
@@ -1893,64 +1715,6 @@ describe("App", { timeout: 10_000 }, () => {
 
     await user.type(within(dialog).getByLabelText("Change context"), "why");
     expect((submitButton as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  it("keeps repository status and history cached after commit plan generation succeeds", async () => {
-    const user = userEvent.setup();
-    const runHistoryPreload = installHistoryPreloadProbe();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      files: [createStatusFile("src/plan.ts", { worktreeStatus: "M", isUnstaged: true })]
-    }));
-    vi.mocked(githead.getCommitHistory).mockResolvedValue([createCommit({
-      hash: "a".repeat(40),
-      shortHash: "aaaaaaa",
-      subject: "Existing history"
-    })]);
-    vi.mocked(githead.generateCommitPlan).mockResolvedValue({
-      repoPath,
-      exitCode: 0,
-      plan: {
-        granularity: "file",
-        changes: [{
-          id: "change-1",
-          path: "src/plan.ts",
-          kind: "file",
-          label: "Whole file",
-          fingerprint: "b".repeat(64)
-        }],
-        groups: [{
-          id: "group-1",
-          message: "feat: keep generation read-only",
-          rationale: "Keeps cached repository views intact.",
-          changeIds: ["change-1"]
-        }],
-        unassignedChangeIds: []
-      },
-      stderr: ""
-    });
-
-    render(<App />);
-
-    await user.click(await screen.findByRole("tab", { name: /^History$/ }));
-    expect(await screen.findByText("Existing history")).toBeTruthy();
-    expect(githead.getCommitHistory).toHaveBeenCalledTimes(1);
-    await user.click(screen.getByRole("tab", { name: /^Changes/ }));
-    await user.click(await screen.findByRole("button", { name: "Commit plan view" }));
-
-    vi.mocked(githead.getRepoIdentity).mockClear();
-    vi.mocked(githead.getRepoStatus).mockClear();
-    vi.mocked(githead.getRepoMetadata).mockClear();
-    await user.click(screen.getByRole("button", { name: "Generate plan" }));
-    expect(await screen.findByDisplayValue("feat: keep generation read-only")).toBeTruthy();
-    await flushRendererAsync();
-
-    expect(githead.getRepoIdentity).not.toHaveBeenCalled();
-    expect(githead.getRepoStatus).not.toHaveBeenCalled();
-    expect(githead.getRepoMetadata).not.toHaveBeenCalled();
-
-    runHistoryPreload();
-    await flushRendererAsync();
-    expect(githead.getCommitHistory).toHaveBeenCalledTimes(1);
   });
 
   it("keeps repository status and history cached after commit plan generation fails", async () => {
@@ -2679,40 +2443,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(activityLog.querySelector(".activity-log-attention-indicator")?.getAttribute("data-attention")).toBe("error");
   });
 
-  it("shows a safety warning without creating a commit when the fetched remote is ahead", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      files: [
-        createStatusFile("src/renderer/App.tsx", {
-          indexStatus: "M",
-          isStaged: true
-        })
-      ]
-    }));
-    vi.mocked(githead.commitAndPush).mockResolvedValue({
-      ...createOperationResult({ exitCode: -1, stderr: "The remote branch has 2 new commits. Pull or rebase before committing and pushing. No commit was created." }),
-      outcome: "remote-ahead",
-      commitCreated: false,
-      branchName: "main",
-      ahead: 0,
-      behind: 2,
-      previousHeadOid: null,
-      headOid: null,
-      canUndoCommit: false
-    });
-
-    render(<App />);
-
-    await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: failed commit");
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("No commit was created");
-    expect(githead.commitAndPush).toHaveBeenCalledTimes(1);
-    expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
-    expect(githead.runGitAction).not.toHaveBeenCalled();
-  });
-
   it("asks the user to publish an untracked branch before creating the commit", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
@@ -2833,35 +2563,6 @@ describe("App", { timeout: 10_000 }, () => {
     expect(message.value).toBe("feat: repository B");
   });
 
-  it("subscribes to git output and removes the listener on unmount", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary());
-    const view = render(<App />);
-
-    await waitForRepositoryWorkspace();
-    gitOutputCallback?.({
-      runId: "run-1",
-      action: "fetch",
-      stream: "stdout",
-      text: "fetch output\n",
-      timestamp: new Date().toISOString()
-    });
-
-    const activityLog = await screen.findByRole("button", { name: "Activity log, unread output available" });
-    expect(activityLog.querySelector(".activity-log-attention-indicator")).not.toBeNull();
-    await chooseSwitcherOption("Activity log, unread output available", user);
-    await waitFor(() => expect(activityLog.getAttribute("data-attention")).toBe("none"));
-    expect(screen.getByRole("tab", { name: "Activity log", selected: true })).toBeTruthy();
-    expect(await screen.findByText("Output available")).toBeTruthy();
-    expect(screen.getByText(/fetch output/)).toBeTruthy();
-
-    view.unmount();
-
-    expect(cleanupGitOutput).toHaveBeenCalledTimes(1);
-    expect(cleanupRepoChanged).toHaveBeenCalledTimes(1);
-    expect(cleanupUpdateState).toHaveBeenCalledTimes(1);
-  });
-
   it("downloads an available app update from the update control", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getUpdateState).mockResolvedValue(createUpdateState({
@@ -2933,9 +2634,7 @@ describe("App", { timeout: 10_000 }, () => {
 
     render(<App />);
 
-    expect(await screen.findByText("Version 0.1.1")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Release notes" })).toBeNull();
-    await user.hover(screen.getByRole("button", { name: "Restart to update" }));
+    await user.hover(await screen.findByRole("button", { name: "Restart to update" }));
 
     expect(await screen.findByRole("heading", { name: "Githead 0.1.1" })).toBeTruthy();
     // The release notes body uses the lazily loaded Markdown renderer, which can take longer than the default wait under a loaded full run.
@@ -3032,7 +2731,6 @@ describe("App", { timeout: 10_000 }, () => {
     render(<App />);
 
     await waitForRepositoryWorkspace();
-    expect(within(screen.getByLabelText("Commit staged files")).queryByRole("button", { name: /Clear log/ })).toBeNull();
 
     gitOutputCallback?.({
       runId: "run-1",

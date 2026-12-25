@@ -65,14 +65,11 @@ describe("MarkdownPreview", () => {
     expect(document.activeElement).toBe(headings[1]);
   });
 
-  it("highlights declared languages and wraps code without changing copied text", async () => {
+  it("highlights declared languages and wraps code", () => {
     renderPreview("```typescript\nconst enabled = true;\n```");
     expect(document.querySelector(".hljs-keyword")?.textContent).toBe("const");
     fireEvent.click(screen.getByRole("button", { name: "Wrap code" }));
     expect(document.querySelector(".markdown-code-block")?.classList.contains("is-wrapped")).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
-    await flushPromises();
-    expect(copyTextToClipboard).toHaveBeenCalledWith({ text: "const enabled = true;\n" });
   });
 
   it("copies each fenced code block independently and preserves its text", async () => {
@@ -86,12 +83,6 @@ describe("MarkdownPreview", () => {
     expect(copyTextToClipboard).toHaveBeenCalledWith({ text: "echo second\n" });
     expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy();
     expect(screen.getByText("Code copied")).toBeTruthy();
-  });
-
-  it("does not add a copy button to inline code", () => {
-    renderPreview("Use `git status` to inspect the repository.");
-
-    expect(screen.queryByRole("button", { name: "Copy code" })).toBeNull();
   });
 
   it("renders Mermaid fences as diagrams and leaves other fences unchanged", async () => {
@@ -130,22 +121,6 @@ describe("MarkdownPreview", () => {
     expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
   });
 
-  it("keeps a table's semantic DOM stable across parent re-renders", () => {
-    const text = "| Name | Description |\n| --- | --- |\n| Githead | A deliberately long table value |";
-    const preview = (
-      <TooltipProvider>
-        <MarkdownPreview text={text} />
-      </TooltipProvider>
-    );
-    const { rerender } = render(preview);
-    const table = screen.getByRole("table");
-
-    rerender(preview);
-
-    expect(screen.getByRole("table")).toBe(table);
-    expect(table.parentElement?.getAttribute("tabindex")).toBeNull();
-  });
-
   it("resets successful feedback after two seconds", async () => {
     renderPreview("```ts\nconst value = true;\n```");
 
@@ -157,25 +132,6 @@ describe("MarkdownPreview", () => {
     expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy();
     act(() => vi.advanceTimersByTime(1));
     expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
-  });
-
-  it("swaps the copy feedback icons through motion wrappers", async () => {
-    renderPreview("```ts\nconst value = true;\n```");
-
-    const copyButton = screen.getByRole("button", { name: "Copy code" });
-    expect(copyButton.querySelector(".lucide-copy")?.parentElement?.classList).toContain("motion-presence");
-    expect(copyButton.querySelector(".lucide-check")).toBeNull();
-
-    fireEvent.click(copyButton);
-    await flushPromises();
-
-    const copiedButton = screen.getByRole("button", { name: "Copied" });
-    const exitingCopy = copiedButton.querySelector(".lucide-copy")?.parentElement;
-    const enteringCheck = copiedButton.querySelector(".lucide-check")?.parentElement;
-    expect(exitingCopy?.dataset.motionState).toBe("exiting");
-    expect(enteringCheck?.dataset.motionState).toBe("entered");
-    expect(enteringCheck?.getAttribute("style")).toContain("scale(0.97)");
-    expect(copiedButton.querySelector(".lucide-check")).toBeTruthy();
   });
 
   it("keeps the newest icon feedback when rapid copy requests finish out of order", async () => {

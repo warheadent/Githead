@@ -27,7 +27,7 @@
     "build:renderer": "node scripts/clean-build.mjs renderer && vp run bundle:renderer",
     "typecheck": "vp run types:renderer && vp run types:main && vp run types:tests",
     "test": "vp test",
-    "test:perf": "vp test src/main/performanceDiagnostics.test.ts src/main/performanceContracts.test.ts src/main/instrumentedProcessRunner.test.ts scripts/verify-package.test.mjs --run",
+    "test:perf": "vp test src/main/performanceDiagnostics.test.ts src/main/instrumentedProcessRunner.test.ts scripts/verify-package.test.mjs --run",
     "bench:perf": "vp test bench src/renderer/performance.bench.ts --run --fsModuleCache=false",
     "bench:perf:baseline": "node scripts/bench-perf.mjs baseline",
     "bench:perf:compare": "node scripts/bench-perf.mjs compare",

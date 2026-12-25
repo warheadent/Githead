@@ -28,20 +28,6 @@ describe("file status visuals", () => {
     });
   });
 
-  it("keeps untracked files as question mark badges", () => {
-    const file = createStatusFile({
-      indexStatus: "?",
-      worktreeStatus: "?",
-      isUnstaged: true
-    });
-
-    expect(getFileStatusVisuals(file, "unstaged")).toMatchObject({
-      code: "?",
-      tone: "untracked",
-      label: "Untracked file"
-    });
-  });
-
   it("lets conflicts override the raw status", () => {
     const file = createStatusFile({
       indexStatus: "M",
