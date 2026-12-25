@@ -1215,6 +1215,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   // While a hunk is applied, the refreshed status moves the selection to the other group in the same
   // update that removes the file from its group, so the selection never passes through null.
   const hunkSelectionFollowRef = useRef<{ repoPath: string; selection: FileSelection } | null>(null);
+  // Set when a repository switch restores a selection without its diff, until a status confirms the file.
+  const restoredDiffPendingRef = useRef(false);
   const startupAttemptRef = useRef(0);
   const refreshDirtyFileStatusRef = useRef<() => Promise<void>>(async () => undefined);
   const windowFocusedRef = useRef(true);
@@ -1947,6 +1949,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [updateState]);
 
+  /** Reads the diff of a selection restored by a repository switch, unless the user already asked for one. */
+  const loadRestoredDiff = useCallback((): void => {
+    if (!restoredDiffPendingRef.current) return;
+    restoredDiffPendingRef.current = false;
+    const { selection, diff, diffLoading } = stateRef.current;
+    if (selection && !diff && !diffLoading) void loadSelectedDiff(selection);
+  }, [loadSelectedDiff]);
+
   const checkSelectedDiffFreshness = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const selection = current.selection;
@@ -2255,6 +2265,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
         refreshSucceeded = true;
         updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status } }, getFollowSelection()) : current);
+        loadRestoredDiff();
         return;
       }
 
@@ -2313,6 +2324,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           if (!applySection(status)) return null;
           acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
           refreshSucceeded = true;
+          loadRestoredDiff();
           return status;
         }),
         window.githead.getRepoMetadata({ repoPath, generation: requestId, requestId: repositoryReadRequestId("metadata", requestId) }).then((metadata) => applySection(metadata) ? metadata : null)
@@ -2418,7 +2430,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }
       }
     }
-  }, [ensureTrustedRepo, loadCommitHistory, loadRepoSyncStatuses, updateState]);
+  }, [ensureTrustedRepo, loadCommitHistory, loadRepoSyncStatuses, loadRestoredDiff, updateState]);
 
   runRepoRefreshRef.current = runRepoRefresh;
 
@@ -2629,6 +2641,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     requestIds.current.remoteConfigs += 1;
     fileStatusGenerationRef.current = 0;
     acknowledgedFileStatusGenerationRef.current = 0;
+    restoredDiffPendingRef.current = Boolean(cached?.selection);
 
     updateState((current) => {
       const operation = current.activeOperation;
