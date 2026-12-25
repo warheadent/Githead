@@ -43,6 +43,44 @@ describe("RepositoryOperationCoordinator", () => {
     await expect(coordinator.run(operationOptions("checkout-after", repoPath), async () => "ok")).resolves.toEqual({ started: true, value: "ok" });
   });
 
+  it("lets only the listed pairs of operations share a repository, in either order", async () => {
+    const kinds = ["exclusive", "remote-sync", "fetch", "actions-config", "index", "read"] as const;
+    const beside = new Set(["actions-config+remote-sync", "actions-config+fetch", "index+fetch"]);
+    const repoPath = path.resolve("Repo");
+    for (const first of kinds) {
+      for (const second of kinds) {
+        const coordinator = new RepositoryOperationCoordinator();
+        let finishFirst!: () => void;
+        const running = coordinator.run({ ...operationOptions("first", repoPath), access: first },
+          () => new Promise<void>((resolve) => { finishFirst = resolve; }));
+        const allowed = first === "read" || second === "read" || beside.has(`${first}+${second}`) || beside.has(`${second}+${first}`);
+        const result = await coordinator.run({ ...operationOptions("second", repoPath), access: second }, async () => "ran");
+        expect(result, `${second} during ${first}`).toEqual(allowed ? { started: true, value: "ran" } : { started: false });
+        finishFirst();
+        await running;
+      }
+    }
+  });
+
+  it("refuses a fetch that turns out to be unsafe beside staging that already started", async () => {
+    const coordinator = new RepositoryOperationCoordinator();
+    const repoPath = path.resolve("Repo");
+    const commonDir = path.join(repoPath, ".git");
+    let finishAccess!: (access: "remote-sync") => void;
+    let finishStaging!: () => void;
+    const fetched = vi.fn(async () => "fetched");
+    const fetch = coordinator.run({ ...operationOptions("fetch", repoPath), access: "fetch", resolveScopePath: async () => commonDir,
+      resolveAccess: () => new Promise((resolve) => { finishAccess = resolve; }) }, fetched);
+    const staging = coordinator.run({ ...operationOptions("stage", repoPath), access: "index", resolveScopePath: async () => commonDir },
+      () => new Promise<void>((resolve) => { finishStaging = resolve; }));
+    await vi.waitFor(() => expect(finishStaging).toBeTypeOf("function"));
+    finishAccess("remote-sync");
+    await expect(fetch).resolves.toEqual({ started: false });
+    expect(fetched).not.toHaveBeenCalled();
+    finishStaging();
+    await staging;
+  });
+
   it("permits snapshot reads during mutation and cancels each request by its own ID", async () => {
     const coordinator = new RepositoryOperationCoordinator();
     const repoPath = path.resolve("Repo");
