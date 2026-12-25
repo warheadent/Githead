@@ -266,6 +266,26 @@ describe("AI provider failure classification", () => {
   });
 });
 
+describe("OpenAI temperature", () => {
+  it.each([
+    { model: "gpt-5.4-nano", reasoningEffort: "low" as const, temperature: undefined },
+    { model: "gpt-5.4-nano", reasoningEffort: "none" as const, temperature: 0.2 },
+    { model: "o3", reasoningEffort: undefined, temperature: undefined },
+    { model: "gpt-4.1-mini", reasoningEffort: undefined, temperature: 0.2 }
+  ])("sends $temperature for $model with effort $reasoningEffort", async ({ model, reasoningEffort, temperature }) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ status: "completed", output_text: "ok" })));
+
+    await new OpenAiCommitMessageProvider("test-key", fetchImpl).generate({
+      ...providerInput,
+      model,
+      ...(reasoningEffort ? { reasoningEffort } : {})
+    });
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as { temperature?: number };
+    expect(body.temperature).toBe(temperature);
+  });
+});
+
 function createResponse(status: number, error?: string, content?: string): Response {
   return new Response(JSON.stringify({
     ...(error ? { error: { message: error } } : {}),
