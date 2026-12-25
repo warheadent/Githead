@@ -3,6 +3,7 @@ import type {
   AnalyticsAssets,
   AnalyticsBinaryHotspot,
   AnalyticsBinUnit,
+  AnalyticsBranches,
   AnalyticsContributor,
   AnalyticsCoupledFiles,
   AnalyticsFileType,
@@ -66,10 +67,11 @@ export interface BuildRepositoryAnalyticsInput {
   excludedPathPatterns: string[];
   tree: TreeSummary;
   packedBytes: number | null;
+  branches: AnalyticsBranches;
+  tags: Array<{ name: string; time: number }>;
 }
 
-/** Everything except branches and tags, which come straight from Git. */
-export function buildRepositoryAnalytics(input: BuildRepositoryAnalyticsInput): Omit<RepositoryAnalytics, "branches" | "tags"> {
+export function buildRepositoryAnalytics(input: BuildRepositoryAnalyticsInput): RepositoryAnalytics {
   const commits = input.history?.commits ?? [];
   const paths = input.history?.paths ?? [];
   const isExcluded = input.excludePaths ? compileExcludedPaths(input.excludedPathPatterns) : () => false;
@@ -103,7 +105,9 @@ export function buildRepositoryAnalytics(input: BuildRepositoryAnalyticsInput): 
     people,
     personSlots,
     ranges,
-    assets: buildAssets(input, commits, paths)
+    tags: input.tags,
+    assets: buildAssets(input, commits, paths),
+    branches: input.branches
   };
 }
 

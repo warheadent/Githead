@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -29,7 +29,6 @@ import { startOfLocalDay } from "./analyticsTime";
 
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
-const nextTurn = promisify(setImmediate);
 
 export const DEFAULT_ANALYTICS_MAX_COMMITS = 50_000;
 export const DEFAULT_ANALYTICS_MAX_FILE_CHANGES = 1_500_000;
@@ -38,17 +37,16 @@ const CACHE_MAGIC = 0x43414847; // "GHAC" (little-endian)
 const CACHE_HEADER_BYTES = 40;
 const CACHE_FILE_EXTENSION = ".bin.gz";
 const LEGACY_CACHE_FILE_EXTENSION = ".json.gz";
-/** Bump when the stored snapshot changes shape or meaning. */
-const SNAPSHOT_FORMAT_VERSION = 1;
-const SNAPSHOT_FILE_EXTENSION = ".snapshot";
+/** Bump when a saved tree summary or branch drift changes shape or meaning. */
+const SAVED_FORMAT_VERSION = 1;
+const TREE_FILE_EXTENSION = ".tree";
+const DRIFT_FILE_EXTENSION = ".drift";
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const MEMORY_CACHE_ENTRIES = 3;
 const DISK_CACHE_ENTRIES = 20;
 const BRANCH_LIMIT = 200;
 const TAG_LIMIT = 200;
 const FALLBACK_DRIFT_LIMIT = 50;
-/** More new branch tips than this are read together with the branch list; ref names must fit on a Windows command line. */
-const DRIFT_UPDATE_LIMIT = 40;
 const FILE_TYPE_LIMIT = 9;
 const LARGE_FILE_BYTES = 1_000_000;
 const LARGE_FILE_LIMIT = 8;
@@ -66,7 +64,7 @@ export type AnalyticsProgressReporter = (progress: Omit<RepositoryAnalyticsProgr
 export interface RepositoryAnalyticsServiceOptions {
   /** Folder for persisted history. Persistence is disabled when omitted. */
   cacheDirectory?: string;
-  /** Tree summaries saved by another app version are recomputed, because the code that built them may differ. */
+  /** Tree summaries and branch drift are saved only with a version and never reused by another one. */
   appVersion?: string;
   /** Milliseconds since the epoch. */
   now?: () => number;
@@ -75,6 +73,9 @@ export interface RepositoryAnalyticsServiceOptions {
   /** Parallel `git log` processes for history reads. Defaults to the core count minus one, up to six. */
   historyConcurrency?: number;
 }
+
+/** Commits ahead of and behind the base, by branch tip commit. */
+type DriftByTip = Record<string, [ahead: number, behind: number]>;
 
 export interface RepositoryAnalyticsQuery {
   repoPath: string;
@@ -90,24 +91,6 @@ interface CachedAnalytics {
   data: RepositoryAnalytics;
 }
 
-/** Commits ahead of and behind the base for each branch tip. Fixed by the two commit ids, so it never goes stale. */
-interface BranchDrift {
-  base: string;
-  tips: Record<string, [ahead: number, behind: number]>;
-}
-
-/**
- * Slow results that do not depend on the date, the filters, or the mailmap.
- * They are saved next to the history so a new session does not reread the tree
- * and the branch drift. Branch drift is stored by commit id, without names.
- */
-interface AnalyticsSnapshot {
-  /** Identifies the `git replace` refs, which change what a commit id stands for. */
-  replacements: string;
-  tree: { head: string; appVersion: string; complete: boolean; summary: TreeSummary } | null;
-  drift: BranchDrift | null;
-}
-
 /**
  * Computes repository analytics from local Git data. Parsed history is cached
  * in memory and on disk by HEAD commit, and later requests only read commits
@@ -115,31 +98,28 @@ interface AnalyticsSnapshot {
  */
 export class RepositoryAnalyticsService {
   private readonly histories = new Map<string, AnalyticsHistory>();
-  private readonly snapshots = new Map<string, AnalyticsSnapshot>();
+  private readonly trees = new Map<string, { head: string; summary: TreeSummary }>();
   private readonly results = new Map<string, CachedAnalytics>();
   private readonly pendingWrites = new Map<string, Promise<void>>();
-  private writeSequence = 0;
   private readonly now: () => number;
   private readonly maxCommits: number;
   private readonly maxFileChanges: number;
-  private readonly appVersion: string;
 
   constructor(private readonly runner: ProcessRunner, private readonly options: RepositoryAnalyticsServiceOptions = {}) {
     this.now = options.now ?? Date.now;
     this.maxCommits = options.maxCommits ?? DEFAULT_ANALYTICS_MAX_COMMITS;
     this.maxFileChanges = options.maxFileChanges ?? DEFAULT_ANALYTICS_MAX_FILE_CHANGES;
-    this.appVersion = options.appVersion ?? "";
   }
 
   getAnalytics(query: RepositoryAnalyticsQuery & { knownInputKey?: undefined }, onProgress?: AnalyticsProgressReporter): Promise<RepositoryAnalytics>;
   getAnalytics(query: RepositoryAnalyticsQuery, onProgress?: AnalyticsProgressReporter): Promise<RepositoryAnalytics | null>;
   async getAnalytics(query: RepositoryAnalyticsQuery, onProgress?: AnalyticsProgressReporter): Promise<RepositoryAnalytics | null> {
     const { repoPath } = query;
-    const { shallow } = await this.assertRepository(repoPath);
+    await this.assertRepository(repoPath);
     const [head, branch] = await Promise.all([this.readHead(repoPath), this.readCurrentBranch(repoPath)]);
     const loaded = head ? await this.loadHistory(repoPath, head, onProgress) : null;
     const history = loaded?.history ?? null;
-    let pendingWrite = loaded?.pendingWrite ?? null;
+    const pendingWrite = loaded?.pendingWrite ?? null;
     try {
       const [packedBytes, refs, base, identities] = await Promise.all([
         this.readPackedBytes(repoPath),
@@ -160,44 +140,27 @@ export class RepositoryAnalyticsService {
       const report = (phase: "assets" | "branches") => onProgress?.({ phase, processedCommits: history?.commits.length ?? 0, totalCommits: history?.commits.length ?? 0 });
       const rebuildHistory = cached?.historyKey !== historyKey;
       if (rebuildHistory) report("assets");
-      const saved = await this.loadSnapshot(repoKey, refs.replacements);
-      const savedTree = saved.tree?.head === head ? saved.tree : null;
-      const readTree = rebuildHistory && head && !savedTree ? await this.readTree(repoPath, head) : null;
-      const tree = rebuildHistory ? (readTree?.summary ?? savedTree?.summary ?? emptyTree()) : null;
+      const tree = rebuildHistory ? (head ? await this.loadTree(repoPath, head) : emptyTree()) : null;
       if (cached?.branchesKey !== branchesKey) report("branches");
-      // Deepening a shallow clone changes the drift between the same two commits.
-      const savedDrift = shallow ? null : saved.drift;
-      const baseHash = head && base && cached?.branchesKey !== branchesKey ? await this.resolveCommit(repoPath, base) : null;
-      const [tags, { branches, drift }, built] = await Promise.all([
+      const [tags, branches] = await Promise.all([
         cached?.tagsKey === tagsKey ? cached.data.tags : this.readTags(repoPath),
-        cached?.branchesKey === branchesKey ? { branches: cached.data.branches, drift: savedDrift }
-          : head ? this.readBranches(repoPath, branch, base, baseHash, savedDrift) : { branches: { base: null, branches: [], truncated: false }, drift: null },
-        // Aggregation blocks this thread, so let Git start on the refs first and work meanwhile.
-        tree && nextTurn().then(() => buildRepositoryAnalytics({
-          inputKey: key,
-          repoPath,
-          headHash: head,
-          branch,
-          now,
-          history: history ? { ...history, identities } : null,
-          excludePaths: query.excludePaths,
-          excludedPathPatterns: query.excludedPathPatterns,
-          tree,
-          packedBytes
-        }))
+        cached?.branchesKey === branchesKey ? cached.data.branches
+          : head ? this.loadBranches(repoPath, branch, base, branchesKey) : { base: null, branches: [], truncated: false }
       ]);
-      const snapshot: AnalyticsSnapshot = {
-        replacements: refs.replacements,
-        tree: readTree && head ? { head, appVersion: this.appVersion, ...readTree } : saved.tree,
-        drift: shallow ? null : drift
-      };
-      this.rememberSnapshot(repoKey, snapshot);
-      if (head && (readTree || snapshot.drift !== saved.drift)) {
-        // Objects missing from a partial clone can arrive later without a new HEAD.
-        const stored = snapshot.tree?.complete ? snapshot : { ...snapshot, tree: null };
-        pendingWrite = this.scheduleCacheWrite(repoKey, () => this.writeSnapshot(repoKey, stored)) ?? pendingWrite;
-      }
-      const data: RepositoryAnalytics = built ? { ...built, tags, branches } : {
+      const data = tree ? buildRepositoryAnalytics({
+        inputKey: key,
+        repoPath,
+        headHash: head,
+        branch,
+        now,
+        history: history ? { ...history, identities } : null,
+        excludePaths: query.excludePaths,
+        excludedPathPatterns: query.excludedPathPatterns,
+        tree,
+        packedBytes,
+        branches,
+        tags
+      }) : {
         ...cached!.data,
         inputKey: key,
         branch,
@@ -214,15 +177,11 @@ export class RepositoryAnalyticsService {
     }
   }
 
-  private async readRefs(repoPath: string): Promise<{ branches: string[]; tags: string[]; replacements: string }> {
-    const result = await this.git(repoPath, ["for-each-ref", "--sort=refname", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/heads", "refs/remotes", "refs/tags", "refs/replace"]);
+  private async readRefs(repoPath: string): Promise<{ branches: string[]; tags: string[] }> {
+    const result = await this.git(repoPath, ["for-each-ref", "--sort=refname", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/heads", "refs/remotes", "refs/tags"]);
     if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Unable to read analytics refs.");
     const rows = result.stdout.split("\n").filter(Boolean);
-    return {
-      branches: rows.filter((row) => row.startsWith("refs/heads/") || row.startsWith("refs/remotes/")),
-      tags: rows.filter((row) => row.startsWith("refs/tags/")),
-      replacements: inputKey(rows.filter((row) => row.startsWith("refs/replace/")))
-    };
+    return { branches: rows.filter((row) => !row.startsWith("refs/tags/")), tags: rows.filter((row) => row.startsWith("refs/tags/")) };
   }
 
   private async mapIdentities(repoPath: string, identities: AnalyticsHistory["identities"]): Promise<AnalyticsHistory["identities"]> {
@@ -264,7 +223,7 @@ export class RepositoryAnalyticsService {
     this.remember(key, history);
     // Start disk persistence immediately so compression and I/O overlap with
     // tree/ref/analytics work instead of blocking the next phase.
-    const pendingWrite = this.scheduleCacheWrite(key, () => this.writeDiskCache(key, history));
+    const pendingWrite = this.scheduleDiskCacheWrite(key, history);
     return { history, pendingWrite };
   }
 
@@ -335,15 +294,19 @@ export class RepositoryAnalyticsService {
     return { head, commits, paths: builder.paths, identities: builder.identities, truncated };
   }
 
-  private async loadSnapshot(key: string, replacements: string): Promise<AnalyticsSnapshot> {
-    const snapshot = this.snapshots.get(key) ?? await this.readSnapshot(key);
-    return snapshot?.replacements === replacements ? snapshot : { replacements, tree: null, drift: null };
-  }
-
-  private rememberSnapshot(key: string, snapshot: AnalyticsSnapshot): void {
-    this.snapshots.delete(key);
-    this.snapshots.set(key, snapshot);
-    while (this.snapshots.size > MEMORY_CACHE_ENTRIES) this.snapshots.delete(this.snapshots.keys().next().value!);
+  private async loadTree(repoPath: string, head: string): Promise<TreeSummary> {
+    const key = getRepoPathKey(repoPath);
+    const cached = this.trees.get(key);
+    if (cached?.head === head) return cached.summary;
+    const summary = await this.withSaved<TreeSummary, TreeSummary>(repoPath, TREE_FILE_EXTENSION, head, async (saved) => {
+      if (saved) return { result: saved, save: null };
+      const read = await this.readTree(repoPath, head);
+      return { result: read.summary, save: read.complete ? read.summary : null };
+    });
+    this.trees.delete(key);
+    this.trees.set(key, { head, summary });
+    while (this.trees.size > MEMORY_CACHE_ENTRIES) this.trees.delete(this.trees.keys().next().value!);
+    return summary;
   }
 
   /** Summarizes the tree at `head`, resolving LFS pointers to the size of the files they stand for. */
@@ -399,7 +362,7 @@ export class RepositoryAnalyticsService {
       const sizeStart = entry.lastIndexOf(" ", tab - 1);
       if (sizeStart <= space2) return;
       const size = Number(entry.slice(sizeStart + 1, tab));
-      // Git prints "BAD" for an object that is not available locally.
+      // Git prints "BAD" for an object missing from a partial clone. It can arrive later without a new HEAD.
       if (Number.isNaN(size)) complete = false;
       const bytes = size || 0;
       const filePath = entry.slice(tab + 1);
@@ -459,56 +422,53 @@ export class RepositoryAnalyticsService {
     return { summary, complete };
   }
 
+  /** Reuses saved drift only while the base commit and every branch are the same. Names and dates always come from Git. */
+  private async loadBranches(repoPath: string, currentBranch: string | null, base: string | null, branchesKey: string): Promise<AnalyticsBranches> {
+    const baseCommit = base ? (await this.git(repoPath, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`])).stdout.trim() : "";
+    if (!baseCommit) return (await this.readBranches(repoPath, currentBranch, base, null)).result;
+    return this.withSaved<DriftByTip, AnalyticsBranches>(repoPath, DRIFT_FILE_EXTENSION, [branchesKey, baseCommit],
+      (saved) => this.readBranches(repoPath, currentBranch, base, saved));
+  }
+
   private async readBranches(
     repoPath: string,
     currentBranch: string | null,
     base: string | null,
-    baseHash: string | null,
-    saved: BranchDrift | null
-  ): Promise<{ branches: AnalyticsBranches; drift: BranchDrift | null }> {
+    saved: DriftByTip | null
+  ): Promise<{ result: AnalyticsBranches; save: DriftByTip | null }> {
     const fields = ["%(refname)", "%(refname:short)", "%(committerdate:unix)", "%(symref)", "%(objectname)"];
-    const run = (driftBase: string | null) => this.git(repoPath, [
+    const run = (withDrift: boolean) => this.git(repoPath, [
       "for-each-ref",
       "--sort=-committerdate",
       `--count=${BRANCH_LIMIT + 1}`,
-      `--format=${[...fields, ...(driftBase ? [`%(ahead-behind:${driftBase})`] : [])].join("%00")}`,
+      `--format=${[...fields, ...(withDrift && base ? [`%(ahead-behind:${base})`] : [])].join("%00")}`,
       "refs/heads",
       "refs/remotes"
     ]);
-    const parse = (stdout: string) => stdout.split("\n").filter(Boolean).map((line) => line.split("\0"));
-    const driftBase = baseHash ?? base;
-    let tips: BranchDrift["tips"] | null = null;
-    let rows: string[][] = [];
-    if (saved && saved.base === baseHash) {
-      const list = await run(null);
-      if (list.exitCode === 0) {
-        rows = parse(list.stdout);
-        tips = await this.updateDrift(repoPath, saved, rows);
-      }
-    }
+    let result = await run(!saved);
     let driftInline = Boolean(base);
-    if (!tips) {
-      let result = await run(driftBase);
-      if (result.exitCode !== 0 && base) {
-        // %(ahead-behind) needs Git 2.41 or later.
-        result = await run(null);
-        driftInline = false;
-      }
-      if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Unable to read branches.");
-      rows = parse(result.stdout);
-      if (driftInline) tips = parseDrift(rows.map(([, , , , hash = "", drift = ""]) => [hash, drift]));
+    if (result.exitCode !== 0 && base) {
+      // %(ahead-behind) needs Git 2.41 or later.
+      result = await run(false);
+      driftInline = false;
     }
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "Unable to read branches.");
+    const rows = result.stdout.split("\n").filter(Boolean).map((line) => line.split("\0"));
+    // A branch moved since the saved drift was matched.
+    if (saved && rows.some(([, , , , tip = ""]) => !saved[tip])) return this.readBranches(repoPath, currentBranch, base, null);
+    const tips: DriftByTip = {};
     const branches: AnalyticsBranch[] = [];
-    for (const [ref = "", name = "", time = "", symref = "", hash = ""] of rows.slice(0, BRANCH_LIMIT)) {
-      if (symref || name === base) continue;
-      const [ahead, behind] = tips?.[hash] ?? [null, null];
+    for (const [index, [ref = "", name = "", time = "", symref = "", tip = "", drift = ""]] of rows.entries()) {
+      const [ahead, behind] = saved?.[tip] ?? drift.split(" ").map((value) => (value === "" ? NaN : Number(value)));
+      if (Number.isFinite(ahead) && Number.isFinite(behind)) tips[tip] = [ahead!, behind!];
+      if (symref || name === base || index >= BRANCH_LIMIT) continue;
       branches.push({
         name,
         remote: ref.startsWith("refs/remotes/"),
         current: ref === `refs/heads/${currentBranch}`,
         lastCommitAt: Number(time) || 0,
-        ahead,
-        behind
+        ahead: Number.isFinite(ahead) ? ahead! : null,
+        behind: Number.isFinite(behind) ? behind! : null
       });
     }
     if (base && !driftInline) {
@@ -522,28 +482,9 @@ export class RepositoryAnalyticsService {
       }
     }
     return {
-      branches: { base, branches, truncated: rows.length > BRANCH_LIMIT },
-      drift: !baseHash || !tips ? null : saved?.tips === tips ? saved : { base: baseHash, tips }
+      result: { base, branches, truncated: rows.length > BRANCH_LIMIT },
+      save: !saved && base && driftInline ? tips : null
     };
-  }
-
-  /**
-   * Drift of every listed tip, reading only tips that `saved` lacks. Returns
-   * `saved.tips` itself when nothing changed, or null when a full read is needed.
-   */
-  private async updateDrift(repoPath: string, saved: BranchDrift, rows: string[][]): Promise<BranchDrift["tips"] | null> {
-    const hashes = [...new Set(rows.map((row) => row[4] ?? ""))];
-    const missing = new Map(rows.filter((row) => !Object.hasOwn(saved.tips, row[4] ?? "")).map((row) => [row[4] ?? "", row[0] ?? ""]));
-    if (missing.size > DRIFT_UPDATE_LIMIT) return null;
-    let known = saved.tips;
-    if (missing.size) {
-      const read = await this.git(repoPath, ["for-each-ref", `--format=%(objectname)%00%(ahead-behind:${saved.base})`, ...missing.values()]);
-      if (read.exitCode !== 0) return null;
-      known = { ...known, ...parseDrift(read.stdout.split("\n").filter(Boolean).map((line) => line.split("\0"))) };
-      // A ref can move between the two reads.
-      if (hashes.some((hash) => !Object.hasOwn(known, hash))) return null;
-    } else if (hashes.length === Object.keys(known).length) return known;
-    return Object.fromEntries(hashes.map((hash) => [hash, known[hash]!]));
   }
 
   /** The remote default branch, else the current upstream, else the current branch. */
@@ -571,21 +512,15 @@ export class RepositoryAnalyticsService {
     return (value("size-pack") + value("size")) * 1024;
   }
 
-  private async assertRepository(repoPath: string): Promise<{ shallow: boolean }> {
-    const result = await this.git(repoPath, ["rev-parse", "--is-inside-work-tree", "--is-shallow-repository"]);
-    const [inside, shallow] = result.stdout.trim().split(/\r?\n/);
-    if (result.exitCode !== 0 || inside !== "true") {
+  private async assertRepository(repoPath: string): Promise<void> {
+    const result = await this.git(repoPath, ["rev-parse", "--is-inside-work-tree"]);
+    if (result.exitCode !== 0 || result.stdout.trim() !== "true") {
       throw new Error(result.stderr.trim() || "Selected folder is not a Git repository.");
     }
-    return { shallow: shallow !== "false" };
   }
 
-  private readHead(repoPath: string): Promise<string | null> {
-    return this.resolveCommit(repoPath, "HEAD");
-  }
-
-  private async resolveCommit(repoPath: string, revision: string): Promise<string | null> {
-    const result = await this.git(repoPath, ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`]);
+  private async readHead(repoPath: string): Promise<string | null> {
+    const result = await this.git(repoPath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
     return result.exitCode === 0 && result.stdout.trim() ? result.stdout.trim() : null;
   }
 
@@ -623,16 +558,49 @@ export class RepositoryAnalyticsService {
     while (this.histories.size > MEMORY_CACHE_ENTRIES) this.histories.delete(this.histories.keys().next().value!);
   }
 
+  /**
+   * Runs `read` with the value an earlier session saved for exactly this input
+   * and app version, or null, and saves the value it returns. Any doubt means a
+   * normal read.
+   */
+  private async withSaved<Saved, Result>(
+    repoPath: string,
+    extension: string,
+    input: unknown,
+    read: (saved: Saved | null) => Promise<{ result: Result; save: Saved | null }>
+  ): Promise<Result> {
+    const key = getRepoPathKey(repoPath);
+    const file = this.options.appVersion ? this.cacheFile(key, extension) : null;
+    if (!file || !await this.hasPlainHistory(repoPath)) return (await read(null)).result;
+    const identity = inputKey([SAVED_FORMAT_VERSION, this.options.appVersion, key, input]);
+    const { result, save } = await read(await readSavedValue<Saved>(file, identity));
+    if (save && await this.hasPlainHistory(repoPath)) {
+      const body = JSON.stringify([identity, save]);
+      await this.writeCacheFile(file, async () => `${inputKey(body)}\n${body}`);
+    }
+    return result;
+  }
+
+  /** Whether commit ids alone decide the results. Shallow clones, grafts, and `git replace` can change them under the same ids. */
+  private async hasPlainHistory(repoPath: string): Promise<boolean> {
+    const [state, replacements] = await Promise.all([
+      this.git(repoPath, ["rev-parse", "--is-shallow-repository", "--git-path", "info/grafts"]),
+      this.git(repoPath, ["for-each-ref", "--count=1", "refs/replace"])
+    ]);
+    const [shallow, grafts] = state.stdout.trim().split(/\r?\n/);
+    if (state.exitCode !== 0 || replacements.exitCode !== 0 || shallow !== "false" || !grafts || replacements.stdout) return false;
+    return fs.access(path.resolve(repoPath, grafts)).then(() => false, () => true);
+  }
+
   private cacheFile(key: string, extension = CACHE_FILE_EXTENSION): string | null {
     if (!this.options.cacheDirectory) return null;
     return path.join(this.options.cacheDirectory, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}${extension}`);
   }
 
-  /** Runs writes for one repository in order, so its history is always on disk before its snapshot. */
-  private scheduleCacheWrite(key: string, run: () => Promise<void>): Promise<void> | null {
+  private scheduleDiskCacheWrite(key: string, history: AnalyticsHistory): Promise<void> | null {
     if (!this.options.cacheDirectory) return null;
     const previous = this.pendingWrites.get(key) ?? Promise.resolve();
-    const write = previous.then(run);
+    const write = previous.then(() => this.writeDiskCache(key, history));
     const tracked = write.finally(() => {
       if (this.pendingWrites.get(key) === tracked) this.pendingWrites.delete(key);
     });
@@ -655,49 +623,25 @@ export class RepositoryAnalyticsService {
     return this.writeCacheFile(this.cacheFile(key), () => gzipAsync(encodeStoredHistory(key, history), { level: zlibConstants.Z_BEST_SPEED }));
   }
 
-  private async readSnapshot(key: string): Promise<AnalyticsSnapshot | null> {
-    const file = this.cacheFile(key, SNAPSHOT_FILE_EXTENSION);
-    if (!file) return null;
-    try {
-      const text = await fs.readFile(file, "utf8");
-      const newline = text.indexOf("\n");
-      const body = text.slice(newline + 1);
-      // The checksum catches any truncated or damaged file.
-      if (text.slice(0, newline) !== inputKey(body)) return null;
-      const [version, storedKey, snapshot] = JSON.parse(body) as [number, string, AnalyticsSnapshot];
-      if (version !== SNAPSHOT_FORMAT_VERSION || storedKey !== key) return null;
-      return snapshot.tree?.appVersion === this.appVersion ? snapshot : { ...snapshot, tree: null };
-    } catch {
-      return null;
-    }
-  }
-
-  private writeSnapshot(key: string, snapshot: AnalyticsSnapshot): Promise<void> {
-    return this.writeCacheFile(this.cacheFile(key, SNAPSHOT_FILE_EXTENSION), async () => {
-      const body = JSON.stringify([SNAPSHOT_FORMAT_VERSION, key, snapshot]);
-      return `${inputKey(body)}\n${body}`;
-    });
-  }
-
   private async writeCacheFile(file: string | null, encode: () => Promise<Uint8Array | string>): Promise<void> {
     if (!file || !this.options.cacheDirectory) return;
-    const temporary = `${file}.${process.pid}.${this.writeSequence += 1}.tmp`;
+    const temporary = `${file}.${randomUUID()}.tmp`;
     try {
       await fs.mkdir(this.options.cacheDirectory, { recursive: true });
       await fs.writeFile(temporary, await encode());
       await fs.rename(temporary, file);
-      await this.pruneDiskCache();
+      for (const extension of [CACHE_FILE_EXTENSION, TREE_FILE_EXTENSION, DRIFT_FILE_EXTENSION]) await this.pruneDiskCache(extension);
     } catch {
       await fs.rm(temporary, { force: true }).catch(() => undefined);
       // Persistence is an optimization.
     }
   }
 
-  private async pruneDiskCache(): Promise<void> {
+  private async pruneDiskCache(extension: string): Promise<void> {
     const directory = this.options.cacheDirectory!;
     const names = await fs.readdir(directory);
     const legacy = names.filter((name) => name.endsWith(LEGACY_CACHE_FILE_EXTENSION));
-    const current = names.filter((name) => name.endsWith(CACHE_FILE_EXTENSION));
+    const current = names.filter((name) => name.endsWith(extension));
     const entries = (await Promise.all(current.map(async (name) => {
       const file = path.join(directory, name);
       try {
@@ -707,11 +651,7 @@ export class RepositoryAnalyticsService {
       }
     }))).filter((entry): entry is { file: string; modified: number } => entry !== null);
     entries.sort((a, b) => b.modified - a.modified);
-    // A snapshot is only kept together with its history.
-    const kept = new Set(entries.slice(0, DISK_CACHE_ENTRIES).map((entry) => path.basename(entry.file, CACHE_FILE_EXTENSION)));
-    const orphans = names.filter((name) => name.endsWith(SNAPSHOT_FILE_EXTENSION) && !kept.has(path.basename(name, SNAPSHOT_FILE_EXTENSION)));
     await Promise.all([
-      ...orphans.map((name) => fs.rm(path.join(directory, name), { force: true })),
       ...legacy.map((name) => fs.rm(path.join(directory, name), { force: true })),
       ...entries.slice(DISK_CACHE_ENTRIES).map((entry) => fs.rm(entry.file, { force: true }))
     ]);
@@ -935,12 +875,16 @@ function emptyTree(): TreeSummary {
   return { files: 0, lfsFiles: 0, lfsBytes: 0, gitBytes: 0, types: [], otherTypes: null, binaryTypesOutsideLfs: [], largeFilesOutsideLfs: [], largeFilesOutsideLfsCount: 0 };
 }
 
-/** Parses `[commit id, "ahead behind"]` rows, leaving out rows without numbers. */
-function parseDrift(rows: string[][]): BranchDrift["tips"] {
-  return Object.fromEntries(rows.flatMap(([hash = "", drift = ""]) => {
-    const match = /^(\d+) (\d+)$/.exec(drift);
-    return hash && match ? [[hash, [Number(match[1]), Number(match[2])] as [number, number]]] : [];
-  }));
+/** Reads a saved value. The checksum rejects a damaged file, and the identity one saved for other input. */
+async function readSavedValue<T>(file: string, identity: string): Promise<T | null> {
+  try {
+    const [checksum, body = ""] = (await fs.readFile(file, "utf8")).split("\n");
+    if (checksum !== inputKey(body)) return null;
+    const [storedIdentity, value] = JSON.parse(body) as [string, T];
+    return storedIdentity === identity ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function inputKey(value: unknown): string {
