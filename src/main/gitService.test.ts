@@ -5195,11 +5195,8 @@ describe("GitService", () => {
           ok("true\n"),
           { exitCode, stdout: "", stderr: "", error: "Command was stopped.", terminationReason }
         ]);
-        await expect(new GitService(runner).streamStagedDiff("D:\\Repo", () => {}))
+        await expect(new GitService(runner).getStagedDiff("D:\\Repo", () => {}))
           .resolves.toMatchObject({ exitCode: -1, stdout: "", stderr: "Command was stopped." });
-
-        const fingerprintRunner = new FakeRunner([{ exitCode, stdout: "", stderr: "", terminationReason }]);
-        await expect(new GitService(fingerprintRunner).getStagedChangesFingerprint("D:\\Repo")).resolves.toBeNull();
       }
     }
   });

@@ -1,10 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
-import { MessageDiffSampler, prepareMessageDiff } from "./commitMessagePromptBuilder";
+import { MessageDiffReader, prepareMessageDiff } from "./commitMessagePromptBuilder";
 import { GitService } from "./gitService";
 import { NodeProcessRunner } from "./processRunner";
 
@@ -26,14 +27,15 @@ async function write(relativePath: string, content: string | Buffer) {
 /** Compares the streamed sample with the whole staged diff and returns both. */
 async function expectSampleMatches() {
   const whole = await service.getStagedDiff(repo);
-  const sampler = new MessageDiffSampler();
+  const reader = new MessageDiffReader(61_000);
   let chunks = 0;
-  const streamed = await service.streamStagedDiff(repo, (text) => {
+  const streamed = await service.getStagedDiff(repo, (text) => {
     chunks += 1;
-    sampler.write(text);
+    reader.write(text);
   });
   expect(streamed).toEqual({ ...whole, stdout: "" });
-  const actual = sampler.finish();
+  const { digest, ...actual } = reader.finish();
+  expect(digest).toBe(createHash("sha256").update(whole.stdout).digest("hex"));
   const expected = prepareMessageDiff(whole.stdout.trim());
   expect(actual.warning).toBe(expected.warning);
   expect(actual.text === expected.text).toBe(true);
@@ -43,8 +45,6 @@ async function expectSampleMatches() {
 beforeEach(async () => {
   repo = await fs.mkdtemp(path.join(os.tmpdir(), "githead-staged-sample-"));
   git("init", "-q");
-  git("config", "user.name", "Githead");
-  git("config", "user.email", "githead@example.com");
   await write("base.txt", "base\n");
   git("add", "-A");
   git("commit", "-qm", "base");
@@ -112,43 +112,10 @@ describe("staged diff sample with real Git", () => {
   it("matches the whole diff for nothing staged, a repository without commits, and a failure", async () => {
     expect((await expectSampleMatches()).sample.text).toBe("");
     await fs.rm(path.join(repo, ".git"), { recursive: true, force: true });
-    expect(await service.streamStagedDiff(repo, () => {})).toEqual(await service.getStagedDiff(repo));
-    expect(await service.getStagedChangesFingerprint(repo)).toBeNull();
+    expect(await service.getStagedDiff(repo, () => {})).toEqual(await service.getStagedDiff(repo));
     git("init", "-q");
     git("add", "-A");
     expect((await expectSampleMatches()).sample.text).toContain("new file mode");
-  });
-
-  it("changes the fingerprint exactly when the staged changes change", async () => {
-    const fingerprint = () => service.getStagedChangesFingerprint(repo);
-    await write("a.txt", "one\n");
-    git("add", "a.txt");
-    const first = await fingerprint();
-    expect(first).toMatch(/^[0-9a-f]{64}$/);
-
-    // Work that is not staged does not count.
-    await write("a.txt", "unstaged\n");
-    await write("untracked.txt", "x\n");
-    expect(await fingerprint()).toBe(first);
-
-    const seen = new Set([first]);
-    const expectNew = async () => {
-      const next = await fingerprint();
-      expect(seen.has(next)).toBe(false);
-      seen.add(next);
-    };
-    git("add", "a.txt");
-    await expectNew();
-    git("update-index", "--chmod=+x", "a.txt");
-    await expectNew();
-    git("add", "untracked.txt");
-    await expectNew();
-    git("mv", "base.txt", "moved.txt");
-    await expectNew();
-    // The staging area stays the same, but HEAD moves under it.
-    const tree = git("write-tree").trim();
-    git("update-ref", "HEAD", git("commit-tree", tree, "-p", "HEAD", "-m", "elsewhere").trim());
-    await expectNew();
   });
 
   it("stops Git promptly when the operation is cancelled", async () => {
@@ -172,7 +139,7 @@ describe("staged diff sample with real Git", () => {
     };
     let aliveAtCancel = false;
     // Git still has most of the diff to write when the first chunk arrives, so it cannot have finished.
-    const result = await runner.runWithSignal(controller.signal, () => new GitService(runner).streamStagedDiff(repo, () => {
+    const result = await runner.runWithSignal(controller.signal, () => new GitService(runner).getStagedDiff(repo, () => {
       if (controller.signal.aborted) return;
       const child = findGitDiff();
       aliveAtCancel = child !== undefined && child.exitCode === null && child.signalCode === null;

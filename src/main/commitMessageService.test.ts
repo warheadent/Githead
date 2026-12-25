@@ -250,51 +250,31 @@ describe("CommitMessageService", () => {
       .resolves.toMatchObject({ exitCode: 0, sourceChanged: true });
   });
 
-  it("streams staged changes and compares fingerprints instead of reading the whole diff", async () => {
-    const diff = `diff --git a/a.csv b/a.csv\n${"+row\n".repeat(30_000)}`;
-    for (const [fingerprints, sourceChanged] of [
-      [["one", "one"], false],
-      [["one", "two"], true],
-      [["one", null], true],
-      [[null, null], true]
+  it("streams a large staged diff twice and compares the complete text", async () => {
+    const diff = `diff --git a/a.csv b/a.csv\n${"+row\n".repeat(1_000_000)}+end\n`;
+    for (const [latest, exitCode, sourceChanged] of [
+      [diff, 0, false],
+      // The change is far outside the text that is kept.
+      [diff.replace("+end", "+END"), 0, true],
+      [diff, 1, true]
     ] as const) {
       const buffered = createService({ diff });
       const streamed = createService({ diff: "unused" });
-      const calls: string[] = [];
+      let reads = 0;
       Object.assign(streamed.gitService, {
-        getStagedDiff: async () => { throw new Error("The whole diff was read."); },
-        getStagedChangesFingerprint: async () => {
-          calls.push("fingerprint");
-          return fingerprints[calls.filter((call) => call === "fingerprint").length - 1];
-        },
-        streamStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
-          calls.push("stream");
-          for (let at = 0; at < diff.length; at += 1_000) onText(diff.slice(at, at + 1_000));
-          return { repoPath, exitCode: 0, stdout: "", stderr: "" };
+        getStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+          reads += 1;
+          const text = reads === 1 ? diff : latest;
+          for (let at = 0; at < text.length; at += 65_536) onText(text.slice(at, at + 65_536));
+          return { repoPath, exitCode: reads === 1 ? 0 : exitCode, stdout: "", stderr: "" };
         }
       });
       const expected = await buffered.service.generateCommitMessage({ repoPath: "D:\\Repo" });
       const actual = await streamed.service.generateCommitMessage({ repoPath: "D:\\Repo" });
-
       expect(actual).toEqual({ ...expected, sourceChanged });
       expect(streamed.calls[0]?.init?.body).toBe(buffered.calls[0]?.init?.body);
-      // The first fingerprint must come before the diff, so that a change between them is reported.
-      expect(calls).toEqual(["fingerprint", "stream", ...(fingerprints[0] === null ? [] : ["fingerprint"])]);
+      expect(reads).toBe(2);
     }
-  });
-
-  it("returns a failed staged diff stream without calling the provider", async () => {
-    const { service, calls, gitService } = createService({ diff: "unused" });
-    const failure = { repoPath: "D:\\Repo", exitCode: 128, stdout: "", stderr: "fatal: failed" };
-    Object.assign(gitService, {
-      getStagedChangesFingerprint: async () => null,
-      streamStagedDiff: async (_repoPath: string, onText: (text: string) => void) => {
-        onText("diff --git a/a b/a\n+partial");
-        return failure;
-      }
-    });
-    await expect(service.generateCommitMessage({ repoPath: "D:\\Repo" })).resolves.toEqual(failure);
-    expect(calls).toHaveLength(0);
   });
 
   it("never sends a cancelled, partly read staged diff to the provider", async () => {
@@ -302,8 +282,7 @@ describe("CommitMessageService", () => {
       const { service, calls, gitService } = createService({ diff: "unused" });
       const controller = new AbortController();
       Object.assign(gitService, {
-        getStagedChangesFingerprint: async () => "one",
-        streamStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+        getStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
           onText("diff --git a/a b/a\n+partial");
           controller.abort();
           return { repoPath, exitCode, stdout: "", stderr: "" };

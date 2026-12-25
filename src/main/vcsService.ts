@@ -10,9 +10,7 @@ import type { GitService } from "./gitService";
  * on Lore) must still be implemented, returning a structured "not supported"
  * failure. The renderer normally hides them via {@link RepoCapabilities}.
  * `getCommitPlanDiffs` is an optional read optimization; callers retain a
- * per-file fallback for backends that do not provide it. Likewise callers use
- * `getStagedDiff` for backends without `streamStagedDiff` and
- * `getStagedChangesFingerprint`.
+ * per-file fallback for backends that do not provide it.
  */
 export type VcsService = Pick<
   GitService,
@@ -88,4 +86,4 @@ export type VcsService = Pick<
   | "runConfiguredAction"
   | "saveConfiguredActions"
   | "inspectConfiguredActionScript"
-> & Partial<Pick<GitService, "getCommitPlanDiffs" | "streamStagedDiff" | "getStagedChangesFingerprint">>;
+> & Partial<Pick<GitService, "getCommitPlanDiffs">>;
