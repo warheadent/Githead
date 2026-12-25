@@ -181,7 +181,7 @@ function createService(params: {
   responseOk?: boolean;
   runner?: ProcessRunner;
   reasoningCapabilities?: AiReasoningCapabilityResolver;
-}): { service: CommitMessageService; calls: FetchCall[]; runner: ProcessRunner; settingsService: FakeAiSettingsService } {
+}): { service: CommitMessageService; calls: FetchCall[]; runner: ProcessRunner; settingsService: FakeAiSettingsService; gitService: FakeGitService } {
   const provider = params.provider ?? "openrouter";
   const fetchState = createFetch(params.response ?? {
     choices: [
@@ -205,9 +205,12 @@ function createService(params: {
     }
   );
 
+  const gitService = new FakeGitService(params.diff ?? "diff --git a/a.ts b/a.ts\n+added\n");
+
   return {
+    gitService,
     service: new CommitMessageService(
-      () => new FakeGitService(params.diff ?? "diff --git a/a.ts b/a.ts\n+added\n"),
+      () => gitService,
       settingsService as unknown as AiSettingsService,
       fetchState.fetch,
       runner,
@@ -233,6 +236,50 @@ describe("CommitMessageService", () => {
     expect(String(calls[0]?.init?.body)).toContain("Selected working-tree changes");
     expect(String(calls[0]?.init?.body)).not.toContain("Unrelated staged changes");
   });
+  it("streams a large staged diff twice and compares the complete text", async () => {
+    const diff = `diff --git a/a.csv b/a.csv\n${"+row\n".repeat(1_000_000)}+end\n`;
+    for (const [latest, exitCode, sourceChanged] of [
+      [diff, 0, false],
+      // The change is far outside the text that is kept.
+      [diff.replace("+end", "+END"), 0, true],
+      [diff, 1, true]
+    ] as const) {
+      const buffered = createService({ diff });
+      const streamed = createService({ diff: "unused" });
+      let reads = 0;
+      Object.assign(streamed.gitService, {
+        getStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+          reads += 1;
+          const text = reads === 1 ? diff : latest;
+          for (let at = 0; at < text.length; at += 65_536) onText(text.slice(at, at + 65_536));
+          return { repoPath, exitCode: reads === 1 ? 0 : exitCode, stdout: "", stderr: "" };
+        }
+      });
+      const expected = await buffered.service.generateCommitMessage({ repoPath: "D:\\Repo" });
+      const actual = await streamed.service.generateCommitMessage({ repoPath: "D:\\Repo" });
+      expect(actual).toEqual({ ...expected, sourceChanged });
+      expect(streamed.calls[0]?.init?.body).toBe(buffered.calls[0]?.init?.body);
+      expect(reads).toBe(2);
+    }
+  });
+
+  it("never sends a cancelled, partly read staged diff to the provider", async () => {
+    for (const exitCode of [-1, 0, 1]) {
+      const { service, calls, gitService } = createService({ diff: "unused" });
+      const controller = new AbortController();
+      Object.assign(gitService, {
+        getStagedDiff: async (repoPath: string, onText: (text: string) => void) => {
+          onText("diff --git a/a b/a\n+partial");
+          controller.abort();
+          return { repoPath, exitCode, stdout: "", stderr: "" };
+        }
+      });
+      await expect(service.generateCommitMessage({ repoPath: "D:\\Repo" }, controller.signal))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
   it("passes cancellation to reasoning capability lookup", async () => {
     const controller = new AbortController();
     let receivedSignal: AbortSignal | undefined;

@@ -3842,7 +3842,8 @@ export class GitService {
     });
   }
 
-  async getStagedDiff(repoPath: string): Promise<GitOperationResult> {
+  /** With `onText`, the diff is delivered only through it, in chunks, and is complete when the exit code is 0. */
+  async getStagedDiff(repoPath: string, onText?: (text: string) => void): Promise<GitOperationResult> {
     const validation = await this.validateRepo(repoPath);
     if (!validation.isValid) {
       return this.createOperationFailure(repoPath, validation.validationErrors.join(" "));
@@ -3854,7 +3855,7 @@ export class GitService {
       "--no-color",
       "--no-ext-diff",
       "--no-textconv"
-    ], undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER });
+    ], undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER, onStdoutText: onText });
   }
 
   async getBranchRangeContext(request: GitBranchRangeRequest): Promise<GitBranchRangeContext> {
@@ -5892,11 +5893,12 @@ export class GitService {
     args: string[],
     paths?: string[],
     stdin?: string,
-    options?: { timeoutMs?: number; onOutput?: GitOutputHandler | undefined; maxOutputBytes?: number; env?: NodeJS.ProcessEnv }
+    options?: { timeoutMs?: number; onOutput?: GitOutputHandler | undefined; onStdoutText?: ((text: string) => void) | undefined; maxOutputBytes?: number; env?: NodeJS.ProcessEnv }
   ): Promise<GitOperationResult> {
     const input = paths ? createPathspecInput(paths) : stdin;
     const runId = randomUUID();
-    const result = await this.runGit(repoPath, args, options?.onOutput
+    const onStdoutText = options?.onStdoutText;
+    const result = onStdoutText ? await this.streamGitStdout(repoPath, args, onStdoutText) : await this.runGit(repoPath, args, options?.onOutput
       ? (output) => options.onOutput?.(this.createOutputEvent(runId, args.slice(0, 2).join("-"), output.stream, output.text))
       : undefined, input, options?.env, options?.timeoutMs, options?.maxOutputBytes);
     const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
@@ -5909,6 +5911,16 @@ export class GitService {
       stderr: appendIndexLockGuidance(stderr),
       ...(errorKind && errorKind !== "process-failure" ? { errorKind } : {})
     };
+  }
+
+  private async streamGitStdout(repoPath: string, args: string[], onText: (text: string) => void): Promise<ProcessResult> {
+    const result = await this.runner.run("git", ["-C", repoPath, ...args], {
+      streamStdout: true,
+      onOutput: ({ stream, text }) => { if (stream === "stdout") onText(text); }
+    });
+    // A stopped command can report any exit code: 1 after taskkill on Windows,
+    // or 0 when Git ended just before the signal. Its text can be incomplete.
+    return (result.terminationReason ?? "exited") === "exited" ? result : { ...result, exitCode: -1 };
   }
 
   private createOperationFailure(repoPath: string, message: string): GitOperationResult {

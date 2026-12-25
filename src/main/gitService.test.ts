@@ -4761,6 +4761,20 @@ describe("GitService", () => {
     expect(runner.calls.at(-1)?.options?.maxOutputBytes).toBe(Number.MAX_SAFE_INTEGER);
   });
 
+  it("never reports an interrupted staged diff stream as complete, whatever exit code the platform gives", async () => {
+    for (const terminationReason of ["aborted", "timedOut"] as const) {
+      // Windows reports 1 after taskkill; 0 means Git ended just before it was stopped.
+      for (const exitCode of [-1, 0, 1]) {
+        const runner = new FakeRunner([
+          ok("true\n"),
+          { exitCode, stdout: "", stderr: "", error: "Command was stopped.", terminationReason }
+        ]);
+        await expect(new GitService(runner).getStagedDiff("D:\\Repo", () => {}))
+          .resolves.toMatchObject({ exitCode: -1, stdout: "", stderr: "Command was stopped." });
+      }
+    }
+  });
+
   it("fails commit-plan collection when File Status fails", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
