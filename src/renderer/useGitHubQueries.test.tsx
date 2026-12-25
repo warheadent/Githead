@@ -114,7 +114,7 @@ describe("GitHub query polling", () => {
     await act(() => vi.advanceTimersByTimeAsync(30_000));
 
     expect(vi.mocked(githead.getGitHubPullRequests).mock.calls.map(([request]) => request.page)).toEqual([1, 2, 1, 2]);
-    expect(result.current.pullRequests).toMatchObject({ status: "refreshing", data: [first, second], nextPage: 3, totalCount: 3 });
+    expect(result.current.pullRequests).toMatchObject({ status: "success", data: [first, second], nextPage: 3, totalCount: 3 });
 
     await act(async () => { pending.resolve({ ok: true, data: { items: [created, updated], page: 2, nextPage: 3, totalCount: 4 }, rateLimit: null }); });
 
@@ -311,6 +311,53 @@ describe("GitHub query polling", () => {
 
     expect(githead.getGitHubWorkflowRuns).toHaveBeenCalledTimes(1);
     expect(githead.getGitHubOpenCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders nothing for a poll without news, and renders new data, failures and user refreshes", async () => {
+    vi.useFakeTimers();
+    const list = vi.mocked(githead.getGitHubPullRequests);
+    const details = vi.mocked(githead.getGitHubPullRequestDetail);
+    const answers = (title: string): void => {
+      // Every answer is a new object, as it is after IPC.
+      list.mockImplementation(async () => ({ ok: true, data: { items: [createPullRequest({ title })], page: 1, nextPage: null, totalCount: 1 }, rateLimit: null }));
+      details.mockImplementation(async () => ({ ok: true, data: createPullRequestDetail({ title, updatedAt: "2020-01-01T00:00:00Z" }), rateLimit: null }));
+    };
+    answers("Old");
+    vi.mocked(githead.getGitHubOpenCounts).mockImplementation(async () => ({ ok: true, data: { pullRequests: 1, issues: 2 }, rateLimit: null }));
+    let renders = 0;
+    const { result } = renderHook(() => {
+      renders += 1;
+      return { github: useGitHubQueries(repository, undefined, "pullRequests"), detail: useGitHubDetail(repository, { itemType: "pullRequest", number: 1 }, true) };
+    });
+    await act(async () => { await Promise.all([result.current.github.ensure("pullRequests"), result.current.github.ensure("openCounts")]); });
+    const { github, detail } = result.current;
+    const [settled, requests] = [renders, list.mock.calls.length];
+
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(list).toHaveBeenCalledTimes(requests + 2);
+    expect(renders).toBe(settled);
+
+    // The user refreshes while a poll is still waiting.
+    list.mockReturnValueOnce(new Promise(() => undefined));
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    act(() => { void result.current.github.refresh("pullRequests"); });
+    expect(result.current.github.pullRequests).toMatchObject({ status: "refreshing", loadingMore: false });
+    await act(async () => undefined);
+    expect(result.current.github.pullRequests.status).toBe("success");
+    expect(result.current.github.pullRequests.data).toBe(github.pullRequests.data);
+    expect(result.current.detail.data).toBe(detail.data);
+
+    answers("New");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(result.current.github.pullRequests.data).toMatchObject([{ title: "New" }]);
+    expect(result.current.detail.data).toMatchObject({ title: "New" });
+
+    list.mockRejectedValueOnce(new Error("Offline"));
+    details.mockRejectedValueOnce(new Error("Offline"));
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(result.current).toMatchObject({ github: { pullRequests: { status: "error", error: "Offline" } }, detail: { status: "error", error: "Offline" } });
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(result.current).toMatchObject({ github: { pullRequests: { status: "success", error: "" } }, detail: { status: "success", error: "" } });
   });
 
   it("polls active workflow details quickly, then slows after completion", async () => {
