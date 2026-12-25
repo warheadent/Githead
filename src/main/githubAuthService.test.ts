@@ -147,7 +147,8 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     const answer = deferred<Response>();
     fetchImpl.mockReturnValue(answer.promise);
     const first = [track(service.getToken()), track(service.getToken())];
-    await until(() => fetchImpl.mock.calls.length === 1);
+    // Both callers must be waiting, or the clock moves before the second one has set its timer.
+    await until(() => fetchImpl.mock.calls.length === 1 && vi.getTimerCount() === 2);
     await vi.advanceTimersByTimeAsync(10_000);
     for (const caller of first) expect(await caller.promise).toBeInstanceOf(Error);
 
