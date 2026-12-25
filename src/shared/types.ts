@@ -1846,6 +1846,23 @@ export interface GitHubHistoryInsights {
   unavailableCommitShas: string[];
 }
 
+/** The most branches one {@link GitHubBranchPullRequestsRequest} may name. */
+export const GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES = 60;
+
+export interface GitHubBranchPullRequestsRequest extends GitHubRepositoryRequest {
+  /** Branch names without a remote prefix. */
+  branches: string[];
+}
+
+export interface GitHubBranchPullRequests {
+  branch: string;
+  /**
+   * Pull requests whose head branch has this name, newest first. A fork's branch can share the name, so compare
+   * headRepositoryFullName before linking one to a branch.
+   */
+  pullRequests: GitHubPullRequestAssociation[];
+}
+
 /** Date windows that every history-based analytics section is computed for. */
 export type AnalyticsRangeKey = "d90" | "y1" | "all";
 export type AnalyticsBinUnit = "day" | "week" | "month";
@@ -2874,6 +2891,8 @@ export interface GitheadApi {
   approveGitHubPullRequest(request: CoordinatedRequest<GitHubPullRequestReviewRequest>): Promise<GitHubOperationResult<GitHubMutationResult>>;
   commentOnGitHubItem(request: CoordinatedRequest<GitHubItemCommentRequest>): Promise<GitHubOperationResult<GitHubMutationResult>>;
   mergeGitHubPullRequest(request: CoordinatedRequest<GitHubPullRequestMergeRequest>): Promise<GitHubOperationResult<GitHubMutationResult>>;
+  /** Branches that GitHub could not read are left out of the result. */
+  getGitHubBranchPullRequests(request: GitHubBranchPullRequestsRequest): Promise<GitHubOperationResult<GitHubBranchPullRequests[]>>;
   getGitHubHistoryInsights(request: GitHubHistoryInsightsRequest): Promise<GitHubOperationResult<GitHubHistoryInsights>>;
   createGitHubPullRequest(request: CoordinatedRequest<CreatePullRequestRequest>): Promise<GitHubOperationResult<CreatePullRequestResult>>;
   cancelGitHubRequest(request: CancelGitHubRequest): Promise<void>;

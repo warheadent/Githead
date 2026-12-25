@@ -1886,12 +1886,6 @@ textarea,
   margin-left: auto;
 }
 
-.operation-banner-hint {
-  color: var(--operation-banner-accent);
-  font-size: 0.75rem;
-  font-weight: 500;
-}
-
 /* Starts under the title: the icon is 16px and the main row gap is 12px. */
 .operation-banner-details {
   display: flex;
@@ -1904,96 +1898,8 @@ textarea,
   line-height: 1.3333;
 }
 
-.operation-banner-meta,
-.operation-banner-muted {
-  color: var(--muted-foreground);
-}
-
-.operation-banner-steps {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.operation-banner-step {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  border: 1px solid var(--border);
-  border-radius: 9999px;
-  padding: 0 8px 0 3px;
-  background: var(--surface);
-  color: var(--muted-foreground);
-  white-space: nowrap;
-}
-
-.operation-banner-step[data-status="current"] {
-  border-color: color-mix(in oklab, var(--operation-banner-accent) 55%, var(--border));
-  color: var(--foreground);
-}
-
-.operation-banner-step-marker {
-  display: flex;
-  width: 16px;
-  height: 16px;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--border);
-  border-radius: 9999px;
-  font-size: 0.625rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.operation-banner-step-marker > svg {
-  width: 10px;
-  height: 10px;
-}
-
-.operation-banner-step[data-status="complete"] .operation-banner-step-marker {
-  border-color: transparent;
-  background: var(--status-added);
-  color: var(--background);
-}
-
-.operation-banner-step[data-status="current"] .operation-banner-step-marker {
-  border-color: transparent;
-  background: var(--operation-banner-accent);
-  color: var(--background);
-}
-
-.operation-banner-step-title {
-  font-weight: 600;
-}
-
-.operation-banner-note {
-  display: inline-flex;
-  min-width: 0;
-  max-width: 100%;
-  align-items: center;
-  gap: 6px;
-}
-
-.operation-banner-note > svg {
-  width: 14px;
-  height: 14px;
-  flex: 0 0 auto;
-  color: var(--operation-banner-accent);
-}
-
-.operation-banner-note[data-tone="success"] > svg {
-  color: var(--status-added);
-}
-
-.operation-banner-note > strong {
-  flex: 0 0 auto;
-  font-weight: 600;
+.operation-banner-details:empty {
+  display: none;
 }
 
 .operation-banner-path {
@@ -2017,6 +1923,136 @@ textarea,
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
+}
+
+/*
+ * The popout for an unfinished merge, rebase, cherry-pick or revert. It is positioned against
+ * .app-workspace-shell, so it floats over any view and takes no space in the banner slot.
+ */
+.operation-popout {
+  --operation-popout-accent: var(--status-modified);
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 40;
+  display: grid;
+  width: min(480px, calc(100% - 32px));
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px;
+  background: var(--popover);
+  box-shadow: var(--shadow-overlay);
+  color: var(--popover-foreground);
+  font-size: 0.8125rem;
+  line-height: 1.5385;
+  transition: opacity 180ms var(--ease-out), translate 180ms var(--ease-out);
+}
+
+@starting-style {
+  .operation-popout { opacity: 0; translate: 0 8px; }
+}
+
+:root[data-reduce-motion="true"] .operation-popout { transition: none; }
+
+.operation-popout[data-tone="success"] { --operation-popout-accent: var(--status-added); }
+.operation-popout[data-tone="danger"] { --operation-popout-accent: var(--destructive); }
+
+.operation-popout[data-collapsed="true"] {
+  width: auto;
+  max-width: calc(100% - 32px);
+  border-radius: 9999px;
+  padding: 0;
+}
+
+.operation-popout-icon {
+  display: flex;
+  flex: 0 0 auto;
+  color: var(--operation-popout-accent);
+}
+
+.operation-popout-icon > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.operation-popout-header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.operation-popout-title {
+  min-width: 0;
+  margin: 0;
+  flex: 1 1 auto;
+  font-size: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.operation-popout-sequence,
+.operation-popout-pill-status {
+  flex: 0 0 auto;
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Starts under the title, like .operation-banner-details: the icon is 16px and the header gap is 8px. */
+.operation-popout-description {
+  margin: 0;
+  padding-left: 24px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.operation-popout > .operation-banner-details {
+  max-height: 160px;
+  padding-left: 24px;
+  overflow-y: auto;
+}
+
+.operation-popout-file {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.operation-popout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* Abort and Skip stay on the left, under the text; the next step is on the right. */
+.operation-popout-spacer { flex: 1 1 0; }
+.operation-popout-actions > [data-variant="ghost"] { padding-inline: 8px; }
+
+.operation-popout-pill {
+  display: flex;
+  min-width: 0;
+  height: 32px;
+  align-items: center;
+  gap: 8px;
+  border-radius: inherit;
+  padding: 0 12px;
+  font-weight: 500;
+  transition: background-color 120ms var(--ease-out);
+}
+
+.operation-popout-pill:hover { background: var(--hover); }
+.operation-popout-pill:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.operation-popout-pill > svg { width: 14px; height: 14px; flex: 0 0 auto; color: var(--muted-foreground); }
+
+.operation-popout-pill-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-panel {
@@ -2817,6 +2853,32 @@ textarea,
 .quick-switcher-option-meta,
 .quick-switcher-option-reason { flex-shrink: 0; color: var(--muted-foreground); font-size: 12px; line-height: 16px; }
 .quick-switcher-option-meta { padding: 0 6px; border-radius: var(--radius-sm); background: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; font-family: inherit; }
+.quick-switcher-option-pr {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.quick-switcher-option-pr-more { color: var(--muted-foreground); }
+/* Also used in the tooltip. Not data-state, which the tooltip trigger sets on the chip. */
+.quick-switcher-pr-state {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  color: var(--status-added);
+  font-weight: 500;
+}
+.quick-switcher-pr-state[data-pr-state="draft"] { color: var(--muted-foreground); }
+.quick-switcher-pr-state[data-pr-state="merged"] { color: var(--primary); }
+.quick-switcher-pr-state[data-pr-state="closed"] { color: var(--destructive); }
+.quick-switcher-pr-state > svg { width: 14px; height: 14px; flex-shrink: 0; }
+.quick-switcher-pr-tooltip { display: grid; gap: 4px; line-height: 16px; text-wrap: wrap; }
+.quick-switcher-pr-tooltip-row { display: flex; align-items: flex-start; gap: 8px; }
+.quick-switcher-pr-tooltip-state { color: var(--muted-foreground); }
 .quick-switcher-option-age {
   flex-shrink: 0;
   min-width: 24px;
