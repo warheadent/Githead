@@ -2742,7 +2742,7 @@ export class GitService {
     const indexFile = path.join(directory, "index");
     const snapshot = { repoPath, paths, baseTree, tree: baseTree, indexFile, directory, realIndexFile, originalIndexDigest: null as string | null };
     try {
-      if (await copyFileIfPresent(realIndexFile, indexFile)) snapshot.originalIndexDigest = await hashFile(indexFile);
+      if (await copyIndexFileIfPresent(realIndexFile, indexFile)) snapshot.originalIndexDigest = await hashFile(indexFile);
       const env = snapshotEnv(snapshot);
       const staged = await this.stagePaths(repoPath, paths, env);
       if (staged.exitCode !== 0) {
@@ -2838,7 +2838,7 @@ export class GitService {
         await fs.rm(lockFile, { force: true });
         return false;
       }
-      await fs.copyFile(snapshot.indexFile, lockFile);
+      await copyIndexFile(snapshot.indexFile, lockFile);
       await fs.rename(lockFile, snapshot.realIndexFile);
       return true;
     } catch {
@@ -2873,7 +2873,7 @@ export class GitService {
       // target and, unlike `-m`, accepts staged entries that differ from
       // their files.
       const indexFile = path.join(directory, "index");
-      await copyFileIfPresent(snapshot?.indexFile ?? await this.getIndexFilePath(repoPath), indexFile);
+      await copyIndexFileIfPresent(snapshot?.indexFile ?? await this.getIndexFilePath(repoPath), indexFile);
       const env = { ...process.env, GIT_INDEX_FILE: indexFile };
       const merged = await this.runGitOperation(repoPath, ["read-tree", "--reset", target], undefined, undefined, { env });
       if (merged.exitCode !== 0) return merged;
@@ -6243,10 +6243,24 @@ function snapshotEnv(snapshot: Pick<GitIndexSnapshot, "indexFile">): NodeJS.Proc
   return { ...process.env, GIT_INDEX_FILE: snapshot.indexFile };
 }
 
+/**
+ * Copies a Git index with its modification time. Git compares that time with
+ * each entry's to find files that may have changed right after they were
+ * staged. With a newer time on the copy, Git would trust the stat data and miss
+ * an edit of the same size made within the same second.
+ */
+async function copyIndexFile(source: string, destination: string): Promise<void> {
+  // Read the time first and round it down: an older time only makes Git compare more files.
+  const { mtimeMs } = await fs.stat(source);
+  await fs.copyFile(source, destination);
+  const modified = new Date(Math.floor(mtimeMs));
+  await fs.utimes(destination, modified, modified);
+}
+
 /** Returns false when `source` does not exist. */
-async function copyFileIfPresent(source: string, destination: string): Promise<boolean> {
+async function copyIndexFileIfPresent(source: string, destination: string): Promise<boolean> {
   try {
-    await fs.copyFile(source, destination);
+    await copyIndexFile(source, destination);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;

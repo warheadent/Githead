@@ -88,7 +88,12 @@ describe("HistoryCommitGraphSidecar", () => {
   const damage = async (graphPath: string, offset: number) => {
     const bytes = await fs.readFile(graphPath);
     bytes[offset] = bytes[offset]! ^ 0xff;
+    const { mtimeMs } = await fs.stat(graphPath);
     await fs.writeFile(graphPath, bytes);
+    // Windows can give two quick writes the same time, and the sidecar checks a file again only when its
+    // inode, size or time changed.
+    const later = new Date(mtimeMs + 1_000);
+    await fs.utimes(graphPath, later, later);
   };
   const note = async (sidecar: HistoryCommitGraphSidecar, token: string, dir = commonDir) => {
     sidecar.noteHistory("/repo", dir, token);
