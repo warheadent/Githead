@@ -86,7 +86,8 @@ async function createServiceFixture(
     resourcesPath,
     platform: options.platform ?? "win32",
     appImagePath: options.appImagePath,
-    ...(options.releaseNotesFetch ? { releaseNotesFetch: options.releaseNotesFetch } : {}),
+    // Never use the real GitHub API: a late failure would be reported during a later test.
+    releaseNotesFetch: options.releaseNotesFetch ?? createReleaseNotesFetch({}),
     startupDelayMs: 60_000,
     pollIntervalMs: 60_000,
     clock: () => new Date("2026-05-31T10:00:00Z")

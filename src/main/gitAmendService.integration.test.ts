@@ -435,11 +435,13 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       const hooks = (await repo.run(["rev-parse", "--git-path", "hooks"])).stdout.trim();
       const hookPath = path.resolve(repo.path, hooks, "commit-msg");
       const hookStartedPath = path.join(repo.path, ".git", "githead-amend-hook-started");
-      await fs.writeFile(hookPath, "#!/bin/sh\n: > .git/githead-amend-hook-started\nwhile :; do :; done\n");
+      // The hook also stops once its marker is gone, so it can never outlive the test and keep the folder in use.
+      await fs.writeFile(hookPath, "#!/bin/sh\n: > .git/githead-amend-hook-started\nwhile [ -e .git/githead-amend-hook-started ]; do :; done\n");
       await fs.chmod(hookPath, 0o755);
       const oldHead = await repo.oid("HEAD");
-      // Short grace windows keep the two cancellations fast; the outcome does not depend on them.
-      const cancellableRunner = new CancellableProcessRunner(new NodeProcessRunner(100, 100));
+      // On Windows the second value limits how long taskkill may take. If it runs out, only Git is killed
+      // and the hook keeps running, so allow far more than a busy CI runner needs.
+      const cancellableRunner = new CancellableProcessRunner(new NodeProcessRunner(100, 5_000));
       const cancellableService = new GitService(cancellableRunner);
 
       let preview = (await cancellableService.getAmendPreview({ repoPath: repo.path, source: "history", mode: "message-only" })).preview!;

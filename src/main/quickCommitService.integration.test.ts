@@ -305,6 +305,28 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(stageTimeouts).toEqual([0]);
   });
 
+  it("commits an edit of the same size made in the same second as the last staging", async () => {
+    const f = await fixture();
+    const file = path.join(f.repoPath, "selected.txt");
+    const index = path.join(f.repoPath, ".git", "index");
+    // Only the index's own time can reveal this edit: size and file time match the staged version.
+    await git(f.repoPath, ["config", "core.trustctime", "false"]);
+    const second = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+    await fs.writeFile(file, "v1\n");
+    await fs.utimes(file, second, second);
+    await git(f.repoPath, ["add", "selected.txt"]);
+    await git(f.repoPath, ["commit", "-m", "Stage v1"]);
+    // Save the tree in the index now. Otherwise Quick Commit's own write-tree rewrites the index and hides the problem.
+    await git(f.repoPath, ["write-tree"]);
+    await fs.writeFile(file, "v2\n");
+    await fs.utimes(file, second, second);
+    await fs.utimes(index, second, second);
+
+    const result = await f.service.generateAndCommit(f.request, f.controller.signal);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(await git(f.repoPath, ["show", "HEAD:selected.txt"])).toBe("v2");
+  });
+
   // Logs each clean-filter run, standing in for Git LFS, which hashes and copies every file it cleans.
   async function filteredAssetsFixture() {
     const f = await fixture();
