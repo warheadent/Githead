@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { GITHUB_REFERENCE_INPUT_LIMIT, GITHUB_REFERENCE_MATCH_LIMIT, parseGitHubReferences } from "./githubReference";
+import { GITHUB_REFERENCE_INPUT_LIMIT, GITHUB_REFERENCE_MATCH_LIMIT, matchGitHubReferences, parseGitHubReferences } from "./githubReference";
 
 const repository = { owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead" };
 
@@ -16,6 +16,11 @@ describe("parseGitHubReferences", () => {
 
   it("deduplicates equivalent references", () => {
     expect(parseGitHubReferences("#1 GH-1 openai/githead#1", repository)).toHaveLength(1);
+  });
+
+  it("reports the position of every reference, including repeated ones", () => {
+    const text = "Revert GH-1 (#1), see other/repo#7";
+    expect([...matchGitHubReferences(text, repository)].map(({ start, end }) => text.slice(start, end))).toEqual(["GH-1", "#1", "other/repo#7"]);
   });
 
   it("rejects malformed and embedded references", () => {

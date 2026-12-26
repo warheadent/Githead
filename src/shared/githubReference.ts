@@ -10,12 +10,34 @@ const REFERENCE_PATTERN = new RegExp(
   "gi"
 );
 
+export interface GitHubReferenceMatch {
+  reference: GitHubReference;
+  start: number;
+  end: number;
+}
+
 export function parseGitHubReferences(text: string, currentRepository: GitHubRepository | null): GitHubReference[] {
-  const input = text.slice(0, GITHUB_REFERENCE_INPUT_LIMIT);
   const results: GitHubReference[] = [];
   const seen = new Set<string>();
-  for (const match of input.matchAll(REFERENCE_PATTERN)) {
+  for (const { reference } of matchGitHubReferences(text, currentRepository)) {
     if (results.length >= GITHUB_REFERENCE_MATCH_LIMIT) break;
+    const key = `${getGitHubReferenceKey(reference)}:${reference.kind}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(reference);
+  }
+  return results;
+}
+
+/** Identifies the issue or pull request, however the text refers to it. GitHub shares one number sequence between them. */
+export function getGitHubReferenceKey(reference: GitHubReference): string {
+  return `${reference.owner}/${reference.repository}#${reference.number}`.toLowerCase();
+}
+
+/** Yields every reference with its position in the text, including repeated ones. */
+export function* matchGitHubReferences(text: string, currentRepository: GitHubRepository | null): Generator<GitHubReferenceMatch> {
+  const input = text.slice(0, GITHUB_REFERENCE_INPUT_LIMIT);
+  for (const match of input.matchAll(REFERENCE_PATTERN)) {
     const raw = match[0];
     const start = match.index ?? 0;
     if (!hasTokenBoundaries(input, start, raw.length, raw.startsWith("http"), raw.includes("/"))) continue;
@@ -29,19 +51,16 @@ export function parseGitHubReferences(text: string, currentRepository: GitHubRep
 
     const explicitKind = match[3]?.toLowerCase();
     const kind = explicitKind === "pull" ? "pull-request" : explicitKind === "issues" ? "issue" : "issue-or-pull-request";
-    const key = `${owner.toLowerCase()}/${repository.toLowerCase()}#${number}:${kind}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
     const explicitRepository = Boolean(match[1] || match[5]);
     const displayText = explicitRepository && `${owner}/${repository}`.toLowerCase() !== currentRepository?.fullName.toLowerCase()
       ? `${owner}/${repository}#${number}`
       : `#${number}`;
-    results.push(createGitHubReferenceTarget({
+    const reference = createGitHubReferenceTarget({
       kind, owner, repository, number, displayText, targetUrl: null,
       resolution: "exact"
-    }, currentRepository));
+    }, currentRepository);
+    yield { reference, start, end: start + raw.length };
   }
-  return results;
 }
 
 export function createGitHubReferenceTarget(reference: GitHubReference, _currentRepository: GitHubRepository | null): GitHubReference {
