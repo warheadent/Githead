@@ -179,10 +179,10 @@ describe("QuickSwitcher pull requests", () => {
     render(<TooltipProvider><QuickSwitcher mode="branches" sections={sections} query="" onQueryChange={vi.fn()} onSelect={vi.fn()} onClose={vi.fn()}
       onModeChange={vi.fn()} branchPullRequests={new Map([["remote:origin/release", [pullRequest(7, state, draft), pullRequest(5, "closed")]]])} /></TooltipProvider>);
     const row = screen.getByRole("option", { name: new RegExp(`pull request #7 ${expected}, pull request #5 closed$`) });
-    const chip = row.querySelector(".quick-switcher-option-pr");
+    const chip = row.querySelector(".branch-pr");
     expect(chip?.querySelector("[data-pr-state]")?.getAttribute("data-pr-state")).toBe(expected);
     expect(chip?.textContent).toBe("#7+1");
-    expect(document.querySelectorAll(".quick-switcher-option-pr")).toHaveLength(1);
+    expect(document.querySelectorAll(".branch-pr")).toHaveLength(1);
     fireEvent.pointerMove(chip!);
     expect((await screen.findByRole("tooltip")).textContent).toBe(`#7PR 7 ${expected}#5PR 5 closed`);
   });

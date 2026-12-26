@@ -141,7 +141,7 @@ describe("coordinated operation dialog cancellation", () => {
   it("keeps Branch removal cancellation available while the destructive submit is disabled", () => {
     const onOpenChange = vi.fn();
     const onRemove = vi.fn().mockResolvedValue(null);
-    const renderDialog = (busy: boolean) => <BranchManagementDialog open repoPath="C:\\repo" kind="git" capabilities={gitCapabilities()} branches={[{ name: "main", current: true, upstream: "origin/main" }, { name: "feature", current: false, upstream: null }]} busy={busy} onOpenChange={onOpenChange} onRename={vi.fn()} onRemove={onRemove} />;
+    const renderDialog = (busy: boolean) => <BranchManagementDialog open repoPath="C:\\repo" kind="git" capabilities={gitCapabilities()} branches={[{ name: "main", current: true, upstream: "origin/main" }, { name: "feature", current: false, upstream: null }]} summary={null} onOpenExternalUrl={vi.fn()} busy={busy} onOpenChange={onOpenChange} onRename={vi.fn()} onRemove={onRemove} />;
     const view = render(renderDialog(false), { wrapper: TooltipProvider });
 
     fireEvent.click(screen.getByRole("button", { name: "Delete feature" }));

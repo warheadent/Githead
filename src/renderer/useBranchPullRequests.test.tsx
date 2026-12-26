@@ -2,8 +2,7 @@
 import { renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { GitHubBranchPullRequests, GitHubBranchPullRequestsRequest, GitHubOperationResult, RepoSummary } from "../shared/types";
-import { buildBranchItems } from "./branchOptions";
-import type { QuickSwitcherItem } from "./quickSwitcherItems";
+import { buildBranchItems, type BranchItem } from "./branchOptions";
 import { useBranchPullRequests } from "./useBranchPullRequests";
 
 type Result = GitHubOperationResult<GitHubBranchPullRequests[]>;
@@ -13,11 +12,11 @@ const summary = {
   githubRepository: { owner: "acme", name: "app", fullName: "acme/app", webUrl: "" }
 } as unknown as RepoSummary;
 
-function rows(...names: string[]): QuickSwitcherItem[] {
+function rows(...names: string[]): BranchItem[] {
   return buildBranchItems({
     repoPath: "/r", currentBranch: null, branches: [],
     remoteBranches: names.map((branch) => ({ name: `origin/${branch}`, remote: "origin", branch }))
-  }).map((item) => ({ kind: "branch", payload: { item, choice: null } }) as unknown as QuickSwitcherItem);
+  });
 }
 
 const answer = (branches: string[]): Result => ({ ok: true, rateLimit: null, data: branches.map((branch) => ({ branch, pullRequests: [{
@@ -34,7 +33,7 @@ function install(load: (request: GitHubBranchPullRequestsRequest) => Promise<Res
 afterEach(() => { Reflect.deleteProperty(window, "githead"); });
 
 describe("useBranchPullRequests", () => {
-  const props = (items: QuickSwitcherItem[], enabled = true) => ({ repoPath: "/r", summary, items, enabled });
+  const props = (items: BranchItem[], enabled = true) => ({ repoPath: "/r", summary, items, enabled });
 
   it("requests each branch once and in chunks", async () => {
     const bridge = install(async ({ branches }) => answer(branches));

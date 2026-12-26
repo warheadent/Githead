@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES, type GitHubPullRequestAssociation, type RepoSummary } from "../shared/types";
 import { getBranchPullRequestHead, selectBranchPullRequests, type BranchPullRequestHead } from "./branchPullRequests";
-import type { QuickSwitcherItem } from "./quickSwitcherItems";
+import type { BranchItem } from "./branchOptions";
 
 /** Lets typing settle, because each keystroke can bring new branches into the list. */
 const REQUEST_DELAY_MS = 100;
@@ -9,8 +9,8 @@ const REQUEST_DELAY_MS = 100;
 interface BranchPullRequestsScope {
   repoPath: string;
   summary: RepoSummary | null;
-  /** The rows to load pull requests for. Rows that are not branches are ignored. */
-  items: readonly QuickSwitcherItem[];
+  /** The branches to load pull requests for. */
+  items: readonly BranchItem[];
   enabled: boolean;
 }
 
@@ -42,9 +42,8 @@ export function useBranchPullRequests({ repoPath, summary, items, enabled }: Bra
     const result = new Map<string, BranchPullRequestHead>();
     if (!active || !summary) return result;
     for (const item of items) {
-      if (item.kind !== "branch") continue;
-      const head = getBranchPullRequestHead(item.payload.item, summary);
-      if (head) result.set(item.payload.item.value, head);
+      const head = getBranchPullRequestHead(item, summary);
+      if (head) result.set(item.value, head);
     }
     return result;
   }, [active, items, summary]);

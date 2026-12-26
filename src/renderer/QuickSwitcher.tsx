@@ -10,9 +10,6 @@ import {
   GitBranch,
   GitFork,
   GitMerge,
-  GitPullRequest,
-  GitPullRequestClosed,
-  GitPullRequestDraft,
   Info,
   ListChecks,
   Navigation,
@@ -28,9 +25,8 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
 import type { GitHubPullRequestAssociation } from "../shared/types";
-import { getPullRequestVisualState, type PullRequestVisualState } from "./branchPullRequests";
+import { BranchPullRequestChip, describePullRequest } from "./BranchPullRequestChip";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { TooltipTarget } from "@/components/ui/tooltip";
 import {
   filterBranchSwitcherSections,
   filterQuickSwitcherItems,
@@ -645,55 +641,11 @@ function renderOption({ id, item, active, queryTokens, pullRequests, onActivate,
       {repository ? <RepoSyncStatusChips status={repository.syncStatus} /> : null}
       {showReason ? <span className="quick-switcher-option-reason">{item.disabledReason}</span> : null}
       {item.meta && !showReason ? <span className="quick-switcher-option-meta">{item.meta}</span> : null}
-      {pullRequests?.length && !showReason ? renderPullRequestChip(pullRequests) : null}
+      {pullRequests?.length && !showReason ? <BranchPullRequestChip pullRequests={pullRequests} /> : null}
       {branchAge && !showReason ? <span className="quick-switcher-option-age" aria-hidden="true">{branchAge}</span> : null}
       {item.selected ? <Check className="quick-switcher-option-check" aria-hidden="true" /> : null}
       {kbd ? <kbd className="quick-switcher-option-kbd" aria-hidden="true">{kbd}</kbd> : null}
     </div>
-  );
-}
-
-const PULL_REQUEST_ICONS: Readonly<Record<PullRequestVisualState, LucideIcon>> = {
-  open: GitPullRequest,
-  draft: GitPullRequestDraft,
-  merged: GitMerge,
-  closed: GitPullRequestClosed
-};
-
-function describePullRequest(pullRequest: GitHubPullRequestAssociation): string {
-  return `pull request #${pullRequest.number} ${getPullRequestVisualState(pullRequest)}`;
-}
-
-/** Shows the most relevant pull request and counts the others. The tooltip lists all of them with their titles. */
-function renderPullRequestChip(pullRequests: readonly GitHubPullRequestAssociation[]): ReactNode {
-  const [pullRequest] = pullRequests;
-  if (!pullRequest) return null;
-  const state = getPullRequestVisualState(pullRequest);
-  const Icon = PULL_REQUEST_ICONS[state];
-  return (
-    <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} />}>
-      <span className="quick-switcher-option-pr" aria-hidden="true">
-        <span className="quick-switcher-pr-state" data-pr-state={state}><Icon />#{pullRequest.number}</span>
-        {pullRequests.length > 1 ? <span className="quick-switcher-option-pr-more">+{pullRequests.length - 1}</span> : null}
-      </span>
-    </TooltipTarget>
-  );
-}
-
-function PullRequestTooltip({ pullRequests }: { pullRequests: readonly GitHubPullRequestAssociation[] }): ReactNode {
-  return (
-    <span className="quick-switcher-pr-tooltip">
-      {pullRequests.map((pullRequest) => {
-        const state = getPullRequestVisualState(pullRequest);
-        const Icon = PULL_REQUEST_ICONS[state];
-        return (
-          <span key={pullRequest.number} className="quick-switcher-pr-tooltip-row">
-            <span className="quick-switcher-pr-state" data-pr-state={state}><Icon aria-hidden="true" />#{pullRequest.number}</span>
-            <span>{pullRequest.title} <span className="quick-switcher-pr-tooltip-state">{state}</span></span>
-          </span>
-        );
-      })}
-    </span>
   );
 }
 

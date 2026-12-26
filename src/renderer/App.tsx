@@ -9297,6 +9297,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         kind={state.summary?.kind ?? "git"}
         capabilities={state.summary?.capabilities ?? gitCapabilities()}
         branches={state.summary?.branches ?? []}
+        summary={state.summary}
+        onOpenExternalUrl={openExternalUrl}
         busy={branchMutationRunning}
         mutationBlocked={running || repositoryOperationActive}
         onOpenChange={(open) => {
@@ -9716,10 +9718,14 @@ function AppQuickSwitcher({
     [mode, searching, sectionInput]
   );
   const [visibleItems, setVisibleItems] = useState<readonly QuickSwitcherItem[]>([]);
+  const visibleBranchItems = useMemo(
+    () => visibleItems.flatMap((item) => item.kind === "branch" ? [item.payload.item] : []),
+    [visibleItems]
+  );
   const branchPullRequests = useBranchPullRequests({
     repoPath: sectionInput.repoPath,
     summary: sectionInput.summary,
-    items: visibleItems,
+    items: visibleBranchItems,
     enabled: mode === "branches"
   });
 
