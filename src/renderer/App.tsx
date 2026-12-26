@@ -9106,6 +9106,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             onSelect={runQuickSwitcherItem}
             onClose={closeQuickSwitcher}
             onModeChange={openQuickSwitcher}
+            onOpenExternalUrl={openExternalUrl}
             renderItemContextMenu={renderQuickSwitcherContextMenu}
             recentBranches={recentBranches}
             branchFetch={quickSwitcherBranchFetch}
@@ -9687,6 +9688,7 @@ function AppQuickSwitcher({
   onSelect,
   onClose,
   onModeChange,
+  onOpenExternalUrl,
   renderItemContextMenu,
   recentBranches,
   branchFetch,
@@ -9699,6 +9701,7 @@ function AppQuickSwitcher({
   onSelect: (item: QuickSwitcherItem) => void;
   onClose: () => void;
   onModeChange: (mode: QuickSwitcherMode) => void;
+  onOpenExternalUrl: (url: string) => void;
   renderItemContextMenu: QuickSwitcherProps["renderItemContextMenu"];
   recentBranches: readonly string[];
   branchFetch: QuickSwitcherBranchFetchControl | undefined;
@@ -9732,6 +9735,7 @@ function AppQuickSwitcher({
       onSelect={onSelect}
       onClose={onClose}
       onModeChange={onModeChange}
+      onOpenExternalUrl={onOpenExternalUrl}
       renderItemContextMenu={renderItemContextMenu}
       recentBranches={recentBranches}
       branchFetch={branchFetch}
