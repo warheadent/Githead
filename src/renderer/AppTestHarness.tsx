@@ -397,6 +397,7 @@ export function createGitheadMock(): GitheadApi {
     getStashFileDiff: vi.fn(),
     getFilePreview: vi.fn(),
     getFilePreviewImage: vi.fn(),
+    getGitHubImage: vi.fn(),
     getFilePreviewVideo: vi.fn(),
     fetchLfsVideo: vi.fn(),
     fetchLfsImageVersions: vi.fn(),

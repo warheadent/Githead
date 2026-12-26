@@ -8,6 +8,22 @@ const repository: GitHubRepository = {
 };
 
 describe("DefaultGitHubClient", () => {
+  it("returns rendered text without parsing it as JSON", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response("<p>Hi</p>"));
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: { GH_TOKEN: "secret" } });
+    await expect(client.requestJson(repository, "/markdown", { method: "POST", body: {}, responseType: "text" })).resolves.toMatchObject({ payload: "<p>Hi</p>" });
+  });
+
+  it("downloads signed URLs without credentials and stops above the size limit", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => new Response(new Uint8Array([1, 2, 3])));
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: { GH_TOKEN: "secret" } });
+    await expect(client.downloadSignedUrl("https://images.test/a", 3)).resolves.toEqual(new Uint8Array([1, 2, 3]));
+    expect(authHeader(fetchImpl)).toBeNull();
+    await expect(client.downloadSignedUrl("https://images.test/a", 2)).rejects.toThrow("larger than");
+    fetchImpl.mockResolvedValueOnce(new Response("no", { status: 403 }));
+    await expect(client.downloadSignedUrl("https://images.test/a", 3)).rejects.toThrow("status 403");
+  });
+
   it("isolates cancellation for simultaneous requests to the same repository list", async () => {
     const fetchImpl = vi.fn<typeof fetch>()
       .mockImplementationOnce(async () => new Promise<Response>(() => undefined))

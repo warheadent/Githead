@@ -258,6 +258,42 @@ describe("GitHubService", () => {
     expect(client.calls).toHaveLength(1);
   });
 
+  describe("images", () => {
+    const url = "https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000001";
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    it("downloads a private attachment through the signed URL that GitHub renders", async () => {
+      const client = new FakeClient(['<p><img src="https://private-user-images.githubusercontent.com/1/a.png?jwt=x&amp;v=1" alt=""></p>']);
+      client.downloadSignedUrl.mockResolvedValue(png);
+      const result = await new GitHubService(provider(repository), client).getImage({ repoPath: "/repo", url });
+      expect(result).toMatchObject({ ok: true, data: { mimeType: "image/png", byteLength: 8 } });
+      expect(client.calls[0]).toMatchObject({ path: "/markdown", request: { method: "POST", body: { text: `![](${url})`, context: repository.fullName } } });
+      expect(client.downloadSignedUrl.mock.calls[0]?.[0]).toBe("https://private-user-images.githubusercontent.com/1/a.png?jwt=x&v=1");
+    });
+
+    it("downloads a file committed to a private repository through its signed URL", async () => {
+      const client = new FakeClient([{ download_url: "https://raw.githubusercontent.com/o/r/abc/a%20b/c.png?token=x" }]);
+      client.downloadSignedUrl.mockResolvedValue(png);
+      const result = await new GitHubService(provider(repository), client).getImage({ repoPath: "/repo", url: "https://github.com/o/r/blob/abc/a%20b/c.png?raw=true" });
+      expect(result).toMatchObject({ ok: true, data: { mimeType: "image/png" } });
+      expect(client.calls[0]).toMatchObject({ path: "/repos/o/r/contents/a%20b/c.png?ref=abc", repository: { fullName: "o/r" } });
+    });
+
+    it("rejects other URLs, unsigned results and files that are not images", async () => {
+      const client = new FakeClient([
+        `<img src="${url}">`,
+        '<img src="https://private-user-images.githubusercontent.com/1/a.png?jwt=x">'
+      ]);
+      client.downloadSignedUrl.mockResolvedValue(new Uint8Array([1, 2, 3]));
+      const service = new GitHubService(provider(repository), client);
+      expect(await service.getImage({ repoPath: "/repo", url: "https://example.test/a.png" })).toMatchObject({ ok: false });
+      expect(client.calls).toHaveLength(0);
+      expect(await service.getImage({ repoPath: "/repo", url })).toMatchObject({ ok: false, error: { message: "GitHub did not share this image with the connected account." } });
+      expect(client.downloadSignedUrl).not.toHaveBeenCalled();
+      expect(await service.getImage({ repoPath: "/repo", url })).toMatchObject({ ok: false, error: { message: "The file does not contain a supported image." } });
+    });
+  });
+
   it("maps pull request detail resources into the dedicated model", async () => {
     const client = new FakeClient([
       {
@@ -1058,6 +1094,7 @@ class GraphQlCommitClient implements GitHubApiClient {
   shape: (oid: string) => CommitShape = () => ({ prState: "MERGED", checks: "SUCCESS" });
 
   cacheGeneration(): number { return this.generation; }
+  async downloadSignedUrl(): Promise<Uint8Array> { throw new Error("Unexpected download."); }
   invalidateRepository(repo: GitHubRepository): void { this.invalidated.push(repo); }
 
   requestedShas(): string[] {
@@ -1101,6 +1138,7 @@ class FakeClient implements GitHubApiClient {
     const fixture = isFixture(queued) ? queued : { payload: queued, headers: {} };
     return { payload: fixture.payload as T, status: fixture.status ?? 200, headers: new Headers(fixture.headers), source: "network" };
   }
+  readonly downloadSignedUrl = vi.fn<GitHubApiClient["downloadSignedUrl"]>();
   invalidateRepository(repo: GitHubRepository): void { this.invalidated.push(repo); }
   generation = 0;
   cacheGeneration(): number { return this.generation; }

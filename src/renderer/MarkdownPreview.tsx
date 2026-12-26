@@ -17,7 +17,7 @@ import remarkGfm from "remark-gfm";
 import { resolveMarkdownLink } from "@/shared/markdownLinks";
 import { MarkdownContext, type MarkdownRepository } from "./markdownContext";
 import { MarkdownImage } from "./MarkdownImage";
-import { remarkAlerts, rehypeMarkdownNavigation, scrollToMarkdownHeading, type MarkdownHeading } from "./markdownTransforms";
+import { remarkAlerts, remarkHtmlImages, rehypeMarkdownNavigation, scrollToMarkdownHeading, type MarkdownHeading } from "./markdownTransforms";
 import { highlightMarkdownCode } from "./syntaxHighlighter";
 import { TooltipButton } from "@/components/ui/button";
 import { MermaidDiagram } from "./MermaidDiagram";
@@ -173,11 +173,16 @@ function MarkdownLink({ children, href = "", node: _node, ...props }: ComponentP
     }}>{children}</a>;
 }
 
+const DOCUMENT_PLUGINS = [remarkGfm, remarkAlerts];
+const GITHUB_PLUGINS = [...DOCUMENT_PLUGINS, remarkHtmlImages];
+
 const components = { a: MarkdownLink, img: MarkdownImage, pre: MarkdownCodeBlock, table: MarkdownTable };
 
-export const MarkdownPreview = memo(function MarkdownPreview({ text, repository, onHeadings, fragment = "" }: {
+export const MarkdownPreview = memo(function MarkdownPreview({ text, repository, githubRepoPath, onHeadings, fragment = "" }: {
   text: string;
   repository?: MarkdownRepository | undefined;
+  /** Set for text written on GitHub. */
+  githubRepoPath?: string | undefined;
   onHeadings?: ((headings: MarkdownHeading[]) => void) | undefined;
   fragment?: string;
 }): ReactNode {
@@ -185,12 +190,12 @@ export const MarkdownPreview = memo(function MarkdownPreview({ text, repository,
   const id = useId();
   const navigation = useMemo(() => ({ prefix: `markdown-${id}-`, headings: [] as MarkdownHeading[] }), [id, text]);
   const onAnchor = useCallback((target: string) => scrollToMarkdownHeading(article.current, target), []);
-  const context = useMemo(() => ({ repository, onAnchor }), [repository, onAnchor]);
+  const context = useMemo(() => ({ repository, githubRepoPath, onAnchor }), [repository, githubRepoPath, onAnchor]);
   useEffect(() => { onHeadings?.([...navigation.headings]); }, [navigation, onHeadings]);
   useEffect(() => { if (fragment) onAnchor(fragment); }, [fragment, onAnchor]);
   return <MarkdownContext.Provider value={context}>
     <article ref={article} className="markdown-preview selectable-text">
-      <ReactMarkdown skipHtml remarkPlugins={[remarkGfm, remarkAlerts]}
+      <ReactMarkdown skipHtml remarkPlugins={githubRepoPath ? GITHUB_PLUGINS : DOCUMENT_PLUGINS}
         rehypePlugins={[[rehypeMarkdownNavigation, navigation]]} components={components}>
         {text}
       </ReactMarkdown>
