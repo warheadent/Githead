@@ -5,9 +5,12 @@ import { Button, TooltipButton } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { TooltipTarget } from "@/components/ui/tooltip";
-import type { GitBranch, RepoCapabilities, VcsKind } from "../shared/types";
+import type { GitBranch, GitHubPullRequestAssociation, RepoCapabilities, RepoSummary, VcsKind } from "../shared/types";
+import { BranchPullRequestButton } from "./BranchPullRequestChip";
+import { buildBranchItems } from "./branchOptions";
 import { EmptyState } from "./EmptyState";
 import { MotionCollapse, MotionPresence } from "./motion";
+import { useBranchPullRequests } from "./useBranchPullRequests";
 
 type Action = { kind: "rename"; branchName: string } | { kind: "remove"; branchName: string };
 
@@ -17,6 +20,9 @@ export interface BranchManagementDialogProps {
   kind: VcsKind;
   capabilities: RepoCapabilities;
   branches: GitBranch[];
+  /** Finds each branch on GitHub, to show its pull requests. */
+  summary: RepoSummary | null;
+  onOpenExternalUrl: (url: string) => void;
   busy: boolean;
   mutationBlocked?: boolean;
   onOpenChange: (open: boolean) => void;
@@ -32,7 +38,7 @@ function canRemove(branch: GitBranch, capabilities: RepoCapabilities): boolean {
 }
 
 export function BranchManagementDialog(props: BranchManagementDialogProps): ReactNode {
-  const { open, repoPath, kind, capabilities, branches, busy, mutationBlocked = false, onOpenChange, onRename, onRemove } = props;
+  const { open, repoPath, kind, capabilities, branches, summary, onOpenExternalUrl, busy, mutationBlocked = false, onOpenChange, onRename, onRemove } = props;
   const [action, setAction] = useState<Action | null>(null);
   const [query, setQuery] = useState("");
   const [name, setName] = useState("");
@@ -73,6 +79,13 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
   useEffect(() => {
     if (action && !busy && !branches.some((branch) => branch.name === action.branchName)) reset();
   }, [action, branches, busy]);
+
+  // Loads every branch, not only the search matches, so filtering never waits for GitHub.
+  const branchItems = useMemo(
+    () => open ? buildBranchItems({ repoPath, currentBranch: null, branches, remoteBranches: [] }) : [],
+    [branches, open, repoPath]
+  );
+  const pullRequests = useBranchPullRequests({ repoPath, summary, items: branchItems, enabled: open });
 
   const visibleBranches = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -131,7 +144,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
     }
   };
 
-  const rowProps = { capabilities, busy, mutationBlocked, archive, error, onCancel: cancel, onSubmit: submit };
+  const rowProps = { capabilities, busy, mutationBlocked, archive, error, onOpenExternalUrl, onCancel: cancel, onSubmit: submit };
   const selectionCount = selected.size;
   const branchCountLabel = (count: number): string => `${count} ${count === 1 ? "branch" : "branches"}`;
 
@@ -183,6 +196,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
             key={branch.name}
             {...rowProps}
             branch={branch}
+            pullRequests={pullRequests.get(`local:${branch.name}`)}
             selected={selected.has(branch.name)}
             onSelectedChange={(checked) => toggleSelected(branch.name, checked)}
             action={action?.branchName === branch.name ? action.kind : null}
@@ -246,6 +260,8 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
 
 interface BranchRowProps {
   branch: GitBranch;
+  pullRequests: readonly GitHubPullRequestAssociation[] | undefined;
+  onOpenExternalUrl: (url: string) => void;
   action: Action["kind"] | null;
   selected: boolean;
   onSelectedChange: (checked: boolean) => void;
@@ -264,7 +280,7 @@ interface BranchRowProps {
   onSubmit: (event: FormEvent) => void;
 }
 
-function BranchRow({ branch, action, selected, onSelectedChange, capabilities, busy, mutationBlocked, archive, name, error, forceDelete, onNameChange, onForceDeleteChange, onBeginRename, onBeginRemove, onCancel, onSubmit }: BranchRowProps): ReactNode {
+function BranchRow({ branch, pullRequests, onOpenExternalUrl, action, selected, onSelectedChange, capabilities, busy, mutationBlocked, archive, name, error, forceDelete, onNameChange, onForceDeleteChange, onBeginRename, onBeginRemove, onCancel, onSubmit }: BranchRowProps): ReactNode {
   const otherWorktree = Boolean(branch.worktreePath && !branch.current);
   const removeVerb = archive ? "Archive" : forceDelete ? "Force delete" : "Delete";
   const cancelLabel = busy ? "Cancel operation" : "Cancel";
@@ -324,6 +340,7 @@ function BranchRow({ branch, action, selected, onSelectedChange, capabilities, b
         </div>
         <BranchDetail branch={branch} otherWorktree={otherWorktree} archive={archive} />
       </div>
+      {pullRequests ? <BranchPullRequestButton branchName={branch.name} pullRequests={pullRequests} onOpenExternalUrl={onOpenExternalUrl} /> : null}
       {action === null ? <div className="flex shrink-0 items-center gap-0.5">
         {capabilities.renameBranches ? <TooltipButton type="button" variant="ghost" size="icon-sm" disabled={busy || otherWorktree} aria-label={`Rename ${branch.name}`} tooltip={`Rename ${branch.name}`} disabledTooltip={otherWorktree ? "Open this worktree before renaming its branch" : undefined} onClick={onBeginRename}><Pencil /></TooltipButton> : null}
         {capabilities.removeBranches ? <TooltipButton type="button" variant="ghost" size="icon-sm" className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive" disabled={busy || branch.current || Boolean(branch.worktreePath)} aria-label={`${archive ? "Archive" : "Delete"} ${branch.name}`} tooltip={`${archive ? "Archive" : "Delete"} ${branch.name}`} disabledTooltip={branch.worktreePath ? "Remove or switch the worktree using this branch first" : branch.current ? `Switch to another branch before ${archive ? "archiving" : "deleting"} this branch` : undefined} onClick={onBeginRemove}>{archive ? <Archive /> : <Trash2 />}</TooltipButton> : null}

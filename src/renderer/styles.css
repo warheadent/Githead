@@ -2889,7 +2889,7 @@ textarea,
 .quick-switcher-option-meta,
 .quick-switcher-option-reason { flex-shrink: 0; color: var(--muted-foreground); font-size: 12px; line-height: 16px; }
 .quick-switcher-option-meta { padding: 0 6px; border-radius: var(--radius-sm); background: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; font-family: inherit; }
-.quick-switcher-option-pr {
+.branch-pr {
   display: inline-flex;
   flex-shrink: 0;
   align-items: center;
@@ -2898,9 +2898,9 @@ textarea,
   line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
-.quick-switcher-option-pr-more { color: var(--muted-foreground); }
-/* Also used in the tooltip. Not data-state, which the tooltip trigger sets on the chip. */
-.quick-switcher-pr-state {
+.branch-pr-more { color: var(--muted-foreground); }
+/* Also used in the tooltip and menu. Not data-state, which the tooltip trigger sets on the chip. */
+.branch-pr-state {
   display: inline-flex;
   flex-shrink: 0;
   align-items: center;
@@ -2908,15 +2908,15 @@ textarea,
   color: var(--status-added);
   font-weight: 500;
 }
-.quick-switcher-pr-state[data-pr-state="draft"] { color: var(--muted-foreground); }
-.quick-switcher-pr-state[data-pr-state="merged"] { color: var(--primary); }
-.quick-switcher-pr-state[data-pr-state="closed"] { color: var(--destructive); }
-.quick-switcher-pr-state > svg { width: 14px; height: 14px; flex-shrink: 0; }
-.quick-switcher-pr-tooltip { display: grid; gap: 4px; line-height: 16px; text-wrap: wrap; }
-.quick-switcher-pr-tooltip-row { display: flex; align-items: flex-start; gap: 8px; }
-a.quick-switcher-pr-state:hover,
-.quick-switcher-pr-tooltip-row:hover { text-decoration: underline; text-underline-offset: 2px; }
-.quick-switcher-pr-tooltip-state { color: var(--muted-foreground); }
+.branch-pr-state[data-pr-state="draft"] { color: var(--muted-foreground); }
+.branch-pr-state[data-pr-state="merged"] { color: var(--primary); }
+.branch-pr-state[data-pr-state="closed"] { color: var(--destructive); }
+.branch-pr-state > svg { width: 14px; height: 14px; flex-shrink: 0; }
+.branch-pr-tooltip { display: grid; gap: 4px; line-height: 16px; text-wrap: wrap; }
+.branch-pr-tooltip-row { display: flex; align-items: flex-start; gap: 8px; }
+a.branch-pr-state:hover,
+.branch-pr-tooltip-row:hover { text-decoration: underline; text-underline-offset: 2px; }
+.branch-pr-tooltip-state { color: var(--muted-foreground); }
 .quick-switcher-option-age {
   flex-shrink: 0;
   min-width: 24px;

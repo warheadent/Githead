@@ -2,10 +2,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { gitCapabilities, type GitBranch } from "../shared/types";
+import { gitCapabilities, type GitBranch, type GitHubPullRequestAssociation, type RepoSummary } from "../shared/types";
 import { BranchManagementDialog, type BranchManagementDialogProps } from "./BranchManagementDialog";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  Reflect.deleteProperty(window, "githead");
+});
 
 const branches: GitBranch[] = [
   { name: "main", current: true, upstream: "origin/main" },
@@ -20,6 +23,8 @@ function renderDialog(overrides: Partial<BranchManagementDialogProps> = {}) {
     kind: "git",
     capabilities: gitCapabilities(),
     branches,
+    summary: null,
+    onOpenExternalUrl: vi.fn(),
     busy: false,
     onOpenChange: vi.fn(),
     onRename: vi.fn().mockResolvedValue(null),
@@ -30,6 +35,37 @@ function renderDialog(overrides: Partial<BranchManagementDialogProps> = {}) {
 }
 
 describe("BranchManagementDialog", () => {
+  it("shows each branch's pull requests and opens them", async () => {
+    const pullRequest = (number: number, state: string, headBranch: string): GitHubPullRequestAssociation => ({
+      number, title: `Title ${number}`, state, draft: false, url: `https://github.com/acme/app/pull/${number}`,
+      baseRepositoryFullName: "acme/app", headRepositoryFullName: "acme/app", headBranch, headSha: ""
+    });
+    const found: Record<string, GitHubPullRequestAssociation[]> = {
+      feature: [pullRequest(7, "merged", "feature")],
+      release: [pullRequest(8, "closed", "release"), pullRequest(9, "open", "release")]
+    };
+    const getGitHubBranchPullRequests = vi.fn(async ({ branches: names }: { branches: string[] }) => ({
+      ok: true, rateLimit: null, data: names.map((branch) => ({ branch, pullRequests: found[branch] ?? [] }))
+    }));
+    Object.defineProperty(window, "githead", { configurable: true, value: { getGitHubBranchPullRequests, cancelGitHubRequest: vi.fn(async () => undefined) } });
+    const { props } = renderDialog({ summary: {
+      isValid: true, branches, remoteBranches: [], defaultRemoteBranch: null,
+      remotes: [{ name: "origin", url: "https://github.com/acme/app.git", direction: "fetch" }],
+      githubRepository: { owner: "acme", name: "app", fullName: "acme/app", webUrl: "" }
+    } as unknown as RepoSummary });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open pull request #7 merged" }));
+    expect(props.onOpenExternalUrl).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/7");
+
+    const several = screen.getByRole("button", { name: "2 pull requests for release" });
+    expect(several.textContent).toBe("#9+1");
+    fireEvent.keyDown(several, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /#8/ }));
+    expect(props.onOpenExternalUrl).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/8");
+    expect(props.onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByRole("listitem", { name: "main" }).textContent).not.toContain("#");
+  });
+
   it("renames inline while keeping the rest of the list in place", async () => {
     const { props } = renderDialog();
 
