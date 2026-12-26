@@ -646,7 +646,7 @@ describe("App", () => {
           createRepoSyncStatus({ repoPath: path, behind: path === otherRepos[0] ? 2 : 0 })));
         now.mockReturnValue(1_300_000);
         await refocus();
-        screen.getByRole("button", { name: /^Repository group: Tools, other repositories have commits to pull$/ });
+        screen.getByRole("button", { name: "Switch repository: Githead, other repositories in Tools have commits to pull" });
         expect(syncRequests().slice(syncScans)).toContainEqual([repoPath, otherRepos[0]]);
         expect(syncRequests().slice(syncScans).flat()).not.toContain(otherRepos[1]);
         expect(groupRequests().slice(groupScans).flat()).toEqual([repoPath]);

@@ -99,7 +99,7 @@ export interface RepositoryHeaderProps {
   displayName: string;
   /** The open repository's group. Null leaves the group out of the header. */
   repositoryGroup?: OpenRepositoryGroup | null;
-  /** Runs when the group menu opens, for example to refresh sync counts. */
+  /** Runs when the repository switcher's group menu opens, for example to refresh sync counts. */
   onOpenRepositoryGroup?: () => void;
   onSelectGroupRepository?: (item: RepositoryRowItem) => void;
   onOrganizeRepositories?: () => void;
@@ -212,9 +212,13 @@ export const RepositoryHeader = memo(function RepositoryHeader({
       <RepoSwitcher
         repoPath={repoPath}
         displayName={displayName}
+        group={repositoryGroup}
         buttonRef={repoSwitcherRef}
         renderMenuItems={renderRepositoryMenuItems}
-        onOpen={() => onOpenSwitcher("all")}
+        onOpenGroup={onOpenRepositoryGroup}
+        onSelectGroupRepository={onSelectGroupRepository}
+        onShowAll={() => onOpenSwitcher("all")}
+        onOrganize={onOrganizeRepositories}
       />
     </div>
   );
@@ -226,13 +230,7 @@ export const RepositoryHeader = memo(function RepositoryHeader({
         <nav className="repository-header-left" aria-label="Workspace navigation" data-grouped={repositoryGroup ? "true" : undefined}>
           {repositoryGroup ? (
             <>
-              <RepositoryGroupMenu
-                group={repositoryGroup}
-                onOpen={onOpenRepositoryGroup}
-                onSelect={onSelectGroupRepository}
-                onShowAll={() => onOpenSwitcher("all")}
-                onOrganize={onOrganizeRepositories}
-              />
+              <RepositoryGroupButton name={repositoryGroup.name} onOpen={() => onOpenSwitcher("all")} />
               <span className="header-separator repo-group-separator" aria-hidden="true">/</span>
             </>
           ) : null}
@@ -364,15 +362,97 @@ export function RepositoryTile({ className }: { className?: string }): ReactNode
   );
 }
 
-/** The open repository's group: a menu of the group's repositories, so related ones are two clicks away. */
+/** The open repository's group. It leads the path, so it opens the switcher on every group and repository. */
+function RepositoryGroupButton({ name, onOpen }: { name: string; onOpen: () => void }): ReactNode {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className="repo-group-switcher"
+      aria-label={`Repository group: ${name}`}
+      aria-haspopup="dialog"
+      onClick={onOpen}
+    >
+      <RepositoryTile />
+      <span className="repo-group-name">{name}</span>
+      <ChevronDown className="repo-switcher-chevron" />
+    </Button>
+  );
+}
+
+/** The open repository. In a group it opens a menu of the group's repositories; otherwise it opens the switcher. */
+function RepoSwitcher({
+  repoPath,
+  displayName,
+  group,
+  buttonRef,
+  renderMenuItems,
+  onOpenGroup,
+  onSelectGroupRepository,
+  onShowAll,
+  onOrganize
+}: {
+  repoPath: string;
+  displayName: string;
+  group: OpenRepositoryGroup | null;
+  buttonRef: Ref<HTMLButtonElement> | undefined;
+  renderMenuItems: (() => ReactNode) | undefined;
+  onOpenGroup: (() => void) | undefined;
+  onSelectGroupRepository: ((item: RepositoryRowItem) => void) | undefined;
+  onShowAll: () => void;
+  onOrganize: (() => void) | undefined;
+}): ReactNode {
+  const button = (
+    <Button
+      ref={buttonRef}
+      type="button"
+      variant="ghost"
+      className="repo-switcher"
+      aria-label={`Switch repository: ${displayName}${group?.hasIncoming ? `, other repositories in ${group.name} have commits to pull` : ""}`}
+      {...(group ? {} : { "aria-haspopup": "dialog" as const, onClick: onShowAll })}
+    >
+      <RepositoryTile />
+      <span className="repo-switcher-name">{displayName}</span>
+      {group?.hasIncoming ? <span className="repo-group-dot" aria-hidden="true" /> : null}
+      <ChevronDown className="repo-switcher-chevron" />
+    </Button>
+  );
+  const contextTrigger = renderMenuItems ? <ContextMenuTrigger asChild>{button}</ContextMenuTrigger> : button;
+  // The dropdown trigger is the outer one, so the button's data-state follows the group menu.
+  const trigger = group ? (
+    <RepositoryGroupMenu
+      group={group}
+      trigger={contextTrigger}
+      onOpen={onOpenGroup}
+      onSelect={onSelectGroupRepository}
+      onShowAll={onShowAll}
+      onOrganize={onOrganize}
+    />
+  ) : contextTrigger;
+
+  return renderMenuItems ? (
+    <ContextMenu>
+      {trigger}
+      <ContextMenuContent className="w-72">
+        <ContextMenuLabel className="repo-recent-menu-path">{repoPath}</ContextMenuLabel>
+        <ContextMenuSeparator />
+        {renderMenuItems()}
+      </ContextMenuContent>
+    </ContextMenu>
+  ) : trigger;
+}
+
+/** A menu of the open group's repositories, so related ones are two clicks away. */
 function RepositoryGroupMenu({
   group,
+  trigger,
   onOpen,
   onSelect,
   onShowAll,
   onOrganize
 }: {
   group: OpenRepositoryGroup;
+  trigger: ReactNode;
   onOpen: (() => void) | undefined;
   onSelect: ((item: RepositoryRowItem) => void) | undefined;
   onShowAll: () => void;
@@ -384,20 +464,7 @@ function RepositoryGroupMenu({
   const blockedReason = group.items.every((item) => item.disabled) ? group.items[0]?.disabledReason : undefined;
   return (
     <DropdownMenu onOpenChange={(open) => { if (open) onOpen?.(); }}>
-      <DropdownMenuTrigger asChild>
-        <Button
-          ref={triggerRef}
-          type="button"
-          variant="ghost"
-          className="repo-group-switcher"
-          aria-label={`Repository group: ${group.name}${group.hasIncoming ? ", other repositories have commits to pull" : ""}`}
-        >
-          <RepositoryTile />
-          <span className="repo-group-name">{group.name}</span>
-          {group.hasIncoming ? <span className="repo-group-dot" aria-hidden="true" /> : null}
-          <ChevronDown className="repo-switcher-chevron" />
-        </Button>
-      </DropdownMenuTrigger>
+      <DropdownMenuTrigger ref={triggerRef} asChild>{trigger}</DropdownMenuTrigger>
       <DropdownMenuContent
         align="start"
         className="w-72"
@@ -446,47 +513,6 @@ function RepositoryGroupMenu({
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
-
-function RepoSwitcher({
-  repoPath,
-  displayName,
-  buttonRef,
-  renderMenuItems,
-  onOpen
-}: {
-  repoPath: string;
-  displayName: string;
-  buttonRef: Ref<HTMLButtonElement> | undefined;
-  renderMenuItems: (() => ReactNode) | undefined;
-  onOpen: () => void;
-}): ReactNode {
-  const button = (
-    <Button
-      ref={buttonRef}
-      type="button"
-      variant="ghost"
-      className="repo-switcher"
-      aria-label={`Switch repository: ${displayName}`}
-      aria-haspopup="dialog"
-      onClick={onOpen}
-    >
-      <RepositoryTile />
-      <span className="repo-switcher-name">{displayName}</span>
-      <ChevronDown className="repo-switcher-chevron" />
-    </Button>
-  );
-
-  return renderMenuItems ? (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
-      <ContextMenuContent className="w-72">
-        <ContextMenuLabel className="repo-recent-menu-path">{repoPath}</ContextMenuLabel>
-        <ContextMenuSeparator />
-        {renderMenuItems()}
-      </ContextMenuContent>
-    </ContextMenu>
-  ) : button;
 }
 
 function BranchPill({
