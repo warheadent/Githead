@@ -242,22 +242,35 @@ describe("Repository organization", () => {
     const user = userEvent.setup();
     render(<App />);
     await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("button", { name: /^Repository group: Tools/ }));
+    await user.click(screen.getByRole("button", { name: /^Switch repository: / }));
     const menu = within(await screen.findByRole("menu"));
     expect(menu.queryByRole("menuitem", { name: optionPattern(other) })).toBeNull();
     await user.click(menu.getByRole("menuitem", { name: optionPattern(third) }));
     await waitFor(() => expect(githead.addRepoRecent).toHaveBeenCalledWith({ repoPath: third }));
   });
 
-  it("returns focus to the group after Show all repositories opens the switcher", async () => {
+  it("returns focus to the repository after Show all repositories opens the switcher", async () => {
     window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, toolsOrganization());
     const user = userEvent.setup();
     render(<App />);
     await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("button", { name: /^Repository group: Tools/ }));
+    await user.click(screen.getByRole("button", { name: /^Switch repository: / }));
     await user.click(await screen.findByRole("menuitem", { name: /^Show all repositories/ }));
     await screen.findByRole("dialog", { name: "Quick switcher" });
     await closeQuickSwitcher(user);
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Repository group: Tools/ })));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Switch repository: / })));
+  });
+
+  it("opens the switcher on every group from the group in the header", async () => {
+    window.localStorage.setItem(REPOSITORY_ORGANIZATION_KEY, toolsOrganization());
+    const user = userEvent.setup();
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("button", { name: "Repository group: Tools" }));
+    await screen.findByRole("dialog", { name: "Quick switcher" });
+    expect(repositories().getByRole("group", { name: "Tools" })).toBeTruthy();
+    expect(switchLabels(within(repositories().getByRole("group", { name: "Ungrouped" })))).toEqual([`Switch to ${other}`]);
+    await closeQuickSwitcher(user);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Repository group: Tools" })));
   });
 });

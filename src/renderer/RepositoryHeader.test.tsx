@@ -267,6 +267,19 @@ describe("RepositoryHeader", () => {
       expect(onSettings).toHaveBeenCalledOnce();
     });
 
+    it("keeps the context menu on a grouped repository and marks incoming commits in its group", async () => {
+      renderHeader({
+        repositoryGroup: { name: "Tools", items: [], hasIncoming: true },
+        renderRepositoryMenuItems: () => <ContextMenuItem>Repository settings…</ContextMenuItem>
+      });
+
+      const switcher = screen.getByRole("button", { name: "Switch repository: Githead, other repositories in Tools have commits to pull" });
+      expect(switcher.getAttribute("aria-haspopup")).toBe("menu");
+      fireEvent.contextMenu(switcher);
+      expect(await screen.findByRole("menuitem", { name: "Repository settings…" })).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: /^Show all repositories/ })).toBeNull();
+    });
+
     it("anchors the add-repository popover below the switcher and returns focus to it", async () => {
       const user = userEvent.setup();
       render(<AnchoredHeader />);

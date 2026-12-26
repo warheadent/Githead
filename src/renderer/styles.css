@@ -1697,7 +1697,7 @@ textarea,
   }
 }
 
-/* The group is the first part of the path to go; its repositories stay reachable from the quick switcher. */
+/* The group is the first part of the path to go; the repository switcher still lists its repositories. */
 @container repository-header-nav (max-width: 380px) {
   .repo-group-switcher,
   .repo-group-separator {
