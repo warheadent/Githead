@@ -1037,6 +1037,11 @@ textarea,
   display: none;
 }
 
+/* Without the tile, the name needs the inset that text has in other buttons. */
+.repository-header-left[data-grouped="true"] .repo-switcher {
+  padding-left: 8px;
+}
+
 .branch-pill {
   min-width: 0;
   flex-shrink: 1;
@@ -1706,6 +1711,10 @@ textarea,
 
   .repository-header-left[data-grouped="true"] .repo-switcher .repo-switcher-tile {
     display: inline-grid;
+  }
+
+  .repository-header-left[data-grouped="true"] .repo-switcher {
+    padding-left: 4px;
   }
 }
 
