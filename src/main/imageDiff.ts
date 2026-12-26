@@ -30,6 +30,11 @@ export function isPreviewableRasterImagePath(filePath: string): boolean {
   return isPreviewableImagePath(filePath) && !isSvgPath(filePath);
 }
 
+/** For images without a reliable file name, such as downloads. */
+export function detectImageMime(bytes: Uint8Array): string | null {
+  return detectMime(bytes) ?? detectSvgMime(bytes);
+}
+
 export function imageVersionFromBytes(filePath: string, bytes: Uint8Array): ImageReadResult {
   if (bytes.byteLength > IMAGE_PREVIEW_LIMIT) return { kind: "oversized" };
   const expected = EXTENSION_MIME.get(path.extname(filePath).toLowerCase());

@@ -1,5 +1,5 @@
 import GithubSlugger from "github-slugger";
-import type { Root as MarkdownRoot, Nodes as MarkdownNode } from "mdast";
+import type { Image, Root as MarkdownRoot, Nodes as MarkdownNode, RootContent } from "mdast";
 import type { Root, Element, Nodes } from "hast";
 
 export interface MarkdownHeading { id: string; text: string; depth: number }
@@ -28,6 +28,32 @@ export function remarkAlerts() {
     }
     visit(tree);
   };
+}
+
+/** Keeps the images in raw HTML, which is how GitHub inserts a pasted screenshot. All other HTML is still skipped. */
+export function remarkHtmlImages() {
+  return (tree: MarkdownRoot): void => {
+    function visit(node: MarkdownNode): void {
+      if (!("children" in node)) return;
+      node.children = (node.children as RootContent[]).flatMap((child) => child.type === "html" ? htmlImages(child.value) : [child]) as typeof node.children;
+      node.children.forEach(visit);
+    }
+    visit(tree);
+  };
+}
+
+function htmlImages(html: string): Image[] {
+  if (!/<img\s/i.test(html)) return [];
+  // A parsed document is inert: it runs no scripts and loads no images.
+  const images = new DOMParser().parseFromString(html, "text/html").querySelectorAll("img[src]");
+  return Array.from(images, (image) => {
+    const hProperties: Record<string, string> = {};
+    for (const name of ["width", "height"]) {
+      const value = image.getAttribute(name);
+      if (value) hProperties[name] = value;
+    }
+    return { type: "image", url: image.getAttribute("src") ?? "", alt: image.getAttribute("alt") ?? "", data: { hProperties } };
+  });
 }
 
 export function rehypeMarkdownNavigation(options: { prefix: string; headings: MarkdownHeading[] }) {

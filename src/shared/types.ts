@@ -891,6 +891,10 @@ export interface GitHubIssueDetailRequest extends GitHubRepositoryRequest {
   number: number;
 }
 
+export interface GitHubImageRequest extends GitHubRepositoryRequest {
+  url: string;
+}
+
 export interface GitHubPullRequestReviewRequest extends GitHubRepositoryRequest {
   number: number;
   body?: string;
@@ -2896,6 +2900,7 @@ export interface GitheadApi {
   getGitHubPullRequests(request: GitHubPullRequestsRequest): Promise<GitHubOperationResult<GitHubPage<GitHubPullRequest>>>;
   getGitHubPullRequestDetail(request: GitHubPullRequestDetailRequest): Promise<GitHubOperationResult<GitHubPullRequestDetail>>;
   getGitHubIssueDetail(request: GitHubIssueDetailRequest): Promise<GitHubOperationResult<GitHubIssueDetail>>;
+  getGitHubImage(request: GitHubImageRequest): Promise<GitHubOperationResult<GitImageVersion>>;
   approveGitHubPullRequest(request: CoordinatedRequest<GitHubPullRequestReviewRequest>): Promise<GitHubOperationResult<GitHubMutationResult>>;
   commentOnGitHubItem(request: CoordinatedRequest<GitHubItemCommentRequest>): Promise<GitHubOperationResult<GitHubMutationResult>>;
   mergeGitHubPullRequest(request: CoordinatedRequest<GitHubPullRequestMergeRequest>): Promise<GitHubOperationResult<GitHubMutationResult>>;

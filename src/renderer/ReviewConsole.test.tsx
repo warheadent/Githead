@@ -31,6 +31,50 @@ function renderConsole(overrides: Partial<React.ComponentProps<typeof ReviewCons
 }
 
 describe("ReviewConsole", () => {
+  describe("images", () => {
+    const url = "https://github.com/user-attachments/assets/00000000-0000-4000-8000-000000000001";
+    const show = (body: string): void => {
+      vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", body }), rateLimit: null });
+      renderConsole();
+    };
+
+    it("shows images from pasted HTML and skips the rest of the HTML", async () => {
+      show(`Intro <img width="320" alt="Inline" src="${url}" /> text\n\n<table><tr><td><img alt="Block" src="https://example.test/b.png" onerror="alert(1)"></td></tr></table>\n\n<!-- <img alt="Hidden" src="https://example.test/c.png"> -->\n\n<img alt="Unsafe" src="javascript:alert(1)">`);
+      const inline = await screen.findByRole("img", { name: "Inline" });
+      expect([inline.getAttribute("src"), inline.getAttribute("width")]).toEqual([url, "320"]);
+      const block = screen.getByRole("img", { name: "Block" });
+      expect(block.getAttribute("onerror")).toBeNull();
+      expect(document.querySelector(".markdown-preview table")).toBeNull();
+      expect(screen.queryByRole("img", { name: "Hidden" })).toBeNull();
+      expect(screen.queryByRole("img", { name: "Unsafe" })).toBeNull();
+    });
+
+    it("loads a private attachment with the connected account after the direct load fails", async () => {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+      vi.mocked(githead.getGitHubImage).mockResolvedValue({ ok: true, data: { mimeType: "image/png", data: new Uint8Array([1]), byteLength: 1 }, rateLimit: null });
+      show(`![Shot](${url})`);
+      const direct = await screen.findByRole("img", { name: "Shot" });
+      expect(githead.getGitHubImage).not.toHaveBeenCalled();
+      fireEvent.error(direct);
+      await waitFor(() => expect(screen.getByRole("img", { name: "Shot" }).getAttribute("src")).toBe("blob:attachment"));
+      expect(githead.getGitHubImage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ repoPath, url }));
+      fireEvent.error(screen.getByRole("img", { name: "Shot" }));
+      expect(screen.getByText("Shot: Unable to display image.")).toBeTruthy();
+      expect(githead.getGitHubImage).toHaveBeenCalledOnce();
+    });
+
+    it("explains why a private attachment could not load, and never sends other hosts to GitHub", async () => {
+      vi.mocked(githead.getGitHubImage).mockResolvedValue({ ok: false, error: { kind: "unexpected", message: "Not shared.", retryable: false, retryAfterAt: null, outcomeUnknown: false, source: "combined", rateLimit: null } });
+      show(`![Shot](${url})\n\n![Other](https://example.test/a.png)`);
+      fireEvent.error(await screen.findByRole("img", { name: "Shot" }));
+      expect(await screen.findByText("Shot: Not shared.")).toBeTruthy();
+      fireEvent.error(screen.getByRole("img", { name: "Other" }));
+      expect(screen.getByText("Other: Unable to display image.")).toBeTruthy();
+      expect(githead.getGitHubImage).toHaveBeenCalledOnce();
+    });
+  });
+
   it("rechecks merge availability when details change during confirmation", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getGitHubPullRequestDetail)

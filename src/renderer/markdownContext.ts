@@ -11,5 +11,7 @@ export interface MarkdownRepository {
 
 export const MarkdownContext = createContext<{
   repository?: MarkdownRepository | undefined;
+  /** Set for text written on GitHub. Its private images load with this repository's account. */
+  githubRepoPath?: string | undefined;
   onAnchor: (fragment: string) => void;
 }>({ onAnchor: () => undefined });

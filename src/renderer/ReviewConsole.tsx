@@ -225,7 +225,7 @@ export function ReviewConsole({
           {/* One element for the preview and the details, so the description keeps its scroll position and text selection. */}
           {pullRequestDetail || preview ? (
             <TabsContent key={itemKey} value="overview" className="review-console-tab-content">
-              <PullRequestOverview detail={pullRequestDetail} preview={preview} loadFailed={detail.status === "error"} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
+              <PullRequestOverview repoPath={repoPath} detail={pullRequestDetail} preview={preview} loadFailed={detail.status === "error"} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} />
             </TabsContent>
           ) : null}
           {preview && activeTab === "overview" ? <GitHubDetailStatus detail={detail} preview /> : null}
@@ -240,7 +240,7 @@ export function ReviewConsole({
       ) : (
         <div className="review-console-tabs">
           <GitHubDetailStatus detail={detail} />
-          {issueDetail ? <IssueOverview detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
+          {issueDetail ? <IssueOverview repoPath={repoPath} detail={issueDetail} itemKey={itemKey} commentRef={commentRef} commentDraftRef={commentDraftRef} clearCommentDraftRef={clearCommentDraftRef} commentFormId={commentFormId} commentBusy={mutation.kind === "comment"} onSubmitComment={submitComment} onOpenExternalUrl={onOpenExternalUrl} /> : null}
         </div>
       )}
 
@@ -290,7 +290,8 @@ export function ReviewConsole({
   );
 }
 
-const PullRequestOverview = memo(function PullRequestOverview({ detail, preview, loadFailed, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentBusy, onSubmitComment }: {
+const PullRequestOverview = memo(function PullRequestOverview({ repoPath, detail, preview, loadFailed, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentBusy, onSubmitComment }: {
+  repoPath: string;
   detail: GitHubPullRequestDetail | null;
   /** Shown until the details load. */
   preview: GitHubPullRequestPreview | null;
@@ -312,18 +313,18 @@ const PullRequestOverview = memo(function PullRequestOverview({ detail, preview,
       <main className="review-console-thread">
         {description ? <article className="review-console-description">
           <PersonHeader user={description.author} date={description.createdAt} />
-          <Markdown text={description.body || "No description provided."} />
+          <Markdown repoPath={repoPath} text={description.body || "No description provided."} />
         </article> : null}
         {timeline.map((entry) => entry.type === "comment" ? (
           <article className="review-console-timeline-entry" key={`comment-${entry.value.id}`}>
             <PersonHeader user={entry.value.author} date={entry.value.createdAt} />
             {entry.value.kind === "review" && entry.value.path ? <p className="review-console-context"><FileCode2 />{entry.value.path}{entry.value.line ? ` · line ${entry.value.line}` : ""}</p> : null}
-            <Markdown text={entry.value.body || "No comment body."} />
+            <Markdown repoPath={repoPath} text={entry.value.body || "No comment body."} />
           </article>
         ) : (
           <article className={`review-console-review-event is-${entry.value.state}`} key={`review-${entry.value.id}`}>
             {entry.value.state === "approved" ? <CheckCircle2 /> : entry.value.state === "changes_requested" ? <XCircle /> : <MessageSquare />}
-            <div><strong>{entry.value.author.login}</strong> {formatReviewState(entry.value.state)}<span>{formatDateTime(entry.value.submittedAt)}</span>{entry.value.body ? <Markdown text={entry.value.body} /> : null}</div>
+            <div><strong>{entry.value.author.login}</strong> {formatReviewState(entry.value.state)}<span>{formatDateTime(entry.value.submittedAt)}</span>{entry.value.body ? <Markdown repoPath={repoPath} text={entry.value.body} /> : null}</div>
           </article>
         ))}
         {detail ? <CommentComposer key={itemKey} itemKey={itemKey} inputRef={commentRef} draftRef={commentDraftRef} clearDraftRef={clearCommentDraftRef} busy={commentBusy} onSubmit={onSubmitComment} /> : null}
@@ -411,7 +412,8 @@ const CommitsTab = memo(function CommitsTab({ detail }: { detail: GitHubPullRequ
   return <div className="review-console-commits">{detail.commits.length ? detail.commits.map((commit) => <article key={commit.sha}><GitCommitHorizontal /><div><strong>{commit.message || "Untitled commit"}</strong><span>{commit.author} committed {formatDateTime(commit.authoredAt)}</span></div><code>{commit.shortSha}</code></article>) : <p className="review-console-empty">No commits were returned.</p>}</div>;
 });
 
-const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
+const IssueOverview = memo(function IssueOverview({ repoPath, detail, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentFormId, commentBusy, onSubmitComment, onOpenExternalUrl }: {
+  repoPath: string;
   detail: GitHubIssueDetail;
   itemKey: string;
   commentRef: React.RefObject<HTMLTextAreaElement | null>;
@@ -425,13 +427,13 @@ const IssueOverview = memo(function IssueOverview({ detail, itemKey, commentRef,
   return (
     <div className="github-detail-body review-console-overview review-console-issue-overview">
       <main className="review-console-thread">
-        <article className="review-console-description"><PersonHeader user={detail.author} date={detail.createdAt} /><Markdown text={detail.body || "No description provided."} /></article>
+        <article className="review-console-description"><PersonHeader user={detail.author} date={detail.createdAt} /><Markdown repoPath={repoPath} text={detail.body || "No description provided."} /></article>
         <div className="github-section-heading review-console-activity-heading">
           <h3>Activity</h3>
           <span aria-hidden="true">·</span>
           <span>{detail.comments.length} {detail.comments.length === 1 ? "comment" : "comments"}</span>
         </div>
-        {detail.comments.map((commentEntry) => <article className="review-console-timeline-entry" key={commentEntry.id}><PersonHeader user={commentEntry.author} date={commentEntry.createdAt} /><Markdown text={commentEntry.body || "No comment body."} /></article>)}
+        {detail.comments.map((commentEntry) => <article className="review-console-timeline-entry" key={commentEntry.id}><PersonHeader user={commentEntry.author} date={commentEntry.createdAt} /><Markdown repoPath={repoPath} text={commentEntry.body || "No comment body."} /></article>)}
         <CommentComposer key={itemKey} itemKey={itemKey} formId={commentFormId} inputRef={commentRef} draftRef={commentDraftRef} clearDraftRef={clearCommentDraftRef} busy={commentBusy} submitInFooter onSubmit={onSubmitComment} />
       </main>
       <FactsSidebar label="Issue metadata" heading="Issue details">
@@ -526,8 +528,8 @@ const PersonHeader = memo(function PersonHeader({ user, date }: { user: GitHubUs
   return <header className="review-console-person">{user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : <span aria-hidden="true"><UserRound /></span>}<div><strong>{user.login}</strong><time dateTime={date}>{formatDateTime(date)}</time></div></header>;
 });
 
-const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-  return <div className="review-console-markdown"><Suspense fallback={<p>Loading Markdown…</p>}><MarkdownPreview text={text} /></Suspense></div>;
+const Markdown = memo(function Markdown({ text, repoPath }: { text: string; repoPath: string }): ReactNode {
+  return <div className="review-console-markdown"><Suspense fallback={<p>Loading Markdown…</p>}><MarkdownPreview text={text} githubRepoPath={repoPath} /></Suspense></div>;
 });
 
 function getStateTone(state: string): StateBadgeTone {

@@ -92,6 +92,7 @@ import type {
   GitHubFailure,
   GitHubOperationResult,
   GitHubPullRequestDetailRequest,
+  GitHubImageRequest,
   GitHubIssueDetailRequest,
   GitHubPullRequestReviewRequest,
   GitHubItemCommentRequest,
@@ -787,6 +788,8 @@ ipcMain.handle(IPC_CHANNELS.getGitHubPullRequestDetail, (event, request: GitHubP
   handleGitHubRead(event, request, (signal) => getGitHubService().getPullRequestDetail(request, signal)));
 ipcMain.handle(IPC_CHANNELS.getGitHubIssueDetail, (event, request: GitHubIssueDetailRequest) =>
   handleGitHubRead(event, request, (signal) => getGitHubService().getIssueDetail(request, signal)));
+ipcMain.handle(IPC_CHANNELS.getGitHubImage, (event, request: GitHubImageRequest) =>
+  handleGitHubRead(event, request, (signal) => getGitHubService().getImage(request, signal)));
 ipcMain.handle(IPC_CHANNELS.getGitHubBranchPullRequests, (event, request: GitHubBranchPullRequestsRequest) =>
   handleGitHubRead(event, request, (signal) => getGitHubService().getBranchPullRequests(request, signal)));
 ipcMain.handle(IPC_CHANNELS.getGitHubHistoryInsights, (event, request: GitHubHistoryInsightsRequest) =>

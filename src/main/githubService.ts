@@ -8,6 +8,7 @@ import type {
   GitHubIssue,
   GitHubIssueDetail,
   GitHubIssueDetailRequest,
+  GitHubImageRequest,
   GitHubIssueTemplates,
   GitHubItemCommentRequest,
   GitHubIssuesRequest,
@@ -41,13 +42,16 @@ import type {
   GitHubWorkflowRunsRequest,
   GitHubWorkflowAnalytics,
   GitHubWorkflowAnalyticsRequest,
-  GitHubViewer
+  GitHubViewer,
+  GitImageVersion
 } from "../shared/types";
 import { GitHubAuthTimeoutError, GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { emptyGitHubIssueTemplates, parseGitHubIssueTemplate, parseGitHubIssueTemplateConfig } from "./githubIssueTemplates";
 import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath, hasIssueSearchFilters, hasPullRequestSearchFilters } from "./githubQuery";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
+import { isGitHubAttachmentUrl, parseGitHubFileUrl } from "../shared/markdownLinks";
+import { detectImageMime, IMAGE_PREVIEW_LIMIT } from "./imageDiff";
 import { mapWithConcurrency } from "./asyncMap";
 import { GitHubHistoryInsightsCache, HISTORY_INSIGHTS_VOLATILE_TTL_MS } from "./githubHistoryInsightsCache";
 import { GitHubBranchPullRequestsCache } from "./githubBranchPullRequestsCache";
@@ -313,6 +317,9 @@ export class GitHubService {
   }
   async getIssueDetail(request: GitHubIssueDetailRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubIssueDetail>> {
     return this.read(() => this.getIssueDetailData(request, signal));
+  }
+  async getImage(request: GitHubImageRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitImageVersion>> {
+    return this.read(() => this.getImageData(request, signal));
   }
   async approvePullRequest(request: GitHubPullRequestReviewRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubMutationResult>> {
     return this.mutate(() => this.approvePullRequestData(request, signal));
@@ -610,6 +617,39 @@ export class GitHubService {
     if (!search && page === 1 && rawItems.length < PULL_REQUEST_LIMIT) this.observeCount(repository, "pullRequests", pullRequests.length);
     const totalCount = search && Number.isFinite((response as GitHubApiSearchResponse).total_count) ? Number((response as GitHubApiSearchResponse).total_count) : null;
     return { items: pullRequests, page, nextPage: search ? (page * PULL_REQUEST_LIMIT < (totalCount ?? 0) ? page + 1 : null) : getNextPage(headers, page, rawItems.length, PULL_REQUEST_LIMIT), totalCount };
+  }
+
+  private async getImageData(request: GitHubImageRequest, signal?: AbortSignal): Promise<GitImageVersion> {
+    const signedUrl = await this.getSignedImageUrl(request, signal);
+    if (!signedUrl) throw new Error("GitHub did not share this image with the connected account.");
+    const data = await this.client.downloadSignedUrl(signedUrl, IMAGE_PREVIEW_LIMIT, signal);
+    const mimeType = detectImageMime(data);
+    if (!mimeType) throw new Error("The file does not contain a supported image.");
+    return { mimeType, data, byteLength: data.byteLength };
+  }
+
+  private async getSignedImageUrl({ url, repoPath }: GitHubImageRequest, signal?: AbortSignal): Promise<string | undefined> {
+    const file = parseGitHubFileUrl(url);
+    if (file) {
+      const { owner, name } = file;
+      const fullName = `${owner}/${name}`;
+      const { payload } = await this.client.requestJson<{ download_url?: string | null }>(
+        { owner, name, fullName, webUrl: `https://github.com/${fullName}` },
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/contents/${file.path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(file.ref)}`,
+        signal ? { signal } : {}
+      );
+      return payload.download_url?.startsWith("https://raw.githubusercontent.com/") ? payload.download_url : undefined;
+    }
+    if (!isGitHubAttachmentUrl(url)) throw new Error("Only images hosted on GitHub can be loaded.");
+    const repository = await this.getRepository(repoPath);
+    // The API has no attachment endpoint, but the Markdown it renders contains a short-lived signed URL for each one.
+    const { payload: html } = await this.client.requestJson<string>(repository, "/markdown", {
+      method: "POST",
+      body: { text: `![](${url})`, mode: "gfm", context: repository.fullName },
+      responseType: "text",
+      ...(signal ? { signal } : {})
+    });
+    return /<img src="(https:\/\/private-user-images\.githubusercontent\.com\/[^"]+)"/.exec(html)?.[1]?.replaceAll("&amp;", "&");
   }
 
   private async getPullRequestDetailData(request: GitHubPullRequestDetailRequest, signal?: AbortSignal): Promise<GitHubPullRequestDetail> {

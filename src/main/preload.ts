@@ -77,6 +77,7 @@ import type {
   GitHubPullRequestMergeRequest,
   GitHubPullRequestReviewRequest,
   GitHubItemCommentRequest,
+  GitHubImageRequest,
   GitHubIssueDetailRequest,
   GitHubIssuesRequest,
   GitHubBranchPullRequestsRequest,
@@ -216,6 +217,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.getGitHubPullRequestDetail, request) as ReturnType<GitheadApi["getGitHubPullRequestDetail"]>,
   getGitHubIssueDetail: (request: GitHubIssueDetailRequest) =>
     ipcRenderer.invoke(IPC_CHANNELS.getGitHubIssueDetail, request) as ReturnType<GitheadApi["getGitHubIssueDetail"]>,
+  getGitHubImage: (request: GitHubImageRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getGitHubImage, request) as ReturnType<GitheadApi["getGitHubImage"]>,
   approveGitHubPullRequest: (request: CoordinatedRequest<GitHubPullRequestReviewRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.approveGitHubPullRequest, request) as ReturnType<GitheadApi["approveGitHubPullRequest"]>,
   commentOnGitHubItem: (request: CoordinatedRequest<GitHubItemCommentRequest>) =>

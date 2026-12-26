@@ -8,6 +8,8 @@ const GITHUB_API_VERSION = "2022-11-28";
 export interface GitHubClientRequest {
   method?: "GET" | "POST" | "PUT";
   body?: unknown;
+  /** "text" returns a successful response as an unparsed string. The default is "json". */
+  responseType?: "json" | "text";
   cache?: {
     mode: "conditional" | "none";
     maxAgeMs?: number;
@@ -24,6 +26,8 @@ export interface GitHubClientResponse<T> {
 
 export interface GitHubApiClient {
   requestJson<T>(repository: GitHubRepository, path: string, request?: GitHubClientRequest): Promise<GitHubClientResponse<T>>;
+  /** Downloads a pre-signed URL. Credentials are never sent, because the host is not the GitHub API. */
+  downloadSignedUrl(url: string, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array>;
   invalidateRepository(repository: GitHubRepository): void;
   /**
    * Changes whenever the active credentials change (sign-in, sign-out, account switch, or a rejected
@@ -92,6 +96,7 @@ export interface DefaultGitHubClientOptions {
   authTimeoutMs?: number;
   requestTimeoutMs?: number;
   mutationTimeoutMs?: number;
+  downloadTimeoutMs?: number;
   maxCacheEntries?: number;
   maxCachePayloadBytes?: number;
   maxInFlightRequests?: number;
@@ -109,6 +114,7 @@ export class DefaultGitHubClient implements GitHubClient {
   private readonly authTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly mutationTimeoutMs: number;
+  private readonly downloadTimeoutMs: number;
   private readonly maxCacheEntries: number;
   private readonly maxCachePayloadBytes: number;
   private readonly maxInFlightRequests: number;
@@ -124,6 +130,7 @@ export class DefaultGitHubClient implements GitHubClient {
     this.authTimeoutMs = options.authTimeoutMs ?? 5_000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
     this.mutationTimeoutMs = options.mutationTimeoutMs ?? 20_000;
+    this.downloadTimeoutMs = options.downloadTimeoutMs ?? 60_000;
     this.maxCacheEntries = options.maxCacheEntries ?? 100;
     this.maxCachePayloadBytes = options.maxCachePayloadBytes ?? 1_000_000;
     this.maxInFlightRequests = options.maxInFlightRequests ?? 100;
@@ -154,6 +161,27 @@ export class DefaultGitHubClient implements GitHubClient {
     this.inFlight.set(key, operation as Promise<GitHubClientResponse<unknown>>);
     void operation.finally(() => this.inFlight.delete(key)).catch(() => undefined);
     return operation;
+  }
+
+  async downloadSignedUrl(url: string, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
+    const timeout = AbortSignal.timeout(this.downloadTimeoutMs);
+    const response = await this.fetchImpl(url, {
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`GitHub image download failed with status ${response.status}.`);
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    // Leaving the loop early cancels the rest of the download.
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > maxBytes) throw new Error("Image is larger than the 10 MiB preview limit.");
+      chunks.push(chunk);
+    }
+    return new Uint8Array(Buffer.concat(chunks));
   }
 
   invalidateRepository(repository: GitHubRepository): void {
@@ -315,7 +343,7 @@ export class DefaultGitHubClient implements GitHubClient {
       method,
       headers,
       ...(body === undefined ? {} : { body })
-    }, request.signal, method === "POST" ? this.mutationTimeoutMs : this.requestTimeoutMs, method === "GET" && !authRetried);
+    }, request.signal, method === "POST" ? this.mutationTimeoutMs : this.requestTimeoutMs, method === "GET" && !authRetried, request.responseType);
     const { response } = result;
     request.signal?.throwIfAborted();
 
@@ -359,7 +387,8 @@ export class DefaultGitHubClient implements GitHubClient {
     init: RequestInit,
     signal: AbortSignal | undefined,
     timeoutMs: number,
-    discardUnauthorizedBody: boolean
+    discardUnauthorizedBody: boolean,
+    responseType: "json" | "text" = "json"
   ): Promise<GitHubFetchResult> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(new Error("GitHub REST request timed out.")), timeoutMs);
@@ -382,7 +411,9 @@ export class DefaultGitHubClient implements GitHubClient {
         await cancelResponseBody(response, controller.signal);
         return { response, hasPayload: false };
       }
-      const payload = await parseJson(response, controller.signal, init.method !== undefined && init.method !== "GET");
+      const payload = responseType === "text" && response.ok
+        ? await readResponseBody(response, controller.signal)
+        : await parseJson(response, controller.signal, init.method !== undefined && init.method !== "GET");
       controller.signal.throwIfAborted();
       return { response, hasPayload: true, payload };
     } finally {
