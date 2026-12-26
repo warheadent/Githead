@@ -658,6 +658,48 @@ describe("App", () => {
     }
   });
 
+  it("links references in the commit title and lists only those the title does not show", async () => {
+    const user = userEvent.setup();
+    const commit = createCommit({ hash: "a".repeat(40), subject: "fix(header): even leading space (#149)" });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      githubRepository: { owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead" }
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash, {
+      subject: commit.subject,
+      body: "Fixes #12. See https://github.com/openai/githead/pull/149"
+    }));
+
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("tab", { name: /^History$/ }));
+
+    const detailsPanel = await screen.findByRole("region", { name: "Commit details" });
+    const heading = await within(detailsPanel).findByRole("heading", { name: /even leading space \(#149\)$/ });
+    await user.click(within(heading).getByRole("link", { name: "#149" }));
+    expect(githead.openExternalUrl).toHaveBeenCalledExactlyOnceWith({ url: "https://github.com/openai/githead/issues/149" });
+
+    const list = within(detailsPanel).getByLabelText("Linked issues and pull requests");
+    expect(within(list).getAllByRole("button").map((button) => button.textContent)).toEqual(["#12"]);
+  });
+
+  it("lists a reference that the commit title hides as its type", async () => {
+    const user = userEvent.setup();
+    const commit = createCommit({ hash: "a".repeat(40), subject: "GH-12: fix crash" });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      githubRepository: { owner: "openai", name: "githead", fullName: "openai/githead", webUrl: "https://github.com/openai/githead" }
+    }));
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([commit]);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(commit.hash, { subject: commit.subject, body: "" }));
+
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(screen.getByRole("tab", { name: /^History$/ }));
+
+    const list = await screen.findByLabelText("Linked issues and pull requests");
+    expect(within(list).getByRole("button", { name: "#12" })).toBeTruthy();
+  });
+
   it.each(["comfortable", "compact"])("shows pull requests and checks in %s rows only while their columns are checked", async (rowHeight) => {
     const user = userEvent.setup();
     const commit = createCommit({ hash: "a".repeat(40), subject: "feat: column visibility (#733)" });

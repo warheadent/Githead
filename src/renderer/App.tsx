@@ -251,7 +251,7 @@ import type {
 import { type DefaultCommitAction, DEFAULT_COMMIT_ACTIONS, AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT, requiresUpToDateUpstreamBeforeCommit, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
 import { hasFilePreview, isMarkdownPath, isMp4Path, isSvgPath } from "../shared/filePreview";
 import { parseCommitSubject, parseMergeSubject, splitPullRequestSuffix, type ParsedCommitSubject } from "../shared/commitSubject";
-import { parseGitHubReferences } from "../shared/githubReference";
+import { getGitHubReferenceKey, matchGitHubReferences, parseGitHubReferences } from "../shared/githubReference";
 import { ActivityLogPanel } from "./ActivityLogPanel";
 import { CommitPlanView } from "./CommitPlanView";
 import { ListDetailLayout } from "./ListDetailLayout";
@@ -14120,7 +14120,8 @@ function CommitSubject({
   showType = true,
   summarize = false,
   showPullRequest = true,
-  linkedPullRequests
+  linkedPullRequests,
+  renderText = (text) => text
 }: {
   subject: string;
   className: string;
@@ -14133,6 +14134,8 @@ function CommitSubject({
   showPullRequest?: boolean;
   /** Pull requests the row already links. The row badge names the first, so the subject skips only that number. */
   linkedPullRequests?: ReadonlyArray<{ number: number }> | undefined;
+  /** Renders the unsummarized subject text, for example to link its references. */
+  renderText?: (text: string) => ReactNode;
 }): ReactNode {
   const displaySubject = subject || "(no subject)";
   const pullRequestChip = (pullRequest: number | null): ReactNode => (
@@ -14156,7 +14159,7 @@ function CommitSubject({
   const parsedSubject = subject ? parseCommitSubject(subject) : null;
   const squash = summarize ? splitPullRequestSuffix(parsedSubject?.description ?? displaySubject) : null;
   if (!parsedSubject) {
-    if (squash?.pullRequest == null) return <span className={className}>{displaySubject}</span>;
+    if (squash?.pullRequest == null) return <span className={className}>{renderText(displaySubject)}</span>;
     return (
       <span className={`${className} is-conventional`}>
         {pullRequestChip(squash.pullRequest)}
@@ -14169,10 +14172,44 @@ function CommitSubject({
     <span className={`${className} is-conventional`}>
       {showType ? <CommitTypeBadge {...parsedSubject} /> : null}
       {pullRequestChip(squash?.pullRequest ?? null)}
-      {parsedSubject.scope ? <span className={scopeClassName}>{parsedSubject.scope}:</span> : null}
-      <span className={descriptionClassName}>{squash?.text ?? parsedSubject.description}</span>
+      {parsedSubject.scope ? <span className={scopeClassName}>{renderText(parsedSubject.scope)}:</span> : null}
+      <span className={descriptionClassName}>{squash?.text ?? renderText(parsedSubject.description)}</span>
     </span>
   );
+}
+
+/** Links the issues and pull requests that the text names, and leaves the text itself unchanged. */
+function GitHubReferenceText({
+  text,
+  repository,
+  onOpenExternalUrl
+}: {
+  text: string;
+  repository: GitHubRepository | null;
+  onOpenExternalUrl: (url: string) => void;
+}): ReactNode {
+  const parts: ReactNode[] = [];
+  let position = 0;
+  for (const { reference, start, end } of matchGitHubReferences(text, repository)) {
+    const url = reference.targetUrl;
+    if (!url) continue;
+    parts.push(
+      text.slice(position, start),
+      <a
+        key={start}
+        className="commit-link"
+        href={url}
+        onClick={(event) => {
+          event.preventDefault();
+          onOpenExternalUrl(url);
+        }}
+      >
+        {text.slice(start, end)}
+      </a>
+    );
+    position = end;
+  }
+  return <>{parts}{text.slice(position)}</>;
 }
 
 const COMMIT_FILE_ROW_HEIGHT = 32;
@@ -14241,10 +14278,15 @@ const CommitDetailsPanel = memo(function CommitDetailsPanel({
     () => (details ? parseCommitSubject(details.subject) : null),
     [details]
   );
-  const references = useMemo(
-    () => (details ? parseGitHubReferences(`${details.subject}\n${details.body}`, repository) : []),
-    [details, repository]
-  );
+  // The title links the references in its visible text, so the list holds only the others.
+  const listedReferences = useMemo(() => {
+    if (!details) return [];
+    // The title leaves out the type, which can itself be a reference, as in "GH-12: fix crash".
+    const titleText = parsedSubject ? `${parsedSubject.scope ?? ""}\n${parsedSubject.description}` : details.subject;
+    const titleKeys = new Set(Array.from(matchGitHubReferences(titleText, repository), ({ reference }) => getGitHubReferenceKey(reference)));
+    return parseGitHubReferences(`${details.subject}\n${details.body}`, repository)
+      .filter((reference) => !titleKeys.has(getGitHubReferenceKey(reference)));
+  }, [details, parsedSubject, repository]);
 
   if (loading || error || !details) {
     return (
@@ -14277,6 +14319,9 @@ const CommitDetailsPanel = memo(function CommitDetailsPanel({
                   scopeClassName="commit-title-scope"
                   descriptionClassName="commit-title-description"
                   showType={false}
+                  renderText={(text) => (
+                    <GitHubReferenceText text={text} repository={repository} onOpenExternalUrl={onOpenExternalUrl} />
+                  )}
                 />
               </h2>
             </TooltipTarget>
@@ -14297,9 +14342,9 @@ const CommitDetailsPanel = memo(function CommitDetailsPanel({
             ) : null}
           </div>
           {details.refs.length > 0 ? <HistoryReferences commit={details} className="commit-refs" /> : null}
-          {references.length > 0 ? (
+          {listedReferences.length > 0 ? (
             <div className="commit-reference-list" aria-label="Linked issues and pull requests">
-              {references.map((reference) => (
+              {listedReferences.map((reference) => (
                 <button key={`${reference.owner}/${reference.repository}#${reference.number}:${reference.kind}`} type="button" className="commit-reference-link" onClick={() => {
                   if (reference.targetUrl) onOpenExternalUrl(reference.targetUrl);
                 }}>{reference.displayText}</button>
