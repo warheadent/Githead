@@ -26,7 +26,7 @@ import {
   TriangleAlert,
   type LucideIcon
 } from "lucide-react";
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
 import type { GitHubPullRequestAssociation } from "../shared/types";
 import { getPullRequestVisualState, type PullRequestVisualState } from "./branchPullRequests";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -73,6 +73,8 @@ export interface QuickSwitcherProps {
   onSelect: (item: QuickSwitcherItem) => void;
   onClose: () => void;
   onModeChange: (mode: QuickSwitcherMode) => void;
+  /** Opens a pull request from its reference on a branch row. The switcher stays open. */
+  onOpenExternalUrl: (url: string) => void;
   /** Wraps a row in a context menu. Return the row unchanged for items without one. */
   renderItemContextMenu?: ((item: QuickSwitcherItem, row: ReactElement) => ReactNode) | undefined;
   /** Shown as an alert in upstream mode only. */
@@ -104,6 +106,7 @@ export function QuickSwitcher({
   onSelect,
   onClose,
   onModeChange,
+  onOpenExternalUrl,
   renderItemContextMenu,
   upstreamError,
   recentBranches,
@@ -426,7 +429,8 @@ export function QuickSwitcher({
                     queryTokens,
                     pullRequests: branchMode && item.kind === "branch" ? branchPullRequests?.get(item.payload.item.value) : undefined,
                     onActivate: () => setActiveId(item.id),
-                    onChoose: () => choose(item)
+                    onChoose: () => choose(item),
+                    onOpenExternalUrl
                   });
                   return <Fragment key={item.id}>{renderItemContextMenu ? renderItemContextMenu(item, row) : row}</Fragment>;
                 })}
@@ -557,7 +561,7 @@ function describeOmittedBranches(section: QuickSwitcherSection, searching: boole
 }
 
 /** Builds a row as a plain element so a context menu trigger can merge its props into it. */
-function renderOption({ id, item, active, queryTokens, pullRequests, onActivate, onChoose }: {
+function renderOption({ id, item, active, queryTokens, pullRequests, onActivate, onChoose, onOpenExternalUrl }: {
   id: string;
   item: QuickSwitcherItem;
   active: boolean;
@@ -565,6 +569,7 @@ function renderOption({ id, item, active, queryTokens, pullRequests, onActivate,
   pullRequests: readonly GitHubPullRequestAssociation[] | undefined;
   onActivate: () => void;
   onChoose: () => void;
+  onOpenExternalUrl: (url: string) => void;
 }): ReactElement {
   if (item.kind === "repository-group") {
     const { collapsed, count, ahead, behind } = item.payload;
@@ -645,7 +650,7 @@ function renderOption({ id, item, active, queryTokens, pullRequests, onActivate,
       {repository ? <RepoSyncStatusChips status={repository.syncStatus} /> : null}
       {showReason ? <span className="quick-switcher-option-reason">{item.disabledReason}</span> : null}
       {item.meta && !showReason ? <span className="quick-switcher-option-meta">{item.meta}</span> : null}
-      {pullRequests?.length && !showReason ? renderPullRequestChip(pullRequests) : null}
+      {pullRequests?.length && !showReason ? renderPullRequestChip(pullRequests, onOpenExternalUrl) : null}
       {branchAge && !showReason ? <span className="quick-switcher-option-age" aria-hidden="true">{branchAge}</span> : null}
       {item.selected ? <Check className="quick-switcher-option-check" aria-hidden="true" /> : null}
       {kbd ? <kbd className="quick-switcher-option-kbd" aria-hidden="true">{kbd}</kbd> : null}
@@ -664,33 +669,55 @@ function describePullRequest(pullRequest: GitHubPullRequestAssociation): string 
   return `pull request #${pullRequest.number} ${getPullRequestVisualState(pullRequest)}`;
 }
 
-/** Shows the most relevant pull request and counts the others. The tooltip lists all of them with their titles. */
-function renderPullRequestChip(pullRequests: readonly GitHubPullRequestAssociation[]): ReactNode {
+/** Opens the pull request without choosing the branch row, which also receives clicks from the portaled tooltip. */
+function PullRequestLink({ url, onOpenExternalUrl, ...props }: Omit<ComponentProps<"a">, "href" | "onClick" | "tabIndex"> & {
+  url: string;
+  onOpenExternalUrl: (url: string) => void;
+}): ReactNode {
+  return (
+    <a
+      {...props}
+      href={url}
+      tabIndex={-1}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenExternalUrl(url);
+      }}
+    />
+  );
+}
+
+/** Links the most relevant pull request and counts the others. The tooltip links all of them with their titles. */
+function renderPullRequestChip(pullRequests: readonly GitHubPullRequestAssociation[], onOpenExternalUrl: (url: string) => void): ReactNode {
   const [pullRequest] = pullRequests;
   if (!pullRequest) return null;
   const state = getPullRequestVisualState(pullRequest);
   const Icon = PULL_REQUEST_ICONS[state];
   return (
-    <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} />}>
+    <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} onOpenExternalUrl={onOpenExternalUrl} />}>
       <span className="quick-switcher-option-pr" aria-hidden="true">
-        <span className="quick-switcher-pr-state" data-pr-state={state}><Icon />#{pullRequest.number}</span>
+        <PullRequestLink className="quick-switcher-pr-state" data-pr-state={state} url={pullRequest.url} onOpenExternalUrl={onOpenExternalUrl}><Icon />#{pullRequest.number}</PullRequestLink>
         {pullRequests.length > 1 ? <span className="quick-switcher-option-pr-more">+{pullRequests.length - 1}</span> : null}
       </span>
     </TooltipTarget>
   );
 }
 
-function PullRequestTooltip({ pullRequests }: { pullRequests: readonly GitHubPullRequestAssociation[] }): ReactNode {
+function PullRequestTooltip({ pullRequests, onOpenExternalUrl }: {
+  pullRequests: readonly GitHubPullRequestAssociation[];
+  onOpenExternalUrl: (url: string) => void;
+}): ReactNode {
   return (
     <span className="quick-switcher-pr-tooltip">
       {pullRequests.map((pullRequest) => {
         const state = getPullRequestVisualState(pullRequest);
         const Icon = PULL_REQUEST_ICONS[state];
         return (
-          <span key={pullRequest.number} className="quick-switcher-pr-tooltip-row">
+          <PullRequestLink key={pullRequest.number} className="quick-switcher-pr-tooltip-row" url={pullRequest.url} onOpenExternalUrl={onOpenExternalUrl}>
             <span className="quick-switcher-pr-state" data-pr-state={state}><Icon aria-hidden="true" />#{pullRequest.number}</span>
             <span>{pullRequest.title} <span className="quick-switcher-pr-tooltip-state">{state}</span></span>
-          </span>
+          </PullRequestLink>
         );
       })}
     </span>

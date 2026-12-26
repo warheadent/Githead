@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu";
@@ -118,6 +119,7 @@ function renderSwitcher({ mode: initialMode = "all", input = createInput(), upst
     const [query, setQuery] = useState("");
     return (
       <QuickSwitcher
+        onOpenExternalUrl={vi.fn()}
         mode={mode}
         sections={buildQuickSwitcherSections(mode, { ...input, searching: query.trim().length > 0 })}
         query={query}
@@ -177,7 +179,7 @@ describe("QuickSwitcher pull requests", () => {
   ])("shows a %s pull request (draft: %s) as %s", async (state, draft, expected) => {
     const sections = buildQuickSwitcherSections("branches", createInput());
     render(<TooltipProvider><QuickSwitcher mode="branches" sections={sections} query="" onQueryChange={vi.fn()} onSelect={vi.fn()} onClose={vi.fn()}
-      onModeChange={vi.fn()} branchPullRequests={new Map([["remote:origin/release", [pullRequest(7, state, draft), pullRequest(5, "closed")]]])} /></TooltipProvider>);
+      onModeChange={vi.fn()} onOpenExternalUrl={vi.fn()} branchPullRequests={new Map([["remote:origin/release", [pullRequest(7, state, draft), pullRequest(5, "closed")]]])} /></TooltipProvider>);
     const row = screen.getByRole("option", { name: new RegExp(`pull request #7 ${expected}, pull request #5 closed$`) });
     const chip = row.querySelector(".quick-switcher-option-pr");
     expect(chip?.querySelector("[data-pr-state]")?.getAttribute("data-pr-state")).toBe(expected);
@@ -185,6 +187,29 @@ describe("QuickSwitcher pull requests", () => {
     expect(document.querySelectorAll(".quick-switcher-option-pr")).toHaveLength(1);
     fireEvent.pointerMove(chip!);
     expect((await screen.findByRole("tooltip")).textContent).toBe(`#7PR 7 ${expected}#5PR 5 closed`);
+  });
+
+  it("opens a pull request from the row and from the tooltip without choosing the branch or closing", async () => {
+    const onOpenExternalUrl = vi.fn();
+    const onSelect = vi.fn();
+    const onClose = vi.fn();
+    render(<TooltipProvider><QuickSwitcher mode="branches" sections={buildQuickSwitcherSections("branches", createInput())} query="" onQueryChange={vi.fn()}
+      onSelect={onSelect} onClose={onClose} onModeChange={vi.fn()} onOpenExternalUrl={onOpenExternalUrl}
+      branchPullRequests={new Map([["remote:origin/release", [pullRequest(7, "open"), pullRequest(5, "closed")]]])} /></TooltipProvider>);
+    const user = userEvent.setup();
+    const chip = document.querySelector(".quick-switcher-option-pr")!;
+
+    await user.click(chip.querySelector("a")!);
+    expect(onOpenExternalUrl).toHaveBeenLastCalledWith("https://github.com/acme/githead/pull/7");
+
+    await user.hover(screen.getByRole("combobox"));
+    await user.hover(chip);
+    await screen.findByRole("tooltip");
+    await user.click(document.querySelectorAll('[data-slot="tooltip-content"] > .quick-switcher-pr-tooltip > a')[1]!);
+    expect(onOpenExternalUrl).toHaveBeenLastCalledWith("https://github.com/acme/githead/pull/5");
+    expect(onOpenExternalUrl).toHaveBeenCalledTimes(2);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });
 
