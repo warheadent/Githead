@@ -1,5 +1,5 @@
 import { ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, type LucideIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { TooltipTarget } from "@/components/ui/tooltip";
@@ -17,17 +17,45 @@ export function describePullRequest(pullRequest: GitHubPullRequestAssociation): 
   return `pull request #${pullRequest.number} ${getPullRequestVisualState(pullRequest)}`;
 }
 
-/** Shows the most relevant pull request and counts the others. The tooltip lists all of them with their titles. */
-export function BranchPullRequestChip({ pullRequests }: { pullRequests: readonly GitHubPullRequestAssociation[] }): ReactNode {
-  if (!pullRequests.length) return null;
+/** Opens the pull request without choosing the branch row, which also receives clicks from the portaled tooltip. */
+function PullRequestLink({ url, onOpenExternalUrl, ...props }: Omit<ComponentProps<"a">, "href" | "onClick" | "tabIndex"> & {
+  url: string;
+  onOpenExternalUrl: (url: string) => void;
+}): ReactNode {
   return (
-    <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} />}>
-      <span className="branch-pr" aria-hidden="true"><ChipContent pullRequests={pullRequests} /></span>
+    <a
+      {...props}
+      href={url}
+      tabIndex={-1}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenExternalUrl(url);
+      }}
+    />
+  );
+}
+
+/** Links the most relevant pull request and counts the others. The tooltip links all of them with their titles. */
+export function BranchPullRequestChip({ pullRequests, onOpenExternalUrl }: {
+  pullRequests: readonly GitHubPullRequestAssociation[];
+  onOpenExternalUrl: (url: string) => void;
+}): ReactNode {
+  const [pullRequest] = pullRequests;
+  if (!pullRequest) return null;
+  const state = getPullRequestVisualState(pullRequest);
+  const Icon = PULL_REQUEST_ICONS[state];
+  return (
+    <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} onOpenExternalUrl={onOpenExternalUrl} />}>
+      <span className="branch-pr" aria-hidden="true">
+        <PullRequestLink className="branch-pr-state" data-pr-state={state} url={pullRequest.url} onOpenExternalUrl={onOpenExternalUrl}><Icon />#{pullRequest.number}</PullRequestLink>
+        {pullRequests.length > 1 ? <span className="branch-pr-more">+{pullRequests.length - 1}</span> : null}
+      </span>
     </TooltipTarget>
   );
 }
 
-/** The same chip as a button. It opens the pull request, or a menu to choose from when the branch has several. */
+/** The chip as a button, for lists whose rows are not options. It opens the pull request, or a menu to choose from when the branch has several. */
 export function BranchPullRequestButton({ branchName, pullRequests, onOpenExternalUrl }: {
   branchName: string;
   pullRequests: readonly GitHubPullRequestAssociation[];
@@ -37,7 +65,7 @@ export function BranchPullRequestButton({ branchName, pullRequests, onOpenExtern
   if (!pullRequest) return null;
   if (pullRequests.length === 1) {
     return (
-      <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} />}>
+      <TooltipTarget content={<PullRequestTooltip pullRequests={pullRequests} onOpenExternalUrl={onOpenExternalUrl} />}>
         <Button type="button" variant="ghost" size="sm" className="branch-pr" aria-label={`Open ${describePullRequest(pullRequest)}`} onClick={() => onOpenExternalUrl(pullRequest.url)}>
           <ChipContent pullRequests={pullRequests} />
         </Button>
@@ -80,14 +108,17 @@ function PullRequestReference({ pullRequest }: { pullRequest: GitHubPullRequestA
   return <span className="branch-pr-state" data-pr-state={state}><Icon aria-hidden="true" />#{pullRequest.number}</span>;
 }
 
-function PullRequestTooltip({ pullRequests }: { pullRequests: readonly GitHubPullRequestAssociation[] }): ReactNode {
+function PullRequestTooltip({ pullRequests, onOpenExternalUrl }: {
+  pullRequests: readonly GitHubPullRequestAssociation[];
+  onOpenExternalUrl: (url: string) => void;
+}): ReactNode {
   return (
     <span className="branch-pr-tooltip">
       {pullRequests.map((pullRequest) => (
-        <span key={pullRequest.number} className="branch-pr-tooltip-row">
+        <PullRequestLink key={pullRequest.number} className="branch-pr-tooltip-row" url={pullRequest.url} onOpenExternalUrl={onOpenExternalUrl}>
           <PullRequestReference pullRequest={pullRequest} />
           <span>{pullRequest.title} <span className="branch-pr-tooltip-state">{getPullRequestVisualState(pullRequest)}</span></span>
-        </span>
+        </PullRequestLink>
       ))}
     </span>
   );

@@ -69,6 +69,8 @@ export interface QuickSwitcherProps {
   onSelect: (item: QuickSwitcherItem) => void;
   onClose: () => void;
   onModeChange: (mode: QuickSwitcherMode) => void;
+  /** Opens a pull request from its reference on a branch row. The switcher stays open. */
+  onOpenExternalUrl: (url: string) => void;
   /** Wraps a row in a context menu. Return the row unchanged for items without one. */
   renderItemContextMenu?: ((item: QuickSwitcherItem, row: ReactElement) => ReactNode) | undefined;
   /** Shown as an alert in upstream mode only. */
@@ -100,6 +102,7 @@ export function QuickSwitcher({
   onSelect,
   onClose,
   onModeChange,
+  onOpenExternalUrl,
   renderItemContextMenu,
   upstreamError,
   recentBranches,
@@ -422,7 +425,8 @@ export function QuickSwitcher({
                     queryTokens,
                     pullRequests: branchMode && item.kind === "branch" ? branchPullRequests?.get(item.payload.item.value) : undefined,
                     onActivate: () => setActiveId(item.id),
-                    onChoose: () => choose(item)
+                    onChoose: () => choose(item),
+                    onOpenExternalUrl
                   });
                   return <Fragment key={item.id}>{renderItemContextMenu ? renderItemContextMenu(item, row) : row}</Fragment>;
                 })}
@@ -553,7 +557,7 @@ function describeOmittedBranches(section: QuickSwitcherSection, searching: boole
 }
 
 /** Builds a row as a plain element so a context menu trigger can merge its props into it. */
-function renderOption({ id, item, active, queryTokens, pullRequests, onActivate, onChoose }: {
+function renderOption({ id, item, active, queryTokens, pullRequests, onActivate, onChoose, onOpenExternalUrl }: {
   id: string;
   item: QuickSwitcherItem;
   active: boolean;
@@ -561,6 +565,7 @@ function renderOption({ id, item, active, queryTokens, pullRequests, onActivate,
   pullRequests: readonly GitHubPullRequestAssociation[] | undefined;
   onActivate: () => void;
   onChoose: () => void;
+  onOpenExternalUrl: (url: string) => void;
 }): ReactElement {
   if (item.kind === "repository-group") {
     const { collapsed, count, ahead, behind } = item.payload;
@@ -641,7 +646,7 @@ function renderOption({ id, item, active, queryTokens, pullRequests, onActivate,
       {repository ? <RepoSyncStatusChips status={repository.syncStatus} /> : null}
       {showReason ? <span className="quick-switcher-option-reason">{item.disabledReason}</span> : null}
       {item.meta && !showReason ? <span className="quick-switcher-option-meta">{item.meta}</span> : null}
-      {pullRequests?.length && !showReason ? <BranchPullRequestChip pullRequests={pullRequests} /> : null}
+      {pullRequests?.length && !showReason ? <BranchPullRequestChip pullRequests={pullRequests} onOpenExternalUrl={onOpenExternalUrl} /> : null}
       {branchAge && !showReason ? <span className="quick-switcher-option-age" aria-hidden="true">{branchAge}</span> : null}
       {item.selected ? <Check className="quick-switcher-option-check" aria-hidden="true" /> : null}
       {kbd ? <kbd className="quick-switcher-option-kbd" aria-hidden="true">{kbd}</kbd> : null}

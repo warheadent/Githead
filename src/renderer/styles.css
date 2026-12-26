@@ -2914,6 +2914,8 @@ textarea,
 .branch-pr-state > svg { width: 14px; height: 14px; flex-shrink: 0; }
 .branch-pr-tooltip { display: grid; gap: 4px; line-height: 16px; text-wrap: wrap; }
 .branch-pr-tooltip-row { display: flex; align-items: flex-start; gap: 8px; }
+a.branch-pr-state:hover,
+.branch-pr-tooltip-row:hover { text-decoration: underline; text-underline-offset: 2px; }
 .branch-pr-tooltip-state { color: var(--muted-foreground); }
 .quick-switcher-option-age {
   flex-shrink: 0;
