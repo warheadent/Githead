@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   countDiffLineChanges,
-  createLinePatch,
+  createSelectedLinesPatch,
   groupDiffRowsByHunk,
   isTechnicalFileHeader,
   parseUnifiedDiff
@@ -267,7 +267,7 @@ describe("groupDiffRowsByHunk", () => {
   });
 });
 
-describe("createLinePatch", () => {
+describe("createSelectedLinesPatch", () => {
   const groups = groupDiffRowsByHunk(parseUnifiedDiff([
     "diff --git a/src/app.ts b/src/app.ts",
     "index 1234567..89abcde 100644",
@@ -282,7 +282,7 @@ describe("createLinePatch", () => {
   const hunk = groups[1]!;
 
   it("keeps one addition and turns an unselected deletion into context", () => {
-    expect(createLinePatch(hunk, 3)).toBe([
+    expect(createSelectedLinesPatch([hunk], new Set([hunk.rows[3]!]), "unstaged")).toBe([
       "diff --git a/src/app.ts b/src/app.ts",
       "index 1234567..89abcde 100644",
       "--- a/src/app.ts",
@@ -296,7 +296,7 @@ describe("createLinePatch", () => {
   });
 
   it("keeps one deletion and omits unselected additions", () => {
-    expect(createLinePatch(hunk, 2)).toBe([
+    expect(createSelectedLinesPatch([hunk], new Set([hunk.rows[2]!]), "unstaged")).toBe([
       "diff --git a/src/app.ts b/src/app.ts",
       "index 1234567..89abcde 100644",
       "--- a/src/app.ts",
@@ -320,14 +320,14 @@ describe("createLinePatch", () => {
       "+second"
     ].join("\n")))[1]!;
 
-    expect(createLinePatch(noNewlineHunk, 4)).not.toContain("No newline at end of file");
-    expect(createLinePatch(noNewlineHunk, 2)).toContain("\\ No newline at end of file");
+    expect(createSelectedLinesPatch([noNewlineHunk], new Set([noNewlineHunk.rows[4]!]), "unstaged")).not.toContain("No newline at end of file");
+    expect(createSelectedLinesPatch([noNewlineHunk], new Set([noNewlineHunk.rows[2]!]), "unstaged")).toContain("\\ No newline at end of file");
   });
 
   it("rejects metadata and context rows", () => {
-    expect(createLinePatch(hunk, 0)).toBeNull();
-    expect(createLinePatch(hunk, 1)).toBeNull();
-    expect(createLinePatch(groups[0]!, 0)).toBeNull();
+    expect(createSelectedLinesPatch([hunk], new Set([hunk.rows[0]!]), "unstaged")).toBeNull();
+    expect(createSelectedLinesPatch([hunk], new Set([hunk.rows[1]!]), "unstaged")).toBeNull();
+    expect(createSelectedLinesPatch([groups[0]!], new Set([groups[0]!.rows[0]!]), "unstaged")).toBeNull();
   });
 });
 

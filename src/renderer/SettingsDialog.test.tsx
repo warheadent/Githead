@@ -54,7 +54,7 @@ function dialog(draft: SettingsDraft, error = "", onOpenPerformanceDiagnostics =
   );
 }
 
-describe("SettingsDialog footer status", () => {
+describe("SettingsDialog", () => {
   it("swaps saved, error, and dirty messages", () => {
     const view = render(dialog(savedDraft), { wrapper: TooltipProvider });
 
@@ -64,6 +64,20 @@ describe("SettingsDialog footer status", () => {
     view.rerender(dialog({ ...savedDraft, autoFetchIntervalMinutes: "20" }));
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("status").textContent).toContain("You have unsaved changes.");
+  });
+
+  it("shows unsaved and invalid categories in both navigation layouts", () => {
+    const view = render(dialog(savedDraft), { wrapper: TooltipProvider });
+    view.rerender(dialog({ ...savedDraft, zoomFactor: 1.25 }, "Enter a valid email."));
+
+    expect(screen.getByRole("tab", { name: "Appearance", description: "Unsaved changes" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Appearance (Unsaved)" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Git identity", description: "Error" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Git identity (Error)" })).toBeTruthy();
+
+    view.rerender(dialog(savedDraft));
+    expect(screen.getByRole("option", { name: "Appearance" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Git identity" })).toBeTruthy();
   });
 
   it("opens performance diagnostics from the Diagnostics category", () => {

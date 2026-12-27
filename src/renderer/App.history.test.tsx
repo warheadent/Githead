@@ -2615,7 +2615,9 @@ describe("App", () => {
     render(<App />);
 
     await user.click(await screen.findByRole("option", { name: /src\/App\.tsx/ }));
-    await user.click(await screen.findByRole("button", { name: "Unstage deleted line 2" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Select deleted line 2" }));
+    expect(githead.unstageHunk).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Unstage selected line" }));
 
     await waitFor(() => expect(githead.unstageHunk).toHaveBeenCalledWith({
       repoPath,
@@ -2625,9 +2627,10 @@ describe("App", () => {
         `diff --git a/${file.path} b/${file.path}`,
         `--- a/${file.path}`,
         `+++ b/${file.path}`,
-        "@@ -1,2 +1 @@",
+        "@@ -1,3 +1,2 @@",
         " shared",
         "-old",
+        " new",
         ""
       ].join("\n"),
       operationId: expect.any(String)

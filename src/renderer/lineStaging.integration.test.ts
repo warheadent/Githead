@@ -7,7 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { GitService } from "../main/gitService";
 import { createCommitPlanChanges } from "../main/commitPlanChanges";
 import { NodeProcessRunner, type ProcessResult } from "../main/processRunner";
-import { createHunkPatch, createLinePatch, groupDiffRowsByHunk, parseUnifiedDiff, type DiffRowGroup } from "./diffParser";
+import { createHunkPatch, createSelectedLinesPatch, groupDiffRowsByHunk, isChangedLine, parseUnifiedDiff, type DiffRowGroup } from "./diffParser";
 
 describe("line staging patches", { timeout: 20_000 }, () => {
   it("discards one unstaged hunk while preserving other hunks and the index", async () => {
@@ -136,6 +136,100 @@ describe("line staging patches", { timeout: 20_000 }, () => {
       expect(result.exitCode).toBe(-1);
       expect(result.stderr).toContain("The selected changes changed. Review them and try again.");
       expect((await run(["diff", "--cached", "--quiet"])).exitCode).toBe(0);
+    });
+  });
+
+  it("stages and unstages disjoint lines across hunks against the index in one apply", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      const name = "ranges.txt";
+      const file = path.join(repoPath, name);
+      const original = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+      const text = (lines: string[]) => lines.join("\r\n") + "\r\n";
+      await fs.writeFile(file, text(original));
+      await run(["add", name]);
+      await run(["commit", "-m", "Add ranges"]);
+      const changed = [...original];
+      changed.splice(33, 1, "replacement", "extra");
+      changed.splice(18, 1);
+      changed.splice(1, 0, "first", "middle", "last");
+      await fs.writeFile(file, text(changed));
+
+      const patchFor = async (side: "staged" | "unstaged", selected: string[]) => {
+        const diff = await service.getFileDiff({ repoPath, path: name, side });
+        const groups = groupDiffRowsByHunk(parseUnifiedDiff(diff.text), { includePatches: false });
+        const rows = groups.flatMap((group) => group.rows.filter((row) => selected.includes(row.text)));
+        expect(rows).toHaveLength(selected.length);
+        const patch = createSelectedLinesPatch(groups, new Set(rows), side)!;
+        expect(patch.match(/^diff --git/gm)).toHaveLength(1);
+        expect(patch.match(/^@@ /gm)).toHaveLength(2);
+        return patch;
+      };
+      const stage = await service.stageHunk({
+        repoPath, path: name, side: "unstaged",
+        patch: await patchFor("unstaged", ["first", "last", "line 34", "replacement", "extra"])
+      });
+      expect(stage.exitCode, stage.stderr).toBe(0);
+      const staged = [...original];
+      staged.splice(33, 1, "replacement", "extra");
+      staged.splice(1, 0, "first", "last");
+      expect((await run(["show", `:${name}`])).stdout).toBe(text(staged));
+
+      const unstage = await service.unstageHunk({
+        repoPath, path: name, side: "staged",
+        patch: await patchFor("staged", ["first", "line 34", "replacement"])
+      });
+      expect(unstage.exitCode, unstage.stderr).toBe(0);
+      const remaining = [...original];
+      remaining.splice(34, 0, "extra");
+      remaining.splice(1, 0, "last");
+      expect((await run(["show", `:${name}`])).stdout).toBe(text(remaining));
+      expect(await fs.readFile(file, "utf8")).toBe(text(changed));
+    });
+  });
+
+  it("keeps both file sections when selecting every line of a type change", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      // Write a symlink directly into the index so the test also works without symlink privileges.
+      await fs.writeFile(path.join(repoPath, "target.txt"), "destination");
+      const blob = (await run(["hash-object", "-w", "target.txt"])).stdout.trim();
+      await run(["update-index", "--cacheinfo", `120000,${blob},base.txt`]);
+      const diff = (await run(["diff", "--cached", "--", "base.txt"])).stdout;
+      const groups = groupDiffRowsByHunk(parseUnifiedDiff(diff), { includePatches: false });
+      const selected = new Set(groups.flatMap((group) => group.rows.filter(isChangedLine)));
+      expect(selected.size).toBe(2);
+      const unstaged = await service.unstageHunk({
+        repoPath, path: "base.txt", side: "staged", patch: createSelectedLinesPatch(groups, selected, "staged")!
+      });
+      expect(unstaged.exitCode, unstaged.stderr).toBe(0);
+      expect((await run(["diff", "--cached"])).stdout).toBe("");
+
+      const staged = await service.stageHunk({
+        repoPath, path: "base.txt", side: "unstaged", patch: createSelectedLinesPatch(groups, selected, "unstaged")!
+      });
+      expect(staged.exitCode, staged.stderr).toBe(0);
+      expect((await run(["diff", "--cached"])).stdout).toBe(diff);
+    });
+  });
+
+  it("separates an unterminated line from a partial replacement in both directions", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      const name = "last.txt";
+      const file = path.join(repoPath, name);
+      await fs.writeFile(file, "first\r\nold");
+      await run(["add", name]);
+      await run(["commit", "-m", "No final newline"]);
+      await fs.writeFile(file, "first\r\nnew");
+      const patch = await linePatch(run, ["diff", "--", name], "new", "unstaged");
+      const staged = await service.stageHunk({ repoPath, path: name, side: "unstaged", patch });
+      expect(staged.exitCode, staged.stderr).toBe(0);
+      expect((await run(["show", `:${name}`])).stdout).toBe("first\r\nold\r\nnew");
+
+      await run(["add", name]);
+      const reverse = await linePatch(run, ["diff", "--cached", "--", name], "old", "staged");
+      const unstaged = await service.unstageHunk({ repoPath, path: name, side: "staged", patch: reverse });
+      expect(unstaged.exitCode, unstaged.stderr).toBe(0);
+      expect((await run(["show", `:${name}`])).stdout).toBe("first\r\nold\r\nnew");
+      expect(await fs.readFile(file, "utf8")).toBe("first\r\nnew");
     });
   });
 
@@ -294,8 +388,8 @@ async function linePatch(
   const diff = (await run(diffArgs)).stdout;
   const hunk = groupDiffRowsByHunk(parseUnifiedDiff(diff)).find((group): group is DiffRowGroup => group.kind === "hunk");
   expect(hunk).toBeTruthy();
-  const rowIndex = hunk!.rows.findIndex((row) => row.text === lineText);
-  const patch = createLinePatch(hunk!, rowIndex, side);
+  const row = hunk!.rows.find((row) => row.text === lineText);
+  const patch = createSelectedLinesPatch([hunk!], new Set([row!]), side);
   expect(patch).toBeTruthy();
   return patch!;
 }

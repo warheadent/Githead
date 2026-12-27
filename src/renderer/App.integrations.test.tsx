@@ -1849,7 +1849,7 @@ describe("App", () => {
 
     await user.click(await screen.findByRole("button", { name: "Repository actions" }));
     const buildItem = await screen.findByRole("menuitem", { name: "Build" });
-    // The description shows inline and describes the item.
+    // The description describes the item without opening its tooltip.
     const descriptionId = buildItem.getAttribute("aria-describedby") ?? "";
     expect(descriptionId).not.toBe("");
     expect(document.getElementById(descriptionId)?.textContent).toBe("Compile the application");
