@@ -1338,7 +1338,7 @@ textarea,
   height: 12px;
 }
 
-/* Script actions that ask for inputs: a parameter count and the repo-relative script under the name. */
+/* Script actions that ask for inputs: a parameter count after the name. */
 .repo-actions-input-count {
   display: inline-grid;
   flex: 0 0 auto;
@@ -1352,16 +1352,6 @@ textarea,
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   line-height: 1;
-}
-
-.repo-actions-item-script {
-  overflow: hidden;
-  color: var(--muted-foreground);
-  font-family: var(--font-code);
-  font-size: 12px;
-  line-height: 16px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .script-action-path {
@@ -1450,11 +1440,17 @@ textarea,
   white-space: nowrap;
 }
 
-/* Descriptions stay on one line; the full text is in the title tooltip. */
-.repo-actions-item-description {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.repo-actions-tooltip {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  line-height: 16px;
+  text-wrap: pretty;
+}
+
+.repo-actions-tooltip-script {
+  color: var(--muted-foreground);
+  font-family: var(--font-code);
 }
 
 .repo-actions-error {
