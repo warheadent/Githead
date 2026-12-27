@@ -1,34 +1,11 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { GitService, type GitPushExecutionOptions } from "./gitService";
+import { CountingRunner, createRepositories, readHead, removeCommitRepositories, runGit, runner, stagedPaths, stageLocalChange, writeAndCommit } from "./commitAndPushTestHarness";
+import { GitService } from "./gitService";
 import { COMMIT_REMOTE_CHECK_TIMEOUT_MS } from "./operationTimeouts";
-import { NodeProcessRunner, type ProcessResult, type ProcessRunOptions, type ProcessRunner } from "./processRunner";
 
-const runner = new NodeProcessRunner();
-const roots: string[] = [];
-
-class CountingRunner implements ProcessRunner {
-  readonly calls: string[][] = [];
-  private readonly delegate = new NodeProcessRunner();
-
-  constructor(private readonly interceptFetch?: (options?: ProcessRunOptions) => ProcessResult) {}
-
-  async run(command: string, args: string[], options?: ProcessRunOptions): Promise<ProcessResult> {
-    this.calls.push(args);
-    if (this.interceptFetch && args.includes("fetch")) return this.interceptFetch(options);
-    return this.delegate.run(command, args, options);
-  }
-
-  fetchCount(): number {
-    return this.calls.filter((args) => args.includes("fetch")).length;
-  }
-}
-
-afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
-});
+afterEach(removeCommitRepositories);
 
 describe("GitService safe commit and push", { timeout: 30_000 }, () => {
   it("reuses one remote check across several protected commits", async () => {
@@ -248,91 +225,6 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
     expect(await stagedPaths(repo.local)).toEqual(["local.txt"]);
   });
 
-  it("commits and pushes only after the remote safety check passes", async () => {
-    const repo = await createRepositories();
-    await stageLocalChange(repo.local);
-
-    const result = await new GitService(runner).commitAndPush(
-      { repoPath: repo.local, message: "Local staged change" },
-      undefined,
-      { tagPushBehavior: "none" }
-    );
-
-    expect(result).toMatchObject({
-      exitCode: 0,
-      outcome: "pushed",
-      commitCreated: true,
-      ahead: 0,
-      behind: 0,
-      canUndoCommit: false,
-      push: { branchSucceeded: true }
-    });
-    expect(await readHead(repo.local)).toBe(await readBareHead(repo.remote));
-    expect(await stagedPaths(repo.local)).toEqual([]);
-  });
-
-  describe("with a remote check to reuse", () => {
-    const pushOptions = { tagPushBehavior: "none", remoteCheckLeaseDurationMs: 120_000 } as const;
-
-    async function pushOnce() {
-      const repo = await createRepositories();
-      const counting = new CountingRunner();
-      const service = new GitService(counting);
-      const commitAndPush = async (options: GitPushExecutionOptions = pushOptions) => {
-        await fs.appendFile(path.join(repo.local, "local.txt"), "more\n", "utf8");
-        await runGit(repo.local, ["add", "local.txt"]);
-        return service.commitAndPush({ repoPath: repo.local, message: "Local change" }, undefined, options);
-      };
-      expect((await commitAndPush()).outcome).toBe("pushed");
-      expect(counting.fetchCount()).toBe(1);
-      return { repo, counting, commitAndPush };
-    }
-
-    it("fetches once for repeated runs, and every time when the duration is zero", async () => {
-      const { repo, counting, commitAndPush } = await pushOnce();
-      expect((await commitAndPush()).outcome).toBe("pushed");
-      expect(counting.fetchCount()).toBe(1);
-      expect(await readHead(repo.local)).toBe(await readBareHead(repo.remote));
-
-      await commitAndPush({ ...pushOptions, remoteCheckLeaseDurationMs: 0 });
-      expect(counting.fetchCount()).toBe(2);
-    });
-
-    it.each(["refs/heads/*:refs/heads/*", "+refs/heads/*:refs/heads/*"])("commits nothing when the remote moved after the check, pushing %s", async (refspec) => {
-      const { repo, counting, commitAndPush } = await pushOnce();
-      await runGit(repo.local, ["config", "remote.origin.push", refspec]);
-      await runGit(repo.other, ["pull"]);
-      await writeAndCommit(repo.other, "remote.txt", "remote\n", "Remote advance");
-      await runGit(repo.other, ["push"]);
-      const previousHead = await readHead(repo.local);
-
-      expect(await commitAndPush()).toMatchObject({ outcome: "remote-ahead", commitCreated: false, behind: 1 });
-      expect(counting.fetchCount()).toBe(2);
-      expect(await readHead(repo.local)).toBe(previousHead);
-      expect(await stagedPaths(repo.local)).toEqual(["local.txt"]);
-    });
-
-    it("does not create a branch again that was deleted on the remote after the check", async () => {
-      const { repo, commitAndPush } = await pushOnce();
-      await runGit(repo.local, ["checkout", "-b", "topic"]);
-      await runGit(repo.local, ["push", "--set-upstream", "origin", "topic"]);
-      expect((await commitAndPush()).outcome).toBe("pushed");
-      await runGit(repo.other, ["push", "origin", "--delete", "topic"]);
-
-      expect(await commitAndPush()).toMatchObject({ outcome: "preflight-failed", commitCreated: false });
-      expect((await runGit(repo.other, ["ls-remote", "origin"])).stdout).not.toContain("topic");
-    });
-
-    it("keeps fetching when the push goes to another branch than the upstream", async () => {
-      const { repo, counting, commitAndPush } = await pushOnce();
-      await runGit(repo.local, ["config", "push.default", "current"]);
-      await runGit(repo.local, ["checkout", "-b", "topic", "--track", "origin/master"]);
-      expect((await commitAndPush()).outcome).toBe("pushed");
-      expect((await commitAndPush()).outcome).toBe("pushed");
-      expect(counting.fetchCount()).toBe(3);
-    });
-  });
-
   it("offers a guarded soft reset when the remote advances after preflight", async () => {
     const repo = await createRepositories();
     await writeAndCommit(repo.other, "racing.txt", "race\n", "Race remote advance");
@@ -369,49 +261,3 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
     expect(await stagedPaths(repo.local)).toEqual(["local.txt"]);
   });
 });
-
-async function createRepositories(): Promise<{ root: string; remote: string; local: string; other: string }> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "githead-safe-commit-"));
-  roots.push(root);
-  const remote = path.join(root, "remote.git");
-  const local = path.join(root, "local");
-  const other = path.join(root, "other");
-  await runGit(root, ["init", "--bare", remote]);
-  await runGit(root, ["clone", remote, local]);
-  await writeAndCommit(local, "seed.txt", "seed\n", "Initial commit");
-  await runGit(local, ["push", "--set-upstream", "origin", "master"]);
-  await runGit(root, ["clone", remote, other]);
-  return { root, remote, local, other };
-}
-
-async function writeAndCommit(repoPath: string, fileName: string, contents: string, message: string): Promise<void> {
-  await fs.writeFile(path.join(repoPath, fileName), contents, "utf8");
-  await runGit(repoPath, ["add", fileName]);
-  await runGit(repoPath, ["commit", "-m", message]);
-}
-
-async function stageLocalChange(repoPath: string): Promise<void> {
-  await fs.writeFile(path.join(repoPath, "local.txt"), "local\n", "utf8");
-  await runGit(repoPath, ["add", "local.txt"]);
-}
-
-async function readHead(repoPath: string): Promise<string> {
-  return (await runGit(repoPath, ["rev-parse", "HEAD"])).stdout.trim();
-}
-
-async function readBareHead(repoPath: string): Promise<string> {
-  const result = await runner.run("git", ["--git-dir", repoPath, "rev-parse", "refs/heads/master"]);
-  expect(result.exitCode).toBe(0);
-  return result.stdout.trim();
-}
-
-async function stagedPaths(repoPath: string): Promise<string[]> {
-  const result = await runGit(repoPath, ["diff", "--cached", "--name-only"]);
-  return result.stdout.trim().split(/\r?\n/).filter(Boolean);
-}
-
-async function runGit(repoPath: string, args: string[]): Promise<{ stdout: string }> {
-  const result = await runner.run("git", ["-C", repoPath, ...args]);
-  if (result.exitCode !== 0) throw new Error(result.stderr || result.error || `git ${args.join(" ")} failed`);
-  return result;
-}

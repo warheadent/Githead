@@ -15,15 +15,17 @@ const REAL_GIT_WEIGHT = 6;
  * when a file changes a lot. Files not listed here are estimated by size.
  */
 const WINDOWS_SECONDS: Record<string, number> = {
-  "quickCommitService.integration.test.ts": 71,
-  "gitCommitAndPush.integration.test.ts": 65,
   "gitAmendService.integration.test.ts": 53,
   "gitCommitHistory.integration.test.ts": 53,
-  "gitStage.integration.test.ts": 49,
+  "gitStage.integration.test.ts": 57,
   "gitIntegrationService.integration.test.ts": 48,
   "gitUnstage.integration.test.ts": 43,
-  "repositoryAnalyticsCache.integration.test.ts": 40,
+  "quickCommitService.integration.test.ts": 45,
+  "gitCommitAndPush.integration.test.ts": 42,
+  "repositoryAnalyticsCache.integration.test.ts": 50,
   "earlyRemoteCheck.integration.test.ts": 34,
+  "quickCommitPush.integration.test.ts": 27,
+  "gitCommitAndPushReuse.integration.test.ts": 27,
   "gitDiscardListing.integration.test.ts": 25,
   "gitService.test.ts": 23,
   "gitOperationRecovery.integration.test.ts": 21,
