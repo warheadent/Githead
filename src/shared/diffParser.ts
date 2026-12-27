@@ -284,110 +284,78 @@ export function createHunkPatch(group: DiffRowGroup): string | null {
   return createPatch(lines);
 }
 
-/**
- * Builds a valid patch containing one changed line from a parsed hunk. It
- * recalculates the hunk ranges and preserves enough context for Git to move
- * only the requested line between the working tree and the index.
- */
-export function createLinePatch(
-  group: DiffRowGroup,
-  selectedRowIndex: number,
-  side: "staged" | "unstaged" = "unstaged"
+/** Builds one patch in file order, even when the user selected lines across several hunks. */
+export function createSelectedLinesPatch(
+  groups: readonly DiffRowGroup[],
+  selected: ReadonlySet<DiffRow>,
+  side: "staged" | "unstaged"
 ): string | null {
-  const hunkRow = group.kind === "hunk" ? group.rows[0] : undefined;
-  const selectedRow = group.rows[selectedRowIndex];
-  const header = hunkRow?.patchLine ? parseHunkHeaderDetails(hunkRow.patchLine) : null;
+  const lines: string[] = [];
+  const reverse = side === "staged";
+  let offset = 0;
 
-  if (
-    !hasHunkPatch(group)
-    || !hunkRow?.patchLine
-    || !header
-    || !selectedRow
-    || (selectedRow.kind !== "add" && selectedRow.kind !== "delete")
-  ) {
-    return null;
-  }
+  for (const group of groups) {
+    if (group.kind !== "hunk" || !group.rows.some((row) => selected.has(row) && isChangedLine(row))) continue;
+    const hunk = group.rows[0]?.patchLine;
+    const header = hunk && parseHunkHeaderDetails(hunk);
+    if (!header) return null;
 
-  let filePatchLines: readonly string[];
-  if (group.filePatchLines) {
-    filePatchLines = group.filePatchLines;
-  } else if (group.patch) {
-    const patchLines = splitDiffLines(group.patch);
-    const hunkHeaderIndex = patchLines.indexOf(hunkRow.patchLine);
-    if (hunkHeaderIndex < 0) return null;
-    filePatchLines = patchLines.slice(0, hunkHeaderIndex);
-  } else {
-    filePatchLines = [];
-  }
-  const changedRowCount = group.rows.filter((row) => row.kind === "add" || row.kind === "delete").length;
-  const isPartialFileChange = changedRowCount > 1;
-  const isNewFile = filePatchLines.some((line) => line === "--- /dev/null" || line.startsWith("new file mode "));
-  const isDeletedFile = filePatchLines.some((line) => line === "+++ /dev/null" || line.startsWith("deleted file mode "));
-  const normalizeNewFile = isPartialFileChange && isNewFile && side === "staged";
-  const normalizeDeletedFile = isPartialFileChange && isDeletedFile && side === "unstaged";
-  const preserveOneDeletedLine = isPartialFileChange && isDeletedFile && side === "staged";
-
-  const contentLines: string[] = [];
-  let oldCount = 0;
-  let newCount = 0;
-  let previousLineIncluded = false;
-
-  for (let rowIndex = 1; rowIndex < group.rows.length; rowIndex += 1) {
-    const row = group.rows[rowIndex]!;
-
-    if (row.kind === "add") {
-      const isSelected = rowIndex === selectedRowIndex;
-      if (isSelected) {
-        if (row.patchLine) contentLines.push(row.patchLine);
-        newCount += 1;
-      } else if (normalizeNewFile) {
-        contentLines.push(asContextLine(row));
-        oldCount += 1;
-        newCount += 1;
+    const content: string[] = [];
+    let oldCount = 0;
+    let newCount = 0;
+    let included = false;
+    for (const row of group.rows) {
+      if (row.kind === "notice") {
+        if (included && row.patchLine) content.push(row.patchLine);
+        continue;
       }
-      previousLineIncluded = isSelected || normalizeNewFile;
-      continue;
-    }
-
-    if (row.kind === "delete") {
-      if (rowIndex === selectedRowIndex) {
-        if (row.patchLine) contentLines.push(row.patchLine);
-        oldCount += 1;
-      } else if (!preserveOneDeletedLine) {
-        contentLines.push(asContextLine(row));
-        oldCount += 1;
-        newCount += 1;
+      // The index is the old side when staging and the new side when unstaging.
+      // Keep unselected lines already in the index as context, omit the others.
+      if (isChangedLine(row) && selected.has(row)) {
+        if (!row.patchLine) return null;
+        content.push(row.patchLine);
+        if (row.kind === "add") newCount++;
+        else oldCount++;
+      } else if (row.kind === "context" || row.kind === (reverse ? "add" : "delete")) {
+        content.push(row.kind === "context" ? row.patchLine ?? " " : asContextLine(row));
+        oldCount++;
+        newCount++;
+      } else {
+        included = false;
+        continue;
       }
-      previousLineIncluded = rowIndex === selectedRowIndex || !preserveOneDeletedLine;
-      continue;
+      included = true;
     }
 
-    if (row.kind === "context") {
-      if (row.patchLine) contentLines.push(row.patchLine);
-      oldCount += 1;
-      newCount += 1;
-      previousLineIncluded = true;
-      continue;
+    if (lines.length === 0) {
+      const file = group.filePatchLines ?? [];
+      const partialNew = oldCount > 0 && file.includes("--- /dev/null");
+      const partialDelete = newCount > 0 && file.includes("+++ /dev/null");
+      const headers = partialNew ? normalizeWholeFileHeaders(file, "new")
+        : partialDelete ? normalizeWholeFileHeaders(file, "deleted") : file;
+      for (const line of headers) {
+        // Selecting lines should leave a separate executable-bit change alone.
+        if (!line.startsWith("old mode ") && !line.startsWith("new mode ")) lines.push(line);
+      }
     }
 
-    if (row.kind === "notice" && row.patchLine && previousLineIncluded) {
-      contentLines.push(row.patchLine);
-    }
+    // Anchor to the index, counting only selected changes in preceding hunks.
+    // An empty range names the line immediately before the insertion point.
+    const indexStart = reverse ? header.newLine : header.oldLine;
+    const indexCount = reverse ? newCount : oldCount;
+    const first = indexStart + (indexCount === 0 ? 1 : 0);
+    const oldStart = first + (reverse ? offset : 0) - (oldCount === 0 ? 1 : 0);
+    const newStart = first + (reverse ? 0 : offset) - (newCount === 0 ? 1 : 0);
+    lines.push(`@@ -${formatHunkRange(oldStart, oldCount)} +${formatHunkRange(newStart, newCount)} @@${header.suffix}`);
+    for (const line of content) lines.push(line);
+    offset += reverse ? oldCount - newCount : newCount - oldCount;
   }
 
-  const oldStart = normalizeNewFile ? header.newLine : preserveOneDeletedLine ? 1 : header.oldLine;
-  const newStart = normalizeDeletedFile ? header.oldLine : preserveOneDeletedLine ? 0 : header.newLine;
-  const normalizedFilePatchLines = normalizeNewFile
-    ? normalizeWholeFileHeaders(filePatchLines, "new")
-    : normalizeDeletedFile
-      ? normalizeWholeFileHeaders(filePatchLines, "deleted")
-      : filePatchLines;
-  const partialHeader = `@@ -${formatHunkRange(oldStart, oldCount)} +${formatHunkRange(newStart, newCount)} @@${header.suffix}`;
-  return createPatch([
-    ...normalizedFilePatchLines,
-    partialHeader,
-    ...contentLines
-  ]);
+  return createPatch(lines);
+}
+
+export function isChangedLine(row: DiffRow): boolean {
+  return row.kind === "add" || row.kind === "delete";
 }
 
 /** Turns an unselected added or deleted row into context, keeping its original line ending. */
@@ -401,16 +369,6 @@ export function isTechnicalFileHeader(row: DiffRow): boolean {
   }
 
   return row.kind === "meta" && /^(?:index |new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to |--- |\+\+\+ )/.test(row.text);
-}
-
-function splitDiffLines(text: string): string[] {
-  const lines = text.includes("\r") ? text.split(/\r?\n/) : text.split("\n");
-
-  if (lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-
-  return lines;
 }
 
 function parseHunkHeader(line: string): HunkState | null {

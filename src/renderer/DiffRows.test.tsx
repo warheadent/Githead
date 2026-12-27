@@ -114,30 +114,79 @@ describe("DiffRows", () => {
     const action = (disabled: boolean): DiffHunkAction => ({ side: "unstaged", disabled, onApply });
     const text = additionDiff(3);
     const { rerender } = render(<DiffRows filePath="file.ts" text={text} truncated={false} hunkAction={action(false)} />);
-    const lineButton = await screen.findByRole("button", { name: "Stage added line 2" });
-    const row = lineButton.closest(".diff-row");
+    const lineCheckbox = await screen.findByRole("checkbox", { name: "Select added line 2" });
+    const row = lineCheckbox.closest(".diff-row");
 
     rerender(<DiffRows filePath="file.ts" text={text} truncated={false} hunkAction={action(true)} />);
 
-    expect(lineButton.closest("fieldset")?.disabled).toBe(true);
+    expect(lineCheckbox.closest("fieldset")?.disabled).toBe(true);
     expect(screen.getByRole("button", { name: "Stage hunk" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "Stage added line 2" })).toBe(lineButton);
-    expect(lineButton.closest(".diff-row")).toBe(row);
-    fireEvent.click(lineButton);
+    expect(screen.getByRole("checkbox", { name: "Select added line 2" })).toBe(lineCheckbox);
+    expect(lineCheckbox.closest(".diff-row")).toBe(row);
+    fireEvent.click(lineCheckbox);
     expect(onApply).not.toHaveBeenCalled();
 
     rerender(<DiffRows filePath="file.ts" text={text} truncated={false} hunkAction={action(false)} />);
 
-    expect(lineButton.closest("fieldset")?.disabled).toBe(false);
-    fireEvent.click(lineButton);
+    expect(lineCheckbox.closest("fieldset")?.disabled).toBe(false);
+    fireEvent.click(lineCheckbox);
+    expect(onApply).not.toHaveBeenCalled();
+    expect(screen.getByText("1 line selected")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stage hunk" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Stage selected line" }));
     expect(onApply).toHaveBeenCalledTimes(1);
     expect(onApply.mock.calls[0]![0]).toContain("+const value1 = 1;");
     expect(onApply.mock.calls[0]![0]).not.toContain("+const value2 = 2;");
 
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     fireEvent.click(screen.getByRole("button", { name: "Stage hunk" }));
     expect(onApply).toHaveBeenCalledTimes(2);
     expect(onApply.mock.calls[1]![0]).toContain("diff --git a/file.ts b/file.ts");
     expect(onApply.mock.calls[1]![0]).toContain("+const value2 = 2;");
+  });
+
+  it("selects a range across hunks and applies only checked changes in one patch", () => {
+    const text = ["diff --git a/a b/a", "--- a/a", "+++ b/a", "@@ -1 +1,2 @@", " a", "+b", "@@ -12 +13 @@", "-old", "+new"].join("\n");
+    const onApply = vi.fn();
+    render(<DiffRows filePath="a" text={text} truncated={false} hunkAction={{ side: "unstaged", disabled: false, onApply }} />);
+    const checkbox = (name: string) => screen.getByRole<HTMLInputElement>("checkbox", { name });
+    const all = checkbox("Select all changed lines");
+    expect(screen.getByRole("button", { name: "Stage selected lines" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(checkbox("Select added line 13"));
+    expect(all.indeterminate).toBe(true);
+    fireEvent.click(checkbox("Select added line 2"), { shiftKey: true });
+    expect(all.checked).toBe(true);
+    expect(screen.getByText("3 lines selected")).toBeTruthy();
+    fireEvent.click(checkbox("Select deleted line 12"));
+    expect(onApply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Stage selected lines" }));
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith(["diff --git a/a b/a", "--- a/a", "+++ b/a", "@@ -1 +1,2 @@", " a", "+b", "@@ -12 +13,2 @@", " old", "+new", ""].join("\n"));
+    fireEvent.keyDown(all, { key: "Escape" });
+    expect(all.indeterminate).toBe(false);
+    expect(all.checked).toBe(false);
+  });
+
+  it("selects unmounted rows and keeps the selection only for the same diff and side", () => {
+    const onApply = vi.fn();
+    const view = (side: DiffHunkAction["side"], disabled: boolean, count = 500) =>
+      <DiffRows filePath="a" text={additionDiff(count)} truncated={false} hunkAction={{ side, disabled, onApply }} />;
+    const { rerender } = render(view("unstaged", false));
+    const selectAll = () => fireEvent.click(screen.getByLabelText("Select all changed lines"));
+    expect(rows().length).toBeLessThan(500);
+    selectAll();
+    expect(screen.getByText("500 lines selected")).toBeTruthy();
+    rerender(view("unstaged", true));
+    fireEvent.click(screen.getByText("Stage selected lines"));
+    expect(onApply).not.toHaveBeenCalled();
+    rerender(view("unstaged", false));
+    fireEvent.click(screen.getByText("Stage selected lines"));
+    expect(onApply).toHaveBeenCalledWith(additionDiff(500) + "\n");
+    rerender(view("staged", false));
+    expect(screen.getByText("Select lines")).toBeTruthy();
+    selectAll();
+    rerender(view("staged", false, 501));
+    expect(screen.getByText("Select lines")).toBeTruthy();
   });
 
   it("does not swap cached highlighting into plain rows during an active selection on unrelated rerenders", async () => {

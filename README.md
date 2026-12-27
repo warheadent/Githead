@@ -10,7 +10,7 @@ Githead is in early development. Use standard backups and repository safeguards 
 
 - **Repository workspace:** Open a local repository or clone one from a remote source. Switch between recent repositories from the sidebar.
 - **Sync commands:** Run fetch, pull, and push operations. View live command output in the activity log.
-- **Status and staging:** View staged, unstaged, and conflicted files. Stage complete files or individual diff hunks.
+- **Status and staging:** View staged, unstaged, and conflicted files. Stage complete files or individual diff hunks. In a Git text diff, check changed lines or Shift-click a range, then choose **Stage selected lines** or **Unstage selected lines**.
 - **Diffs and previews:** View text and image diffs. Preview GitHub-flavored Markdown, tables, and Mermaid diagrams. Play MP4 videos in Changes and History. Select **Download preview** to get a missing video from Git LFS.
 - **Commits:** Create commits, revert commits, reset branches, and manage tags.
 - **History:** View the commit graph and commit details. Choose comfortable or compact rows, group commits by day or release, and fold merged branches. Follow file history through renames and view line attribution.
@@ -28,7 +28,6 @@ Githead is in early development. Use standard backups and repository safeguards 
 ## Known limitations
 
 - Githead has received tests on a limited set of repositories and workflows.
-- Line-level staging is not available. Githead supports file-level and hunk-level staging for Git repositories.
 - Some layouts can have problems on small windows or with unusually large content.
 - Lore support is experimental and does not have full Git feature parity.
 - Githead currently tests Lore support with Lore CLI 0.8.x.

@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { GitDiffSide } from "../shared/types";
-import { createHunkPatch, createLinePatch, hasHunkPatch, type DiffRow, type DiffRowGroup } from "./diffParser";
+import { createHunkPatch, createSelectedLinesPatch, hasHunkPatch, isChangedLine, type DiffRow, type DiffRowGroup } from "./diffParser";
 import { createDiffProcessingSession, getCachedProcessedDiff } from "./diffProcessingClient";
 import { parseDiffGroups } from "./diffProcessingPlain";
 import { DIFF_ROW_GUTTER_PX, planDiffRender, type DiffRenderChunk, type DiffRenderPlan } from "./diffRenderPlan";
@@ -265,12 +265,6 @@ export const DiffRows = memo(function DiffRows({
     const patch = createHunkPatch(group);
     if (patch) action.onApply(patch);
   }, []);
-  const applyLine = useCallback((group: DiffRowGroup, rowIndex: number): void => {
-    const action = hunkActionRef.current;
-    if (!action || action.disabled) return;
-    const patch = createLinePatch(group, rowIndex, action.side);
-    if (patch) action.onApply(patch);
-  }, []);
   const requestDiscard = useCallback((group: DiffRowGroup): void => {
     const patch = createHunkPatch(group);
     if (patch) setDiscardTarget({ patch, filePath, text });
@@ -280,8 +274,22 @@ export const DiffRows = memo(function DiffRows({
   const actionsDisabled = Boolean(hunkAction?.disabled);
   const canDiscard = Boolean(hunkAction?.onDiscard);
 
+  const { selected, selectedChunks, toggleLine, selectAll, total } = useDiffLineSelection(groups, plan, actionVerb);
+  const applySelection = (): void => {
+    if (!hunkAction || hunkAction.disabled) return;
+    const patch = createSelectedLinesPatch(groups, selected, hunkAction.side);
+    if (patch) hunkAction.onApply(patch);
+  };
+
   return (
-    <div className="diff-rows" ref={rootRef} aria-busy={progress.pending > 0} onPointerDownCapture={onPointerDownCapture}>
+    <div className={actionVerb ? "diff-rows is-selectable" : "diff-rows"} ref={rootRef} aria-busy={progress.pending > 0}
+      onPointerDownCapture={onPointerDownCapture}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && selected.size && !event.defaultPrevented) {
+          event.stopPropagation();
+          selectAll(false);
+        }
+      }}>
       <Dialog open={Boolean(discardTarget && discardTargetCurrent && hunkAction?.onDiscard)} onOpenChange={(open) => { if (!open) setDiscardTarget(null); }}>
         <DialogContent>
           <DialogHeader>
@@ -298,7 +306,7 @@ export const DiffRows = memo(function DiffRows({
         </DialogContent>
       </Dialog>
       <fieldset className="diff-rows-content" role="presentation" disabled={actionsDisabled}>
-        <DiffActionsDisabledContext.Provider value={actionsDisabled}>
+        <DiffActionsDisabledContext.Provider value={actionsDisabled || selected.size > 0}>
           {plan.chunks.map((chunk) => {
             const mounted = progress.mounted[chunk.index] !== 0;
             return (
@@ -312,19 +320,95 @@ export const DiffRows = memo(function DiffRows({
                 canDiscard={canDiscard}
                 onApplyHunk={applyHunk}
                 onRequestDiscard={requestDiscard}
-                onApplyLine={applyLine}
+                selected={selectedChunks.has(chunk.index) ? selected : undefined}
+                onToggleLine={toggleLine}
               />
             );
           })}
         </DiffActionsDisabledContext.Provider>
       </fieldset>
+      {total > 0 && (
+        <div className="diff-selection-bar">
+          <label className="diff-selection-count">
+            <input type="checkbox" aria-label="Select all changed lines" disabled={actionsDisabled}
+              checked={selected.size === total}
+              ref={(input) => { if (input) input.indeterminate = selected.size > 0 && selected.size < total; }}
+              onChange={(event) => selectAll(event.target.checked)} />
+            <span aria-live="polite">{selected.size ? `${selected.size} ${selected.size === 1 ? "line" : "lines"} selected` : "Select lines"}</span>
+          </label>
+          {selected.size > 0 && <Button type="button" variant="ghost" size="sm" onClick={() => selectAll(false)}>Clear</Button>}
+          <Button type="button" size="sm" disabled={actionsDisabled || !selected.size} onClick={applySelection}>
+            {actionVerb} selected {selected.size === 1 ? "line" : "lines"}
+          </Button>
+        </div>
+      )}
     </div>
   );
 });
 
+interface LineSelection {
+  changes: ReadonlyMap<DiffRow, number>;
+  rows: ReadonlySet<DiffRow>;
+  anchor: DiffRow | null;
+}
+
+function useDiffLineSelection(groups: readonly DiffRowGroup[], plan: DiffRenderPlan, actionVerb: DiffActionVerb | null) {
+  // Include pending chunks so a range and Select all always cover the complete diff.
+  const changes = useMemo(() => {
+    const chunkByRow = new Map<DiffRow, number>();
+    if (!actionVerb) return chunkByRow;
+    for (const chunk of plan.chunks) {
+      for (const piece of chunk.pieces) {
+        const group = groups[piece.groupIndex]!;
+        if (group.kind !== "hunk") continue;
+        for (const index of piece.rowIndexes) {
+          const row = group.rows[index]!;
+          if (isChangedLine(row)) chunkByRow.set(row, chunk.index);
+        }
+      }
+    }
+    return chunkByRow;
+  }, [actionVerb, groups, plan]);
+
+  const empty = useMemo<LineSelection>(() => ({ changes, rows: new Set(), anchor: null }), [changes]);
+  const [selection, setSelection] = useState(empty);
+  if (selection.changes !== changes) setSelection(empty);
+  const selected = selection.rows;
+  // Preserve memoization for chunks without any checks.
+  const selectedChunks = useMemo(() => {
+    const chunks = new Set<number>();
+    for (const row of selected) chunks.add(changes.get(row)!);
+    return chunks;
+  }, [changes, selected]);
+
+  const selectAll = (checked: boolean): void => {
+    setSelection(checked ? { changes, rows: new Set(changes.keys()), anchor: null } : empty);
+  };
+  const toggleLine = useCallback((row: DiffRow, range: boolean) => {
+    setSelection((current) => {
+      const rows = new Set(current.rows);
+      const remove = rows.has(row);
+      let targets = [row];
+      if (range && current.anchor && current.anchor !== row) {
+        const ordered = Array.from(changes.keys());
+        const start = ordered.indexOf(current.anchor);
+        const end = ordered.indexOf(row);
+        targets = ordered.slice(Math.min(start, end), Math.max(start, end) + 1);
+      }
+      for (const target of targets) {
+        if (remove) rows.delete(target);
+        else rows.add(target);
+      }
+      return { changes, rows, anchor: row };
+    });
+  }, [changes]);
+
+  return { selected, selectedChunks, toggleLine, selectAll, total: changes.size };
+}
+
 interface DiffRowActionProps {
   actionVerb: DiffActionVerb | null;
-  onApplyLine: (group: DiffRowGroup, rowIndex: number) => void;
+  onToggleLine: (row: DiffRow, range: boolean) => void;
 }
 
 const DiffRowChunk = memo(function DiffRowChunk({
@@ -336,8 +420,10 @@ const DiffRowChunk = memo(function DiffRowChunk({
   canDiscard,
   onApplyHunk,
   onRequestDiscard,
-  onApplyLine
+  selected,
+  onToggleLine
 }: DiffRowActionProps & {
+  selected: ReadonlySet<DiffRow> | undefined;
   chunk: DiffRenderChunk;
   groups: readonly DiffRowGroup[];
   highlightedRows: readonly (readonly HighlightedCode[])[] | undefined;
@@ -361,12 +447,11 @@ const DiffRowChunk = memo(function DiffRowChunk({
           return (
             <DiffRowView
               key={`${rowIndex}:${row.kind}:${row.oldLine ?? ""}:${row.newLine ?? ""}`}
-              group={group}
               row={row}
-              rowIndex={rowIndex}
+              selected={selected?.has(row) ?? false}
               highlighted={highlightedRows?.[piece.groupIndex]?.[rowIndex]}
               actionVerb={actionVerb}
-              onApplyLine={onApplyLine}
+              onToggleLine={onToggleLine}
             />
           );
         });
@@ -442,41 +527,42 @@ const DiffHunkToolbar = memo(function DiffHunkToolbar({
   );
 });
 
-function diffLineActionLabel(row: DiffRow, verb: DiffActionVerb): string {
+function diffLineActionLabel(row: DiffRow): string {
   const lineNumber = row.newLine ?? row.oldLine;
   const changeKind = row.kind === "add" ? "added" : "deleted";
-  return Number.isInteger(lineNumber) ? `${verb} ${changeKind} line ${lineNumber}` : `${verb} ${changeKind} line`;
+  return Number.isInteger(lineNumber) ? `Select ${changeKind} line ${lineNumber}` : `Select ${changeKind} line`;
 }
 
 const DiffRowView = memo(function DiffRowView({
-  group,
   row,
-  rowIndex,
+  selected,
   highlighted,
   actionVerb,
-  onApplyLine
+  onToggleLine
 }: DiffRowActionProps & {
-  group: DiffRowGroup;
   row: DiffRow;
-  rowIndex: number;
+  selected: boolean;
   highlighted: HighlightedCode | undefined;
 }): ReactNode {
-  const label = actionVerb && (row.kind === "add" || row.kind === "delete") ? diffLineActionLabel(row, actionVerb) : null;
+  const label = actionVerb && isChangedLine(row) ? diffLineActionLabel(row) : null;
   return (
-    <div className={`diff-row ${row.kind}`}>
+    <div className={`diff-row ${row.kind}${selected ? " is-selected" : ""}`}>
       <span className="diff-line-number old-line">{row.oldLine === null ? "" : row.oldLine}</span>
       <span className="diff-line-number new-line">{row.newLine === null ? "" : row.newLine}</span>
-      {label ? (
-        <button
-          type="button"
-          className="diff-marker diff-line-action"
+      {actionVerb && <span className="diff-line-selector">
+        {label && <input
+          type="checkbox"
           aria-label={label}
-          title={label}
-          onClick={() => onApplyLine(group, rowIndex)}
-        >
-          {row.marker}
-        </button>
-      ) : <span className="diff-marker">{row.marker}</span>}
+          title={`${label} (Shift-click to select a range)`}
+          checked={selected}
+          onChange={(event) => {
+            if (!event.currentTarget.matches(":disabled")) {
+              onToggleLine(row, event.nativeEvent instanceof MouseEvent && event.nativeEvent.shiftKey);
+            }
+          }}
+        />}
+      </span>}
+      <span className="diff-marker">{row.marker}</span>
       <DiffCode highlighted={highlighted} text={row.text} />
     </div>
   );
