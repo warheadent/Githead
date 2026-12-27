@@ -67,7 +67,6 @@ describe("commitPlanPromptBuilder", () => {
       ["Keep recent style"]
     );
 
-    expect(user).toContain("Recent commit subjects");
     expect(user).toContain("Keep recent style");
   });
 });

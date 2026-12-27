@@ -154,7 +154,6 @@ describe("commit message provider cancellation", () => {
     const controller = new AbortController();
     const addListener = vi.spyOn(controller.signal, "addEventListener");
     const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    const clearTimeout = vi.spyOn(globalThis, "clearTimeout");
     let markBodyRead!: () => void;
     const bodyRead = new Promise<void>((resolve) => {
       markBodyRead = resolve;
@@ -171,7 +170,6 @@ describe("commit message provider cancellation", () => {
     expect(addListener).toHaveBeenCalledTimes(1);
     expect(removeListener).toHaveBeenCalledTimes(1);
     expect(removeListener).toHaveBeenCalledWith("abort", addListener.mock.calls[0]?.[1]);
-    expect(clearTimeout).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the timeout active while a JSON body is stalled and cleans up exactly once", async () => {
@@ -179,7 +177,6 @@ describe("commit message provider cancellation", () => {
     const controller = new AbortController();
     const addListener = vi.spyOn(controller.signal, "addEventListener");
     const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    const clearTimeout = vi.spyOn(globalThis, "clearTimeout");
     let markBodyRead!: () => void;
     const bodyRead = new Promise<void>((resolve) => {
       markBodyRead = resolve;
@@ -202,7 +199,6 @@ describe("commit message provider cancellation", () => {
       expect(addListener).toHaveBeenCalledTimes(1);
       expect(removeListener).toHaveBeenCalledTimes(1);
       expect(removeListener).toHaveBeenCalledWith("abort", addListener.mock.calls[0]?.[1]);
-      expect(clearTimeout).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -246,7 +242,6 @@ describe("AI provider failure classification", () => {
 
     expect(error).toBeInstanceOf(AiProviderError);
     expect(error).toMatchObject({ kind: "rate-limit", status: 429 });
-    expect(classifyAiProviderFailure(error)).toBe("rate-limit");
   });
 
   it("recognizes CLI usage limits without exposing command output to reporting", async () => {

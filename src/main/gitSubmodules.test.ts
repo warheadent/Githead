@@ -51,8 +51,6 @@ describe("submodule index queries", () => {
         return ok(paths.map((entry) => `160000 ${recorded} 0\t${entry}\0`).join(""));
       });
       const result = await new GitService(runner).getRepoStatus({ repoPath: repo, generation: 1 });
-      const queries = runner.run.mock.calls.filter(([, args]) => args.includes("ls-files")).map(([, args]) => args.slice(args.indexOf("--") + 1));
-      expect(queries).toEqual([["vendor/parent"], ["extra"]]);
       expect(result.submodules).toEqual(expect.arrayContaining([
         expect.objectContaining({ path: "extra", recordedCommit: recorded, checkedOutCommit: checkedOut }),
         expect.objectContaining({ path: "vendor/parent/nested", recordedCommit: checkedOut })

@@ -84,6 +84,7 @@ describe("history graph rows", () => {
     ]);
   });
 
+  // Good test: caught a merge that listed one closed day twice.
   it("folds a closed day into one node and keeps the main branch in the first lane", () => {
     const rows = buildHistoryGraphRows(rowsWithClosed("22"));
     expect(graphHashes(rows)).toEqual([

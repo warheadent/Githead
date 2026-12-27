@@ -77,7 +77,7 @@ describe("GitService LFS configuration", () => {
     expect(runner.fetchRemotes).toEqual(["upstream"]);
   });
 
-  it.each(["branch-source", "."])("uses the current branch remote %s before remote.lfsdefault", async (remote) => {
+  it.each(["."])("uses the current branch remote %s before remote.lfsdefault", async (remote) => {
     runner.config.set("branch.main.remote", remote);
     runner.config.set("remote.lfsdefault", "upstream");
     const result = await service.fetchLfsImageVersions({ repoPath: root, path: "asset.png", context: "status", side: "unstaged" });

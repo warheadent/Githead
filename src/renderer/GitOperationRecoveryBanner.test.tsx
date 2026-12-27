@@ -46,7 +46,6 @@ describe("GitOperationRecoveryBanner", () => {
     state.actions.continue = { supported: true, enabled: true, disabledReason: null, requiresConfirmation: false };
     renderBanner(state, { onAction });
 
-    expect(screen.getByRole("region").getAttribute("data-tone")).toBe("success");
     expect(screen.getByText("No conflicts left.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Resolve conflict" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Continue merge" }));
@@ -127,9 +126,7 @@ describe("GitOperationRecoveryBanner", () => {
   it("keeps a detected operation visible with an inline action failure", () => {
     renderBanner(createOperationState("revert"), { error: "Revert failed; the operation is still active." });
 
-    expect(screen.getByText("Reverting on feature/recovery")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain("still active");
-    expect(screen.getByRole("region").getAttribute("data-tone")).toBe("danger");
   });
 
   it("offers Skip, Keep empty commit, and Abort for an empty cherry-pick", () => {

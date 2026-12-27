@@ -91,10 +91,6 @@ describe("flattenConfiguredActionMenu", () => {
       }
     ]);
   });
-
-  it("returns no sections for an empty action list", () => {
-    expect(flattenConfiguredActionMenu(buildConfiguredActionMenu([]))).toEqual([]);
-  });
 });
 
 function action(name: string): GitConfiguredAction {

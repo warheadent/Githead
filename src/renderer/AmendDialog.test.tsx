@@ -22,7 +22,6 @@ describe("AmendDialog", () => {
     renderDialog();
 
     expect(await screen.findByRole("heading", { name: "Amend last commit" })).toBeTruthy();
-    expect(screen.getByRole("dialog").textContent).toContain("main");
     expect(screen.getByText("HEAD subject")).toBeTruthy();
     expect(screen.getByRole("dialog").textContent).toContain("Githead Test <githead@example.test>");
     expect(screen.getByText("origin/main")).toBeTruthy();

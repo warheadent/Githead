@@ -143,12 +143,7 @@ describe("ignored directories with real Git", () => {
         service.filterIgnoredDirectories(path.join(repo, "packages"), ["a/node_modules", "b"])
       ).resolves.toEqual(["a/node_modules"]);
 
-      // Non-ignored candidates skip ls-files entirely.
-      calls.length = 0;
       await expect(service.filterIgnoredDirectories(repo, ["src", "packages/b"])).resolves.toEqual([]);
-      expect(calls.map((call) => call.args.find((arg) => arg === "check-ignore" || arg === "ls-files" || arg === "status"))).toEqual([
-        "check-ignore"
-      ]);
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
     }

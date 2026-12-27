@@ -212,14 +212,13 @@ describe("WindowStateService", () => {
         isMinimized: () => false
       })).toBe(true);
 
-      await expect(fs.readFile(path.join(dir, "window-state.json"), "utf8"))
-        .resolves.toBe(`${JSON.stringify({
-          x: 150,
-          y: 100,
-          width: 1260,
-          height: 820,
-          isMaximized: true
-        }, null, 2)}\n`);
+      expect(JSON.parse(await fs.readFile(path.join(dir, "window-state.json"), "utf8"))).toEqual({
+        x: 150,
+        y: 100,
+        width: 1260,
+        height: 820,
+        isMaximized: true
+      });
     });
   });
 });

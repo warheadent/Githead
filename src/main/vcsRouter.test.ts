@@ -49,13 +49,10 @@ describe("VcsRouter", () => {
     vi.spyOn(router, "serviceForRepo").mockResolvedValue(service);
 
     const result = router.getRepoSyncStatuses(repoPaths);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(active).toBe(REPO_SYNC_STATUS_CONCURRENCY);
+    await vi.waitFor(() => expect(active).toBe(REPO_SYNC_STATUS_CONCURRENCY));
 
     pending.get(repoPaths[3]!)!.resolve(createStatus(repoPaths[3]!));
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(service.getRepoSyncStatus).toHaveBeenCalledTimes(REPO_SYNC_STATUS_CONCURRENCY + 1));
 
     for (const repoPath of repoPaths) {
       pending.get(repoPath)!.resolve(createStatus(repoPath));

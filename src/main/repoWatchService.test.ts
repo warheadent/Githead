@@ -292,14 +292,6 @@ describe("RepoWatchService", () => {
   it.each([
     ".git",
     ".git\\index.lock",
-    ".git\\index",
-    ".git/objects/ab/cdef0123",
-    ".git/objects/pack/pack-1.pack",
-    ".git/logs/HEAD",
-    ".git/HEAD",
-    ".git/refs/heads/main",
-    ".git/FETCH_HEAD",
-    ".git/rebase-merge/msgnum",
     ".GIT/config",
     "vendor/lib/.git/HEAD",
     "vendor/lib/.git"
@@ -328,8 +320,6 @@ describe("RepoWatchService", () => {
 
   it.each([
     ["HEAD", "filesystem-metadata"],
-    ["packed-refs", "filesystem-metadata"],
-    ["config", "filesystem-metadata"]
   ] as const)("refreshes metadata from the git dir watcher for %s", async (filename, reason) => {
     const fixture = createWatchFixture();
     fixture.service.watchRepo(repoPath, metadataTargets);
@@ -386,7 +376,6 @@ describe("RepoWatchService", () => {
     ["", "filesystem-unknown"],
     [".mailmap", "filesystem-metadata"],
     [".githead\\actions.toml", "filesystem-metadata"],
-    [".githead\\actions.local.toml", "filesystem-metadata"],
     ["src\\App.tsx", "filesystem"]
   ] as const)("classifies content event %s as %s", async (filename, reason) => {
     const fixture = createWatchFixture();

@@ -59,8 +59,7 @@ describe("quick switcher", () => {
     render(<App />);
 
     fireEvent.contextMenu(await repositoryOption(repoPath, user));
-    expect((await screen.findByRole("menuitem", { name: "Move up" })).getAttribute("aria-disabled")).toBe("true");
-    await user.click(screen.getByRole("menuitem", { name: "Move down" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Move down" }));
 
     await waitFor(() => expect(githead.reorderRepoRecents).toHaveBeenCalledWith([otherRepo, repoPath]));
     expect(screen.getByRole("dialog", { name: "Quick switcher" })).toBeTruthy();

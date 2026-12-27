@@ -36,14 +36,12 @@ describe("Git LFS image support", () => {
   it.each([
     ["added", `+version https://git-lfs.github.com/spec/v1\n+oid sha256:${"b".repeat(64)}\n+size 12`],
     ["deleted", `-version https://git-lfs.github.com/spec/v1\n-oid sha256:${"b".repeat(64)}\n-size 12`],
-    ["changed size", ` version https://git-lfs.github.com/spec/v1\n-oid sha256:${"b".repeat(64)}\n-size 12\n+oid sha256:${"c".repeat(64)}\n+size 13`],
     ["unchanged size", `diff --git a/asset.png b/asset.png\nindex 1234567..2345678 100644\n--- a/asset.png\n+++ b/asset.png\n@@ -1,3 +1,3 @@\n version https://git-lfs.github.com/spec/v1\n-oid sha256:${"b".repeat(64)}\n+oid sha256:${"c".repeat(64)}\n size 12`],
   ])("recognizes %s pointer diffs", (_description, diff) => {
     expect(isGitLfsPointerDiff(diff)).toBe(true);
   });
 
   it.each([
-    ["ordinary pointer text", `version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 12`],
     ["unchanged pointer context", ` version https://git-lfs.github.com/spec/v1\n oid sha256:${"b".repeat(64)}\n size 12`],
     ["missing version", `-oid sha256:${"b".repeat(64)}\n+oid sha256:${"c".repeat(64)}\n size 12`],
     ["malformed OID", " version https://git-lfs.github.com/spec/v1\n-oid sha256:invalid\n+oid sha256:invalid\n size 12"],

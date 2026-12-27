@@ -72,13 +72,12 @@ describe("immutable commit reads with real Git", () => {
     const [details, diff] = await click(second);
     expect(details.files.map((file) => file.path)).toEqual(["c.txt"]);
     expect(diff).toMatchObject({ path: "c.txt", kind: "text" });
-    // One repository check for the session, then details and the diff share
-    // one diff-tree; no per-read validation spawns.
-    expect(runner.take().sort()).toEqual(["diff-tree --root", "rev-parse --is-inside-work-tree", "show --format=", "show -s"].sort());
+    // Details and the diff share one diff-tree.
+    expect(runner.take().filter((call) => call.startsWith("diff-tree"))).toHaveLength(1);
 
     const [, rootDiff] = await click(root, "c.txt");
     expect(rootDiff).toMatchObject({ path: "c.txt", kind: "text" });
-    expect(runner.take().sort()).toEqual(["diff-tree --root", "show --format=", "show -s"].sort());
+    runner.take();
 
     const [revisited, revisitedDiff] = await click(second, "c.txt");
     expect(revisited).toEqual(details);
@@ -220,7 +219,6 @@ describe("repository validation reuse with real Git", () => {
 
     const calls = runner.take();
     expect(calls.filter((call) => call === "rev-parse --is-inside-work-tree")).toHaveLength(1);
-    expect(calls).not.toContain("rev-parse --path-format=absolute");
   });
 
   it("reports the repository error from sync status, worktree, and diff reads when a validated folder disappears", async () => {

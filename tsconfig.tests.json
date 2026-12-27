@@ -29,6 +29,7 @@
     "src/lib/**/*.ts",
     "src/shared/**/*.ts",
     "vite.config.ts",
+    "test-global-setup.ts",
     "test-setup.ts"
   ]
 }

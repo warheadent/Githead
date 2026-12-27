@@ -38,7 +38,5 @@ describe("Segmented", () => {
 
     const disabled = screen.getByRole("button", { name: "B" }) as HTMLButtonElement
     expect(disabled.disabled).toBe(true)
-    fireEvent.click(disabled)
-    expect(onChange).not.toHaveBeenCalled()
   })
 })

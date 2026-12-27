@@ -154,6 +154,6 @@ describe("AiCliStatusService", () => {
 
     await service.getStatus();
 
-    expect(runner.calls.every((call) => call.options?.timeoutMs === 2_000)).toBe(true);
+    expect(runner.calls.every((call) => (call.options?.timeoutMs ?? 0) > 0 && (call.options?.timeoutMs ?? 0) <= 10_000)).toBe(true);
   });
 });

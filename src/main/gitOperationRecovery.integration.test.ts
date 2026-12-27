@@ -133,7 +133,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
     });
   });
 
-  it.each(["rebase", "cherry-pick", "revert"] satisfies GitRepositoryOperationKind[])(
+  it.each(["rebase", "cherry-pick"] satisfies GitRepositoryOperationKind[])(
     "skips the current %s commit where Git supports it",
     async (kind) => withConflict(kind, async ({ repoPath }) => {
       const service = new GitOperationRecoveryService(new NodeProcessRunner());

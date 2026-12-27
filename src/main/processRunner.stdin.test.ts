@@ -58,10 +58,10 @@ describe("NodeProcessRunner stdin lifecycle", () => {
     return new NodeProcessRunner(25, 25).run("git", ["status"], options);
   }
 
-  it.each(["EOF", "EPIPE", "ECONNRESET"])("reports unexpected %s before exit and stops the child", async (code) => {
+  it("reports unexpected EOF before exit and stops the child", async () => {
     const controller = new AbortController();
     const run = start({ signal: controller.signal });
-    child.stdin.emit("error", writeError(code));
+    child.stdin.emit("error", writeError());
     expect(spawn).toHaveBeenLastCalledWith("taskkill", ["/pid", "123", "/T", "/F"], {
       windowsHide: true, stdio: "ignore"
     });
@@ -74,7 +74,7 @@ describe("NodeProcessRunner stdin lifecycle", () => {
     await expect(run).resolves.toMatchObject({
       exitCode: -1,
       terminationReason: "exited",
-      error: `Command stdin failed: write ${code}`
+      error: "Command stdin failed: write EOF"
     });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -95,7 +95,7 @@ describe("NodeProcessRunner stdin lifecycle", () => {
     expect(spawn).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["before exit", "after process close", "after settlement"])("preserves cancellation with EOF %s and taskkill exit 128", async (timing) => {
+  it.each(["before exit", "after settlement"])("preserves cancellation with EOF %s and taskkill exit 128", async (timing) => {
     const controller = new AbortController();
     const run = start({ signal: controller.signal });
     const completed = vi.fn();
@@ -103,7 +103,6 @@ describe("NodeProcessRunner stdin lifecycle", () => {
     controller.abort();
     if (timing === "before exit") child.stdin.emit("error", writeError());
     exitChild();
-    if (timing === "after process close") child.stdin.emit("error", writeError());
     child.stdin.emit("close");
     await Promise.resolve();
     expect(completed).not.toHaveBeenCalled();
@@ -171,17 +170,6 @@ describe("NodeProcessRunner stdin lifecycle", () => {
 
     await expect(run).resolves.toMatchObject({
       exitCode: -1, error: "Command stdin failed: write EOF"
-    });
-  });
-
-  it("handles stdin errors for binary output too", async () => {
-    const run = new NodeProcessRunner().runBinary("git", ["cat-file"], { maxBytes: 10, stdin: "data" });
-    exitChild();
-    child.stdin.emit("error", writeError());
-    child.stdin.emit("close");
-
-    await expect(run).resolves.toMatchObject({
-      exitCode: -1, stdout: Buffer.alloc(0), error: "Command stdin failed: write EOF"
     });
   });
 

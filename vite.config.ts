@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -70,12 +71,16 @@ export default defineConfig({
   test: {
     fsModuleCache: true,
     environment: "node",
+    // Tests also start Git processes, so one worker per core overloads a large
+    // machine: tests time out and the run gets slower. CI runners have 4 cores.
+    ...(availableParallelism() > 8 ? { maxWorkers: "50%" } : {}),
     // Test files run in parallel, and many main-process tests start real Git processes. On Windows CI those
     // tests can take several seconds each, so the default allows 15s instead of 5s.
     testTimeout: 15_000,
     // Hooks create and delete whole Git repositories, which is slow on Windows.
     hookTimeout: 60_000,
     sequence: { sequencer: BalancedShardSequencer },
+    globalSetup: ["./test-global-setup.ts"],
     setupFiles: ["./test-setup.ts"],
     include: [
       "src/**/*.test.ts",

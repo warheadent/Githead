@@ -256,6 +256,7 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("other.txt");
   });
 
+  // Good test: caught Quick Commit missing same-second edits (PR #154).
   it("batches multi-file tracked diffs and reuses initial status during Quick Commit", async () => {
     const f = await fixture();
     const batchPaths = Array.from({ length: 12 }, (_, index) => `batch-${index}.txt`);
@@ -305,6 +306,7 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
     expect(stageTimeouts).toEqual([0]);
   });
 
+  // Good test: added with the same-second edit fix it protects (PR #154).
   it("commits an edit of the same size made in the same second as the last staging", async () => {
     const f = await fixture();
     const file = path.join(f.repoPath, "selected.txt");
@@ -456,6 +458,7 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
       expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
     });
 
+    // Good test: caught a branch check that always failed Quick Commit.
     it("does not commit or push another branch checked out during generation", async () => {
       const f = await pushFixture();
       await git(f.repoPath, ["branch", "other"]);

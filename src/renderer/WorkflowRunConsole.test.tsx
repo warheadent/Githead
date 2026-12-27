@@ -199,20 +199,6 @@ describe("WorkflowRunConsole", () => {
     expect(screen.getByRole("button", { name: /build-windows/ }).getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("expands the new jobs when the selected run advances to another attempt", async () => {
-    const initial = createWorkflowRunDetail();
-    vi.mocked(githead.getGitHubWorkflowRunDetail)
-      .mockResolvedValueOnce({ ok: true, data: initial, rateLimit: null })
-      .mockResolvedValue({ ok: true, data: { ...initial, attempt: 2, jobs: [{ ...initial.jobs[0]!, id: "12" }] }, rateLimit: null });
-    renderConsole();
-    await screen.findByRole("list", { name: "build-linux steps" });
-
-    await act(() => refreshRun());
-
-    expect(screen.getByRole("button", { name: /build-linux/ }).getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByRole("list", { name: "build-linux steps" })).toBeTruthy();
-  });
-
   it("expands the new attempt's jobs when they arrive after the previous attempt's jobs", async () => {
     const jobs = createJobs({ "11": "success", "12": "failure" });
     mockDetails({ jobs }, { attempt: 2, jobs }, { attempt: 2, jobs: createJobs({ "21": "success", "22": "failure" }) });

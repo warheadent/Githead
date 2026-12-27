@@ -87,6 +87,7 @@ describe("File Status Quick Commit", () => {
     expect(githead.generateAndCommit).toHaveBeenCalledTimes(1);
   });
 
+  // Good test: caught a broken accessible name on the Commit button.
   it("uses the typed message for the staged files", async () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" })] }));
     const user = userEvent.setup();
@@ -217,7 +218,6 @@ describe("File Status Quick Commit", () => {
       const user = userEvent.setup();
       render(<App />);
       await user.click(await screen.findByRole("option", { name: /src\/selected.ts/ }));
-      expect(screen.queryByRole("button", { name: "Quick Commit" })).toBeNull();
       await commitAndPush(user);
       await waitFor(() => expect(githead.generateAndCommit).toHaveBeenCalledWith(pushRequest));
       const request = vi.mocked(githead.generateAndCommit).mock.calls[0]![0];
@@ -227,6 +227,7 @@ describe("File Status Quick Commit", () => {
       expect(screen.queryByRole("alert")).toBeNull();
     });
 
+    // Good test: caught a Push switch that did nothing.
     it.each([
       { name: "a detached HEAD", summary: { branch: null } },
       { name: "a branch behind its upstream", summary: { upstream: "origin/main", ahead: 0, behind: 2 } },
@@ -263,6 +264,7 @@ describe("File Status Quick Commit", () => {
       expect(screen.queryByRole("status", { name: "Generated commit message suggestion" })).toBeNull();
     });
 
+    // Good test: caught a commit that never stopped waiting for the new file list.
     it("keeps the undo for an unpushed commit when a later attempt creates no commit", async () => {
       selectFilesFixture();
       vi.mocked(githead.generateAndCommit)

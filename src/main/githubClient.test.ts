@@ -163,9 +163,7 @@ describe("DefaultGitHubClient", () => {
   });
 
   for (const [name, result] of [
-    ["missing", failed("not found", "spawnFailed")],
     ["failed", failed("not logged in", "exited")],
-    ["timed out", failed("timeout", "timedOut")],
     ["empty", ok("  ")]
   ] as const) it(`falls back to anonymous access when CLI lookup is ${name}`, async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({}));

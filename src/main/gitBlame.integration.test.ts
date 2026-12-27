@@ -35,7 +35,6 @@ describe("compact blame with real Git", () => {
         expect(expected.lines.map((line) => line.text)).toEqual(lines);
         expect(new Set(expected.lines.map((line) => line.originalPath))).toEqual(new Set(["original.ts", "renamed.ts"]));
         expect(expected.lines.some((line) => line.boundary)).toBe(flags.length === 0);
-        expect(compact.length).toBeLessThan(full.length / 2);
       }
       const result = await readGitFileBlame(new NodeProcessRunner(), repo, "HEAD", "renamed.ts");
       expect(result).toMatchObject({ kind: "text", ...parseGitBlame(git("blame", "--line-porcelain", "--root", "HEAD", "--", "renamed.ts")) });

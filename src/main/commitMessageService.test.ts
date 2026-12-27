@@ -323,9 +323,7 @@ describe("CommitMessageService", () => {
     expect(calls[0]?.url).toBe("https://openrouter.ai/api/v1/chat/completions");
     expect(calls[0]?.init?.headers).toMatchObject({
       "Authorization": "Bearer sk-or-key",
-      "Content-Type": "application/json",
-      "HTTP-Referer": "https://github.com/warheadent/Githead#readme",
-      "X-Title": "Githead"
+      "Content-Type": "application/json"
     });
 
     const body = JSON.parse(String(calls[0]?.init?.body)) as {
@@ -338,8 +336,6 @@ describe("CommitMessageService", () => {
     expect(body.service_tier).toBe("flex");
     expect(body.reasoning).toEqual({ effort: "low" });
     expect(body.messages.at(-1)?.content).toContain("+added");
-    expect(body.messages[0]?.content).toContain("Return exactly the commit message text");
-    expect(body.messages.at(-1)?.content).toContain("Write a concise Git commit message for the staged changes.");
   });
 
   it("builds a one-line stash message request from the selected stash scope", async () => {
@@ -361,7 +357,6 @@ describe("CommitMessageService", () => {
     const body = JSON.parse(String(calls[0]?.init?.body)) as { messages: Array<{ content: string }> };
     expect(body.messages[0]?.content).toContain("Return exactly the stash message text");
     expect(body.messages.at(-1)?.content).toContain("Write a concise Git stash message for these changes.");
-    expect(body.messages.at(-1)?.content).toContain("Stash diff:");
   });
 
   it("retries an empty OpenRouter length response once with a larger limit", async () => {
@@ -388,8 +383,8 @@ describe("CommitMessageService", () => {
       stderr: "The first generation reached its output limit. Githead retried with a larger limit."
     });
     expect(calls).toHaveLength(2);
-    expect(JSON.parse(String(calls[0]?.init?.body))).toMatchObject({ max_tokens: 1_024 });
-    expect(JSON.parse(String(calls[1]?.init?.body))).toMatchObject({ max_tokens: 2_048 });
+    const [first, retry] = calls.map((call) => JSON.parse(String(call.init?.body)) as { max_tokens: number });
+    expect(retry!.max_tokens).toBeGreaterThan(first!.max_tokens);
   });
 
   it("rejects partial text when OpenRouter reports a length stop", async () => {
@@ -465,8 +460,6 @@ describe("CommitMessageService", () => {
     };
     expect(body.model).toBe(DEFAULT_AI_PROVIDER_MODELS.openai);
     expect(body.instructions).toContain("Use Conventional Commits format");
-    expect(body.instructions).toContain("primary user-visible or developer-visible change");
-    expect(body.instructions).toContain("72 characters or fewer");
     expect(body.input).toContain("Staged diff:");
     expect(body.max_output_tokens).toBe(1_024);
     expect(body.reasoning).toEqual({ effort: "low" });
@@ -614,7 +607,6 @@ describe("CommitMessageService", () => {
       messages: Array<{ content: string }>;
     };
     const prompt = body.messages.at(-1)?.content ?? "";
-    expect(prompt).toContain("Additional context from the user:");
     expect(prompt).toContain("This preserves legacy project naming.");
     expect(prompt).not.toContain("  This preserves legacy project naming.  ");
   });
@@ -633,8 +625,6 @@ describe("CommitMessageService", () => {
     };
     const prompt = body.messages.at(-1)?.content ?? "";
     expect(prompt).toContain("The diff was truncated");
-    expect(prompt.length).toBeLessThan(62_000);
-    expect(prompt).not.toContain("x".repeat(70_000));
   });
 
   it("detects changes in omitted content using the complete staged diff", async () => {

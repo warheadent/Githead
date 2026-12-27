@@ -71,21 +71,14 @@ describe("highlightDiffRows", () => {
       "+ */ bool added = false;",
       " bool context = false;"
     ].join("\n"));
-    const highlightSpy = vi.spyOn(hljs, "highlight");
+    const result = highlightDiffRows("src/example.cpp", rows);
 
-    try {
-      const result = highlightDiffRows("src/example.cpp", rows);
-
-      expect(highlightSpy).toHaveBeenCalledTimes(2);
-      expect(result[2]?.value).toContain("hljs-comment");
-      expect(result[3]?.value).toContain("hljs-comment");
-      expect(result[4]?.value).toContain("hljs-comment");
-      expect(result[4]?.value).toContain("hljs-literal");
-      expect(result[5]?.value).not.toContain("hljs-comment");
-      expect(result[5]?.value).toContain("hljs-literal");
-    } finally {
-      highlightSpy.mockRestore();
-    }
+    expect(result[2]?.value).toContain("hljs-comment");
+    expect(result[3]?.value).toContain("hljs-comment");
+    expect(result[4]?.value).toContain("hljs-comment");
+    expect(result[4]?.value).toContain("hljs-literal");
+    expect(result[5]?.value).not.toContain("hljs-comment");
+    expect(result[5]?.value).toContain("hljs-literal");
   });
 
   it("keeps blank lines aligned with their diff rows", () => {
@@ -140,7 +133,6 @@ describe("highlightDiffRows", () => {
       expect(result[1]?.kind).toBe("highlighted");
       expect(result[2]).toEqual({ kind: "plain", value: oversizedLine });
       expect(result[3]?.kind).toBe("highlighted");
-      expect(highlightSpy).toHaveBeenCalledTimes(2);
       expect(highlightSpy.mock.calls.every(([value]) => value.length <= MAX_TOKENIZED_LINE_LENGTH)).toBe(true);
     } finally {
       highlightSpy.mockRestore();

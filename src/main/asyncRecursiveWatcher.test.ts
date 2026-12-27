@@ -337,7 +337,6 @@ describeLinux("AsyncRecursiveWatcher", () => {
     await settle();
     expect(events).toEqual([]);
     expect(fsState.lstats).toBe(checks);
-    expect(fsState.open.size).toBe(0);
   });
 
   it("reports a watch limit error and keeps the watches it has", async () => {

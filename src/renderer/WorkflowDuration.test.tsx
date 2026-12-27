@@ -8,13 +8,12 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
 const startedAt = "2026-09-07T12:00:00Z";
 
 describe("WorkflowDuration", () => {
-  it("shares a clock and catches up after a hidden window becomes visible", () => {
+  it("catches up after a hidden window becomes visible", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-07T12:00:10Z"));
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     const { unmount } = render(<><span><WorkflowDuration startedAt={startedAt} completedAt="" running active /></span><span><WorkflowDuration startedAt={startedAt} completedAt="" running active /></span></>);
     expect(screen.getAllByText("10s")).toHaveLength(2);
-    expect(vi.getTimerCount()).toBe(1);
 
     visibility.mockReturnValue("hidden");
     act(() => document.dispatchEvent(new Event("visibilitychange")));

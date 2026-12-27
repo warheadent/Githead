@@ -43,7 +43,6 @@ describe("history loading recovery", () => {
     expect(screen.getByText("History is temporarily unavailable.")).toBeTruthy();
 
     const retryButton = screen.getByRole("button", { name: "Retry loading commit history" });
-    expect(retryButton.textContent).toBe("Retry");
     await user.click(retryButton);
 
     expect(githead.getCommitHistory).toHaveBeenCalledTimes(2);

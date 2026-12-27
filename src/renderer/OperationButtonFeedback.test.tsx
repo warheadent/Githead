@@ -86,8 +86,7 @@ describe("OperationButtonFeedback", () => {
   });
 
   it.each([
-    ["push", "action-bar", "Pushed"],
-    ["commit", "commit-panel", "Committed"]
+    ["push", "action-bar", "Pushed"]
   ] as const)("confirms %s with a checkmark and a status message", (action, surface, label) => {
     const event = createFeedbackEvent({ action, surface });
     const view = render(

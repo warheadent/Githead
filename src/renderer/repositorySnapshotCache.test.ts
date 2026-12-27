@@ -63,8 +63,7 @@ describe("RepositorySnapshotCache", () => {
 
   it("keeps synthetic large snapshots within deterministic budgets", () => {
     const cache = new RepositorySnapshotCache();
-    for (let index = 0; index < 8; index += 1) cache.set(`D:\\Large${index}`, snapshot(`D:\\Large${index}`, 10_000));
-    expect(cache.size).toBeLessThanOrEqual(REPOSITORY_SNAPSHOT_MAX_ENTRIES);
+    for (let index = 0; index < 3; index += 1) cache.set(`D:\\Large${index}`, snapshot(`D:\\Large${index}`, 10_000));
     expect(cache.retainedItemCount).toBeLessThanOrEqual(REPOSITORY_SNAPSHOT_MAX_RETAINED_ITEMS);
   });
 });

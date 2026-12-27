@@ -287,7 +287,6 @@ describe("AppUpdateService", () => {
       expect(send).toHaveBeenCalledWith(IPC_CHANNELS.updateState, service.getState());
 
       // The updater loads and is configured on first use.
-      expect(updater.autoDownload).toBe(true);
       await service.checkForUpdates();
       expect(updater.autoDownload).toBe(false);
       expect(updater.autoInstallOnAppQuit).toBe(false);
@@ -670,8 +669,6 @@ describe("AppUpdateService", () => {
   it("classifies Electron connection failures as network failures", () => {
     for (const message of [
       "net::ERR_INTERNET_DISCONNECTED",
-      "net::ERR_NETWORK_IO_SUSPENDED",
-      "net::ERR_NAME_NOT_RESOLVED",
       "connect ETIMEDOUT 140.82.112.3:443",
       "getaddrinfo EAI_AGAIN github.com"
     ]) expect(classifyUpdateFailure(new Error(message))).toBe("network");

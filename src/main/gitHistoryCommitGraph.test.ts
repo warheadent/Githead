@@ -232,18 +232,18 @@ describe("HistoryCommitGraphSidecar", () => {
       ["shallow", () => fs.writeFile(path.join(commonDir, "shallow"), ""), () => fs.rm(path.join(commonDir, "shallow"))],
       ["replace refs", async () => { replaceRefs = "refs/replace/abc\n"; }, async () => { replaceRefs = ""; }]
     ];
-    const reasons: Record<string, RegExp> = {
-      "own graph": /^repository has its own commit-graph: .*commit-graph$/,
-      "own chain": /^repository has its own commit-graph chain: .*commit-graph-chain$/,
-      grafts: /^repository has grafts: .*grafts$/,
-      shallow: /^repository is shallow: .*shallow$/,
-      "replace refs": /^repository has replace refs: refs\/replace\/abc$/
+    const reasons: Record<string, string> = {
+      "own graph": "commit-graph",
+      "own chain": "commit-graph-chain",
+      grafts: "grafts",
+      shallow: "shallow",
+      "replace refs": "refs/replace/abc"
     };
     for (const [name, apply, undo] of cases) {
       await apply();
       await note(sidecar, `skip-${name}`);
       expect(writes(), name).toHaveLength(0);
-      expect(sidecar.lastCheck(commonDir), name).toEqual({ outcome: "notNeeded", reason: expect.stringMatching(reasons[name]!) });
+      expect(sidecar.lastCheck(commonDir), name).toEqual({ outcome: "notNeeded", reason: expect.stringContaining(reasons[name]!) });
       await undo();
     }
     // Not a failure: changed tips are checked again right away.

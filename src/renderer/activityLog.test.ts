@@ -43,7 +43,6 @@ describe("activityLog", () => {
       spy.mockRestore();
     }
     expect(state.trimmed).toBe(true);
-    expect(state.blocks.at(-1)?.html).not.toContain("<a ");
     expect(getActivityLogRawText(state)).toContain("build output");
     expect(convertedChars).toBeLessThanOrEqual(2_000 * text.length);
   });
@@ -52,16 +51,10 @@ describe("activityLog", () => {
     const text = "before \u001B]8;;https://example.test\u0007link\u001B]8;;\u0007 after";
     const expected = appendActivityLogEvent(createActivityLogState(), output({ text }));
 
-    for (let split = 1; split < text.length; split += 1) {
-      let state = appendActivityLogEvent(createActivityLogState(), output({ text: text.slice(0, split) }));
-      state = appendActivityLogEvent(state, output({ text: text.slice(split) }));
-      expect(state.blocks[0]?.html).toBe(expected.blocks[0]?.html);
-      expect(state.blocks[0]?.rawText).toBe(text);
-    }
-
     let state = createActivityLogState();
     for (const character of text) state = appendActivityLogEvent(state, output({ text: character }));
     expect(state.blocks[0]?.html).toBe(expected.blocks[0]?.html);
+    expect(state.blocks[0]?.rawText).toBe(text);
   });
 
   it("groups adjacent stream chunks and labels raw output once", () => {

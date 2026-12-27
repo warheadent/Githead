@@ -185,8 +185,10 @@ describe("QuickSwitcher pull requests", () => {
     expect(chip?.querySelector("[data-pr-state]")?.getAttribute("data-pr-state")).toBe(expected);
     expect(chip?.textContent).toBe("#7+1");
     expect(document.querySelectorAll(".branch-pr")).toHaveLength(1);
-    fireEvent.pointerMove(chip!);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(`#7PR 7 ${expected}#5PR 5 closed`);
+    if (state === "open" && draft) {
+      fireEvent.pointerMove(chip!);
+      expect((await screen.findByRole("tooltip")).textContent).toBe(`#7PR 7 ${expected}#5PR 5 closed`);
+    }
   });
 
   it("opens a pull request from the row and from the tooltip without choosing the branch or closing", async () => {

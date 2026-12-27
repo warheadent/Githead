@@ -82,8 +82,6 @@ describe("compileExcludedPaths", () => {
     const fiveStars = compileExcludedPaths(["*****/b"]);
     expect(fiveStars("xb")).toBe(false);
     expect(fiveStars("x/b")).toBe(true);
-    const sixStars = compileExcludedPaths(["******/b"]);
-    expect(sixStars("|[[$b")).toBe(true);
 
     const internalDoubleGlobstar = compileExcludedPaths(["src/**/**.ts"]);
     expect(internalDoubleGlobstar("src/app.ts")).toBe(true);

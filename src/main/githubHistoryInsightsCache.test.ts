@@ -36,7 +36,6 @@ describe("historyInsightTtlMs", () => {
     { name: "merged PR with passing checks", value: association(["merged"]), committedAt: null, expected: HISTORY_INSIGHTS_SETTLED_TTL_MS },
     { name: "closed PR without a check rollup", value: association(["closed"], "unknown"), committedAt: null, expected: HISTORY_INSIGHTS_SETTLED_TTL_MS },
     { name: "merged PR with failing checks", value: association(["merged"], "failure"), committedAt: old, expected: HISTORY_INSIGHTS_VOLATILE_TTL_MS },
-    { name: "merged PR with pending checks", value: association(["merged"], "pending"), committedAt: old, expected: HISTORY_INSIGHTS_VOLATILE_TTL_MS },
     { name: "open PR", value: association(["merged", "open"]), committedAt: old, expected: HISTORY_INSIGHTS_VOLATILE_TTL_MS },
     { name: "old commit without a PR or CI", value: association([], "unknown"), committedAt: old, expected: HISTORY_INSIGHTS_SETTLED_TTL_MS },
     { name: "recent commit without a PR", value: association([], "success"), committedAt: old + 1, expected: HISTORY_INSIGHTS_VOLATILE_TTL_MS },

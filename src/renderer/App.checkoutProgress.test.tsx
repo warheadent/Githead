@@ -30,6 +30,7 @@ async function startCheckout() {
 }
 
 describe("checkout progress", { timeout: 20_000 }, () => {
+  // Good test: caught a progress banner that stayed after the checkout.
   it("shows live file progress and removes it when the checkout ends", async () => {
     const { user, emit, finish } = await startCheckout();
     const bar = await screen.findByRole("progressbar", { name: "Checking out origin/feature/review" });

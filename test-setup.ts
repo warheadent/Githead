@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { beforeAll } from "vite-plus/test";
 
 // Tests that run real Git must not read or write the developer's global Git
 // configuration. A global core.hooksPath would send test hooks into the user's
@@ -8,8 +9,10 @@ import path from "node:path";
 // Services under test inherit process.env, so this also covers their Git runs.
 // Tests that need their own global config can still override it with vi.stubEnv.
 // One file per worker process, written once, so no worker rewrites a file that
-// another worker's Git process is reading.
-const globalConfigPath = path.join(os.tmpdir(), `githead-test-gitconfig-${process.pid}`);
+// another worker's Git process is reading. `test-global-setup.ts` creates the
+// folder for the whole run and deletes it afterwards.
+const runFolder = process.env.GITHEAD_TEST_RUN_FOLDER ?? os.tmpdir();
+const globalConfigPath = path.join(runFolder, `gitconfig-${process.pid}`);
 if (!fs.existsSync(globalConfigPath)) {
   fs.writeFileSync(globalConfigPath, "[commit]\n\tgpgSign = false\n[tag]\n\tgpgSign = false\n");
 }
@@ -27,7 +30,7 @@ for (const name of ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_AUTHOR_NAM
 //   commits and can change a repository while a test is reading it.
 // Process starts dominate these tests on Windows. A test about a missing
 // identity must unset user.name and user.email in its own repository.
-const templatePath = path.join(os.tmpdir(), `githead-test-template-${process.pid}`);
+const templatePath = path.join(runFolder, `template-${process.pid}`);
 if (!fs.existsSync(path.join(templatePath, "config"))) {
   for (const folder of ["hooks", "info"]) fs.mkdirSync(path.join(templatePath, folder), { recursive: true });
   fs.writeFileSync(
@@ -36,3 +39,13 @@ if (!fs.existsSync(path.join(templatePath, "config"))) {
   );
 }
 process.env.GIT_TEMPLATE_DIR = templatePath;
+
+// Testing Library stops waiting after one second by default. A busy machine needs
+// longer to load a lazy component, so tests failed there without a real problem.
+// A passing test never waits for this limit.
+if (typeof document !== "undefined") {
+  beforeAll(async () => {
+    const { configure } = await import("@testing-library/dom");
+    configure({ asyncUtilTimeout: 5_000 });
+  });
+}

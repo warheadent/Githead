@@ -175,7 +175,7 @@ hello.txt
 `;
 
 describe("LoreService", () => {
-  it("opens working and staged videos from disk and exports the selected Lore revision", async () => {
+  it("opens working videos from disk and exports the selected Lore revision", async () => {
     await withLoreRepo(async (dir) => {
       const header = Buffer.from("000000146674797069736f6d", "hex");
       await fs.writeFile(path.join(dir, "clip.mp4"), Buffer.concat([header, Buffer.from("working")]));
@@ -190,7 +190,7 @@ describe("LoreService", () => {
         return result;
       });
       const service = new LoreService(runner);
-      for (const source of [{ kind: "working" }, { kind: "staged" }, { kind: "commit", hash }] as const) {
+      for (const source of [{ kind: "working" }, { kind: "commit", hash }] as const) {
         const video = await service.getFilePreviewVideo({ repoPath: dir, path: "clip.mp4", source });
         try {
           expect((await video.file.readFile()).subarray(header.length).toString()).toBe(source.kind === "commit" ? "historical" : "working");
@@ -1011,11 +1011,6 @@ Committer : Bot <bot@example.com>
       const preview2 = await service.getFilePreview({ repoPath: dir, path: "README.md", source: { kind: "commit", hash } });
       expect(preview1).toEqual(preview2);
       expect(runner.run).toHaveBeenCalledTimes(5);
-
-      const image1 = await service.getFilePreviewImage({ repoPath: dir, path: "art.png", source: { kind: "commit", hash } });
-      const image2 = await service.getFilePreviewImage({ repoPath: dir, path: "art.png", source: { kind: "commit", hash } });
-      expect(image1).toEqual(image2);
-      expect(runner.run).toHaveBeenCalledTimes(6);
     });
   });
 

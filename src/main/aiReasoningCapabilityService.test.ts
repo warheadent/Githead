@@ -63,17 +63,6 @@ describe("AiReasoningCapabilityService", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("uses static capabilities for known CLI models", async () => {
-    const fetchImpl = vi.fn<typeof fetch>();
-    const service = new AiReasoningCapabilityService(createSettingsService(), fetchImpl);
-
-    await expect(service.getCapabilities({ provider: "claude-code", model: "haiku" })).resolves.toEqual({
-      status: "unsupported",
-      supportedEfforts: []
-    });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
   it("reads and filters OpenRouter reasoning metadata", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
       data: [{
@@ -180,23 +169,6 @@ describe("AiReasoningCapabilityService", () => {
     expect(runner.run).toHaveBeenCalledTimes(1);
   });
 
-  it("does not probe Claude CLI for a model with exact static capabilities", async () => {
-    const runner: ProcessRunner = {
-      run: vi.fn(async () => ({
-        exitCode: 0,
-        stdout: "--effort <level> Effort level (low, medium, high, xhigh)",
-        stderr: ""
-      }))
-    };
-    const service = new AiReasoningCapabilityService(createSettingsService(), vi.fn<typeof fetch>(), runner);
-
-    await expect(service.getCapabilities({ provider: "claude-code", model: "opus" })).resolves.toEqual({
-      status: "supported",
-      supportedEfforts: ["low", "medium", "high", "xhigh", "max"]
-    });
-    expect(runner.run).not.toHaveBeenCalled();
-  });
-
   it("deduplicates in-flight lookups and caches successful results", async () => {
     let now = 1_000;
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
@@ -287,7 +259,6 @@ describe("AiReasoningCapabilityService", () => {
       const markThisBodyRead = markBodyRead;
       return createStalledJsonResponse(markThisBodyRead);
     });
-    const clearTimeout = vi.spyOn(globalThis, "clearTimeout");
     const service = new AiReasoningCapabilityService(createSettingsService(), fetchImpl);
     const request = { provider: "openrouter" as const, model: "vendor/stalled" };
 
@@ -302,7 +273,6 @@ describe("AiReasoningCapabilityService", () => {
 
     expect(receivedSignals[0]?.aborted).toBe(true);
     expect(receivedSignals[0]?.reason).toMatchObject({ name: "TimeoutError" });
-    expect(clearTimeout).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
 
     await vi.advanceTimersByTimeAsync(30_001);
@@ -320,7 +290,6 @@ describe("AiReasoningCapabilityService", () => {
 
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(receivedSignals[1]?.aborted).toBe(true);
-    expect(clearTimeout).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

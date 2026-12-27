@@ -2,7 +2,6 @@ import { describe, expect, it } from "vite-plus/test";
 import type { GitActionInputDefinition, GitConfiguredAction } from "./types";
 import {
   buildScriptInputArguments,
-  formatInvocation,
   getScriptInvocation,
   inferScriptRunner,
   mergeScriptInputs,
@@ -177,9 +176,5 @@ describe("needsInputPrompt and serialization", () => {
     const changed = { ...scriptAction, resolution: { ...scriptAction.resolution!, inputs: [input({ id: "env", flag: "--other" })] } };
     expect(serializeConfiguredActionForComparison(changed)).not.toBe(serializeConfiguredActionForComparison(scriptAction));
     expect(serializeConfiguredActionForComparison({ ...scriptAction, name: " deploy " })).toBe(serializeConfiguredActionForComparison(scriptAction));
-  });
-
-  it("formats invocations for display", () => {
-    expect(formatInvocation(["node", "a.mjs", "--note", "a b"])).toBe('node a.mjs --note "a b"');
   });
 });

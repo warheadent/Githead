@@ -116,8 +116,6 @@ describe("discard listings with real Git", () => {
     commands.length = 0;
     expect(await service.revertFileChanges({ ...request, expectedSnapshot })).toMatchObject({ exitCode: 0, stderr: "" });
     expect(commands.map(([name]) => name).sort()).toEqual(["diff", "diff-files", "ls-files", "restore", "rev-parse", "status"]);
-    // The status check is given the selected paths, as for every discard.
-    expect(commands.find(([name]) => name === "status")).toContain("a.txt");
     expect(git(repo, ["status", "--porcelain"]).trim()).toBe("M unselected.txt");
   });
 

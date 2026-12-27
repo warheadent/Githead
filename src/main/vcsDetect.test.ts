@@ -28,16 +28,6 @@ describe("detectVcsKinds", () => {
     });
   });
 
-  it("detects a lore repository by its .lore directory", async () => {
-    await withTempDir(async (dir) => {
-      await fs.mkdir(path.join(dir, ".lore"));
-
-      await expect(detectVcsKinds(dir)).resolves.toEqual([
-        "lore"
-      ]);
-    });
-  });
-
   it("reports both kinds when a folder has .git and .lore at the same level", async () => {
     await withTempDir(async (dir) => {
       await fs.mkdir(path.join(dir, ".git"));

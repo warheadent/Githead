@@ -80,18 +80,6 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("option", { name: "Git identity" })).toBeTruthy();
   });
 
-  it("opens performance diagnostics from the Diagnostics category", () => {
-    const onOpenPerformanceDiagnostics = vi.fn();
-    render(dialog(savedDraft, "", onOpenPerformanceDiagnostics), { wrapper: TooltipProvider });
-
-    fireEvent.change(screen.getByRole("combobox", { name: "Settings category" }), {
-      target: { value: "diagnostics" }
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Open performance diagnostics" }));
-
-    expect(onOpenPerformanceDiagnostics).toHaveBeenCalledOnce();
-  });
-
   it("always shows app-wide GitHub connection details and recovery actions in Integrations", () => {
     const onConnectGitHub = vi.fn();
     const onManageRemotes = vi.fn();

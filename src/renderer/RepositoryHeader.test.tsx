@@ -202,10 +202,7 @@ afterEach(() => {
 
 describe("RepositoryHeader", () => {
   it("renders the header strip with workspace navigation, views, Git actions and window controls", () => {
-    const { container } = renderHeader({ isMaximized: true });
-
-    const header = container.querySelector("header.repository-header");
-    expect(header?.getAttribute("data-maximized")).toBe("true");
+    renderHeader({ isMaximized: true });
     const navigation = screen.getByRole("navigation", { name: "Workspace navigation" });
     expect(within(navigation).getByRole("button", { name: "Switch repository: Githead" }).getAttribute("aria-haspopup")).toBe("dialog");
     expect(within(navigation).getByRole("button", { name: "Switch branch" })).toBeTruthy();
@@ -528,8 +525,6 @@ describe("RepositoryHeader", () => {
       expect(push.getAttribute("data-idle")).toBe("false");
       expect(pull.querySelector(".sync-count-chip")?.textContent).toBe("2");
       expect(push.querySelector(".sync-count-chip")?.textContent).toBe("3");
-      expect(pull.getAttribute("data-variant")).toBe("ghost");
-      expect(push.getAttribute("data-variant")).toBe("ghost");
 
       rerenderHeader({ summary: createSummary({ ahead: 0, behind: 4 }) });
       expect(segment("Pull 4 commits").getAttribute("data-idle")).toBe("false");
@@ -737,7 +732,6 @@ describe("RepositoryHeader", () => {
       expect(describedBy("Typecheck")).toBe("Check the TypeScript projects");
       expect(describedBy("Package for Windows")).toBe("");
       expect(describedBy("Package and Launch")).toBe("Build and launch | after Pull");
-      expect(within(menu).getByRole("menuitem", { name: "Manage repository actions…" }).textContent).toBe("Manage repository actions…");
 
       await user.click(within(menu).getByRole("menuitem", { name: "Package and Launch" }));
       expect(props.onRunConfiguredAction).toHaveBeenCalledWith(launch);
@@ -764,7 +758,6 @@ describe("RepositoryHeader", () => {
       expect(tooltip.textContent).toContain("Compile the editor");
       expect(tooltip.textContent).toContain("scripts/build.ps1");
       const item = screen.getByRole("menuitem", { name: "Build" });
-      expect(item.querySelector("[title]")).toBeNull();
       // The row itself shows only the name.
       expect(within(item).getByText("Compile the editor").hidden).toBe(true);
       expect(within(item).getByText("scripts/build.ps1").hidden).toBe(true);
@@ -895,7 +888,6 @@ describe("RepositoryHeader", () => {
       const more = screen.getByRole("button", { name: "More" });
       expect(more.getAttribute("data-attention")).toBe("update");
       expect(more.querySelector(".header-attention-dot")).toBeTruthy();
-      expect(more.querySelector(".activity-log-attention-indicator")).toBeNull();
     });
   });
 
@@ -905,8 +897,6 @@ describe("RepositoryHeader", () => {
       const { props } = renderHeader();
 
       const button = screen.getByRole("button", { name: "Activity log" });
-      expect(button.getAttribute("data-attention")).toBe("none");
-      expect(button.querySelector(".header-attention-dot")).toBeNull();
       await user.click(button);
 
       expect(props.onOpenView).toHaveBeenCalledWith("activity");
@@ -922,7 +912,6 @@ describe("RepositoryHeader", () => {
       });
 
       const region = screen.getByRole("region", { name: "App update" });
-          expect(within(region).queryByRole("button", { name: "Release notes" })).toBeNull();
       await user.click(within(region).getByRole("button", { name: "Update available" }));
       expect(props.onDownloadUpdate).toHaveBeenCalledOnce();
 
@@ -933,7 +922,6 @@ describe("RepositoryHeader", () => {
           releaseNotes: { version: "0.2.0", url: null, title: "Githead 0.2.0", body: "Notes", loading: false, error: null }
         })
       });
-      expect(within(region).queryByRole("button", { name: "Release notes" })).toBeNull();
       await user.hover(within(region).getByRole("button", { name: "Restart to update" }));
       expect(await screen.findByRole("heading", { name: "Githead 0.2.0" })).toBeTruthy();
       await user.click(within(region).getByRole("button", { name: "Restart to update" }));

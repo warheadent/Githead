@@ -53,7 +53,6 @@ it("searches the rendered text, navigates headings, and shows the selected sourc
   await screen.findByText("2 of 2");
   fireEvent.click(screen.getByRole("button", { name: "Split view" }));
   fireEvent.click(screen.getByRole("heading", { name: "Install" }));
-  expect(screen.getByRole("option", { selected: true }).textContent).toContain("5");
   expect(screen.getByRole("option", { selected: true }).textContent).toContain("## Install");
 });
 

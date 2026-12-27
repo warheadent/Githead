@@ -118,6 +118,7 @@ describe("staged diff sample with real Git", () => {
     expect((await expectSampleMatches()).sample.text).toContain("new file mode");
   });
 
+  // Good test: caught a cancelled staged diff that was treated as complete (PR #119).
   it("stops Git promptly when the operation is cancelled", async () => {
     await write("large.txt", "a line of text\n".repeat(2_000_000));
     git("add", "large.txt");

@@ -42,13 +42,9 @@ describe("repository preview assets", () => {
     await fs.writeFile(path.join(dir, "mark.svg"), svg("working"));
 
     const service = new GitService(runner);
-    for (const [source, expected] of [
-      [{ kind: "working" }, "working"]
-    ] as const) {
-      const image = await service.getFilePreviewImage({ repoPath: dir, path: "mark.svg", source });
-      expect(image.mimeType).toBe("image/svg+xml");
-      expect(Buffer.from(image.data).toString()).toBe(svg(expected));
-    }
+    const image = await service.getFilePreviewImage({ repoPath: dir, path: "mark.svg", source: { kind: "working" } });
+    expect(image.mimeType).toBe("image/svg+xml");
+    expect(Buffer.from(image.data).toString()).toBe(svg("working"));
     const diff = await service.getFileDiff({ repoPath: dir, path: "mark.svg", side: "unstaged" });
     expect(diff.kind).toBe("text");
     expect(diff.text).toContain("working");

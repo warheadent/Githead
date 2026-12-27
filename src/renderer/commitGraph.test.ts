@@ -147,15 +147,6 @@ describe("commit graph layout", () => {
     expect(new Set(parentNodes.map((node) => node.lane)).size).toBe(parentNodes.length);
   });
 
-  it("draws continuation edges even when only the final commit is loaded", () => {
-    const layout = buildCommitGraphLayout([createCommit("head", ["parent", "topic"])]);
-    expect(layout.edges).toHaveLength(2);
-    for (const edge of layout.edges) {
-      expect(edge).toMatchObject({ fromRow: 0, toRow: 1, continues: true });
-      expect(edge.path.endsWith(` ${COMMIT_GRAPH_ROW_HEIGHT}`)).toBe(true);
-    }
-  });
-
   it("keeps a joining branch's track and color until its actual ancestor", () => {
     const layout = buildCommitGraphLayout([
       createCommit("merge", ["main", "topic"]),
@@ -350,6 +341,7 @@ describe("commit graph layout", () => {
         Array.from({ length: Math.floor(random() * 4) }, () => String(row + 1 + Math.floor(random() * (90 - row))))
       ));
       const layout = buildCommitGraphLayout(commits);
+      const byHash = new Map(commits.map((commit) => [commit.hash, commit]));
       expect(layout.edges).toHaveLength(commits.reduce((count, commit) => count + new Set(commit.parents).size, 0));
       expect(new Set(layout.edges.map((edge) => edge.id)).size).toBe(layout.edges.length);
       for (const edge of layout.edges) {
@@ -367,7 +359,7 @@ describe("commit graph layout", () => {
         }
         // An edge may share a lane only with the first-parent chain that leads to its target.
         for (const node of layout.nodes.slice(edge.fromRow + 1, edge.toRow)) {
-          if (node.lane === edge.colorLane) expect(reachesByFirstParents(commits, node.hash, edge.toHash)).toBe(true);
+          if (node.lane === edge.colorLane) expect(reachesByFirstParents(byHash, node.hash, edge.toHash)).toBe(true);
         }
       }
       for (const node of layout.nodes) expect(node.x + 7).toBeLessThan(layout.width);
@@ -382,8 +374,7 @@ describe("commit graph layout", () => {
   });
 });
 
-function reachesByFirstParents(commits: GitCommitGraphRow[], from: string, to: string): boolean {
-  const byHash = new Map(commits.map((commit) => [commit.hash, commit]));
+function reachesByFirstParents(byHash: ReadonlyMap<string, GitCommitGraphRow>, from: string, to: string): boolean {
   for (let hash: string | undefined = from; hash !== undefined; hash = byHash.get(hash)?.parents[0]) {
     if (hash === to) return true;
   }

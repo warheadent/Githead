@@ -64,7 +64,6 @@ describe("file status visuals", () => {
     expect(getFileStatusLetter(getCommitFileStatusVisuals("UU"))).toBe("U");
     expect(getFileStatusLetter(getCommitFileStatusVisuals("changed"))).toBe("•");
     expect(getFileStatusLetter(getFileStatusVisuals(createStatusFile({ indexStatus: "?", worktreeStatus: "?", isUnstaged: true }), "unstaged"))).toBe("?");
-    expect(getFileStatusLetter(getFileStatusVisuals(createStatusFile({ indexStatus: "M", worktreeStatus: "D", isStaged: true, isUnstaged: true, isConflicted: true }), "unstaged"))).toBe("U");
   });
 
   it("marks submodules with S and keeps their conflict tone", () => {

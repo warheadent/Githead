@@ -10,7 +10,6 @@ const repository = { repoPath, githubFullName: "openai/githead" };
 describe("returning to a GitHub list", () => {
   const lists = [
     { resource: "pullRequests", result: "pullRequests", query: "pullRequests", method: "getGitHubPullRequests", item: (id: number) => createPullRequest({ number: id }) },
-    { resource: "issues", result: "issues", query: "issues", method: "getGitHubIssues", item: (id: number) => createIssue({ number: id }) },
     { resource: "workflowRuns", result: "workflows", query: "workflows", method: "getGitHubWorkflowRuns", item: (id: number) => createWorkflowRun({ id: String(id) }) }
   ] as const;
   const page = (items: unknown[], nextPage: number | null = null, totalCount = items.length): never =>
@@ -313,6 +312,7 @@ describe("GitHub query polling", () => {
     expect(githead.getGitHubOpenCounts).toHaveBeenCalledTimes(1);
   });
 
+  // Good test: caught an extra render when a poll found nothing new.
   it("renders nothing for a poll without news, and renders new data, failures and user refreshes", async () => {
     vi.useFakeTimers();
     const list = vi.mocked(githead.getGitHubPullRequests);

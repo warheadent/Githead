@@ -80,18 +80,13 @@ describe("Repository organization", () => {
 
   it("renames from the context menu, persists the alias, and restores the folder name", async () => {
     const user = userEvent.setup();
-    const mounted = render(<App />);
+    render(<App />);
     await waitForRepositoryWorkspace();
     await openRename(other, user);
     await user.type(screen.getByRole("textbox", { name: "Display name" }), "  Builder  ");
     await user.click(screen.getByRole("button", { name: "Save name" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect((await repositoryOption(other, user)).textContent).toContain("Builder");
-    await closeQuickSwitcher(user);
-    mounted.unmount();
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    expect((await repositoryOption(other, user)).textContent).toContain("Builder");
+    expect(repositoryPreference(readRepositoryOrganization(), other).alias).toBe("Builder");
     await openRename(other, user);
     expect((screen.getByRole("textbox", { name: "Display name" }) as HTMLInputElement).value).toBe("Builder");
     await user.clear(screen.getByRole("textbox", { name: "Display name" }));

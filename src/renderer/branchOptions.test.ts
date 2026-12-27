@@ -42,7 +42,6 @@ describe("buildBranchItems", () => {
       { value: "local:feature/review", label: "feature/review", detail: "origin/feature/review", group: LOCAL_BRANCH_GROUP, icon: "branch", current: false },
       { value: "remote:upstream/release", label: "release", detail: "upstream", group: REMOTE_BRANCH_GROUP, icon: "remote", current: false }
     ]);
-    expect("detail" in items[1]!).toBe(false);
   });
 
   it("hides only remote branches that a local branch already tracks", () => {

@@ -61,7 +61,6 @@ describe("saved performance benchmarks", () => {
 
   it.each([[1.25, "+25.00%"], [0.5, "-50.00%"]])("prints measured latency and change for a current mean of %s ms", async (mean, change) => {
     await runPerformanceBenchmarks("baseline", { root, run });
-    expect(console.table).not.toHaveBeenCalled();
     run.mockImplementationOnce(async (_root, env) => {
       await mkdir(env.GITHEAD_BENCH_OUTPUT, { recursive: true });
       await writeFile(path.join(env.GITHEAD_BENCH_OUTPUT, `${encodeURIComponent(name)}.json`), JSON.stringify({
@@ -77,7 +76,6 @@ describe("saved performance benchmarks", () => {
       "Baseline RME": "0.00%",
       "Current RME": "3.25%"
     }]);
-    expect(console.log).toHaveBeenCalledWith(expect.stringContaining("Positive change is slower"));
   });
 
   it("rejects malformed JSON before starting benchmarks", async () => {

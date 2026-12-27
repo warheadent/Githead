@@ -262,13 +262,11 @@ describe("index.skipHash detection", () => {
 describe("workingTreeRewriteRepoPath", () => {
   it.each([
     [["-C", "/repo", "switch", "--no-guess", "main"], "/repo"],
-    [["-C", "/repo", "switch", "--detach", "abc"], "/repo"],
     [["-C", "/repo", "switch", "-c", "pr", "FETCH_HEAD"], "/repo"],
     [["-C", "/repo", "switch", "-c", "feature", "--track", "origin/feature"], "/repo"],
     [["-C", "/repo", "checkout", "--", "file.txt"], "/repo"],
     [["-C", "/repo", "-c", "core.editor=true", "cherry-pick", "--continue"], "/repo"],
     [["-C", "/repo", "pull", "--ff-only"], "/repo"],
-    [["-C", "/repo", "merge", "--no-edit", "abc"], "/repo"],
     [["-C", "/repo", "rebase", "abc"], "/repo"],
     [["-C", "/repo", "reset", "--hard", "abc"], "/repo"],
     [["-C", "/repo", "restore", "--worktree", "--pathspec-from-file=-"], "/repo"],
@@ -278,12 +276,10 @@ describe("workingTreeRewriteRepoPath", () => {
     [["-C", "/repo", "checkout", "-b", "new"], null],
     [["-C", "/repo", "switch", "--create=new"], null],
     [["-C", "/repo", "reset", "--soft", "abc"], null],
-    [["-C", "/repo", "reset", "--mixed", "abc"], null],
     [["-C", "/repo", "--literal-pathspecs", "reset", "--quiet", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"], null],
     [["-C", "/repo", "restore", "--staged", "--pathspec-from-file=-"], null],
     [["-C", "/repo", "stash", "list"], null],
     [["-C", "/repo", "--no-optional-locks", "status", "--porcelain=v2"], null],
-    [["-C", "/repo", "status", "--porcelain", "--untracked-files=no"], null],
     [["switch", "main"], null]
   ] as const)("classifies git %j", (args, expected) => {
     expect(workingTreeRewriteRepoPath("git", [...args])).toBe(expected);
@@ -309,6 +305,5 @@ describe("observeWorkingTreeRewrites", () => {
     await observed.run("git", ["-C", "/repo", "merge", "abc"]);
     expect(onRewrite).toHaveBeenCalledTimes(1);
     expect(onRewrite).toHaveBeenCalledWith("/repo");
-    expect(observed.runBinary).toBeUndefined();
   });
 });

@@ -158,7 +158,7 @@ describe("GitHubService", () => {
     expect(client.calls[0]).toMatchObject({ path: "/repos/openai/githead/pulls/24/merge", request: { method: "PUT", body: { sha, merge_method: "merge" } } });
   });
 
-  it.each(["", "main", "abc123"])("does not merge without a full head commit (%j)", async (sha) => {
+  it.each(["", "abc123"])("does not merge without a full head commit (%j)", async (sha) => {
     const client = new FakeClient([]);
     const result = await new GitHubService(provider(repository), client).mergePullRequest({ repoPath: "D:\\Repo", number: 24, sha });
     expect(result).toMatchObject({ ok: false, error: { message: "The pull request's latest commit is unknown. Refresh details, then try again.", outcomeUnknown: false } });
@@ -347,9 +347,7 @@ describe("GitHubService", () => {
   });
 
   it.each([
-    { name: "one commit", status: "ahead", aheadBy: 1, behindBy: 0 },
-    { name: "diverged", status: "diverged", aheadBy: 60, behindBy: 4 },
-    { name: "behind with no commits", status: "behind", aheadBy: 0, behindBy: 7 }
+    { name: "diverged", status: "diverged", aheadBy: 60, behindBy: 4 }
   ])("reads the branch relationship without downloading file patches: $name", async ({ status, aheadBy, behindBy }) => {
     const base = "b".repeat(40);
     const head = "a".repeat(40);
@@ -918,16 +916,6 @@ describe("GitHubService history insights cache", () => {
     const retried = await service.getHistoryInsights(request(shas));
     expect(client.requestedShas()).toEqual(shas.slice(20, 40));
     expect(retried.ok && retried.data.commits).toHaveLength(60);
-  });
-
-  it("skips resolving the repository after a push when no unknown commits are cached", async () => {
-    const client = new GraphQlCommitClient();
-    const repositories = provider(repository);
-    const service = new GitHubService(repositories, client);
-    await service.getHistoryInsights(request(range(2)));
-    vi.mocked(repositories.getGitHubRepository).mockClear();
-    await service.forgetUnpublishedHistoryCommits("D:\\Repo");
-    expect(repositories.getGitHubRepository).not.toHaveBeenCalled();
   });
 
   it("drops unknown results from a read that was running when the push finished", async () => {

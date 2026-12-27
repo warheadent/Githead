@@ -197,6 +197,7 @@ describe("early remote check on a stalled remote", { timeout: TEST_TIMEOUT_MS },
     expect(await commit()).toMatchObject({ outcome: "remote-ahead", commitCreated: false });
   });
 
+  // Good test: caught a zero reuse duration that skipped the remote check.
   it("never lets Commit & Push or a zero reuse duration skip the remote", async () => {
     await stageChange(repo.local);
     const push = await service.commitAndPush({ repoPath: repo.local, message: "Push" }, undefined, { tagPushBehavior: "none", remoteCheckLeaseDurationMs: LEASE_MS });

@@ -211,6 +211,7 @@ describe("unrelated tasks during Git operations", { timeout: 20_000 }, () => {
     await fetch.finish();
   });
 
+  // Good test: caught file actions that were enabled during a fetch.
   it("keeps submodule navigation blocked without blocking ordinary file opening during fetch", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [

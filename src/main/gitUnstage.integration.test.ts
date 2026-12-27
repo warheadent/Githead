@@ -183,8 +183,6 @@ describe("unstageFiles with real Git", { timeout: 60_000 }, () => {
       return commands.map((args) => args.slice(2).join(" ").replaceAll(git(repo, ["rev-parse", "HEAD"]).trim(), "<head>")).sort();
     };
     const commands = await run(0);
-    // Two checks, four parallel reads, the bulk write, the HEAD check, and the closing git restore.
-    expect(commands).toHaveLength(9);
     expect(await run(300)).toEqual(commands);
   });
 

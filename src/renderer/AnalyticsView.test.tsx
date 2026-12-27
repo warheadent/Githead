@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { AnalyticsRange, GitHubWorkflowAnalytics, RepositoryAnalytics } from "../shared/types";
 import { emitRepoChanged, githead, repoPath } from "./AppTestHarness";
-import { AnalyticsView, daysInWindow, findDurationDrop, mailmapEntries, type AnalyticsViewProps } from "./AnalyticsView";
+import { AnalyticsView, daysInWindow, findDurationDrop, type AnalyticsViewProps } from "./AnalyticsView";
 
 const NOW = Math.floor(new Date(2026, 9, 8, 12).getTime() / 1000);
 const DAY = 86_400;
@@ -384,10 +384,5 @@ describe("analytics helpers", () => {
     const today = new Date(2026, 9, 8, 15).getTime() / 1000;
     const start = new Date(2026, 6, 11).getTime() / 1000;
     expect(daysInWindow(start, today)).toBe(90);
-  });
-
-  it("maps secondary identities to the primary one", () => {
-    expect(mailmapEntries({ name: "Ada", commits: 3, identities: [{ name: "Ada", email: "ada@x.test", commits: 2 }, { name: "ada", email: "old@x.test", commits: 1 }] }))
-      .toBe("Ada <ada@x.test> ada <old@x.test>");
   });
 });

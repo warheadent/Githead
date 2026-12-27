@@ -37,14 +37,17 @@ vp test
 vp run build
 ```
 
-Test files run in parallel workers. `test-setup.ts` points Git at a test-only
+Test files run in parallel workers, on half the cores when the machine has more
+than 8. Tests also start Git processes, so more workers make the run slower and
+cause timeouts. `test-setup.ts` points Git at a test-only
 global configuration, so tests that run real Git do not use your hooks, signing
 or identity settings. It also gives every repository a test creates a committer
 identity, so tests do not need to set one.
 
 CI runs checks, typecheck, build and all tests on Linux. It also runs every test
 except the component tests (`*.test.tsx`) on Windows. `test-sequencer.vite.ts`
-balances the shards. The Release workflow runs all tests on Windows.
+balances the shards with measured times for the slowest files on Windows; update a
+number there when a file gets much slower or faster. The Release workflow runs all tests on Windows.
 
 A comment that starts with `Good test:` marks a test that has caught a real
 mistake. Do not delete or weaken it without replacing what it protects.

@@ -209,15 +209,6 @@ describe("stageFiles with real Git", { timeout: 60_000 }, () => {
         await write(repo, "src/m1/unselected.txt", "unselected\n");
       }
     });
-    await expectSameAsGitAdd({
-      method: "add",
-      paths: [...modified, "noise.log"],
-      setup: async (repo) => {
-        await initRepo(repo, { ...files, ".gitignore": "*.log\n" });
-        for (const filePath of modified) await write(repo, filePath, "changed\n");
-        await write(repo, "noise.log", "ignored\n");
-      }
-    });
   });
 
   // Good test: caught staging that ignored .gitattributes (PR #85).

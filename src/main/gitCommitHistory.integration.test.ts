@@ -78,6 +78,16 @@ describe("commit history pages with real Git", () => {
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 50, retryDelay: 100 });
   });
 
+  // Refs changed in the last few seconds are compared by content, and by file
+  // times after that. A slow run that crosses that limit reads the refs once
+  // more, so tests that count reads need refs that are already old.
+  const ageLooseRefs = async () => {
+    const past = new Date(Date.now() - 60_000);
+    for (const entry of await fs.readdir(path.join(repo, ".git", "refs"), { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) await fs.utimes(path.join(entry.parentPath, entry.name), past, past);
+    }
+  };
+
   const readSingle = async (scope: CommitHistoryScope): Promise<GitCommitGraphRow[]> => {
     const page = await service.getCommitHistoryPage({ repoPath: repo, scope, limit: 100_000 });
     expect(page.tipsChanged).toBe(false);
@@ -395,8 +405,9 @@ describe("commit history pages with real Git", () => {
       };
       const setup = await setUp("timeout", runner);
       try {
+        const { tipsToken } = await setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 });
         timeOut = true;
-        await expect(setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10, skip: 10, tipsToken: (await setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10 })).tipsToken! })).rejects.toThrow();
+        await expect(setup.graphService.getCommitHistoryPage({ repoPath: repo, scope: "current", limit: 10, skip: 10, tipsToken: tipsToken! })).rejects.toThrow();
         await expect(fs.stat(setup.graphPath)).resolves.toBeTruthy();
       } finally {
         await fs.rm(setup.rootDir, { recursive: true, force: true });
@@ -462,6 +473,7 @@ describe("commit history pages with real Git", () => {
       }
     };
     const countedService = new GitService(countingRunner);
+    await ageLooseRefs();
     const single = await readSingle("all");
 
     const first = await countedService.getCommitHistoryPage({ repoPath: repo, scope: "all", limit: 100 });

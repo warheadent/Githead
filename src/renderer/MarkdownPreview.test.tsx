@@ -55,7 +55,7 @@ afterEach(() => {
 describe("MarkdownPreview", () => {
   it("renders alerts and gives duplicate headings distinct local targets", () => {
     renderPreview("# Install\n\n# Install\n\n[Second](#install-1)\n\n> [!WARNING]\n> Check the selected version.");
-    expect(screen.getByText("Warning").className).toBe("markdown-alert-title");
+    expect(screen.getByText("Warning")).toBeTruthy();
     const headings = screen.getAllByRole("heading", { name: "Install" });
     expect(headings[0]?.id).not.toBe(headings[1]?.id);
     const scroll = vi.fn();

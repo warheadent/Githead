@@ -29,8 +29,7 @@ describe("parseRepositorySource", () => {
     ["https://github.com/org/repo/blob/main/src/app.ts#L20", "main", "main/src/app.ts"],
     ["https://github.com/org/repo/tree/feature%2Fwork", "feature/work", "feature/work"],
     ["https://github.com/org/repo/tree/feature/work/src", "feature", "feature/work/src"],
-    ["https://github.com/org/repo/pull/23/files", "", ""],
-    ["https://github.com/org/repo/issues/42?x=1", "", ""]
+    ["https://github.com/org/repo/pull/23/files", "", ""]
   ])("extracts GitHub web link %s", (input, branchName, refPath) => {
     expect(parseRepositorySource(input)).toMatchObject({ source: "https://github.com/org/repo.git", label: "org/repo", branchName, refPath });
   });

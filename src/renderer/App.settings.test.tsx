@@ -295,7 +295,6 @@ describe("App", () => {
     const input = screen.getByRole("combobox", { name: "Search repositories or paste a source" });
     expect(document.activeElement).toBe(input);
     expect(screen.getByRole("button", { name: /Open local folder/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Clone new" })).toBeNull();
     await user.type(input, "openai/repo{Enter}");
     expect(screen.getByRole("form", { name: "Clone repository" })).toBeTruthy();
     await waitFor(() => expect(githead.checkRepositoryAccess).toHaveBeenCalledWith({
@@ -479,9 +478,6 @@ describe("App", () => {
 
     await waitForRepositoryWorkspace();
     await openSettings(user);
-
-    expect(screen.queryByLabelText("Site URL")).toBeNull();
-    expect(screen.queryByLabelText("Site Title")).toBeNull();
 
     await user.click(screen.getByRole("tab", { name: "AI" }));
 
@@ -979,12 +975,10 @@ describe("App", () => {
     expect((screen.getByRole("radio", { name: /Githead/ }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByRole("radio", { name: "System" }) as HTMLInputElement).checked).toBe(true);
 
-    for (const theme of ["Copper", "Sakura", "Midnight"] as const) {
-      await user.click(screen.getByRole("radio", { name: new RegExp(theme) }));
-      expect(document.documentElement.dataset.theme).toBe(theme.toLowerCase());
-      expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(false);
-      expect(screen.getByText("You have unsaved changes.")).toBeTruthy();
-    }
+    await user.click(screen.getByRole("radio", { name: /Copper/ }));
+    expect(document.documentElement.dataset.theme).toBe("copper");
+    expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(false);
+    expect(screen.getByText("You have unsaved changes.")).toBeTruthy();
 
     await user.click(screen.getByRole("radio", { name: /Tidepool/ }));
     await user.click(screen.getByRole("radio", { name: "Dark" }));

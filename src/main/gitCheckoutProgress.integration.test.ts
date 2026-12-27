@@ -35,12 +35,12 @@ describe("checkout progress", { timeout: 30_000 }, () => {
     await git("add", ".");
     await git("commit", "-m", "Files");
     await git("switch", "main");
-    // Each file takes long enough for Git to report progress.
-    await git("config", "filter.slow.smudge", "sleep 0.4; cat");
   });
   afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
   it("streams file progress and returns only Git's messages", async () => {
+    // Each file takes long enough for Git to report progress.
+    await git("config", "filter.slow.smudge", "sleep 0.4; cat");
     const events: GitOutputEvent[] = [];
     const result = await service.switchBranch({ repoPath: repo, branchName: "feature" }, (event) => events.push(event));
     expect(result.exitCode).toBe(0);

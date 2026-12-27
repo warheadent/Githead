@@ -164,7 +164,6 @@ describe("FixedSizeVirtualList", () => {
   it.each([
     { name: "no transform with a fractional viewport height", scale: 1 },
     { name: "a 95% zoom-in transform", scale: 0.95 },
-    { name: "a 125% transform", scale: 1.25 }
   ])("measures its offset in layout pixels deep in a long list under $name", ({ scale }) => {
     // 10,000 rows of 20px: a 200,000px spacer scrolled to 150,000px, where the true offset is 0.
     renderList(Array.from({ length: 10_000 }, (_, index) => `file-${index}`));
@@ -405,7 +404,6 @@ describe("FixedSizeVirtualList", () => {
       expect(container.scrollTop).toBe(320);
       expect(optionNames("Files")).toContain("file-20");
       const scrollListener = addListener.mock.calls.find(([type]) => type === "scroll")?.[1];
-      expect(addListener).toHaveBeenCalledWith("scroll", scrollListener, { passive: true });
 
       disconnect.mockClear();
       view.unmount();

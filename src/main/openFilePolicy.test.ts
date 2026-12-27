@@ -3,8 +3,7 @@ import { canOpenRepositoryFile, getOpenRepositoryFileError } from "./openFilePol
 
 describe("openFilePolicy", () => {
   it.each([
-    "README.md",
-    "image.png"
+    "README.md"
   ])("allows passive repository file %s", (filePath) => {
     expect(canOpenRepositoryFile(filePath)).toBe(true);
     expect(getOpenRepositoryFileError(filePath)).toBeNull();

@@ -205,6 +205,7 @@ const cases: Case[] = [
 
 describe.concurrent("large new file diffs match Git", () => {
   for (const testCase of cases) {
+    // Good test: caught large-file diffs that differed from Git.
     it.skipIf(testCase.posixOnly && !posix)(testCase.name, async () => {
       const repo = await createRepo();
       const file = testCase.file ?? "data.txt";

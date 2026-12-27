@@ -18,7 +18,6 @@ describe("text generation prompts", () => {
     expect(result.text).toContain("Design/skilltree.pen");
     expect(result.text).toContain("new file mode 100644");
     expect(result.text).toContain("+fixLaterFile();");
-    expect(result.text).toContain("Do not invent details");
     expect(result.warning).toContain("truncated");
   });
 

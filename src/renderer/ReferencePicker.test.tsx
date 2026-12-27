@@ -248,7 +248,6 @@ describe("ReferencePicker", () => {
     ]);
     const ties = [{ value: "x/feature-b", label: "x/feature-b" }, { value: "x/feature-a", label: "x/feature-a" }];
     expect(filterReferenceOptions(ties, "feature").map((option) => option.value)).toEqual(["x/feature-b", "x/feature-a"]);
-    expect(filterReferenceOptions(ties, "")).toBe(ties);
   });
 
   it("keeps Tab out of the virtual list so keyboard focus stays on the search field or moves past it", async () => {

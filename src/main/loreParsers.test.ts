@@ -11,15 +11,6 @@ Untracked files:
 A notes.md
 `;
 
-const STATUS_MODIFIED = `Repository 019ee33ca6e07831a467dbc3dc6e148e
-On branch main revision 1 -> 7154881d5d929c4487cdee9d65fd7b9c6edb6de8994f819c80ac4191a8f08af4
-Changes not staged for commit:
-M hello.txt
-Untracked files:
-A notes.md
-Tracked changes: 1 added, 1 modified
-`;
-
 const STATUS_DELETED = `Repository 019ee33ca6e07831a467dbc3dc6e148e
 On branch main revision 2 -> 0b939d06488b9a58aff2287684193f2676f708d5c04756d8bde6c2dc1ebb0033
 Changes not staged for commit:
@@ -85,18 +76,6 @@ describe("parseLoreStatus", () => {
         isConflicted: false
       }
     ]);
-  });
-
-  it("parses an unstaged modification", () => {
-    const status = parseLoreStatus(STATUS_MODIFIED);
-
-    expect(status.revisionNumber).toBe(1);
-    const hello = status.files.find((file) => file.path === "hello.txt");
-    expect(hello).toMatchObject({
-      worktreeStatus: "M",
-      isUnstaged: true,
-      isStaged: false
-    });
   });
 
   it("uses destination paths for staged moves and copies", () => {

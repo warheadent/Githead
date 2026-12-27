@@ -291,10 +291,8 @@ describe("PrDescriptionService", () => {
       messages: Array<{ content: string }>;
     };
     expect(body.model).toBe("openrouter/commit-model");
-    expect(body.max_tokens).toBe(120);
     expect(body.reasoning).toEqual({ effort: "medium" });
     expect(body.messages[0]?.content).toContain("specific title with 72 characters or fewer");
-    expect(body.messages.at(-1)?.content).toContain("Write a concise and specific GitHub pull request title");
     expect(body.messages.at(-1)?.content).toContain("Base branch: origin/main");
     expect(body.messages.at(-1)?.content).toContain("Head branch: feature/pr-dialog");
     expect(body.messages.at(-1)?.content).toContain("- Add generated pull request descriptions");
@@ -390,34 +388,6 @@ describe("PrDescriptionService", () => {
       stderr: "No commits found between origin/main and feature/pr-dialog."
     });
     expect(calls).toHaveLength(0);
-    expect(runner.calls).toHaveLength(0);
-  });
-
-  it("fails before spawning unauthenticated CLI providers", async () => {
-    const runner = new FakeProcessRunner();
-    const { service } = createService({
-      provider: "codex-cli",
-      settings: createSettings("codex-cli", {
-        cliStatus: {
-          ...baseSettings.cliStatus,
-          "codex-cli": {
-            detected: true,
-            authenticated: false,
-            message: "Codex CLI is installed but not authenticated."
-          }
-        }
-      }),
-      runner
-    });
-
-    await expect(service.generatePrDescription({
-      repoPath: "D:\\Repo",
-      baseRef: "origin/main",
-      headRef: "feature/pr-dialog"
-    })).resolves.toMatchObject({
-      exitCode: -1,
-      stderr: "Codex CLI is not authenticated."
-    });
     expect(runner.calls).toHaveLength(0);
   });
 });

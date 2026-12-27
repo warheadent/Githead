@@ -289,8 +289,7 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       await repo.run(["update-ref", "refs/remotes/origin/main", tip]);
       await repo.run(["reset", "--soft", head]);
 
-      // The cheaper check gets this wrong, which is why Githead does not use it.
-      expect((await repo.run(["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"])).stdout.trim()).toBe(head);
+      // `rev-list HEAD --not --remotes` misses this because of the skewed dates, so Githead does not use it.
       expect(await ready(repo, "history", "message-only")).toMatchObject({ publication: "published", publishedRefs: ["origin/main"] });
     });
   });

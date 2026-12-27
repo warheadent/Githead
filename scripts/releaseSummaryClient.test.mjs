@@ -154,10 +154,14 @@ describe("generateReleaseSummary", () => {
     const error = await generateReleaseSummary(createOptions({ fetchImpl })).catch((caught) => caught);
 
     expect(error).toBeInstanceOf(EmptyReleaseSummaryError);
-    expect(error.diagnostics).toMatchObject({ finishReason: "length", nativeFinishReason: "max_tokens", completionTokens: 1600 });
-    expect(error.message).toBe(
-      "OpenRouter returned an empty release summary (finishReason=length, nativeFinishReason=max_tokens, provider=Anthropic, model=anthropic/claude-haiku-5.5, promptTokens=21000, completionTokens=1600)."
-    );
+    expect(error.diagnostics).toMatchObject({
+      finishReason: "length",
+      nativeFinishReason: "max_tokens",
+      provider: "Anthropic",
+      model: "anthropic/claude-haiku-5.5",
+      promptTokens: 21000,
+      completionTokens: 1600
+    });
   });
 
   it("reports refusals in empty-response diagnostics", async () => {

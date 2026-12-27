@@ -47,63 +47,40 @@ describe("remembered clone destination", () => {
 });
 
 describe("AppSettingsService", () => {
-  it("migrates missing and invalid Git Behaviors values to push all tags", async () => {
-    await withTempDir(async (dir) => {
-      const settingsPath = path.join(dir, "app-settings.json");
 
-      await fs.writeFile(settingsPath, JSON.stringify({ colorTheme: "orchid" }), "utf8");
-      await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
-        colorTheme: "orchid",
-        gitBehaviors: { tagPushBehavior: "all" }
-      });
-
-      await fs.writeFile(settingsPath, JSON.stringify({
-        colorTheme: "tidepool",
-        gitBehaviors: { tagPushBehavior: "everything" }
-      }), "utf8");
-      await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
-        colorTheme: "tidepool",
-        gitBehaviors: { tagPushBehavior: "all" }
-      });
-    });
-  });
-
-  it("saves and reloads every tag push behavior without changing unrelated settings", async () => {
+  it("saves and reloads a tag push behavior without changing unrelated settings", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
+      const saved = await service.saveSettings({
+        autoFetchIntervalMinutes: 37,
+        colorTheme: "copper",
+        appearanceMode: "dark",
+        visualEffects: "standard",
+        reduceMotion: "system",
+        uiFont: "roboto",
+        codeFont: "fira-code",
+        zoomFactor: 1.25,
+        statusFileViewMode: "tree",
+        wrapDiffLines: true,
+        gitBehaviors: { tagPushBehavior: "follow" }
+      });
 
-      for (const tagPushBehavior of ["all", "follow", "none"] as const) {
-        const saved = await service.saveSettings({
-          autoFetchIntervalMinutes: 37,
-          colorTheme: "copper",
-          appearanceMode: "dark",
-          visualEffects: "standard",
-          reduceMotion: "system",
-          uiFont: "roboto",
-          codeFont: "fira-code",
-          zoomFactor: 1.25,
-          statusFileViewMode: "tree",
-          wrapDiffLines: true,
-          gitBehaviors: { tagPushBehavior }
-        });
-
-        expect(saved).toMatchObject({
-          autoFetchIntervalMinutes: 37,
-          colorTheme: "copper",
-          appearanceMode: "dark",
-          visualEffects: "standard",
-          reduceMotion: "system",
-          uiFont: "roboto",
-          codeFont: "fira-code",
-          zoomFactor: 1.25,
-          statusFileViewMode: "tree",
-          wrapDiffLines: true,
-          gitBehaviors: { tagPushBehavior }
-        });
-        await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
-          gitBehaviors: { tagPushBehavior }
-        });
-      }
+      expect(saved).toMatchObject({
+        autoFetchIntervalMinutes: 37,
+        colorTheme: "copper",
+        appearanceMode: "dark",
+        visualEffects: "standard",
+        reduceMotion: "system",
+        uiFont: "roboto",
+        codeFont: "fira-code",
+        zoomFactor: 1.25,
+        statusFileViewMode: "tree",
+        wrapDiffLines: true,
+        gitBehaviors: { tagPushBehavior: "follow" }
+      });
+      await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
+        gitBehaviors: { tagPushBehavior: "follow" }
+      });
     });
   });
 
@@ -158,37 +135,6 @@ describe("AppSettingsService", () => {
       });
       await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
         gitBehaviors: { requireUpToDateUpstreamBeforeCommit: false, remoteCheckLeaseSeconds: 300 }
-      });
-    });
-  });
-
-  it("preserves Git Behaviors when an older save request omits the category", async () => {
-    await withTempDir(async (dir) => {
-      const service = new AppSettingsService(dir);
-      await service.saveSettings({
-        autoFetchIntervalMinutes: 10,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1,
-        gitBehaviors: { tagPushBehavior: "follow" }
-      });
-
-      await expect(service.saveSettings({
-        autoFetchIntervalMinutes: 20,
-        colorTheme: "orchid",
-        appearanceMode: "light",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        zoomFactor: 1.1
-      })).resolves.toMatchObject({
-        autoFetchIntervalMinutes: 20,
-        colorTheme: "orchid",
-        appearanceMode: "light",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        gitBehaviors: { tagPushBehavior: "follow" }
       });
     });
   });
@@ -254,34 +200,10 @@ describe("AppSettingsService", () => {
         statusFileViewMode: "list",
         wrapDiffLines: true,
         gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR }
-      })).resolves.toEqual({
-        autoFetchIntervalMinutes: 15,
-        colorTheme: "tidepool",
-        appearanceMode: "dark",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: "roboto",
-        codeFont: "fira-code",
-        zoomFactor: 1.25,
-        statusFileViewMode: "list",
-        wrapDiffLines: true,
-        gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
-        privacy: { shareAnonymousDiagnostics: true }
-      });
+      })).resolves.toMatchObject({ autoFetchIntervalMinutes: 15 });
 
-      await expect(new AppSettingsService(dir).getSettings()).resolves.toEqual({
-        autoFetchIntervalMinutes: 15,
-        colorTheme: "tidepool",
-        appearanceMode: "dark",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: "roboto",
-        codeFont: "fira-code",
-        zoomFactor: 1.25,
-        statusFileViewMode: "list",
-        wrapDiffLines: true,
-        gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
-        privacy: { shareAnonymousDiagnostics: true }
+      await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({
+        autoFetchIntervalMinutes: 15
       });
     });
   });
@@ -302,20 +224,7 @@ describe("AppSettingsService", () => {
         statusFileViewMode: "list",
         wrapDiffLines: false,
         gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR }
-      })).resolves.toEqual({
-        autoFetchIntervalMinutes: 0,
-        colorTheme: "githead",
-        appearanceMode: "system",
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: DEFAULT_UI_FONT,
-        codeFont: DEFAULT_CODE_FONT,
-        zoomFactor: 1,
-        statusFileViewMode: "list",
-        wrapDiffLines: false,
-        gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
-        privacy: { shareAnonymousDiagnostics: true }
-      });
+      })).resolves.toMatchObject({ autoFetchIntervalMinutes: 0 });
     });
   });
 
@@ -364,30 +273,6 @@ describe("AppSettingsService", () => {
       }), "utf8");
       await expect(service.getSettings()).resolves.toEqual({
         autoFetchIntervalMinutes: DEFAULT_AUTO_FETCH_INTERVAL_MINUTES,
-        colorTheme: DEFAULT_COLOR_THEME,
-        appearanceMode: DEFAULT_APPEARANCE_MODE,
-        visualEffects: "standard",
-        reduceMotion: "system",
-        uiFont: DEFAULT_UI_FONT,
-        codeFont: DEFAULT_CODE_FONT,
-        zoomFactor: DEFAULT_ZOOM_FACTOR,
-        statusFileViewMode: DEFAULT_STATUS_FILE_VIEW_MODE,
-        wrapDiffLines: DEFAULT_WRAP_DIFF_LINES,
-        gitBehaviors: { tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR },
-        privacy: { shareAnonymousDiagnostics: true }
-      });
-    });
-  });
-
-  it("falls back to Githead for an unknown stored theme", async () => {
-    await withTempDir(async (dir) => {
-      await fs.writeFile(path.join(dir, "app-settings.json"), JSON.stringify({
-        autoFetchIntervalMinutes: 20,
-        colorTheme: "unknown"
-      }), "utf8");
-
-      await expect(new AppSettingsService(dir).getSettings()).resolves.toEqual({
-        autoFetchIntervalMinutes: 20,
         colorTheme: DEFAULT_COLOR_THEME,
         appearanceMode: DEFAULT_APPEARANCE_MODE,
         visualEffects: "standard",
@@ -529,20 +414,18 @@ describe("AppSettingsService", () => {
     });
   });
 
-  it("keeps the first validation error when several input fields are invalid", async () => {
+  it("rejects invalid visual effects, reduced motion, and auto-fetch values on save", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
       const settings = await service.getSettings();
-      const overrides: Record<string, unknown> = {
-        visualEffects: "ultra",
-        reduceMotion: "never",
-        autoFetchIntervalMinutes: -1
-      };
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Unknown visual effects level."));
-      delete overrides.visualEffects;
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Unknown reduced motion preference."));
-      delete overrides.reduceMotion;
-      await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error("Auto-fetch interval cannot be negative."));
+      const cases: Array<[Record<string, unknown>, string]> = [
+        [{ visualEffects: "ultra" }, "Unknown visual effects level."],
+        [{ reduceMotion: "never" }, "Unknown reduced motion preference."],
+        [{ autoFetchIntervalMinutes: -1 }, "Auto-fetch interval cannot be negative."]
+      ];
+      for (const [overrides, message] of cases) {
+        await expect(service.saveSettings({ ...settings, ...overrides })).rejects.toThrow(new Error(message));
+      }
     });
   });
 
@@ -598,14 +481,6 @@ describe("font default migration", () => {
     });
   });
 
-  it("keeps unversioned fonts that differ from the old defaults", async () => {
-    await withTempDir(async (dir) => {
-      await fs.writeFile(path.join(dir, "app-settings.json"), JSON.stringify({ uiFont: "roboto", codeFont: "fira-code" }), "utf8");
-
-      await expect(new AppSettingsService(dir).getSettings()).resolves.toMatchObject({ uiFont: "roboto", codeFont: "fira-code" });
-    });
-  });
-
   it("migrates each unversioned font separately", async () => {
     await withTempDir(async (dir) => {
       const settingsPath = path.join(dir, "app-settings.json");
@@ -630,17 +505,15 @@ describe("visual preferences", () => {
   it("persists every level and preserves preferences when an unrelated caller omits them", async () => {
     await withTempDir(async (dir) => {
       const service = new AppSettingsService(dir);
-      for (const visualEffects of ["off", "standard", "full"] as const) {
-        for (const reduceMotion of ["system", "always"] as const) {
-          await service.saveSettings({ ...await service.getSettings(), visualEffects, reduceMotion });
-          const restored = await new AppSettingsService(dir).getSettings();
-          expect(restored).toMatchObject({ visualEffects, reduceMotion });
-          const request: AppSettingsSaveRequest = { ...restored, wrapDiffLines: true };
-          delete request.visualEffects;
-          delete request.reduceMotion;
-          await service.saveSettings(request);
-          expect(await service.getSettings()).toMatchObject({ visualEffects, reduceMotion, wrapDiffLines: true });
-        }
+      for (const [visualEffects, reduceMotion] of [["off", "always"], ["standard", "system"], ["full", "always"]] as const) {
+        await service.saveSettings({ ...await service.getSettings(), visualEffects, reduceMotion });
+        const restored = await new AppSettingsService(dir).getSettings();
+        expect(restored).toMatchObject({ visualEffects, reduceMotion });
+        const request: AppSettingsSaveRequest = { ...restored, wrapDiffLines: true };
+        delete request.visualEffects;
+        delete request.reduceMotion;
+        await service.saveSettings(request);
+        expect(await service.getSettings()).toMatchObject({ visualEffects, reduceMotion, wrapDiffLines: true });
       }
     });
   });

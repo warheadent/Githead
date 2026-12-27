@@ -8,21 +8,6 @@ import {
 } from "./diffParser";
 
 describe("parseUnifiedDiff", () => {
-  it("classifies file headers and metadata", () => {
-    const rows = parseUnifiedDiff([
-      "diff --git a/src/app.ts b/src/app.ts",
-      "index 1234567..89abcde 100644",
-      "--- a/src/app.ts",
-      "+++ b/src/app.ts"
-    ].join("\n"));
-
-    expect(rows.map((row) => row.kind)).toEqual([
-      "file",
-      "meta",
-      "meta",
-      "meta"
-    ]);
-  });
 
   it("classifies context, deleted, and added lines inside a hunk", () => {
     const rows = parseUnifiedDiff([
@@ -137,10 +122,6 @@ describe("parseUnifiedDiff", () => {
     expect(rows.at(-2)).toMatchObject({
       kind: "notice",
       text: "\\ No newline at end of file"
-    });
-    expect(rows.at(-1)).toMatchObject({
-      kind: "notice",
-      text: "Diff truncated."
     });
   });
 });

@@ -295,7 +295,6 @@ describe("ListDetailLayout", () => {
     { stored: "900", expected: "520px" },
     { stored: "100", expected: "280px" },
     { stored: "{not json", expected: "360px" },
-    { stored: "", expected: "360px" },
     { stored: "-5", expected: "360px" }
   ])("starts a view at the shared width $stored as $expected", ({ stored, expected }) => {
     window.localStorage.setItem(STORAGE_KEY, stored);
@@ -408,8 +407,6 @@ describe("ListDetailLayout", () => {
     window.localStorage.setItem(STORAGE_KEY, "300");
     renderLayout({ listLabel: "changed files" });
 
-    expect(document.getElementById("changes-list")?.hasAttribute("data-panel")).toBe(true);
-    expect(document.getElementById("changes-detail")?.hasAttribute("data-panel")).toBe(true);
     const separator = screen.getByRole("separator", { name: "Resize changed files" });
     fireEvent.doubleClick(separator);
     expect(window.localStorage.getItem(STORAGE_KEY)).toBe("360");

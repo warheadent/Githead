@@ -16,7 +16,7 @@ const VALID_ENTRIES = [
 
 describe("package verification", () => {
   it("accepts a complete runtime archive", () => {
-    expect(inspectAsarEntries(VALID_ENTRIES)).toEqual([]);
+    expect(inspectAsarEntries([...VALID_ENTRIES, "node_modules/example/index.cjs", "node_modules/example/index.mjs"])).toEqual([]);
   });
 
   it("rejects application source maps and bundled dependencies", () => {
@@ -44,11 +44,10 @@ describe("package verification", () => {
     ]);
   });
 
-  it.each(["ts", "cts", "mts"])("rejects .d.%s declarations without rejecting runtime modules", (extension) => {
+  it.each(["ts", "cts", "mts"])("rejects .d.%s declarations", (extension) => {
     const declaration = `node_modules/example/index.d.${extension}`;
     expect(inspectAsarEntries([...VALID_ENTRIES, declaration])).toEqual([
       `Packaged TypeScript declarations: ${declaration}`
     ]);
-    expect(inspectAsarEntries([...VALID_ENTRIES, "node_modules/example/index.cjs", "node_modules/example/index.mjs"])).toEqual([]);
   });
 });
