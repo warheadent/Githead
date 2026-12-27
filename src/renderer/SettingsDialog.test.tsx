@@ -30,7 +30,6 @@ const savedDraft: SettingsDraft = {
   zoomFactor: 1,
   tagPushBehavior: "all",
   requireUpToDateUpstreamBeforeCommit: true,
-  defaultCommitAction: "commit",
   remoteCheckLeaseSeconds: 120,
   allowCherryPickingContainedCommits: false,
   shareAnonymousDiagnostics: true,

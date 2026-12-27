@@ -1299,7 +1299,7 @@ describe("App", () => {
     render(<App />);
 
     await user.click(await screen.findByRole("option", { name: /src\/a\.ts/ }));
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: two files");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: two files");
     expect((screen.getByRole("button", { name: "Commit 2 files" }) as HTMLButtonElement).disabled).toBe(false);
 
     const diffPanel = screen.getByRole("region", { name: "Staged diff" });
@@ -1482,9 +1482,9 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    expect((screen.getByRole("button", { name: "Commit 1 file" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Quick Commit 1 file" }) as HTMLButtonElement).disabled).toBe(false);
 
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: log commit output");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: log commit output");
     expect((screen.getByRole("button", { name: "Commit 1 file" }) as HTMLButtonElement).disabled).toBe(false);
 
     const commitButton = screen.getByRole("button", { name: "Commit 1 file" });
@@ -1523,7 +1523,7 @@ describe("App", () => {
     render(<App />);
 
     const commitPanel = await screen.findByLabelText("Commit staged files");
-    const message = within(commitPanel).getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement;
+    const message = within(commitPanel).getByRole("textbox", { name: "Commit message" }) as HTMLTextAreaElement;
     await user.click(within(commitPanel).getByRole("button", { name: /^Generate$/ }));
     await user.type(message, "fix: keep my draft");
 
@@ -1556,7 +1556,7 @@ describe("App", () => {
     render(<App />);
 
     const commitPanel = await screen.findByLabelText("Commit staged files");
-    const message = within(commitPanel).getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement;
+    const message = within(commitPanel).getByRole("textbox", { name: "Commit message" }) as HTMLTextAreaElement;
     await user.type(message, "fix: keep current context");
     await user.click(within(commitPanel).getByRole("button", { name: /^Generate$/ }));
     act(() => emitRepoChanged());
@@ -1584,7 +1584,7 @@ describe("App", () => {
     render(<App />);
 
     const commitPanel = await screen.findByLabelText("Commit staged files");
-    const message = within(commitPanel).getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement;
+    const message = within(commitPanel).getByRole("textbox", { name: "Commit message" }) as HTMLTextAreaElement;
     await user.type(message, "fix: keep current context");
     await user.click(within(commitPanel).getByRole("button", { name: /^Generate$/ }));
     act(() => emitRepoChanged());
@@ -1933,7 +1933,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: trust repo");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: trust repo");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
     await waitFor(() => {
@@ -1968,7 +1968,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: decline trust");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: decline trust");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
     await waitFor(() => {
@@ -1998,7 +1998,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: decline trust once");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: decline trust once");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
     await waitFor(() => expect(githead.addRepoTrust).toHaveBeenCalledTimes(1));
 
@@ -2035,7 +2035,7 @@ describe("App", () => {
     await openAddRepository(user);
     await user.click(await screen.findByRole("button", { name: "Open local folder…" }));
     await waitFor(() => expect(githead.chooseRepo).toHaveBeenCalledTimes(1));
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: trust A");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: trust A");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
     await waitFor(() => expect(githead.addRepoTrust).toHaveBeenCalledWith({ repoPath }));
@@ -2071,7 +2071,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: identify author");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: identify author");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
     expect(await screen.findByRole("dialog", { name: "Set Git author identity" })).toBeTruthy();
@@ -2094,7 +2094,7 @@ describe("App", () => {
         operationId: expect.any(String)
       });
     });
-    expect((screen.getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement).value).toBe("");
+    expect((screen.getByRole("textbox", { name: "Commit message" }) as HTMLTextAreaElement).value).toBe("");
   });
 
   it("does not open an old repository identity retry after identity loading crosses a repository switch", async () => {
@@ -2135,7 +2135,7 @@ describe("App", () => {
     await waitFor(() => expect(githead.chooseRepo).toHaveBeenCalledTimes(1));
     const identityCallsBeforeCommit = vi.mocked(githead.getGitIdentity).mock.calls.length;
     waitForRepositoryAIdentity = true;
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: identity A");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: identity A");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
     await waitFor(() => expect(vi.mocked(githead.getGitIdentity).mock.calls.length).toBeGreaterThan(identityCallsBeforeCommit));
 
@@ -2177,7 +2177,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: global identity");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: global identity");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
     await screen.findByRole("dialog", { name: "Set Git author identity" });
     await user.type(screen.getByLabelText("Name"), "Taylor");
@@ -2213,7 +2213,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: identity failure");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: identity failure");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.type(await screen.findByLabelText("Name"), "Taylor");
     await user.type(screen.getByLabelText("Email"), "taylor@example.test");
@@ -2243,7 +2243,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: cancel identity");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: cancel identity");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("button", { name: "Cancel" }));
 
@@ -2280,7 +2280,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/safe\.ts/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: local commit");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "fix: local commit");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
     await waitFor(() => expect(githead.commitChanges).toHaveBeenCalledWith({
@@ -2302,7 +2302,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/offline\.ts/ });
-    const message = screen.getByPlaceholderText("Summarize staged changes...");
+    const message = screen.getByRole("textbox", { name: "Commit message" });
     await user.type(message, "fix: offline commit");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
@@ -2360,7 +2360,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/safe-identity\.ts/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: safe identity retry");
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "fix: safe identity retry");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.type(await screen.findByLabelText("Name"), "Taylor");
     await user.type(screen.getByLabelText("Email"), "taylor@example.test");
@@ -2412,7 +2412,7 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/safe\.ts/ });
-    const message = screen.getByPlaceholderText("Summarize staged changes...");
+    const message = screen.getByRole("textbox", { name: "Commit message" });
     await user.type(message, "fix: safe commit");
     await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
 
@@ -2439,8 +2439,8 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: restore commit and push");
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "fix: restore commit and push");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
     await waitFor(() => expect(githead.commitAndPush).toHaveBeenCalledWith({
       repoPath,
@@ -2461,7 +2461,7 @@ describe("App", () => {
       headOid: "b".repeat(40),
       canUndoCommit: false
     });
-    await waitFor(() => expect((screen.getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement).value).toBe(""));
+    await waitFor(() => expect((screen.getByRole("textbox", { name: "Commit message" }) as HTMLTextAreaElement).value).toBe(""));
   });
 
   it("keeps a partial automatic tag-push failure out of the commit box", async () => {
@@ -2501,9 +2501,9 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    const message = screen.getByPlaceholderText("Summarize staged changes...");
+    const message = screen.getByRole("textbox", { name: "Commit message" });
     await user.type(message, "fix: keep tag failures in activity");
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
 
     await waitFor(() => expect((message as HTMLTextAreaElement).value).toBe(""));
@@ -2529,8 +2529,8 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: publish safely");
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: publish safely");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
 
     expect(await screen.findByRole("dialog", { name: "Publish branch" })).toBeTruthy();
@@ -2562,8 +2562,8 @@ describe("App", () => {
     render(<App />);
 
     await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "fix: raced push");
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "fix: raced push");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
     await user.click(await screen.findByRole("button", { name: "Undo commit" }));
 
@@ -2602,8 +2602,8 @@ describe("App", () => {
     await openAddRepository(user);
     await user.click(await screen.findByRole("button", { name: "Open local folder…" }));
     await waitFor(() => expect(githead.chooseRepo).toHaveBeenCalledTimes(1));
-    await user.type(screen.getByPlaceholderText("Summarize staged changes..."), "feat: repository A");
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "feat: repository A");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
     await waitFor(() => expect(githead.commitAndPush).toHaveBeenCalledWith({
       repoPath,
@@ -2624,7 +2624,7 @@ describe("App", () => {
     });
     pendingRepositoryChoice.resolve(otherRepo);
     await screen.findByRole("option", { name: /src\/b\.ts/ });
-    const message = screen.getByPlaceholderText("Summarize staged changes...") as HTMLTextAreaElement;
+    const message = screen.getByRole("textbox", { name: "Commit message" }) as HTMLTextAreaElement;
     await user.clear(message);
     await user.type(message, "feat: repository B");
 

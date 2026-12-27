@@ -1,6 +1,6 @@
-import type { DefaultCommitAction, RepoSummary } from "../shared/types";
+import type { RepoSummary } from "../shared/types";
 
-export type PrimaryCommitAction = DefaultCommitAction | "push";
+export type PrimaryCommitAction = "commit" | "quick-commit" | "push";
 
 export interface AheadBehindCounts {
   ahead: number;
@@ -38,18 +38,13 @@ export function getPullableCommitCount(summary: RepoSummary | null): number {
   return getAheadBehindCounts(summary)?.behind ?? 0;
 }
 
-export function getPrimaryCommitAction(summary: RepoSummary | null, defaultCommitAction: DefaultCommitAction = "commit"): PrimaryCommitAction | null {
+/** Staged files always win. An empty message asks AI to write it, when a Quick Commit can run. */
+export function getPrimaryCommitAction(
+  summary: RepoSummary | null,
+  { hasMessage, canQuickCommit }: { hasMessage: boolean; canQuickCommit: boolean }
+): PrimaryCommitAction | null {
   if (summary?.statusUnread) return null;
-  if (defaultCommitAction !== "commit" && summary?.kind === "git" && summary.files.length > 0) {
-    return defaultCommitAction;
-  }
-  if (hasStagedChanges(summary)) {
-    return "commit";
-  }
-
-  if (hasUnpushedCommits(summary)) {
-    return "push";
-  }
-
-  return null;
+  if (!hasMessage && canQuickCommit) return "quick-commit";
+  if (hasStagedChanges(summary)) return "commit";
+  return hasUnpushedCommits(summary) ? "push" : null;
 }

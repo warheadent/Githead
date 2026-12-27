@@ -811,7 +811,6 @@ describe("App", () => {
     await openSettings(user);
     await user.click(screen.getByRole("tab", { name: "Git behaviors" }));
     await user.click(screen.getByRole("checkbox", { name: /Check the upstream before committing/ }));
-    await user.selectOptions(screen.getByRole("combobox", { name: "Default commit button" }), "quick-commit-and-push");
     await user.selectOptions(screen.getByRole("combobox", { name: "Reuse a remote check for" }), "300");
     await user.selectOptions(screen.getByRole("combobox", { name: "Tag push behavior" }), "none");
     await user.click(screen.getByRole("checkbox", { name: /Allow commits already contained/ }));
@@ -831,7 +830,6 @@ describe("App", () => {
       gitBehaviors: {
         tagPushBehavior: "none",
         requireUpToDateUpstreamBeforeCommit: false,
-        defaultCommitAction: "quick-commit-and-push",
         remoteCheckLeaseSeconds: 300,
         allowCherryPickingContainedCommits: true
       },
