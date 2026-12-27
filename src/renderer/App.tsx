@@ -3647,6 +3647,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           setLastFetchedAtByRepo((prev) => ({ ...prev, [repoKey]: Date.now() }));
         }
       }
+      // Once its branch is pushed, a failed push and the undo of its commit no longer apply.
+      const noticeBranch = stateRef.current.commitPushSafetyNotice?.undoRequest?.branchName;
+      const pushedNoticeBranch = action === "push" && !pushTarget && lastResult.exitCode === 0
+        && (noticeBranch === undefined || noticeBranch === stateRef.current.summary?.branch);
       updateState({
         lastResult,
         operationButtonFeedback: createOperationButtonFeedbackEvent(
@@ -3656,8 +3660,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           feedbackSurface,
           lastResult.exitCode === 0 ? "success" : "error"
         ),
-        // The earlier commit is on the remote now, so its failed push and its undo no longer apply.
-        ...(action === "push" && !pushTarget && lastResult.exitCode === 0 ? { commitPushSafetyNotice: null } : {}),
+        ...(pushedNoticeBranch ? { commitPushSafetyNotice: null } : {}),
         ...(lastResult.pullRecovery ? {
           pullRecovery: lastResult.pullRecovery,
           pullRecoveryOpen: true,

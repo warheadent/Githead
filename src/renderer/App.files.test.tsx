@@ -2582,7 +2582,10 @@ describe("App", () => {
     expect(message).toHaveProperty("value", "fix: raced push\n\nnext draft");
   });
 
-  it("keeps a draft typed during a failed push, and clears the alert once a push succeeds", async () => {
+  it.each([
+    { pushed: "main", alert: "clears" },
+    { pushed: "other", alert: "keeps" }
+  ])("keeps a draft typed during a failed push, and $alert the alert after pushing $pushed", async ({ pushed }) => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
       files: [createStatusFile("src/renderer/App.tsx", { indexStatus: "M", isStaged: true })]
@@ -2599,7 +2602,7 @@ describe("App", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
     await waitFor(() => expect(githead.commitAndPush).toHaveBeenCalled());
     fireEvent.change(message, { target: { value: "feat: b" } });
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [], ahead: 1, behind: 0 }));
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: pushed, files: [], ahead: 1, behind: 0 }));
     await act(async () => pending.resolve({
       ...createOperationResult({ exitCode: 1, stderr: "The network failed." }),
       outcome: "push-failed", commitCreated: true, branchName: "main", ahead: 0, behind: 0,
@@ -2610,7 +2613,9 @@ describe("App", () => {
 
     const panel = screen.getByRole("region", { name: "Commit staged files" });
     await user.click(await within(panel).findByRole("button", { name: /Push 1 commit/ }));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await waitFor(() => expect(githead.runGitAction).toHaveBeenCalledWith(expect.objectContaining({ action: "push" })));
+    if (pushed === "main") await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    else expect(await screen.findByRole("button", { name: "Undo commit" })).toBeTruthy();
     expect(message).toHaveProperty("value", "feat: b");
   });
 
