@@ -72,8 +72,9 @@ export default defineConfig({
     fsModuleCache: true,
     environment: "node",
     // Tests also start Git processes, so one worker per core overloads a large
-    // machine: tests time out and the run gets slower. CI runners have 4 cores.
-    ...(availableParallelism() > 8 ? { maxWorkers: "50%" } : {}),
+    // machine: tests time out and the run gets slower. On the 4-core CI runners
+    // the default leaves one core unused, while most tests only wait for Git.
+    maxWorkers: availableParallelism() > 8 ? "50%" : "100%",
     // Test files run in parallel, and many main-process tests start real Git processes. On Windows CI those
     // tests can take several seconds each, so the default allows 15s instead of 5s.
     testTimeout: 15_000,
