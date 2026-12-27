@@ -5697,7 +5697,7 @@ a.branch-pr-state:hover,
   width: 100%;
 }
 
-/* Disables every line and hunk action at once without re-rendering the rows. It adds no box. */
+/* Disables every line and hunk action at once without re-rendering the rows. */
 .diff-rows-content {
   display: contents;
   min-width: 0;
@@ -6055,36 +6055,133 @@ a.branch-pr-state:hover,
   font-weight: 700;
 }
 
-.diff-line-action {
-  width: 22px;
-  min-height: 20px;
-  align-self: center;
-  justify-self: center;
-  border: 0;
-  border-radius: 3px;
-  padding: 0;
-  background: color-mix(in srgb, currentColor 6%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 24%, transparent);
-  font: inherit;
-  line-height: 20px;
+.diff-rows.is-selectable {
+  min-height: 100%;
+  align-content: start;
+  grid-template-rows: 1fr auto;
+}
+
+.diff-rows.is-selectable .diff-rows-content {
+  display: block;
+}
+
+/* Keep the same total gutter width and chunk estimates as read-only diffs. */
+.diff-rows.is-selectable .diff-row {
+  grid-template-columns: 46px 46px 24px 24px max-content;
+}
+
+.diff-output.text.is-wrapped .diff-rows.is-selectable .diff-row {
+  grid-template-columns: 46px 46px 24px 24px minmax(0, 1fr);
+}
+
+.diff-row.is-selected {
+  box-shadow: inset 3px 0 var(--primary);
+  background-image: linear-gradient(var(--line-selection), var(--line-selection));
+  --line-selection: color-mix(in oklch, var(--primary) 20%, transparent);
+}
+
+.diff-line-selector {
+  display: grid;
+  place-items: start center;
+  user-select: none;
+}
+
+.diff-line-selector input,
+.diff-selection-count input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--primary);
   cursor: pointer;
-  transition: background-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
 }
 
-.diff-line-action:hover:not(:disabled) {
-  background: color-mix(in srgb, currentColor 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 48%, transparent);
+/* The full gutter cell is clickable without taking space from the code. */
+.diff-line-selector input {
+  width: 24px;
+  height: 20px;
+  appearance: none;
+  display: grid;
+  place-items: center;
 }
 
-.diff-line-action:focus-visible {
-  z-index: 1;
+.diff-line-selector input::before {
+  content: "";
+  grid-area: 1 / 1;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--muted-foreground);
+  border-radius: 4px;
+}
+
+.diff-line-selector input:hover:enabled::before {
+  border-color: var(--primary);
+}
+
+.diff-line-selector input:checked::before {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.diff-line-selector input:checked::after {
+  content: "";
+  grid-area: 1 / 1;
+  width: 9px;
+  height: 5px;
+  border: solid var(--primary-foreground);
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+
+/* Leave room for the sticky action bar when tabbing through the diff. */
+.diff-line-selector input {
+  scroll-margin-bottom: 50px;
+}
+
+.diff-line-selector input:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
 
-.diff-line-action:disabled {
+.diff-line-selector input:disabled,
+.diff-selection-count input:disabled {
   cursor: default;
   opacity: 0.5;
+}
+
+.diff-selection-bar {
+  position: sticky;
+  bottom: 0;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100cqw;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font: 500 13px/20px var(--font-ui);
+  user-select: none;
+}
+
+.diff-selection-count {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  cursor: pointer;
+}
+
+@container (width < 365px) {
+  .diff-line-selector input {
+    scroll-margin-bottom: 88px;
+  }
+
+  .diff-selection-bar > button:last-child {
+    width: 100%;
+  }
 }
 
 .diff-code {
