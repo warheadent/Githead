@@ -292,6 +292,7 @@ export function createSelectedLinesPatch(
 ): string | null {
   const lines: string[] = [];
   const reverse = side === "staged";
+  let section: readonly string[] | undefined;
   let offset = 0;
 
   for (const group of groups) {
@@ -344,8 +345,12 @@ export function createSelectedLinesPatch(
       included = true;
     }
 
-    if (lines.length === 0) {
-      const file = group.filePatchLines ?? [];
+    // Hunks share their file header within a section. A type change can
+    // produce separate deletion and creation sections for the same path.
+    if (lines.length === 0 || section !== group.filePatchLines) {
+      section = group.filePatchLines;
+      offset = 0;
+      const file = section ?? [];
       const partialNew = oldCount > 0 && file.includes("--- /dev/null");
       const partialDelete = newCount > 0 && file.includes("+++ /dev/null");
       const headers = partialNew ? normalizeWholeFileHeaders(file, "new")

@@ -27,7 +27,7 @@ const MAX_MOUNT_STEP_ROWS = 2048;
 type DiffActionVerb = "Stage" | "Unstage";
 
 /** Keeps hunk-toolbar disabled updates out of chunk props so toggling disabled skips chunk re-renders. */
-const DiffActionsDisabledContext = createContext(false);
+const HunkActionStateContext = createContext<"enabled" | "disabled" | "selecting">("enabled");
 
 function hasHighlightedCode(highlightedRows: readonly (readonly HighlightedCode[])[]): boolean {
   for (const groupRows of highlightedRows) {
@@ -275,6 +275,10 @@ export const DiffRows = memo(function DiffRows({
   const canDiscard = Boolean(hunkAction?.onDiscard);
 
   const { selected, selectedChunks, toggleLine, selectAll, total } = useDiffLineSelection(groups, plan, actionVerb);
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = selected.size > 0 && selected.size < total;
+  }, [selected.size, total]);
   const applySelection = (): void => {
     if (!hunkAction || hunkAction.disabled) return;
     const patch = createSelectedLinesPatch(groups, selected, hunkAction.side);
@@ -306,7 +310,7 @@ export const DiffRows = memo(function DiffRows({
         </DialogContent>
       </Dialog>
       <fieldset className="diff-rows-content" role="presentation" disabled={actionsDisabled}>
-        <DiffActionsDisabledContext.Provider value={actionsDisabled || selected.size > 0}>
+        <HunkActionStateContext.Provider value={actionsDisabled ? "disabled" : selected.size ? "selecting" : "enabled"}>
           {plan.chunks.map((chunk) => {
             const mounted = progress.mounted[chunk.index] !== 0;
             return (
@@ -325,18 +329,23 @@ export const DiffRows = memo(function DiffRows({
               />
             );
           })}
-        </DiffActionsDisabledContext.Provider>
+        </HunkActionStateContext.Provider>
       </fieldset>
       {total > 0 && (
         <div className="diff-selection-bar">
           <label className="diff-selection-count">
             <input type="checkbox" aria-label="Select all changed lines" disabled={actionsDisabled}
               checked={selected.size === total}
-              ref={(input) => { if (input) input.indeterminate = selected.size > 0 && selected.size < total; }}
+              ref={selectAllRef}
               onChange={(event) => selectAll(event.target.checked)} />
             <span aria-live="polite">{selected.size ? `${selected.size} ${selected.size === 1 ? "line" : "lines"} selected` : "Select lines"}</span>
           </label>
-          {selected.size > 0 && <Button type="button" variant="ghost" size="sm" onClick={() => selectAll(false)}>Clear</Button>}
+          {selected.size > 0 && (
+            <Button type="button" variant="ghost" size="sm" onClick={() => {
+              selectAll(false);
+              selectAllRef.current?.focus();
+            }}>Clear</Button>
+          )}
           <Button type="button" size="sm" disabled={actionsDisabled || !selected.size} onClick={applySelection}>
             {actionVerb} selected {selected.size === 1 ? "line" : "lines"}
           </Button>
@@ -489,14 +498,15 @@ const DiffHunkToolbar = memo(function DiffHunkToolbar({
   onApply: (group: DiffRowGroup) => void;
   onRequestDiscard: (group: DiffRowGroup) => void;
 }): ReactNode {
-  const disabled = useContext(DiffActionsDisabledContext);
+  const state = useContext(HunkActionStateContext);
+  const disabled = state !== "enabled";
   const header = group.rows[0]?.text ?? "";
   const actionable = hasHunkPatch(group);
   const label = actionVerb === "Stage" ? "Stage hunk" : "Unstage hunk";
   return (
     <div className="diff-hunk-toolbar">
       <span className="diff-hunk-header">{header}</span>
-      <span className="diff-hunk-actions">
+      <span className="diff-hunk-actions" title={state === "selecting" ? "Clear the line selection to use hunk actions" : undefined}>
         {canDiscard && actionable ? (
           <Button
             type="button"

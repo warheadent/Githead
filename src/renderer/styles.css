@@ -6132,6 +6132,11 @@ a.branch-pr-state:hover,
   transform: translateY(-1px) rotate(-45deg);
 }
 
+/* Leave room for the sticky action bar when tabbing through the diff. */
+.diff-line-selector input {
+  scroll-margin-bottom: 50px;
+}
+
 .diff-line-selector input:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
@@ -6170,6 +6175,10 @@ a.branch-pr-state:hover,
 }
 
 @container (width < 365px) {
+  .diff-line-selector input {
+    scroll-margin-bottom: 88px;
+  }
+
   .diff-selection-bar > button:last-child {
     width: 100%;
   }

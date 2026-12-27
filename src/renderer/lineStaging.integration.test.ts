@@ -7,7 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { GitService } from "../main/gitService";
 import { createCommitPlanChanges } from "../main/commitPlanChanges";
 import { NodeProcessRunner, type ProcessResult } from "../main/processRunner";
-import { createHunkPatch, createSelectedLinesPatch, groupDiffRowsByHunk, parseUnifiedDiff, type DiffRowGroup } from "./diffParser";
+import { createHunkPatch, createSelectedLinesPatch, groupDiffRowsByHunk, isChangedLine, parseUnifiedDiff, type DiffRowGroup } from "./diffParser";
 
 describe("line staging patches", { timeout: 20_000 }, () => {
   it("discards one unstaged hunk while preserving other hunks and the index", async () => {
@@ -184,6 +184,30 @@ describe("line staging patches", { timeout: 20_000 }, () => {
       remaining.splice(1, 0, "last");
       expect((await run(["show", `:${name}`])).stdout).toBe(text(remaining));
       expect(await fs.readFile(file, "utf8")).toBe(text(changed));
+    });
+  });
+
+  it("keeps both file sections when selecting every line of a type change", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      // Write a symlink directly into the index so the test also works without symlink privileges.
+      await fs.writeFile(path.join(repoPath, "target.txt"), "destination");
+      const blob = (await run(["hash-object", "-w", "target.txt"])).stdout.trim();
+      await run(["update-index", "--cacheinfo", `120000,${blob},base.txt`]);
+      const diff = (await run(["diff", "--cached", "--", "base.txt"])).stdout;
+      const groups = groupDiffRowsByHunk(parseUnifiedDiff(diff), { includePatches: false });
+      const selected = new Set(groups.flatMap((group) => group.rows.filter(isChangedLine)));
+      expect(selected.size).toBe(2);
+      const unstaged = await service.unstageHunk({
+        repoPath, path: "base.txt", side: "staged", patch: createSelectedLinesPatch(groups, selected, "staged")!
+      });
+      expect(unstaged.exitCode, unstaged.stderr).toBe(0);
+      expect((await run(["diff", "--cached"])).stdout).toBe("");
+
+      const staged = await service.stageHunk({
+        repoPath, path: "base.txt", side: "unstaged", patch: createSelectedLinesPatch(groups, selected, "unstaged")!
+      });
+      expect(staged.exitCode, staged.stderr).toBe(0);
+      expect((await run(["diff", "--cached"])).stdout).toBe(diff);
     });
   });
 

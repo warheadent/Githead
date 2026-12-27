@@ -139,6 +139,7 @@ describe("DiffRows", () => {
     expect(onApply.mock.calls[0]![0]).not.toContain("+const value2 = 2;");
 
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(document.activeElement).toBe(screen.getByLabelText("Select all changed lines"));
     fireEvent.click(screen.getByRole("button", { name: "Stage hunk" }));
     expect(onApply).toHaveBeenCalledTimes(2);
     expect(onApply.mock.calls[1]![0]).toContain("diff --git a/file.ts b/file.ts");
