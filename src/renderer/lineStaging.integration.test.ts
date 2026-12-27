@@ -187,6 +187,28 @@ describe("line staging patches", { timeout: 20_000 }, () => {
     });
   });
 
+  it("separates an unterminated line from a partial replacement in both directions", async () => {
+    await withRepository(async ({ repoPath, run, service }) => {
+      const name = "last.txt";
+      const file = path.join(repoPath, name);
+      await fs.writeFile(file, "first\r\nold");
+      await run(["add", name]);
+      await run(["commit", "-m", "No final newline"]);
+      await fs.writeFile(file, "first\r\nnew");
+      const patch = await linePatch(run, ["diff", "--", name], "new", "unstaged");
+      const staged = await service.stageHunk({ repoPath, path: name, side: "unstaged", patch });
+      expect(staged.exitCode, staged.stderr).toBe(0);
+      expect((await run(["show", `:${name}`])).stdout).toBe("first\r\nold\r\nnew");
+
+      await run(["add", name]);
+      const reverse = await linePatch(run, ["diff", "--cached", "--", name], "old", "staged");
+      const unstaged = await service.unstageHunk({ repoPath, path: name, side: "staged", patch: reverse });
+      expect(unstaged.exitCode, unstaged.stderr).toBe(0);
+      expect((await run(["show", `:${name}`])).stdout).toBe("first\r\nold\r\nnew");
+      expect(await fs.readFile(file, "utf8")).toBe("first\r\nnew");
+    });
+  });
+
   it("stages one line from a newly added file", async () => {
     await withRepository(async ({ repoPath, run, service }) => {
       await fs.writeFile(path.join(repoPath, "new.txt"), "one\ntwo\nthree\n", "utf8");

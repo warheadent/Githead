@@ -304,9 +304,26 @@ export function createSelectedLinesPatch(
     let oldCount = 0;
     let newCount = 0;
     let included = false;
-    for (const row of group.rows) {
+    for (const [index, row] of group.rows.entries()) {
       if (row.kind === "notice") {
-        if (included && row.patchLine) content.push(row.patchLine);
+        if (!included || !row.patchLine) continue;
+        const previous = group.rows[index - 1]!;
+        // A partial replacement may keep the unterminated old last line
+        // and append new lines. Separate them so Git doesn't join their contents.
+        const keepsOldLine = previous.kind === "delete" && selected.has(previous) === reverse;
+        if (keepsOldLine && group.rows.some((line, i) => i > index && line.kind === "add" && selected.has(line) !== reverse)) {
+          const cr = group.rows.some((line) => line.patchLine?.endsWith("\r")) ? "\r" : "";
+          if (reverse) {
+            // The restored line is no longer the last one.
+            content[content.length - 1] += cr;
+          } else {
+            // Match the original bytes, then add the missing line ending.
+            content.pop();
+            content.push(previous.patchLine!, row.patchLine, `+${previous.text}${cr}`);
+          }
+        } else {
+          content.push(row.patchLine);
+        }
         continue;
       }
       // The index is the old side when staging and the new side when unstaging.
