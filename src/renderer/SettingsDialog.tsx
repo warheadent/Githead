@@ -2,7 +2,7 @@ import { useGitConfigSettings } from "./useGitConfigSettings";
 import { GitConfigSettingsFields } from "./GitConfigSettingsFields";
 import {
   Bot,
-  CheckCircle2,
+  Check,
   CircleAlert,
   Clock,
   Gauge,
@@ -32,6 +32,7 @@ import {
   DialogTitle
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { segmentedItemVariants, segmentedTrackClassName } from "@/components/ui/segmented";
 import { Label } from "@/components/ui/label";
 import type {
   AiApiKeyProvider,
@@ -104,9 +105,9 @@ const categories = [
   { id: "git-configuration", label: "Git configuration", icon: GitFork },
   { id: "git-behaviors", label: "Git behaviors", icon: SlidersHorizontal },
   { id: "sync", label: "Sync", icon: RefreshCw },
-  { id: "integrations", label: "Integrations", icon: Plug },
+  { id: "integrations", label: "Integrations", icon: Plug, dividerBefore: true },
   { id: "ai", label: "AI", icon: Bot },
-  { id: "privacy", label: "Privacy", icon: ShieldCheck },
+  { id: "privacy", label: "Privacy", icon: ShieldCheck, dividerBefore: true },
   { id: "diagnostics", label: "Diagnostics", icon: Gauge },
   { id: "about", label: "About", icon: Info }
 ] as const;
@@ -115,17 +116,17 @@ const tagPushBehaviorOptions = [
   {
     value: "all",
     label: "Push all local tags (Default)",
-    description: "Runs a separate tag push after the branch succeeds. This may publish tags unrelated to the branch being pushed."
+    description: "After a successful branch push, Githead pushes all local tags to the same remote. This may publish tags unrelated to the branch being pushed."
   },
   {
     value: "follow",
     label: "Push reachable annotated tags",
-    description: "Adds --follow-tags to the branch push. Lightweight tags are not included; only annotated tags reachable from pushed commits are sent."
+    description: "Pushes annotated tags reachable from the pushed commits with --follow-tags. Lightweight tags stay local."
   },
   {
     value: "none",
     label: "Do not push tags automatically",
-    description: "Pushes only the branch or ref requested by you."
+    description: "Pushes only the requested branch or ref."
   }
 ] as const satisfies readonly {
   value: TagPushBehavior;
@@ -248,9 +249,7 @@ export function SettingsDialog({
       <SettingsDialogFrame
         open={open}
         busy={saving}
-        eyebrow="Preferences"
         title="Settings"
-        description="Configure Githead for the way you work."
         status={footerStatus}
         saving={saving}
         saveDisabled={saving || gitConfig.loading || !dirty}
@@ -270,33 +269,31 @@ export function SettingsDialog({
               errorCategories={{ "git-identity": Boolean(error), "git-configuration": Boolean(gitConfig.error) }}
               onCategoryChange={setActiveCategory}
             >
-                <SettingsPanel value="appearance" title="Appearance" description="Personalize Githead's look and interface scale.">
+                <SettingsPanel value="appearance" title="Appearance">
                   <AppearanceSettings draft={draft} saving={saving} onDraftChange={onDraftChange} />
                 </SettingsPanel>
-                <SettingsPanel value="git-identity" title="Git identity" description="Set the default author details Git uses for commits.">
-                  <SettingsCard title="Global identity">
-                    <GitIdentityFields
-                      idPrefix="settings-git-identity"
-                      name={draft.gitIdentityName}
-                      email={draft.gitIdentityEmail}
-                      scope="global"
-                      showScope={false}
-                      disabled={saving}
-                      error={error}
-                      onChange={(patch) => onDraftChange({
-                        ...draft,
-                        ...(patch.name !== undefined ? { gitIdentityName: patch.name } : {}),
-                        ...(patch.email !== undefined ? { gitIdentityEmail: patch.email } : {})
-                      })}
-                    />
-                    <p className="text-sm text-muted-foreground">Repository overrides are available from a repository's context menu.</p>
-                  </SettingsCard>
+                <SettingsPanel value="git-identity" title="Git identity" description="Git uses this name and email for commits unless a repository has its own identity.">
+                  <GitIdentityFields
+                    idPrefix="settings-git-identity"
+                    name={draft.gitIdentityName}
+                    email={draft.gitIdentityEmail}
+                    scope="global"
+                    showScope={false}
+                    disabled={saving}
+                    error={error}
+                    onChange={(patch) => onDraftChange({
+                      ...draft,
+                      ...(patch.name !== undefined ? { gitIdentityName: patch.name } : {}),
+                      ...(patch.email !== undefined ? { gitIdentityEmail: patch.email } : {})
+                    })}
+                  />
+                  <p className="text-sm text-muted-foreground">To use a different identity for one repository, right-click it and choose <strong className="font-medium text-foreground">Repository settings</strong>.</p>
                 </SettingsPanel>
-                <SettingsPanel value="git-configuration" title="Git configuration" description="Set Git defaults for your repositories.">
+                <SettingsPanel value="git-configuration" title="Git configuration">
                   <GitConfigSettingsFields editor={gitConfig} disabled={saving} />
                 </SettingsPanel>
-                <SettingsPanel value="git-behaviors" title="Git behaviors" description="Choose how Githead handles Git operations by default.">
-                  <SettingsCard title="Commit" description="Choose the default commit action and upstream safety check.">
+                <SettingsPanel value="git-behaviors" title="Git behaviors">
+                  <SettingsCard title="Commit">
                     <div className="settings-field grid max-w-2xl gap-2">
                       <Label htmlFor="default-commit-action">Default commit button</Label>
                       <select
@@ -310,7 +307,7 @@ export function SettingsDialog({
                         {defaultCommitActionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                       </select>
                       <p id="default-commit-action-description" className="text-caption text-muted-foreground">
-                        {defaultCommitActionOptions.find((option) => option.value === draft.defaultCommitAction)?.description} The other actions stay in the button's menu.
+                        {defaultCommitActionOptions.find((option) => option.value === draft.defaultCommitAction)?.description}
                       </p>
                     </div>
                     <div className="settings-toggle">
@@ -328,7 +325,7 @@ export function SettingsDialog({
                       />
                       <label htmlFor="require-up-to-date-upstream-before-commit"><span id="require-up-to-date-upstream-before-commit-label" className="text-sm font-medium">Check the upstream before committing</span>
                         <span id="require-up-to-date-upstream-before-commit-description" className="mt-1 block text-sm font-normal normal-case text-muted-foreground">
-                          Fetch the tracked remote and stop before creating a commit when the remote is ahead or has diverged. If the remote cannot be reached, Githead compares with the last fetched upstream instead. Branches without a remote upstream can still commit locally.
+                          Block commits if the upstream is ahead or has diverged. If the remote is unreachable, Githead uses the last fetch. Branches without an upstream skip this check.
                         </span></label>
                     </div>
                     <div className="settings-field grid max-w-2xl gap-2">
@@ -348,11 +345,11 @@ export function SettingsDialog({
                         {remoteCheckLeaseOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                       </select>
                       <p className="text-caption text-muted-foreground">
-                        Commits made within this time skip the network and compare with the upstream that was just fetched.
+                        During this interval, commits use the last upstream check instead of fetching again.
                       </p>
                     </div>
                   </SettingsCard>
-                  <SettingsCard title="Push" description="Control what happens to tags after an ordinary branch push, targeted push, or branch publish.">
+                  <SettingsCard title="Push">
                     <div className="settings-field grid max-w-2xl gap-2">
                       <Label htmlFor="tag-push-behavior">Tag push behavior</Label>
                       <select
@@ -367,19 +364,18 @@ export function SettingsDialog({
                           <option key={option.value} value={option.value}>{option.label}</option>
                         ))}
                       </select>
-                      <p id="tag-push-behavior-description" className="text-caption text-muted-foreground">
-                        {selectedTagPushBehavior.description}
-                      </p>
                       {draft.tagPushBehavior === "all" ? (
-                        <p className="dialog-notice" data-tone="neutral" role="note">
+                        <p id="tag-push-behavior-description" className="dialog-notice" data-tone="neutral" role="note">
                           <CircleAlert aria-hidden="true" />
-                          <span>After a branch push succeeds, Githead also pushes every local tag to the same remote.</span>
+                          <span>{selectedTagPushBehavior.description}</span>
                         </p>
-                      ) : null}
-                      <p id="tag-push-behavior-help" className="text-caption text-muted-foreground">This setting does not affect manually creating, pushing, or deleting an individual tag.</p>
+                      ) : (
+                        <p id="tag-push-behavior-description" className="text-caption text-muted-foreground">{selectedTagPushBehavior.description}</p>
+                      )}
+                      <p id="tag-push-behavior-help" className="text-caption text-muted-foreground">You can still create, push, or delete individual tags manually.</p>
                     </div>
                   </SettingsCard>
-                  <SettingsCard title="Cherry-pick" description="Control whether Githead offers unusual cherry-pick workflows.">
+                  <SettingsCard title="Cherry-pick">
                     <div className="settings-toggle">
                       <input
                         id="allow-contained-cherry-pick"
@@ -400,16 +396,17 @@ export function SettingsDialog({
                     </div>
                   </SettingsCard>
                 </SettingsPanel>
-                <SettingsPanel value="sync" title="Sync" description="Control automatic remote fetches while Githead is open.">
-                  <SettingsCard title="Global auto-fetch" description="The default schedule for repositories without an override.">
-                    <div className="settings-field grid max-w-xl gap-2">
-                      <Label htmlFor="auto-fetch-interval">Auto-fetch interval</Label>
-                      <Input id="auto-fetch-interval" type="number" min={0} max={1440} step={1} value={draft.autoFetchIntervalMinutes} disabled={saving} onChange={(event) => onDraftChange({ ...draft, autoFetchIntervalMinutes: event.target.value })} />
-                      <p className="text-sm text-muted-foreground">Minutes between fetches. The default is 10 minutes; use 0 to turn automatic fetch off.</p>
+                <SettingsPanel value="sync" title="Sync" description="Githead fetches changes in the background while open. You can override this schedule for each repository.">
+                  <div className="settings-field grid gap-2">
+                    <Label htmlFor="auto-fetch-interval">Auto-fetch interval</Label>
+                    <div className="flex items-center gap-2 text-sm">
+                      <Input id="auto-fetch-interval" type="number" min={0} max={1440} step={1} aria-describedby="auto-fetch-help" value={draft.autoFetchIntervalMinutes} disabled={saving} onChange={(event) => onDraftChange({ ...draft, autoFetchIntervalMinutes: event.target.value })} />
+                      <span>minutes</span>
                     </div>
-                  </SettingsCard>
+                    <p id="auto-fetch-help" className="text-sm text-muted-foreground">The default is 10 minutes. Enter 0 to turn off automatic fetch.</p>
+                  </div>
                 </SettingsPanel>
-                <SettingsPanel value="integrations" title="Integrations" description="Connect external services used by Githead.">
+                <SettingsPanel value="integrations" title="Integrations">
                   <GitHubIntegrationSettings
                     connection={githubConnection}
                     loading={githubConnectionLoading}
@@ -426,9 +423,9 @@ export function SettingsDialog({
                     onOpenRepository={onOpenGitHubRepository}
                   />
                 </SettingsPanel>
-                <SettingsPanel value="ai" title="AI" description="Configure providers and instructions for generated Git content.">
-                  <div className="grid min-w-0 gap-6">
-                    <SettingsCard title="Provider" description="Connection and model used for AI generation.">
+                <SettingsPanel value="ai" title="AI">
+                  <div className="grid min-w-0 gap-4">
+                    <SettingsCard title="Connection">
                       <div className="settings-field grid gap-2">
                         <Label htmlFor="ai-provider">Provider</Label>
                         <select id="ai-provider" className="form-select" value={draft.selectedProvider} disabled={saving} onChange={(event) => onDraftChange({ ...draft, selectedProvider: event.target.value as AiCommitMessageProvider })}>
@@ -451,55 +448,46 @@ export function SettingsDialog({
                     <AiGenerationSettingsFields draft={draft} disabled={saving} enabled={open} idPrefix="ai" onDraftChange={onDraftChange} />
                   </div>
                 </SettingsPanel>
-                <SettingsPanel value="privacy" title="Privacy" description="Control diagnostic data Githead sends outside this device.">
-                  <SettingsCard title="Diagnostics and usage" description="Choose whether to help improve Githead by sharing anonymous diagnostic data.">
-                    <div className="settings-toggle">
-                      <input
-                        id="share-anonymous-diagnostics"
-                        aria-labelledby="share-anonymous-diagnostics-label"
-                        aria-describedby="share-anonymous-diagnostics-description"
-                        type="checkbox"
-                        checked={draft.shareAnonymousDiagnostics}
-                        disabled={saving}
-                        onChange={(event) => onDraftChange({
-                          ...draft,
-                          shareAnonymousDiagnostics: event.currentTarget.checked
-                        })}
-                      />
-                      <label htmlFor="share-anonymous-diagnostics"><span id="share-anonymous-diagnostics-label" className="text-sm font-medium">Share anonymous diagnostics</span>
-                        <span id="share-anonymous-diagnostics-description" className="mt-1 block text-sm font-normal normal-case text-muted-foreground">
-                          Send bounded error reports, operation outcomes, and related diagnostic breadcrumbs to Sentry. Turn this off to stop Githead analytics and tracking.
-                        </span></label>
-                    </div>
-                    <p className="text-sm text-muted-foreground">
-                      Performance diagnostics remain available on demand and stay on this device.
-                    </p>
-                  </SettingsCard>
+                <SettingsPanel value="privacy" title="Privacy">
+                  <div className="settings-toggle">
+                    <input
+                      id="share-anonymous-diagnostics"
+                      aria-labelledby="share-anonymous-diagnostics-label"
+                      aria-describedby="share-anonymous-diagnostics-description"
+                      type="checkbox"
+                      checked={draft.shareAnonymousDiagnostics}
+                      disabled={saving}
+                      onChange={(event) => onDraftChange({
+                        ...draft,
+                        shareAnonymousDiagnostics: event.currentTarget.checked
+                      })}
+                    />
+                    <label htmlFor="share-anonymous-diagnostics"><span id="share-anonymous-diagnostics-label" className="text-sm font-medium">Share anonymous diagnostics</span>
+                      <span id="share-anonymous-diagnostics-description" className="mt-1 block text-sm font-normal normal-case text-muted-foreground">
+                        Send error reports, operation results, and related diagnostic events to Sentry. Turn this off to stop Githead analytics and tracking.
+                      </span></label>
+                  </div>
+                  <p className="text-sm text-muted-foreground">
+                    Performance diagnostics stay on this device and are always available under Diagnostics.
+                  </p>
                 </SettingsPanel>
-                <SettingsPanel value="diagnostics" title="Diagnostics" description="Inspect bounded performance metrics on demand.">
-                  <SettingsCard title="Performance diagnostics" description="Githead collects numeric process, command, and refresh summaries only while the diagnostics dialog is open.">
-                    <div>
-                      <Button type="button" variant="outline" disabled={saving} onClick={onOpenPerformanceDiagnostics}>
-                        <Gauge aria-hidden="true" />
-                        Open performance diagnostics
-                      </Button>
-                    </div>
-                  </SettingsCard>
+                <SettingsPanel value="diagnostics" title="Diagnostics" description="Githead measures process, command, and refresh performance only while the diagnostics dialog is open.">
+                  <Button className="justify-self-start" type="button" variant="outline" disabled={saving} onClick={onOpenPerformanceDiagnostics}>
+                    <Gauge aria-hidden="true" />
+                    Open performance diagnostics
+                  </Button>
                 </SettingsPanel>
-                <SettingsPanel value="about" title="About" description="Version information for this copy of Githead.">
-                  <SettingsCard title="Githead">
-                    <dl className="grid gap-2 text-sm">
-                      <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline">
-                        <dt className="text-muted-foreground">Version</dt>
-                        <dd className="selectable-text tabular-nums">{__APP_VERSION__}</dd>
-                      </div>
-                      <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline">
-                        <dt className="text-muted-foreground">Last updated</dt>
-                        <dd className="selectable-text tabular-nums"><time dateTime={__APP_BUILD_DATE__}>{formatSettingsTimestamp(__APP_BUILD_DATE__)}</time></dd>
-                      </div>
-                    </dl>
-                    <p className="text-caption text-muted-foreground">Last updated is the build date of this version.</p>
-                  </SettingsCard>
+                <SettingsPanel value="about" title="About Githead">
+                  <dl className="grid gap-2 text-sm">
+                    <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline">
+                      <dt className="text-muted-foreground">Version</dt>
+                      <dd className="selectable-text tabular-nums">{__APP_VERSION__}</dd>
+                    </div>
+                    <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline">
+                      <dt className="text-muted-foreground">Build date</dt>
+                      <dd className="selectable-text tabular-nums"><time dateTime={__APP_BUILD_DATE__}>{formatSettingsTimestamp(__APP_BUILD_DATE__)}</time></dd>
+                    </div>
+                  </dl>
                 </SettingsPanel>
             </SettingsCategoryLayout>
       </SettingsDialogFrame>
@@ -517,44 +505,169 @@ export function SettingsDialog({
   );
 }
 
-function AppearanceSettings({ draft, saving, onDraftChange }: { draft: SettingsDraft; saving: boolean; onDraftChange: (draft: SettingsDraft) => void }): ReactNode {
-  return <div className="grid min-w-0 max-w-2xl gap-6">
-    <fieldset className="appearance-mode-picker" disabled={saving}><legend>Color mode</legend><div className="appearance-mode-options">{([{ id: "system", label: "System", icon: Monitor }, { id: "light", label: "Light", icon: Sun }, { id: "dark", label: "Dark", icon: Moon }] as const).map(({ id, label, icon: Icon }) => <label key={id}><input className="sr-only" type="radio" name="appearance-mode" value={id} checked={draft.appearanceMode === id} onChange={() => onDraftChange({ ...draft, appearanceMode: id })} /><Icon aria-hidden="true" /><span>{label}</span></label>)}</div></fieldset>
-    <div className="visual-effects-settings">
-      <fieldset disabled={saving}>
-        <legend className="text-heading text-foreground">Visual effects</legend>
-        <p id="visual-effects-description" className="text-sm text-muted-foreground">Choose how much detail Githead adds to its appearance.</p>
-        <div className="visual-effects-options" aria-describedby="visual-effects-description">
-          {([
-            { id: "off", label: "Off", description: "Flat controls and solid panels. No decorative effects." },
-            { id: "standard", label: "Standard", description: "Shaded controls, pointer and commit graph highlights, and start screen lighting." },
-            { id: "full", label: "Full", description: "Standard effects plus glass blur. Uses more graphics power." }
-          ] as const).map(({ id, label, description }) => <label key={id} className="choice-card">
-            <input type="radio" name="visual-effects" value={id} checked={draft.visualEffects === id} onChange={() => onDraftChange({ ...draft, visualEffects: id })} />
-            <span><strong>{label}</strong><small>{description}</small></span>
-          </label>)}
-        </div>
-      </fieldset>
-      <fieldset disabled={saving}>
-        <legend className="text-heading text-foreground">Reduce motion</legend>
-        <p className="text-sm text-muted-foreground">Limit movement while keeping status feedback visible.</p>
-        <div className="reduce-motion-options">
-          {([{ id: "system", label: "Follow system" }, { id: "always", label: "Always" }] as const).map(({ id, label }) => <label key={id} className="text-sm font-normal text-foreground"><input type="radio" name="reduce-motion" value={id} checked={draft.reduceMotion === id} onChange={() => onDraftChange({ ...draft, reduceMotion: id })} /><span>{label}</span></label>)}
+const colorModes = [
+  { value: "system", name: "System", icon: Monitor },
+  { value: "light", name: "Light", icon: Sun },
+  { value: "dark", name: "Dark", icon: Moon }
+] as const;
+
+const visualEffects = [
+  { value: "off", name: "Off", description: "Flat controls and solid panels." },
+  { value: "standard", name: "Standard", description: "Shaded controls, pointer and graph highlights, and start screen lighting." },
+  { value: "full", name: "Full", description: "Adds glass blur to Standard effects. Uses more graphics power." }
+] as const;
+
+const motionOptions = [
+  { value: "system", name: "Follow system" },
+  { value: "always", name: "Always" }
+] as const;
+
+function AppearanceChoices<T extends string>({ label, name, value, options, onChange }: {
+  label: string;
+  name: string;
+  value: T;
+  options: readonly { value: T; name: string; icon?: typeof Monitor; description?: string }[];
+  onChange: (value: T) => void;
+}): ReactNode {
+  return <div className="appearance-choices" role="radiogroup" aria-labelledby={`${name}-label`}>
+    <span id={`${name}-label`} className="text-heading">{label}</span>
+    <div className={segmentedTrackClassName} data-slot="segmented">
+      {options.map(({ value: option, name: text, icon: Icon, description }) => (
+        <label
+          key={option}
+          data-slot="segmented-item"
+          data-state={value === option ? "active" : "inactive"}
+          className={segmentedItemVariants()}
+          title={description}
+        >
+          <input
+            className="sr-only"
+            type="radio"
+            name={name}
+            value={option}
+            checked={value === option}
+            aria-describedby={description ? `${name}-${option}-description` : undefined}
+            onChange={() => onChange(option)}
+          />
+          {Icon ? <Icon aria-hidden="true" /> : null}
+          {text}
+          {description ? <span className="sr-only" id={`${name}-${option}-description`} aria-hidden="true">{description}</span> : null}
+        </label>
+      ))}
+    </div>
+  </div>;
+}
+
+function AppearanceSettings({ draft, saving, onDraftChange }: Pick<SettingsDialogProps, "draft" | "saving" | "onDraftChange">): ReactNode {
+  const zoom = formatZoomFactor(draft.zoomFactor);
+  return <fieldset className="grid min-w-0 gap-4" disabled={saving}>
+    <div className="grid min-w-0 gap-3">
+      <AppearanceChoices
+        label="Color mode"
+        name="appearance-mode"
+        value={draft.appearanceMode}
+        options={colorModes}
+        onChange={(appearanceMode) => onDraftChange({ ...draft, appearanceMode })}
+      />
+      <fieldset className="min-w-0">
+        <legend className="mb-2 text-heading">Color theme</legend>
+        <div className="theme-picker-grid">
+          {COLOR_THEME_OPTIONS.map((theme) => (
+            <label key={theme.id} className="theme-option" title={theme.description}>
+              <input
+                className="sr-only"
+                type="radio"
+                name="color-theme"
+                value={theme.id}
+                checked={draft.colorTheme === theme.id}
+                onChange={() => onDraftChange({ ...draft, colorTheme: theme.id })}
+              />
+              <span className="theme-swatches" aria-hidden="true">
+                {theme.swatches.map((swatch) => <span key={swatch} style={{ backgroundColor: swatch }} />)}
+              </span>
+              <span>{theme.name}<span className="sr-only"> {theme.description}</span></span>
+              <Check className="theme-option-check" aria-hidden="true" />
+            </label>
+          ))}
         </div>
       </fieldset>
     </div>
-    <div className="interface-scale-setting"><div className="interface-scale-heading"><div><label className="block text-heading text-foreground" htmlFor="interface-scale">Interface scale</label><p className="mt-1 text-sm text-muted-foreground">Resize text and controls throughout Githead.</p></div><output className="interface-scale-value tabular-nums" htmlFor="interface-scale">{formatZoomFactor(draft.zoomFactor)}</output></div><div className="interface-scale-slider-wrap"><div className="interface-scale-notches" aria-hidden="true">{APP_ZOOM_FACTORS.map((factor) => <span key={factor} className={factor === 1 ? "is-default" : undefined} />)}</div><input id="interface-scale" className="interface-scale-slider" type="range" min={0} max={APP_ZOOM_FACTORS.length - 1} step={1} value={Math.max(0, APP_ZOOM_FACTORS.indexOf(draft.zoomFactor as typeof APP_ZOOM_FACTORS[number]))} aria-valuetext={formatZoomFactor(draft.zoomFactor)} disabled={saving} onChange={(event) => { const zoomFactor = APP_ZOOM_FACTORS[Number(event.currentTarget.value)]; if (zoomFactor !== undefined) onDraftChange({ ...draft, zoomFactor }); }} /></div><div className="interface-scale-bounds tabular-nums" aria-hidden="true"><span>75%</span><span className="interface-scale-default">100% Default</span><span>200%</span></div></div>
-    <section className="grid min-w-0 gap-3">
-      <div><h3 className="text-heading">Fonts</h3><p className="mt-1 text-sm text-muted-foreground">Choose separate typefaces for the interface and code-focused content.</p></div>
-      <div className="font-setting-grid">
-        <FontSetting id="ui-font" label="Interface font" value={draft.uiFont} options={UI_FONT_OPTIONS} sample="Githead Aa 123, repository status" disabled={saving} onChange={(uiFont) => onDraftChange({ ...draft, uiFont })} />
-        <FontSetting id="code-font" label="Code font" value={draft.codeFont} options={CODE_FONT_OPTIONS} sample="const branch = 'main';  =>  !=" disabled={saving} onChange={(codeFont) => onDraftChange({ ...draft, codeFont })} />
+
+    <div className="grid min-w-0 gap-3 border-t pt-4">
+      <div className="grid gap-1">
+        <div className="flex items-center justify-between">
+          <label className="text-heading text-foreground" htmlFor="interface-scale">Interface scale</label>
+          <output className="text-sm font-medium tabular-nums" htmlFor="interface-scale">{zoom}</output>
+        </div>
+        <div className="interface-scale-slider-wrap">
+          <input
+            id="interface-scale"
+            className="interface-scale-slider"
+            type="range"
+            min={0}
+            max={APP_ZOOM_FACTORS.length - 1}
+            step={1}
+            value={Math.max(0, APP_ZOOM_FACTORS.indexOf(draft.zoomFactor as typeof APP_ZOOM_FACTORS[number]))}
+            aria-valuetext={zoom}
+            onChange={(event) => {
+              const zoomFactor = APP_ZOOM_FACTORS[Number(event.currentTarget.value)];
+              if (zoomFactor !== undefined) onDraftChange({ ...draft, zoomFactor });
+            }}
+          />
+          <div className="interface-scale-notches text-caption tabular-nums" aria-hidden="true">
+            {APP_ZOOM_FACTORS.map((factor, index) => (
+              <span key={factor} className={factor === 1 ? "is-default" : undefined}>
+                {factor === 1 ? <span>100% Default</span> : null}
+                {index === 0 || index === APP_ZOOM_FACTORS.length - 1 ? <span>{formatZoomFactor(factor)}</span> : null}
+              </span>
+            ))}
+          </div>
+        </div>
       </div>
-    </section>
-    <section className="grid min-w-0 gap-3">
-      <div><h3 className="text-heading">Color theme</h3><p className="mt-1 text-sm text-muted-foreground">Choose a palette for your selected appearance.</p></div>
-      <fieldset className="theme-picker-grid" disabled={saving}><legend className="sr-only">Color theme</legend>{COLOR_THEME_OPTIONS.map((theme) => <label key={theme.id} className="theme-option"><input className="sr-only" type="radio" name="color-theme" value={theme.id} checked={draft.colorTheme === theme.id} onChange={() => onDraftChange({ ...draft, colorTheme: theme.id })} /><span className="theme-option-header"><span className="font-semibold">{theme.name}</span><CheckCircle2 className="theme-option-check" aria-hidden="true" /></span><span className="text-caption text-muted-foreground">{theme.description}</span><span className="theme-swatches" aria-hidden="true">{theme.swatches.map((swatch) => <span key={swatch} style={{ backgroundColor: swatch }} />)}</span></label>)}</fieldset>
-    </section>
+      <div className="font-setting-grid">
+        <FontSetting id="ui-font" label="Interface font" value={draft.uiFont} options={UI_FONT_OPTIONS} sample="Aa 123 · Repository status" onChange={(uiFont) => onDraftChange({ ...draft, uiFont })} />
+        <FontSetting id="code-font" label="Code font" value={draft.codeFont} options={CODE_FONT_OPTIONS} sample="const branch = 'main';  =>  !=" onChange={(codeFont) => onDraftChange({ ...draft, codeFont })} />
+      </div>
+    </div>
+
+    <div className="grid min-w-0 gap-3 border-t pt-4">
+      <div className="grid gap-1">
+        <AppearanceChoices
+          label="Visual effects"
+          name="visual-effects"
+          value={draft.visualEffects}
+          options={visualEffects}
+          onChange={(effects) => onDraftChange({ ...draft, visualEffects: effects })}
+        />
+        <p className="text-sm text-muted-foreground">{visualEffects.find((item) => item.value === draft.visualEffects)?.description}</p>
+      </div>
+      <AppearanceChoices
+        label="Reduce motion"
+        name="reduce-motion"
+        value={draft.reduceMotion}
+        options={motionOptions}
+        onChange={(reduceMotion) => onDraftChange({ ...draft, reduceMotion })}
+      />
+    </div>
+  </fieldset>;
+}
+
+function FontSetting<T extends string>({ id, label, value, options, sample, onChange }: {
+  id: string;
+  label: string;
+  value: T;
+  options: readonly FontOption<T>[];
+  sample: string;
+  onChange: (value: T) => void;
+}): ReactNode {
+  const selected = options.find((option) => option.id === value) ?? options[0];
+  return <div className="grid min-w-0 gap-2">
+    <Label htmlFor={id}>{label}</Label>
+    <select id={id} className="form-select" value={value} aria-describedby={`${id}-help`} onChange={(event) => onChange(event.currentTarget.value as T)}>
+      {options.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
+    </select>
+    <p id={`${id}-help`} className="sr-only">{selected?.description}</p>
+    <div className="truncate text-sm text-muted-foreground" style={{ fontFamily: selected?.previewFamily }} aria-hidden="true">{sample}</div>
   </div>;
 }
 
@@ -591,21 +704,15 @@ function GitHubIntegrationSettings({
   const requiresConnection = status === "anonymous" || connection?.failure?.kind === "authentication";
   const authenticated = connection?.source !== "anonymous" && !requiresConnection;
   const resetAt = connection?.failure?.retryAfterAt ?? connection?.failure?.rateLimit?.resetAt ?? null;
-  return <SettingsCard title="GitHub" description="Use one GitHub account for workflow runs, issues, and pull requests.">
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <div className="flex min-w-0 flex-1 items-center gap-3">
-        <span className="grid size-8 shrink-0 place-items-center rounded-md border bg-muted text-muted-foreground"><GitFork className="size-4" aria-hidden="true" /></span>
-        <div className="min-w-0">
-          <p className="font-medium">GitHub Desktop connection</p>
-          <p className="text-sm text-muted-foreground">{loading ? "Checking GitHub connection…" : connection?.message ?? "GitHub is not connected."}</p>
-        </div>
-      </div>
+  return <SettingsCard title="GitHub" description="Connect an account for workflow runs, issues, and pull requests.">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <p className="min-w-0 flex-1 text-sm">{loading ? "Checking GitHub connection…" : connection?.message ?? "GitHub is not connected."}</p>
       <Badge variant={status === "authenticated" ? "secondary" : status === "unauthorized" || status === "rateLimited" ? "destructive" : "outline"}>
         {formatGitHubConnectionState(status)}
       </Badge>
     </div>
 
-    <dl className="grid gap-2 rounded-lg border p-3 text-sm">
+    <dl className="grid gap-2 border-y py-3 text-sm wrap-anywhere">
       <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline"><dt className="text-muted-foreground">Active account</dt><dd className="font-medium">{connection?.accountLogin ? `@${connection.accountLogin}` : authenticated ? "Authenticated account unavailable" : "No account"}</dd></div>
       <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline"><dt className="text-muted-foreground">Access</dt><dd className="font-medium">{formatGitHubAccess(connection)}</dd></div>
       <div className="grid gap-1 sm:grid-cols-[130px_minmax(0,1fr)] sm:items-baseline"><dt className="text-muted-foreground">Credential source</dt><dd className="font-medium">{formatGitHubSource(connection?.source ?? "anonymous")}</dd></div>
@@ -636,8 +743,8 @@ function GitHubIntegrationSettings({
     </div>
 
     <div className="grid gap-1 text-caption text-muted-foreground">
-      <p>Private repositories require the Githead GitHub App to be installed for that repository.</p>
-      <p>Githead requests read access to Actions and Contents, plus read and write access to Pull requests. Creating issues also requires Issues write access; review GitHub App access if GitHub rejects creation.</p>
+      <p>For private repositories, install the Githead GitHub App on each repository.</p>
+      <p>Githead requests read access to Actions and Contents and read/write access to Pull requests. To create issues, grant write access to Issues.</p>
     </div>
   </SettingsCard>;
 }
@@ -668,13 +775,6 @@ function formatSettingsTimestamp(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
-
-function FontSetting<T extends string>({ id, label, value, options, sample, disabled, onChange }: { id: string; label: string; value: T; options: readonly FontOption<T>[]; sample: string; disabled: boolean; onChange: (value: T) => void }): ReactNode {
-  const selected = options.find((option) => option.id === value) ?? options[0];
-  const helpId = `${id}-help`;
-  return <div className="font-setting"><Label htmlFor={id}>{label}</Label><select id={id} className="form-select" value={value} disabled={disabled} aria-describedby={helpId} onChange={(event) => onChange(event.currentTarget.value as T)}>{options.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select><p id={helpId} className="text-caption text-muted-foreground">{selected?.description}</p><div className="font-preview" style={{ fontFamily: selected?.previewFamily }} aria-hidden="true">{sample}</div></div>;
-}
-
 
 function serializeSettingsDraft(draft: SettingsDraft): string { return JSON.stringify(draft); }
 function formatZoomFactor(zoomFactor: number): string { return `${Math.round(zoomFactor * 100)}%`; }

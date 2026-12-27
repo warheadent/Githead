@@ -210,12 +210,8 @@ export function RepositorySettingsDialog({
     <SettingsDialogFrame
       open={open}
       busy={disabled}
-      eyebrow="Repository preferences"
       title="Repository settings"
-      description={<>
-        <span>Override Githead's global settings for this repository.</span>
-        <span className="selectable-text min-w-0 truncate font-mono text-caption" title={repoPath}>{repoPath}</span>
-      </>}
+      repoPath={repoPath}
       status={footerStatus}
       saving={saving}
       saveDisabled={disabled || !dirty}
@@ -232,47 +228,42 @@ export function RepositorySettingsDialog({
               errorCategories={{ [activeCategory]: Boolean(error) }}
               onCategoryChange={setActiveCategory}
             >
-              <SettingsPanel value="git-identity" title="Git identity" description="Override the global author details for commits in this repository.">
+              <SettingsPanel value="git-identity" title="Git identity">
                 <OverrideToggle
                   checked={draft.gitIdentityEnabled}
                   disabled={disabled}
                   title="Use repository identity"
-                  description="When off, commits use the global Git identity."
+                  description={formatGlobalIdentity(globalSettings.identity)}
                   onChange={(gitIdentityEnabled) => setDraft({ ...draft, gitIdentityEnabled })}
                 />
-                <SettingsCard
-                  title="Repository identity"
-                  description={formatGlobalIdentity(globalSettings.identity)}
-                >
-                  <GitIdentityFields
-                    idPrefix="repository-git-identity"
-                    name={draft.gitIdentityName}
-                    email={draft.gitIdentityEmail}
-                    showScope={false}
-                    disabled={disabled || !draft.gitIdentityEnabled}
-                    error={activeCategory === "git-identity" ? error : ""}
-                    onChange={(patch) => setDraft({
-                      ...draft,
-                      ...(patch.name !== undefined ? { gitIdentityName: patch.name } : {}),
-                      ...(patch.email !== undefined ? { gitIdentityEmail: patch.email } : {})
-                    })}
-                  />
-                </SettingsCard>
+                <GitIdentityFields
+                  idPrefix="repository-git-identity"
+                  name={draft.gitIdentityName}
+                  email={draft.gitIdentityEmail}
+                  showScope={false}
+                  disabled={disabled || !draft.gitIdentityEnabled}
+                  error={activeCategory === "git-identity" ? error : ""}
+                  onChange={(patch) => setDraft({
+                    ...draft,
+                    ...(patch.name !== undefined ? { gitIdentityName: patch.name } : {}),
+                    ...(patch.email !== undefined ? { gitIdentityEmail: patch.email } : {})
+                  })}
+                />
               </SettingsPanel>
 
-              <SettingsPanel value="git-configuration" title="Git configuration" description="Override Git defaults for this repository.">
+              <SettingsPanel value="git-configuration" title="Git configuration">
                 <GitConfigSettingsFields editor={gitConfig} disabled={disabled} />
               </SettingsPanel>
-              <SettingsPanel value="sync" title="Sync" description="Choose how often this repository fetches remote changes.">
+              <SettingsPanel value="sync" title="Sync">
                 <OverrideToggle
                   checked={draft.syncEnabled}
                   disabled={disabled}
                   title="Use repository sync settings"
-                  description={`When off, this repository uses the global ${formatInterval(globalSettings.autoFetchIntervalMinutes)} setting.`}
+                  description={formatInterval(globalSettings.autoFetchIntervalMinutes)}
                   onChange={(syncEnabled) => setDraft({ ...draft, syncEnabled })}
                 />
-                <SettingsCard title="Automatic fetch" description="Fetch remote updates in the background while Githead is open.">
-                  <fieldset className="grid min-w-0 max-w-xl gap-4" disabled={disabled || !draft.syncEnabled}>
+                <SettingsCard title="Background fetch">
+                  <fieldset className="grid min-w-0 gap-4" disabled={disabled || !draft.syncEnabled}>
                     <label className="settings-toggle cursor-pointer">
                       <input
                         type="checkbox"
@@ -288,33 +279,36 @@ export function RepositorySettingsDialog({
                     </label>
                     <div className="settings-field grid gap-2">
                       <Label htmlFor="repository-auto-fetch-interval">Auto-fetch interval</Label>
-                      <Input
-                        id="repository-auto-fetch-interval"
-                        type="number"
-                        min={1}
-                        max={1440}
-                        step={1}
-                        value={automaticFetchEnabled ? draft.autoFetchIntervalMinutes : ""}
-                        placeholder="10"
-                        disabled={disabled || !draft.syncEnabled || !automaticFetchEnabled}
-                        onChange={(event) => setDraft({ ...draft, autoFetchIntervalMinutes: event.target.value })}
-                      />
-                      <p className="text-sm text-muted-foreground">Minutes between automatic fetches.</p>
+                      <div className="flex items-center gap-2 text-sm">
+                        <Input
+                          id="repository-auto-fetch-interval"
+                          type="number"
+                          min={1}
+                          max={1440}
+                          step={1}
+                          value={automaticFetchEnabled ? draft.autoFetchIntervalMinutes : ""}
+                          placeholder="10"
+                          aria-describedby="repository-auto-fetch-unit"
+                          disabled={disabled || !draft.syncEnabled || !automaticFetchEnabled}
+                          onChange={(event) => setDraft({ ...draft, autoFetchIntervalMinutes: event.target.value })}
+                        />
+                        <span id="repository-auto-fetch-unit">minutes</span>
+                      </div>
                     </div>
                   </fieldset>
                 </SettingsCard>
               </SettingsPanel>
 
-              <SettingsPanel value="ai" title="AI" description="Override generation settings for this repository.">
+              <SettingsPanel value="ai" title="AI">
                 <OverrideToggle
                   checked={draft.aiEnabled}
                   disabled={disabled}
                   title="Use repository AI settings"
-                  description="When off, this repository uses the global AI settings."
+                  description="Turn off to use the global AI settings."
                   onChange={(aiEnabled) => setDraft({ ...draft, aiEnabled })}
                 />
-                <fieldset className="grid min-w-0 gap-6" disabled={disabled || !draft.aiEnabled}>
-                  <SettingsCard title="Provider" description="Choose the provider and model settings for this repository.">
+                <fieldset className="grid min-w-0 gap-4" disabled={disabled || !draft.aiEnabled}>
+                  <SettingsCard title="Connection">
                     <div className="settings-field grid gap-2">
                       <Label htmlFor="repository-ai-provider">Provider</Label>
                       <select
@@ -362,7 +356,7 @@ function OverrideToggle({
 }): ReactNode {
   return <label className="settings-toggle settings-override">
     <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
-    <span><span className="block text-sm font-medium text-foreground">{title}</span><span className="mt-1 block text-sm font-normal text-muted-foreground">{description}</span></span>
+    <span className="min-w-0 wrap-anywhere"><span className="block text-sm font-medium text-foreground">{title}</span><span className="mt-1 block text-sm font-normal text-muted-foreground">{description}</span></span>
   </label>;
 }
 
@@ -429,12 +423,12 @@ function parseInterval(value: string): number {
 }
 
 function formatGlobalIdentity(identity: GitIdentitySettings["global"]): string {
-  if (identity.name && identity.email) return `Global default: ${identity.name} <${identity.email}>`;
+  if (identity.name && identity.email) return `When off, commits use ${identity.name} <${identity.email}>.`;
   return "The global identity is not fully configured.";
 }
 
 function formatInterval(interval: number): string {
-  return interval === 0 ? "automatic fetch off" : `${interval}-minute auto-fetch`;
+  return interval === 0 ? "Automatic fetch is off by default." : `By default, Githead fetches every ${interval} ${interval === 1 ? "minute" : "minutes"}.`;
 }
 
 function createOperationId(): string {
