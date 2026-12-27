@@ -566,6 +566,8 @@ interface AppState {
   diffLoading: boolean;
   diffChanged: boolean;
   commitMessageSuggestion: CommitMessageSuggestion | null;
+  /** The commit box created a commit, and no status read has replaced the file list since. */
+  awaitingStatusAfterCommit: boolean;
   commitPushSafetyNotice: CommitPushSafetyNotice | null;
   commitMessageGenerationError: string;
   generateContextDialog: GenerateContextDialogState;
@@ -1026,6 +1028,7 @@ const initialState: AppState = {
   diffLoading: false,
   diffChanged: false,
   commitMessageSuggestion: null,
+  awaitingStatusAfterCommit: false,
   commitPushSafetyNotice: null,
   commitMessageGenerationError: "",
   generateContextDialog: emptyGenerateContextDialog,
@@ -2282,7 +2285,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         if (requestId !== requestIds.current.repo || !isSameRepoPath(status.repoPath, stateRef.current.repoPath)) return;
         acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
         refreshSucceeded = true;
-        updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
+        updateState((current) => current.summary ? reconcileSelection({ ...current, awaitingStatusAfterCommit: false, summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
         loadRestoredDiff();
         return;
       }
@@ -2333,6 +2336,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           const summary = { ...current.summary!, ...section, ...("files" in section ? { statusUnread: null } : {}) };
           return reconcileGitHubUiState(reconcileSelection({
             ...current,
+            ...("files" in section ? { awaitingStatusAfterCommit: false } : {}),
             summary,
             repoSyncStatuses: {
               ...current.repoSyncStatuses,
@@ -4324,6 +4328,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
         if (succeeded && !statusOnly) {
           next = invalidateHistory(next);
+        }
+        if (options.successFeedback?.surface === "commit-panel" && createdCommit(operationResult)) {
+          next = { ...next, awaitingStatusAfterCommit: true };
         }
 
         return next;
@@ -8756,6 +8763,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       stagedCount={stagedFiles.length}
                       summary={state.summary}
                       selection={state.selection}
+                      awaitingStatus={state.awaitingStatusAfterCommit}
                       quickCommitAiReady={canUseSelectedAiProvider(state.aiSettings)}
                       quickCommitPhase={getQuickCommitPhase(state)}
                       onQuickCommit={quickCommitSelectedFiles}
@@ -14575,6 +14583,7 @@ function CommitPanel({
   stagedCount,
   summary,
   selection,
+  awaitingStatus,
   quickCommitAiReady,
   quickCommitPhase,
   onQuickCommit,
@@ -14603,6 +14612,8 @@ function CommitPanel({
   stagedCount: number;
   summary: RepoSummary | null;
   selection: FileSelection | null;
+  /** A commit finished, but the file list does not show it yet. */
+  awaitingStatus: boolean;
   quickCommitAiReady: boolean;
   quickCommitPhase: QuickCommitPhase | null;
   onQuickCommit: (side: GitDiffSide, paths: string[], push: boolean) => void;
@@ -14636,7 +14647,9 @@ function CommitPanel({
   const [query] = usePersistentWorkspacePanelState("status-file-query", "");
   const [statusFilter] = usePersistentWorkspacePanelState<StatusFileFilter>("status-file-filter", "all");
   const quickCommitTarget = useMemo(() => getQuickCommitTarget(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);
-  const quickCommitDisabledReason = useMemo(() => getQuickCommitDisabledReason(summary, quickCommitTarget.side, quickCommitTarget.paths, quickCommitAiReady), [summary, quickCommitTarget, quickCommitAiReady]);
+  const quickCommitDisabledReason = useMemo(() => awaitingStatus
+    ? "Refreshing the changed files…"
+    : getQuickCommitDisabledReason(summary, quickCommitTarget.side, quickCommitTarget.paths, quickCommitAiReady), [awaitingStatus, summary, quickCommitTarget, quickCommitAiReady]);
   const hasMessage = commitMessage.trim().length > 0;
   const primaryAction = getPrimaryCommitAction(summary, { hasMessage, canQuickCommit: quickCommitDisabledReason === null });
   const isGit = summary?.kind === "git";
@@ -14816,12 +14829,12 @@ function CommitPanel({
             <ContextMenuContent>
               <TooltipTarget content={pushDisabledReason ?? undefined} contentProps={{ side: "left", sideOffset: 8 }}>
                 <ContextMenuItem
-                  disabled={primaryDisabled || pushDisabledReason !== null}
+                  disabled={primaryDisabled || primary.runAndPush === null || pushDisabledReason !== null}
                   className="data-[disabled]:pointer-events-auto"
                   onSelect={() => primary.runAndPush?.()}
                 >
                   <Upload />
-                  {primary.label} &amp; Push
+                  {primaryAction === "quick-commit" ? "Quick Commit" : "Commit"} &amp; Push
                 </ContextMenuItem>
               </TooltipTarget>
             </ContextMenuContent>
@@ -16387,6 +16400,12 @@ function getQuickCommitPhase(state: Pick<AppState, "activeOperation" | "runningO
   return state.runningOperation === "Pushing quick commit" ? "pushing" : "generating";
 }
 
+function createdCommit(result: GitOperationResult | GitCommitAndPushResult | GenerateAndCommitResult | null): boolean {
+  if (!result) return false;
+  if (result.exitCode === 0 || ("commitCreated" in result && result.commitCreated)) return true;
+  return "commitAndPush" in result && result.commitAndPush?.commitCreated === true;
+}
+
 interface QuickCommitTarget {
   side: GitDiffSide;
   paths: string[];
@@ -16406,6 +16425,8 @@ function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiff
   if (!summary?.isValid || summary.kind !== "git") return "Quick Commit is available for Git repositories.";
   if (summary.operationState) return "Finish the current repository operation before using Quick Commit.";
   if (paths.length === 0) return "Stage or select files to commit.";
+  // The staged paths come from this list, so the rest would silently stay out of the commit.
+  if (side === "staged" && summary.statusTruncation?.trackedComplete === false) return "Write a commit message. Some staged files are not listed, so Quick Commit would miss them.";
   const selection = resolveQuickCommitFiles(summary.files, side, paths);
   if ("error" in selection) return selection.error;
   if (!aiReady) return "Write a commit message, or configure an AI provider in Settings to generate one.";

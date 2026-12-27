@@ -107,6 +107,34 @@ describe("File Status Quick Commit", () => {
     expect(screen.getByRole("button", { name: "Commit" })).toHaveProperty("disabled", true);
   });
 
+  it("does not offer the committed files again before the file list refreshes", async () => {
+    const stagedSummary = createSummary({ files: [createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" })] });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(stagedSummary);
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "Quick Commit 1 file" });
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "Manual message");
+    const refresh = defer<void>();
+    const readStatus = vi.mocked(githead.getRepoStatus).getMockImplementation()!;
+    vi.mocked(githead.getRepoStatus).mockImplementation(async (request) => { await refresh.promise; return readStatus(request); });
+    await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Commit message" })).toHaveProperty("value", ""));
+    expect(screen.queryByRole("button", { name: /Quick Commit 1 file/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Commit 1 file/ })).toHaveProperty("disabled", true);
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("next.ts", { isStaged: true, indexStatus: "M" })] }));
+    await act(async () => refresh.resolve());
+    expect(await screen.findByRole("button", { name: /Quick Commit 1 file/ })).toHaveProperty("disabled", false);
+  });
+
+  it("needs a typed message when the list of staged files is incomplete", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" })],
+      statusTruncation: { shownFileCount: 1, outputLimitBytes: 8 * 1024 * 1024, trackedComplete: false }
+    }));
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Commit 1 file" })).toHaveProperty("disabled", true);
+  });
+
   it("asks for a message when no AI provider is ready", async () => {
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" })] }));
     const ai = await githead.getAiSettings();
