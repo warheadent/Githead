@@ -6,7 +6,6 @@ import type { GitAmendEntryPoint, GitAmendMode, GitAmendPreview, GitRepositoryOp
 import {
   createCommit,
   createCommitDetails,
-  createStatusFile,
   createSummary,
   defer,
   emitRepoChanged,
@@ -15,6 +14,12 @@ import {
   waitForRepositoryWorkspace
 } from "./AppTestHarness";
 import { App } from "./App";
+
+async function openAmendFromHistory(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+  await user.click(screen.getByRole("tab", { name: /^History$/ }));
+  fireEvent.contextMenu(await screen.findByRole("option", { name: /HEAD commit/ }));
+  await user.click(await screen.findByRole("menuitem", { name: "Amend last commit…" }));
+}
 
 describe("App amend entry points", () => {
   it("shows amend only for exact HEAD and opens the shared dialog", async () => {
@@ -68,41 +73,6 @@ describe("App amend entry points", () => {
     await waitFor(() => expect(document.activeElement).toBe(headRow));
   });
 
-  it("opens the same dialog from the Commit secondary action and selects the staged composer mode", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
-      files: [createStatusFile("staged.ts", { indexStatus: "M", worktreeStatus: ".", isStaged: true, isUnstaged: false })]
-    }));
-    mockAmendPreview([{ path: "staged.ts", status: "M" }]);
-
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    const trigger = screen.getByRole("button", { name: "More commit actions" });
-    await user.click(trigger);
-    await user.click(screen.getByRole("menuitem", { name: "Amend last commit…" }));
-
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByRole("heading", { name: "Amend last commit" })).toBeTruthy();
-    expect(await within(dialog).findByRole("radio", { name: /Add staged changes and edit message/ })).toHaveProperty("checked", true);
-    expect(githead.getAmendPreview).toHaveBeenCalledWith(expect.objectContaining({ repoPath, source: "composer" }));
-
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(document.activeElement).toBe(trigger));
-  });
-
-  it("keeps Commit & Push visible when the amend action makes the Commit menu available", async () => {
-    const user = userEvent.setup();
-    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [] }));
-
-    render(<App />);
-    await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
-
-    const commitAndPush = screen.getByRole("menuitem", { name: "Commit & Push" });
-    expect(commitAndPush.getAttribute("data-disabled")).not.toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Amend last commit…" })).toBeTruthy();
-  });
-
   it("disables HEAD amend with a reason while a repository operation is active", async () => {
     const user = userEvent.setup();
     const head = createCommit({ hash: "a".repeat(40), refs: [{ kind: "branch", name: "main" }], subject: "Busy HEAD" });
@@ -152,6 +122,9 @@ describe("App amend entry points", () => {
         validationErrors: []
       }))
       .mockRejectedValue(new Error("refresh failed"));
+    const head = createCommit({ hash: "a".repeat(40), refs: [{ kind: "branch", name: "main" }], subject: "HEAD commit" });
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([head]);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(head.hash));
     mockAmendPreview();
     vi.mocked(githead.amendLastCommit).mockResolvedValue({
       repoPath,
@@ -167,8 +140,7 @@ describe("App amend entry points", () => {
 
     render(<App />);
     await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
-    await user.click(screen.getByRole("menuitem", { name: "Amend last commit…" }));
+    await openAmendFromHistory(user);
     fireEvent.change(within(await screen.findByRole("dialog", { name: "Amend last commit" })).getByLabelText("Commit message"), { target: { value: "new message" } });
     await user.click(screen.getByRole("button", { name: "Amend last commit" }));
 
@@ -178,6 +150,9 @@ describe("App amend entry points", () => {
 
   it("does not report a stale view when a file-status refresh follows the post-amend refresh", async () => {
     const user = userEvent.setup();
+    const head = createCommit({ hash: "a".repeat(40), refs: [{ kind: "branch", name: "main" }], subject: "HEAD commit" });
+    vi.mocked(githead.getCommitHistory).mockResolvedValue([head]);
+    vi.mocked(githead.getCommitDetails).mockResolvedValue(createCommitDetails(head.hash));
     mockAmendPreview();
     vi.mocked(githead.amendLastCommit).mockResolvedValue({
       repoPath,
@@ -193,8 +168,7 @@ describe("App amend entry points", () => {
 
     render(<App />);
     await waitForRepositoryWorkspace();
-    await user.click(screen.getByRole("button", { name: "More commit actions" }));
-    await user.click(screen.getByRole("menuitem", { name: "Amend last commit…" }));
+    await openAmendFromHistory(user);
     fireEvent.change(within(await screen.findByRole("dialog", { name: "Amend last commit" })).getByLabelText("Commit message"), { target: { value: "new message" } });
 
     // Hold the post-amend full refresh so a file-status refresh queues behind it.

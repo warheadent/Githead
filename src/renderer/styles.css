@@ -7995,7 +7995,7 @@ a.branch-pr-state:hover,
   color: var(--muted-foreground);
 }
 
-/* Keep both menus in reach as the file count and the Generate label change width. */
+/* Keep the Generate menu in reach as the file count and the Generate label change width. */
 @container commit-generate (width < 168px) {
   .commit-generate-button { padding-inline: 6px; }
   .commit-generate-button[aria-haspopup] { width: 28px; }
@@ -8065,28 +8065,10 @@ a.branch-pr-state:hover,
   font-weight: 500;
 }
 
+/* Quick Commit and Generate share one row in a narrow column. */
 @container commit-compose (width < 280px) {
+  .commit-submit-button[data-action="quick-commit"] .commit-submit-unit { @apply sr-only; }
   .commit-submit-button { padding-inline: 8px; }
-}
-
-.commit-submit-group:has(.commit-submit-menu) .commit-submit-button {
-  border-radius: calc(var(--radius-md) - 1px) 0 0 calc(var(--radius-md) - 1px);
-}
-
-.commit-submit-group > .commit-submit-menu {
-  width: 28px;
-  border-left: 1px solid var(--input);
-  border-radius: 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px) 0;
-  padding-inline: 0;
-}
-
-.commit-submit-group[data-primary] > .commit-submit-menu {
-  border-left-color: color-mix(in oklch, var(--primary-foreground) 35%, var(--primary));
-}
-
-/* The menu stays usable when the primary is disabled, for example to amend with nothing staged. */
-.commit-submit-group:not([data-primary]) > .commit-submit-menu:enabled:not(:hover) {
-  color: var(--muted-foreground);
 }
 
 /* Activity log detail: the title and toolbar on the background, then the output card. */
@@ -10358,17 +10340,9 @@ a.branch-pr-state:hover,
       box-shadow: var(--shadow-enamel);
     }
 
-    /*
-     * The commit group is one enamel key split in two. Its halves tint the gloss instead of covering it, so a
-     * hovered half keeps the gloss and the lower lip, and the split line takes on the gradient beneath it.
-     * Hover shifts away from the label colour like any filled button.
-     */
+    /* Tint the gloss instead of covering it. Hover shifts away from the label colour like any filled button. */
     .commit-submit-group[data-primary] button:enabled:hover {
       background-color: color-mix(in oklch, var(--fill-hover-shift) 10%, transparent);
-    }
-
-    .commit-submit-group[data-primary] > .commit-submit-menu {
-      border-left-color: color-mix(in oklch, var(--primary-foreground) 30%, transparent);
     }
 
     button[data-variant="default"]:enabled:hover {

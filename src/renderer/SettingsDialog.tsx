@@ -54,7 +54,7 @@ import type {
   SourceControlWritingStyle,
   TagPushBehavior
 } from "../shared/types";
-import { type DefaultCommitAction, AI_COMMIT_MESSAGE_PROVIDERS, APP_ZOOM_FACTORS, REMOTE_CHECK_LEASE_SECONDS } from "../shared/types";
+import { AI_COMMIT_MESSAGE_PROVIDERS, APP_ZOOM_FACTORS, REMOTE_CHECK_LEASE_SECONDS } from "../shared/types";
 import { COLOR_THEME_OPTIONS } from "./themes";
 import { CODE_FONT_OPTIONS, UI_FONT_OPTIONS, type FontOption } from "./fonts";
 import { getAiProviderLabel, getCliStatusMessage, isCliProvider } from "../shared/aiProvider";
@@ -88,7 +88,6 @@ export interface SettingsDraft {
   zoomFactor: number;
   tagPushBehavior: TagPushBehavior;
   requireUpToDateUpstreamBeforeCommit: boolean;
-  defaultCommitAction: DefaultCommitAction;
   remoteCheckLeaseSeconds: RemoteCheckLeaseSeconds;
   allowCherryPickingContainedCommits: boolean;
   shareAnonymousDiagnostics: boolean;
@@ -133,12 +132,6 @@ const tagPushBehaviorOptions = [
   label: string;
   description: string;
 }[];
-
-const defaultCommitActionOptions: Array<{ value: DefaultCommitAction; label: string; description: string }> = [
-  { value: "commit", label: "Commit (Default)", description: "Commit the staged files with your message." },
-  { value: "quick-commit", label: "Quick Commit", description: "Generate a message with AI and immediately commit the selected files." },
-  { value: "quick-commit-and-push", label: "Quick Commit & Push", description: "Generate a message with AI, commit the selected files, and push the branch." }
-];
 
 const remoteCheckLeaseOptions: ReadonlyArray<{ value: RemoteCheckLeaseSeconds; label: string }> = [
   { value: 0, label: "Always fetch" },
@@ -294,22 +287,6 @@ export function SettingsDialog({
                 </SettingsPanel>
                 <SettingsPanel value="git-behaviors" title="Git behaviors">
                   <SettingsCard title="Commit">
-                    <div className="settings-field grid max-w-2xl gap-2">
-                      <Label htmlFor="default-commit-action">Default commit button</Label>
-                      <select
-                        id="default-commit-action"
-                        className="form-select"
-                        value={draft.defaultCommitAction}
-                        disabled={saving}
-                        aria-describedby="default-commit-action-description"
-                        onChange={(event) => onDraftChange({ ...draft, defaultCommitAction: event.currentTarget.value as DefaultCommitAction })}
-                      >
-                        {defaultCommitActionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                      </select>
-                      <p id="default-commit-action-description" className="text-caption text-muted-foreground">
-                        {defaultCommitActionOptions.find((option) => option.value === draft.defaultCommitAction)?.description}
-                      </p>
-                    </div>
                     <div className="settings-toggle">
                       <input
                         id="require-up-to-date-upstream-before-commit"
@@ -788,7 +765,6 @@ function getDirtyCategories(baseline: string, draft: SettingsDraft): Record<Sett
     "git-configuration": false,
     "git-behaviors": saved.tagPushBehavior !== draft.tagPushBehavior
       || saved.requireUpToDateUpstreamBeforeCommit !== draft.requireUpToDateUpstreamBeforeCommit
-      || saved.defaultCommitAction !== draft.defaultCommitAction
       || saved.remoteCheckLeaseSeconds !== draft.remoteCheckLeaseSeconds
       || saved.allowCherryPickingContainedCommits !== draft.allowCherryPickingContainedCommits,
     sync: saved.autoFetchIntervalMinutes !== draft.autoFetchIntervalMinutes,

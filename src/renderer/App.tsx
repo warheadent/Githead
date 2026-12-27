@@ -28,7 +28,6 @@ import {
   FolderOpen,
   Folder,
   GitFork,
-  GitCommitHorizontal,
   GitBranch as GitBranchIcon,
   GitMerge,
   GitPullRequest,
@@ -173,7 +172,6 @@ import type {
   CommitPlanValidationResult,
   GenerateCommitPlanResult,
   GitAction,
-  GitAmendEntryPoint,
   GitAmendExecuteRequest,
   GitAmendRestoreRequest,
   GitAmendRestoreResult,
@@ -248,7 +246,7 @@ import type {
   RepositoryGroup,
   StatusFileViewMode
 } from "../shared/types";
-import { type DefaultCommitAction, DEFAULT_COMMIT_ACTIONS, AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT, requiresUpToDateUpstreamBeforeCommit, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
+import { AI_COMMIT_MESSAGE_PROVIDERS, DEFAULT_CODE_FONT, DEFAULT_COMMIT_PLAN_GRANULARITY, DEFAULT_REMOTE_CHECK_LEASE_SECONDS, DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT, requiresUpToDateUpstreamBeforeCommit, DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS, DEFAULT_TAG_PUSH_BEHAVIOR, DEFAULT_UI_FONT, DEFAULT_ZOOM_FACTOR, GIT_CONFIGURED_ACTION_SHELLS, gitCapabilities, stepAppZoomFactor } from "../shared/types";
 import { hasFilePreview, isMarkdownPath, isMp4Path, isSvgPath } from "../shared/filePreview";
 import { parseCommitSubject, parseMergeSubject, splitPullRequestSuffix, type ParsedCommitSubject } from "../shared/commitSubject";
 import { getGitHubReferenceKey, matchGitHubReferences, parseGitHubReferences } from "../shared/githubReference";
@@ -319,7 +317,7 @@ import {
   WorkspacePanelStateStore,
   usePersistentWorkspacePanelState
 } from "./workspacePanelState";
-import { getAheadBehindCounts, getPrimaryCommitAction, getPullableCommitCount, getPushableCommitCount, hasStagedChanges, hasUnpushedCommits, type PrimaryCommitAction } from "./commitActions";
+import { getAheadBehindCounts, getPrimaryCommitAction, getPullableCommitCount, getPushableCommitCount, hasStagedChanges, hasUnpushedCommits } from "./commitActions";
 import type { ConfiguredActionOutcome, ConfiguredActionRun } from "./configuredActionMenu";
 import { confirmAppUpdateInstall } from "./AppUpdateControl";
 import { getOperationBlockedReason } from "./branchOptions";
@@ -568,6 +566,8 @@ interface AppState {
   diffLoading: boolean;
   diffChanged: boolean;
   commitMessageSuggestion: CommitMessageSuggestion | null;
+  /** The last commit from the commit box, until a status read that started after it replaces the file list. */
+  commitAwaitingStatus: { repoPath: string; lastRequestId: number } | null;
   commitPushSafetyNotice: CommitPushSafetyNotice | null;
   commitMessageGenerationError: string;
   generateContextDialog: GenerateContextDialogState;
@@ -636,6 +636,8 @@ interface AppState {
 interface CommitPushSafetyNotice {
   message: string;
   undoRequest: GitUndoCommitRequest | null;
+  /** The typed message of the commit, which returns to the commit box after an undo. */
+  undoMessage?: string;
 }
 
 type QuickCommitPhase = "generating" | "committing" | "pushing";
@@ -864,7 +866,6 @@ const emptySettingsDraft: SettingsDraft = {
   zoomFactor: 1,
   tagPushBehavior: DEFAULT_TAG_PUSH_BEHAVIOR,
   requireUpToDateUpstreamBeforeCommit: DEFAULT_REQUIRE_UP_TO_DATE_UPSTREAM_BEFORE_COMMIT,
-  defaultCommitAction: "commit",
   remoteCheckLeaseSeconds: DEFAULT_REMOTE_CHECK_LEASE_SECONDS,
   allowCherryPickingContainedCommits: false,
   shareAnonymousDiagnostics: DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS,
@@ -1029,6 +1030,7 @@ const initialState: AppState = {
   diffLoading: false,
   diffChanged: false,
   commitMessageSuggestion: null,
+  commitAwaitingStatus: null,
   commitPushSafetyNotice: null,
   commitMessageGenerationError: "",
   generateContextDialog: emptyGenerateContextDialog,
@@ -1116,7 +1118,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const [stashComposer, setStashComposer] = useState<StashComposerState>(emptyStashComposer);
   const [repositorySettingsPath, setRepositorySettingsPath] = useState("");
   const [integrationDialog, setIntegrationDialog] = useState<IntegrationDialogState>(null);
-  const [amendDialogSource, setAmendDialogSource] = useState<GitAmendEntryPoint | null>(null);
+  const [amendDialogOpen, setAmendDialogOpen] = useState(false);
   const amendReturnFocusRef = useRef<HTMLElement | null>(null);
   const [forceLeaseOffer, setForceLeaseOffer] = useState<GitForceWithLeaseOffer | null>(null);
   const [workflowQuery, setWorkflowQuery] = useState<GitHubWorkflowRunQuery>({ ...DEFAULT_WORKFLOW_QUERY });
@@ -2285,7 +2287,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         if (requestId !== requestIds.current.repo || !isSameRepoPath(status.repoPath, stateRef.current.repoPath)) return;
         acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
         refreshSucceeded = true;
-        updateState((current) => current.summary ? reconcileSelection({ ...current, summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
+        updateState((current) => current.summary ? reconcileSelection({ ...current, commitAwaitingStatus: settleCommitAwaitingStatus(current.commitAwaitingStatus, repoPath, requestId), summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
         loadRestoredDiff();
         return;
       }
@@ -2336,6 +2338,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           const summary = { ...current.summary!, ...section, ...("files" in section ? { statusUnread: null } : {}) };
           return reconcileGitHubUiState(reconcileSelection({
             ...current,
+            ...("files" in section ? { commitAwaitingStatus: settleCommitAwaitingStatus(current.commitAwaitingStatus, repoPath, requestId) } : {}),
             summary,
             repoSyncStatuses: {
               ...current.repoSyncStatuses,
@@ -3644,6 +3647,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           setLastFetchedAtByRepo((prev) => ({ ...prev, [repoKey]: Date.now() }));
         }
       }
+      // Once its branch is pushed, a failed push and the undo of its commit no longer apply.
+      const noticeBranch = stateRef.current.commitPushSafetyNotice?.undoRequest?.branchName;
+      const pushedNoticeBranch = action === "push" && !pushTarget && lastResult.exitCode === 0
+        && (noticeBranch === undefined || noticeBranch === stateRef.current.summary?.branch);
       updateState({
         lastResult,
         operationButtonFeedback: createOperationButtonFeedbackEvent(
@@ -3653,6 +3660,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           feedbackSurface,
           lastResult.exitCode === 0 ? "success" : "error"
         ),
+        ...(pushedNoticeBranch ? { commitPushSafetyNotice: null } : {}),
         ...(lastResult.pullRecovery ? {
           pullRecovery: lastResult.pullRecovery,
           pullRecoveryOpen: true,
@@ -4220,6 +4228,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       cancellable?: boolean;
       successFeedback?: { action: "commit" | "push"; surface: OperationButtonFeedbackSurface };
       refreshAfter?: boolean;
+      /** Holds Quick Commit until a new status read shows which files the commit took. */
+      createsCommit?: boolean;
       /**
        * "status" marks an operation that changes only the index or working
        * tree, never refs, HEAD, remotes, or commits. On success it keeps
@@ -4327,6 +4337,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
         if (succeeded && !statusOnly) {
           next = invalidateHistory(next);
+        }
+        if (options.createsCommit && createdCommit(operationResult)) {
+          next = { ...next, commitAwaitingStatus: { repoPath, lastRequestId: requestIds.current.repo } };
         }
 
         return next;
@@ -5901,7 +5914,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       requireRemoteCheck ? "Checking remote and committing changes" : "Committing changes",
       null,
       (operationId) => commitStagedChanges(repoPath, message, operationId),
-      { successFeedback: { action: "commit", surface: "commit-panel" } }
+      { createsCommit: true, successFeedback: { action: "commit", surface: "commit-panel" } }
     ) as GitOperationResult | GitCommitWithRemoteCheckResult | null;
 
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) {
@@ -5933,13 +5946,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     return result;
   }, [commitMessageStore, commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, openGitIdentityPrompt, runRepoOperation, updateState]);
 
-  const openAmendDialog = useCallback((source: GitAmendEntryPoint, commitHash?: string): void => {
+  const openAmendDialog = useCallback((commitHash: string): void => {
     const current = stateRef.current;
     if (!current.summary?.isValid || current.summary.kind !== "git" || !current.summary.hasHead) return;
-    amendReturnFocusRef.current = source === "history" && commitHash
-      ? document.querySelector<HTMLElement>(`[data-commit-hash="${commitHash}"]`)
-      : document.querySelector<HTMLElement>("[data-amend-composer-trigger]");
-    setAmendDialogSource(source);
+    amendReturnFocusRef.current = document.querySelector<HTMLElement>(`[data-commit-hash="${commitHash}"]`);
+    setAmendDialogOpen(true);
   }, []);
 
   const refreshAfterAmend = useCallback(async (repoPath: string): Promise<boolean> => {
@@ -6098,7 +6109,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       changes,
       message,
       operationId
-    }));
+    }), { createsCommit: true });
     if (result?.exitCode === 0 && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
       updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
     }
@@ -6115,7 +6126,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       updateState({
         publishDialogOpen: true,
         publishRemoteDraft: getDefaultPublishRemote(current.summary),
-        publishError: "Publish this branch before using Quick Commit & Push. No commit has been created."
+        publishError: "Publish this branch before committing and pushing. No commit has been created."
       });
       return;
     }
@@ -6123,18 +6134,21 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (!(await ensureTrustedRepo(repoPath)) || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     const latest = stateRef.current;
     const namespace = getRepoPathKey(repoPath) || "setup";
-    const currentPaths = getQuickCommitSelectionPaths(
+    const currentTarget = getQuickCommitTarget(
       latest.summary, latest.selection,
       workspacePanelStateStore.read(namespace, "status-file-query", ""),
       workspacePanelStateStore.read<StatusFileFilter>(namespace, "status-file-filter", "all")
     );
-    if (latest.selection?.side !== side || !areStringArraysEqual(paths, currentPaths) || getQuickCommitDisabledReason(latest.summary, side, paths, canUseSelectedAiProvider(latest.aiSettings))) return;
+    // A message typed while the trust prompt was open belongs to a normal commit.
+    if (commitMessageStore.get().trim()) return;
+    if (currentTarget.side !== side || !areStringArraysEqual(paths, currentTarget.paths) || getQuickCommitDisabledReason(latest.summary, side, paths, canUseSelectedAiProvider(latest.aiSettings))) return;
     // An unpushed commit can still be undone until this attempt creates another one.
-    const pendingUndo = stateRef.current.commitPushSafetyNotice?.undoRequest ?? null;
+    const pendingNotice = stateRef.current.commitPushSafetyNotice;
+    const pendingUndo = pendingNotice?.undoRequest ?? null;
     if (!pendingUndo) updateState({ commitPushSafetyNotice: null });
     const result = await runRepoOperation("Generating quick commit message", null,
       (operationId) => window.githead.generateAndCommit({ repoPath, side, paths, ...(push ? { push } : {}), operationId }),
-      { successFeedback: { action: push ? "push" : "commit", surface: "commit-panel" } }
+      { createsCommit: true, successFeedback: { action: push ? "push" : "commit", surface: "commit-panel" } }
     ) as GenerateAndCommitResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result.exitCode === 0) updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
@@ -6145,10 +6159,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         : latest);
     }
     if (result.exitCode !== 0 && result.commitAndPush) {
-      const notice = createCommitPushFailureNotice(repoPath, result.commitAndPush, "Quick Commit & Push did not complete.");
+      const notice = createCommitPushFailureNotice(repoPath, result.commitAndPush, "Quick Commit and push did not complete.");
       updateState({
         commitPushSafetyNotice: notice && !result.commitAndPush.commitCreated && pendingUndo?.branchName === result.commitAndPush.branchName
-          ? { ...notice, undoRequest: pendingUndo }
+          ? { ...notice, undoRequest: pendingUndo, ...(pendingNotice?.undoMessage ? { undoMessage: pendingNotice.undoMessage } : {}) }
           : notice
       });
       if (result.commitAndPush.commitCreated) {
@@ -6162,7 +6176,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       // A normal identity retry commits the entire index, which may include unselected files.
       if (result.errorKind === "missing-author-identity") await openGitIdentityPrompt(repoPath, null);
     }
-  }, [ensureTrustedRepo, loadCommitHistory, openGitIdentityPrompt, runRepoOperation, updateState, workspacePanelStateStore]);
+  }, [commitMessageStore, ensureTrustedRepo, loadCommitHistory, openGitIdentityPrompt, runRepoOperation, updateState, workspacePanelStateStore]);
 
   const commitAndPush = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
@@ -6195,7 +6209,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       "Checking remote, committing, and pushing",
       null,
       (operationId) => window.githead.commitAndPush({ repoPath, message, operationId }),
-      { cancellable: true, successFeedback: { action: "push", surface: "commit-panel" } }
+      { cancellable: true, createsCommit: true, successFeedback: { action: "push", surface: "commit-panel" } }
     ) as GitCommitAndPushResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
@@ -6208,12 +6222,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       await openGitIdentityPrompt(repoPath, message);
     }
     if (result.commitCreated) void loadCommitHistory(true);
-    if (result.push?.branchSucceeded) {
-      commitMessageStore.set("");
-    }
+    // The commit has the message now. Left in the box, it would read as the message for the next commit.
+    if (result.commitCreated && commitMessageStore.get() === message) commitMessageStore.set("");
+    const notice = createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.");
     updateState({
-      ...(result.push?.branchSucceeded ? { commitMessageSuggestion: null } : {}),
-      commitPushSafetyNotice: createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.")
+      ...(result.commitCreated ? { commitMessageSuggestion: null } : {}),
+      commitPushSafetyNotice: notice?.undoRequest ? { ...notice, undoMessage: message } : notice
     });
   }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, openGitIdentityPrompt, runAction, runRepoOperation, updateState]);
 
@@ -6227,9 +6241,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       (operationId) => window.githead.undoCommitAndKeepStaged({ ...request, operationId })
     );
     if (result?.exitCode === 0 && isSameRepoPath(request.repoPath, stateRef.current.repoPath)) {
+      // Text typed since then stays below the restored message.
+      if (notice.undoMessage) commitMessageStore.set([notice.undoMessage, commitMessageStore.get().trim()].filter(Boolean).join("\n\n"));
       updateState({ commitPushSafetyNotice: null });
     }
-  }, [runRepoOperation, updateState]);
+  }, [commitMessageStore, runRepoOperation, updateState]);
 
   const generateCommitMessage = useCallback(async (additionalContext?: string): Promise<boolean> => {
     const current = stateRef.current;
@@ -6482,7 +6498,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         zoomFactor: appSettings?.zoomFactor ?? 1,
         tagPushBehavior: appSettings?.gitBehaviors?.tagPushBehavior ?? DEFAULT_TAG_PUSH_BEHAVIOR,
         requireUpToDateUpstreamBeforeCommit: requiresUpToDateUpstreamBeforeCommit(appSettings?.gitBehaviors),
-        defaultCommitAction: appSettings?.gitBehaviors?.defaultCommitAction ?? "commit",
         remoteCheckLeaseSeconds: appSettings?.gitBehaviors?.remoteCheckLeaseSeconds ?? DEFAULT_REMOTE_CHECK_LEASE_SECONDS,
         allowCherryPickingContainedCommits: appSettings?.gitBehaviors?.allowCherryPickingContainedCommits ?? false,
         shareAnonymousDiagnostics: appSettings?.privacy.shareAnonymousDiagnostics ?? DEFAULT_SHARE_ANONYMOUS_DIAGNOSTICS,
@@ -6599,7 +6614,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           gitBehaviors: {
             tagPushBehavior: draft.tagPushBehavior,
             requireUpToDateUpstreamBeforeCommit: draft.requireUpToDateUpstreamBeforeCommit,
-            defaultCommitAction: draft.defaultCommitAction,
             remoteCheckLeaseSeconds: draft.remoteCheckLeaseSeconds,
             allowCherryPickingContainedCommits: draft.allowCherryPickingContainedCommits
           },
@@ -6700,7 +6714,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const result = await runRepoOperation(
         "Committing changes",
         null,
-        (operationId) => commitStagedChanges(repoPath, retryMessage, operationId)
+        (operationId) => commitStagedChanges(repoPath, retryMessage, operationId),
+        { createsCommit: true }
       );
 
       if (result?.exitCode === 0) {
@@ -7158,7 +7173,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (action === "amend") {
-      openAmendDialog("history", commit.hash);
+      openAmendDialog(commit.hash);
       return;
     }
 
@@ -7878,7 +7893,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const disableStaging = disableActions && !canStageBesideFetch(state);
   const repositoryOperationActive = Boolean(state.summary?.operationState);
   const disableUnrelatedMutations = disableActions || repositoryOperationActive;
-  const primaryCommitAction = getPrimaryCommitAction(state.summary, state.appSettings?.gitBehaviors?.defaultCommitAction);
   const actionHeading = getActionHeading(state);
   const cancellationTarget = state.activeOperation
     ? state.activeOperation.cancellable ? state.activeOperation : null
@@ -8759,38 +8773,24 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       generationError={state.commitMessageGenerationError}
                       generating={state.runningOperation === "Generating commit message"}
                       disabled={disableUnrelatedMutations}
-                      primaryCommitAction={primaryCommitAction}
                       stagedCount={stagedFiles.length}
-                      defaultCommitAction={state.summary?.kind === "git" ? state.appSettings?.gitBehaviors?.defaultCommitAction ?? "commit" : "commit"}
                       summary={state.summary}
                       selection={state.selection}
+                      awaitingStatus={state.commitAwaitingStatus !== null && isSameRepoPath(state.commitAwaitingStatus.repoPath, state.repoPath)}
                       quickCommitAiReady={canUseSelectedAiProvider(state.aiSettings)}
                       quickCommitPhase={getQuickCommitPhase(state)}
                       onQuickCommit={quickCommitSelectedFiles}
-                      onManualCommit={() => { void commitChanges(); }}
                       pushableCommitCount={getPushableCommitCount(state.summary)}
                       feedbackEvent={state.operationButtonFeedback?.repoPath === state.repoPath ? state.operationButtonFeedback : null}
                       canCommitStaged={canCommitStaged(state)}
                       canGenerateCommitMessage={canGenerateCommitMessage(state)}
                       generateTitle={getGenerateMessageTitle(state)}
-                      onCommit={() => {
-                        if (primaryCommitAction === "commit") {
-                          void commitChanges();
-                        } else if (primaryCommitAction === "push") {
-                          void runAction("push", undefined, "commit-panel");
-                        }
-                      }}
-                      onCommitAndPush={() => {
-                        void commitAndPush();
-                      }}
+                      onCommit={() => { void commitChanges(); }}
+                      onCommitAndPush={() => { void commitAndPush(); }}
+                      onPush={() => { void runAction("push", undefined, "commit-panel"); }}
                       onUndoFailedCommitPush={() => {
                         void undoFailedCommitPush();
                       }}
-                      showAmendAction={state.summary?.kind === "git"}
-                      canAmend={Boolean(state.summary?.kind === "git" && state.summary.hasHead)}
-                      amendDisabled={disableUnrelatedMutations}
-                      amendDisabledReason={getAmendDisabledReason(state)}
-                      onOpenAmend={() => openAmendDialog("composer")}
                       onGenerateMessage={() => {
                         void generateCommitMessage();
                       }}
@@ -9175,15 +9175,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       />
 
       <DialogPresence>
-        {amendDialogSource ? (
+        {amendDialogOpen ? (
           <AmendDialog
             open
             repoPath={state.repoPath}
-            source={amendDialogSource}
+            source="history"
             busy={running}
             returnFocusRef={amendReturnFocusRef}
             onOpenChange={(open) => {
-              if (!open) requestModalClose(["repo-operation"], () => setAmendDialogSource(null));
+              if (!open) requestModalClose(["repo-operation"], () => setAmendDialogOpen(false));
             }}
             onRun={amendLastCommit}
             onRestore={restoreAmendRecovery}
@@ -14593,15 +14593,13 @@ function CommitPanel({
   generationError,
   generating,
   disabled,
-  primaryCommitAction,
   stagedCount,
-  defaultCommitAction,
   summary,
   selection,
+  awaitingStatus,
   quickCommitAiReady,
   quickCommitPhase,
   onQuickCommit,
-  onManualCommit,
   pushableCommitCount,
   feedbackEvent,
   canCommitStaged,
@@ -14609,12 +14607,8 @@ function CommitPanel({
   generateTitle,
   onCommit,
   onCommitAndPush,
+  onPush,
   onUndoFailedCommitPush,
-  showAmendAction,
-  canAmend,
-  amendDisabled,
-  amendDisabledReason,
-  onOpenAmend,
   onGenerateMessage,
   onOpenGenerateWithContext,
   onCommitMessageChange,
@@ -14628,15 +14622,14 @@ function CommitPanel({
   generationError: string;
   generating: boolean;
   disabled: boolean;
-  primaryCommitAction: PrimaryCommitAction | null;
   stagedCount: number;
-  defaultCommitAction: DefaultCommitAction;
   summary: RepoSummary | null;
   selection: FileSelection | null;
+  /** A commit finished, but the file list does not show it yet. */
+  awaitingStatus: boolean;
   quickCommitAiReady: boolean;
   quickCommitPhase: QuickCommitPhase | null;
   onQuickCommit: (side: GitDiffSide, paths: string[], push: boolean) => void;
-  onManualCommit: () => void;
   pushableCommitCount: number;
   feedbackEvent: OperationButtonFeedbackEvent | null;
   canCommitStaged: boolean;
@@ -14644,12 +14637,8 @@ function CommitPanel({
   generateTitle: string;
   onCommit: () => void;
   onCommitAndPush: () => void;
+  onPush: () => void;
   onUndoFailedCommitPush: () => void;
-  showAmendAction: boolean;
-  canAmend: boolean;
-  amendDisabled: boolean;
-  amendDisabledReason: string | null;
-  onOpenAmend: () => void;
   onGenerateMessage: () => void;
   onOpenGenerateWithContext: () => void;
   onCommitMessageChange: (message: string) => void;
@@ -14670,58 +14659,51 @@ function CommitPanel({
   }, [commitAllowed, commitMessage, onCommitIntent]);
   const [query] = usePersistentWorkspacePanelState("status-file-query", "");
   const [statusFilter] = usePersistentWorkspacePanelState<StatusFileFilter>("status-file-filter", "all");
-  const quickCommitPaths = useMemo(() => getQuickCommitSelectionPaths(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);
-  const quickCommitDisabledReason = useMemo(() => getQuickCommitDisabledReason(summary, selection?.side, quickCommitPaths, quickCommitAiReady), [summary, selection?.side, quickCommitPaths, quickCommitAiReady]);
-  const quickCommitDisabled = disabled || quickCommitDisabledReason !== null;
-  const quickCommitPushDisabledReason = quickCommitDisabledReason ?? getPushDisabledReason(summary);
-  const quickCommitByDefault = defaultCommitAction !== "commit";
-  const commitActions: Record<DefaultCommitAction, { label: string; tooltip: string; disabledReason: string | null; disabled: boolean; icon: ReactNode; run: () => void }> = {
-    commit: {
-      label: "Commit",
-      tooltip: "Commit staged changes using your message",
-      disabledReason: null,
-      disabled: disabled || !commitAllowed,
-      icon: <CheckCircle2 />,
-      run: onManualCommit
-    },
-    "quick-commit": {
-      label: "Quick Commit",
-      tooltip: "Generate a message and immediately commit selected files",
-      disabledReason: quickCommitDisabledReason,
-      disabled: quickCommitDisabled,
-      icon: <Sparkles />,
-      run: () => { if (selection) onQuickCommit(selection.side, quickCommitPaths, false); }
-    },
-    "quick-commit-and-push": {
-      label: "Quick Commit & Push",
-      tooltip: "Generate a message, commit selected files, and push",
-      disabledReason: quickCommitPushDisabledReason,
-      disabled: disabled || quickCommitPushDisabledReason !== null,
-      icon: <Sparkles />,
-      run: () => { if (selection) onQuickCommit(selection.side, quickCommitPaths, true); }
-    }
-  };
-  const defaultCommit = commitActions[defaultCommitAction];
-  const primaryIsQuickCommit = primaryCommitAction === "quick-commit" || primaryCommitAction === "quick-commit-and-push";
-  const commitDisabled = disabled
-    || primaryCommitAction === null
-    || (primaryIsQuickCommit && defaultCommit.disabled)
-    || (primaryCommitAction === "commit" && !commitAllowed);
-  const primaryActionLabel = quickCommitPhase === "generating" ? "Generating…"
+  const quickCommitTarget = useMemo(() => getQuickCommitTarget(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);
+  const quickCommitDisabledReason = useMemo(() => awaitingStatus
+    ? "Waiting for the changed files to refresh."
+    : getQuickCommitDisabledReason(summary, quickCommitTarget.side, quickCommitTarget.paths, quickCommitAiReady), [awaitingStatus, summary, quickCommitTarget, quickCommitAiReady]);
+  const hasMessage = commitMessage.trim().length > 0;
+  const primaryAction = getPrimaryCommitAction(summary, { hasMessage, canQuickCommit: quickCommitDisabledReason === null });
+  const isGit = summary?.kind === "git";
+  const pushDisabledReason = isGit ? getPushDisabledReason(summary) : null;
+  const commitBlockedReason = !hasMessage && isGit && (quickCommitAiReady || stagedCount > 0) ? quickCommitDisabledReason
+    : stagedCount > 0 ? "Write a commit message."
+    : "Stage files to commit.";
+  const primary: { label: string; count: number; tooltip: string; disabledReason: string | null; icon: ReactNode; run: () => void; runAndPush: (() => void) | null } = primaryAction === "push"
+    ? { label: "Push", count: 0, tooltip: "Push commits", disabledReason: null, icon: <ArrowUp />, run: onPush, runAndPush: null }
+    : primaryAction === "quick-commit"
+      ? {
+          label: "Quick Commit",
+          count: quickCommitTarget.paths.length,
+          tooltip: `Generate a message and immediately commit the ${quickCommitTarget.side === "staged" ? "staged" : "selected"} files. Right-click to also push.`,
+          disabledReason: null,
+          icon: <Sparkles />,
+          run: () => onQuickCommit(quickCommitTarget.side, quickCommitTarget.paths, false),
+          runAndPush: () => onQuickCommit(quickCommitTarget.side, quickCommitTarget.paths, true)
+        }
+      : {
+          label: "Commit",
+          count: stagedCount,
+          tooltip: "Commit staged changes using your message. Right-click to also push.",
+          disabledReason: summary?.statusUnread || commitAllowed ? null : commitBlockedReason,
+          icon: <CheckCircle2 />,
+          run: onCommit,
+          runAndPush: onCommitAndPush
+        };
+  const primaryDisabled = disabled || primaryAction === null || primary.disabledReason !== null || (primaryAction === "commit" && !commitAllowed);
+  const phaseLabel = quickCommitPhase === "generating" ? "Generating…"
     : quickCommitPhase === "committing" ? "Committing…"
     : quickCommitPhase === "pushing" ? "Pushing…"
-    : primaryCommitAction === "push" ? "Push"
-    : quickCommitByDefault ? defaultCommit.label
-    : primaryCommitAction === "commit" && stagedCount > 0 ? `Commit ${stagedCount} ${stagedCount === 1 ? "file" : "files"}`
-    : "Commit";
-  const primaryActionAriaLabel = primaryCommitAction === "push" && pushableCommitCount > 0
+    : null;
+  const primaryActionAriaLabel = primaryAction === "push" && pushableCommitCount > 0
     ? formatActionCountLabel("Push", pushableCommitCount)
     : undefined;
   const generateDisabled = disabled || !generateAllowed;
   const feedbackAction: "commit" | "push" = feedbackEvent?.surface === "commit-panel"
     && (feedbackEvent.action === "commit" || feedbackEvent.action === "push")
     ? feedbackEvent.action
-    : primaryCommitAction === "push" ? "push" : "commit";
+    : primaryAction === "push" ? "push" : "commit";
 
   return (
     <section
@@ -14740,7 +14722,7 @@ function CommitPanel({
           id="commit-message"
           value={commitMessage}
           rows={3}
-          placeholder="Summarize staged changes..."
+          placeholder={summary?.kind === "git" && quickCommitAiReady ? "Write a message, or leave empty for AI..." : "Summarize staged changes..."}
           onChange={(event) => onCommitMessageChange(event.target.value)}
         />
         <MotionCollapse present={Boolean(commitMessageSuggestion)}>
@@ -14821,85 +14803,55 @@ function CommitPanel({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-          <div className="commit-submit-group" data-primary={commitDisabled ? undefined : ""}>
-            <TooltipButton
-              type="button"
-              variant="ghost"
-              disabled={commitDisabled}
-              onClick={primaryIsQuickCommit ? defaultCommit.run : onCommit}
-              aria-label={primaryActionAriaLabel}
-              tooltip={primaryCommitAction === "push" ? "Push commits" : defaultCommit.tooltip}
-              disabledTooltip={primaryCommitAction !== "push" ? defaultCommit.disabledReason ?? undefined : undefined}
-              className="commit-submit-button"
-            >
-              <OperationButtonFeedback
-                action={feedbackAction}
-                event={feedbackEvent}
-                successLabel={feedbackAction === "push" ? "Pushed" : "Committed"}
-                surface="commit-panel"
-              >
-                {quickCommitPhase ? <Loader2 className="animate-spin" /> : primaryCommitAction === "push" ? <ArrowUp /> : defaultCommit.icon}
-                {primaryActionLabel}
-                {primaryCommitAction === "push" && pushableCommitCount > 0 ? (
-                  <SyncCountChip title={formatCommitCountLabel(pushableCommitCount, "ahead")}>
-                    {pushableCommitCount}
-                  </SyncCountChip>
-                ) : null}
-              </OperationButtonFeedback>
-            </TooltipButton>
-            {primaryCommitAction === "commit" || showAmendAction ? (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    disabled={!showAmendAction && (disabled || !commitAllowed)}
-                    aria-label="More commit actions"
-                    data-amend-composer-trigger
-                    className="commit-submit-menu"
+          <ContextMenu>
+            <ContextMenuTrigger asChild disabled={primaryDisabled || primary.runAndPush === null}>
+              <div className="commit-submit-group" data-primary={primaryDisabled ? undefined : ""}>
+                <TooltipButton
+                  type="button"
+                  variant="ghost"
+                  disabled={primaryDisabled}
+                  onClick={primary.run}
+                  aria-label={primaryActionAriaLabel}
+                  tooltip={primary.tooltip}
+                  disabledTooltip={primary.disabledReason ?? undefined}
+                  data-action={primaryAction ?? undefined}
+                  className="commit-submit-button"
+                >
+                  <OperationButtonFeedback
+                    action={feedbackAction}
+                    event={feedbackEvent}
+                    successLabel={feedbackAction === "push" ? "Pushed" : "Committed"}
+                    surface="commit-panel"
                   >
-                    <ChevronDown />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" side="top">
-                  {summary?.kind === "git" ? <>
-                    {DEFAULT_COMMIT_ACTIONS.filter((action) => action !== defaultCommitAction).map((action) => {
-                      const item = commitActions[action];
-                      return (
-                        <TooltipTarget key={action} content={item.disabledReason ?? item.tooltip} contentProps={{ side: "left", sideOffset: 8 }}>
-                          <DropdownMenuItem disabled={item.disabled} className="data-[disabled]:pointer-events-auto" onSelect={item.run}>
-                            {item.icon}
-                            {item.label}
-                          </DropdownMenuItem>
-                        </TooltipTarget>
-                      );
-                    })}
-                    <DropdownMenuSeparator />
-                  </> : null}
-                  <DropdownMenuItem disabled={disabled || !commitAllowed} onSelect={onCommitAndPush}>
-                    <Upload />
-                    Commit &amp; Push
-                  </DropdownMenuItem>
-                  {showAmendAction ? <DropdownMenuSeparator /> : null}
-                  {showAmendAction ? (
-                    <TooltipTarget
-                      content={!canAmend ? "This repository has no commit to amend." : amendDisabled ? amendDisabledReason ?? "Wait for the current Git operation to finish." : undefined}
-                      contentProps={{ side: "left", sideOffset: 8 }}
-                    >
-                      <DropdownMenuItem
-                        disabled={!canAmend || amendDisabled}
-                        className={!canAmend || amendDisabled ? "data-[disabled]:pointer-events-auto" : undefined}
-                        onSelect={onOpenAmend}
-                      >
-                        <GitCommitHorizontal />
-                        Amend last commit…
-                      </DropdownMenuItem>
-                    </TooltipTarget>
-                  ) : null}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : null}
-          </div>
+                    {phaseLabel ? <Loader2 className="animate-spin" /> : primary.icon}
+                    {phaseLabel ?? (
+                      <span>
+                        {primary.label}
+                        {primary.count > 0 ? <> {primary.count} <span className="commit-submit-unit">{primary.count === 1 ? "file" : "files"}</span></> : null}
+                      </span>
+                    )}
+                    {primaryAction === "push" && pushableCommitCount > 0 ? (
+                      <SyncCountChip title={formatCommitCountLabel(pushableCommitCount, "ahead")}>
+                        {pushableCommitCount}
+                      </SyncCountChip>
+                    ) : null}
+                  </OperationButtonFeedback>
+                </TooltipButton>
+              </div>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              <TooltipTarget content={pushDisabledReason ?? undefined} contentProps={{ side: "left", sideOffset: 8 }}>
+                <ContextMenuItem
+                  disabled={primaryDisabled || primary.runAndPush === null || pushDisabledReason !== null}
+                  className="data-[disabled]:pointer-events-auto"
+                  onSelect={() => primary.runAndPush?.()}
+                >
+                  <Upload />
+                  {primaryAction === "quick-commit" ? "Quick Commit" : "Commit"} &amp; Push
+                </ContextMenuItem>
+              </TooltipTarget>
+            </ContextMenuContent>
+          </ContextMenu>
         </div>
       </div>
     </section>
@@ -16432,7 +16384,6 @@ function hasAppSettingsChanges(draft: SettingsDraft, settings: AppSettings | nul
     || draft.zoomFactor !== settings.zoomFactor
     || draft.tagPushBehavior !== (settings.gitBehaviors?.tagPushBehavior ?? DEFAULT_TAG_PUSH_BEHAVIOR)
     || draft.requireUpToDateUpstreamBeforeCommit !== requiresUpToDateUpstreamBeforeCommit(settings.gitBehaviors)
-    || draft.defaultCommitAction !== (settings.gitBehaviors?.defaultCommitAction ?? "commit")
     || draft.remoteCheckLeaseSeconds !== (settings.gitBehaviors?.remoteCheckLeaseSeconds ?? DEFAULT_REMOTE_CHECK_LEASE_SECONDS)
     || draft.allowCherryPickingContainedCommits !== (settings.gitBehaviors?.allowCherryPickingContainedCommits ?? false)
     || draft.shareAnonymousDiagnostics !== settings.privacy.shareAnonymousDiagnostics;
@@ -16462,20 +16413,41 @@ function getQuickCommitPhase(state: Pick<AppState, "activeOperation" | "runningO
   return state.runningOperation === "Pushing quick commit" ? "pushing" : "generating";
 }
 
-function getQuickCommitSelectionPaths(summary: RepoSummary | null, selection: FileSelection | null, query: string, statusFilter: StatusFileFilter): string[] {
-  if (!summary || !selection) return [];
-  const sideFiles = summary.files.filter((file) => isFileOnSide(file, selection.side));
-  const visiblePaths = new Set(filterStatusFiles(sideFiles, selection.side, query, statusFilter).map((file) => file.path));
-  return getSelectionPaths(selection).filter((path) => visiblePaths.has(path));
+/** A read that started before the commit finished can still list the committed files. */
+function settleCommitAwaitingStatus(waiting: AppState["commitAwaitingStatus"], repoPath: string, requestId: number): AppState["commitAwaitingStatus"] {
+  return waiting && isSameRepoPath(waiting.repoPath, repoPath) && requestId > waiting.lastRequestId ? null : waiting;
 }
 
-function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiffSide | undefined, paths: string[], aiReady: boolean): string | null {
+function createdCommit(result: GitOperationResult | GitCommitAndPushResult | GenerateAndCommitResult | null): boolean {
+  if (!result) return false;
+  if (result.exitCode === 0 || ("commitCreated" in result && result.commitCreated)) return true;
+  return "commitAndPush" in result && result.commitAndPush?.commitCreated === true;
+}
+
+interface QuickCommitTarget {
+  side: GitDiffSide;
+  paths: string[];
+}
+
+/** Quick Commit takes every staged file, as Commit does. With nothing staged, it takes the selected files. */
+function getQuickCommitTarget(summary: RepoSummary | null, selection: FileSelection | null, query: string, statusFilter: StatusFileFilter): QuickCommitTarget {
+  const stagedPaths = getStagedFiles(summary).map((file) => file.path);
+  if (stagedPaths.length > 0) return { side: "staged", paths: stagedPaths };
+  if (!summary || !selection) return { side: "unstaged", paths: [] };
+  const sideFiles = summary.files.filter((file) => isFileOnSide(file, selection.side));
+  const visiblePaths = new Set(filterStatusFiles(sideFiles, selection.side, query, statusFilter).map((file) => file.path));
+  return { side: selection.side, paths: getSelectionPaths(selection).filter((path) => visiblePaths.has(path)) };
+}
+
+function getQuickCommitDisabledReason(summary: RepoSummary | null, side: GitDiffSide, paths: string[], aiReady: boolean): string | null {
   if (!summary?.isValid || summary.kind !== "git") return "Quick Commit is available for Git repositories.";
   if (summary.operationState) return "Finish the current repository operation before using Quick Commit.";
-  if (!side || paths.length === 0) return "Select files to Quick Commit.";
+  if (paths.length === 0) return "Stage or select files to commit.";
+  // The staged paths come from this list, so the rest would silently stay out of the commit.
+  if (side === "staged" && summary.statusTruncation?.trackedComplete === false) return "Write a commit message. Some staged files are not listed, so Quick Commit would miss them.";
   const selection = resolveQuickCommitFiles(summary.files, side, paths);
   if ("error" in selection) return selection.error;
-  if (!aiReady) return "Configure an AI provider in Settings to use Quick Commit.";
+  if (!aiReady) return "Write a commit message, or configure an AI provider in Settings to generate one.";
   return null;
 }
 

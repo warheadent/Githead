@@ -62,7 +62,7 @@ const baseSummary: RepoSummary = {
 };
 
 describe("commit action helpers", () => {
-  it("uses commit as the primary action when staged files exist", () => {
+  it("commits staged files, with AI writing an empty message when it can", () => {
     const summary: RepoSummary = {
       ...baseSummary,
       ahead: 2,
@@ -81,7 +81,9 @@ describe("commit action helpers", () => {
 
     expect(hasStagedChanges(summary)).toBe(true);
     expect(hasUnpushedCommits(summary)).toBe(true);
-    expect(getPrimaryCommitAction(summary)).toBe("commit");
+    expect(getPrimaryCommitAction(summary, { hasMessage: true, canQuickCommit: true })).toBe("commit");
+    expect(getPrimaryCommitAction(summary, { hasMessage: false, canQuickCommit: true })).toBe("quick-commit");
+    expect(getPrimaryCommitAction(summary, { hasMessage: false, canQuickCommit: false })).toBe("commit");
   });
 
   it("enables push fallback when the branch is ahead of upstream", () => {
@@ -93,7 +95,11 @@ describe("commit action helpers", () => {
 
     expect(hasUnpushedCommits(summary)).toBe(true);
     expect(getPushableCommitCount(summary)).toBe(2);
-    expect(getPrimaryCommitAction(summary)).toBe("push");
+    expect(getPrimaryCommitAction(summary, { hasMessage: false, canQuickCommit: false })).toBe("push");
+    expect(getPrimaryCommitAction(summary, { hasMessage: true, canQuickCommit: false })).toBe("push");
+    const unstaged: RepoSummary = { ...summary, files: [{ path: "a.ts", indexStatus: ".", worktreeStatus: "M", isStaged: false, isUnstaged: true, isConflicted: false }] };
+    expect(getPrimaryCommitAction(unstaged, { hasMessage: false, canQuickCommit: false })).toBe("push");
+    expect(getPrimaryCommitAction(unstaged, { hasMessage: true, canQuickCommit: false })).toBeNull();
   });
 
   it("reads upstream commits ready to pull from the branch behind count", () => {
