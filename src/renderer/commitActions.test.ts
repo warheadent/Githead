@@ -96,6 +96,10 @@ describe("commit action helpers", () => {
     expect(hasUnpushedCommits(summary)).toBe(true);
     expect(getPushableCommitCount(summary)).toBe(2);
     expect(getPrimaryCommitAction(summary, { hasMessage: false, canQuickCommit: false })).toBe("push");
+    expect(getPrimaryCommitAction(summary, { hasMessage: true, canQuickCommit: false })).toBe("push");
+    const unstaged: RepoSummary = { ...summary, files: [{ path: "a.ts", indexStatus: ".", worktreeStatus: "M", isStaged: false, isUnstaged: true, isConflicted: false }] };
+    expect(getPrimaryCommitAction(unstaged, { hasMessage: false, canQuickCommit: false })).toBe("push");
+    expect(getPrimaryCommitAction(unstaged, { hasMessage: true, canQuickCommit: false })).toBeNull();
   });
 
   it("reads upstream commits ready to pull from the branch behind count", () => {

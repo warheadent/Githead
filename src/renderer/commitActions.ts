@@ -46,5 +46,7 @@ export function getPrimaryCommitAction(
   if (summary?.statusUnread) return null;
   if (!hasMessage && canQuickCommit) return "quick-commit";
   if (hasStagedChanges(summary)) return "commit";
+  // A message next to changed files is for the next commit, so typing it must not turn the button into Push.
+  if (hasMessage && summary && summary.files.length > 0) return null;
   return hasUnpushedCommits(summary) ? "push" : null;
 }

@@ -566,8 +566,8 @@ interface AppState {
   diffLoading: boolean;
   diffChanged: boolean;
   commitMessageSuggestion: CommitMessageSuggestion | null;
-  /** The commit box created a commit, and no status read has replaced the file list since. */
-  awaitingStatusAfterCommit: boolean;
+  /** The last commit from the commit box, until a status read that started after it replaces the file list. */
+  commitAwaitingStatus: { repoPath: string; lastRequestId: number } | null;
   commitPushSafetyNotice: CommitPushSafetyNotice | null;
   commitMessageGenerationError: string;
   generateContextDialog: GenerateContextDialogState;
@@ -1028,7 +1028,7 @@ const initialState: AppState = {
   diffLoading: false,
   diffChanged: false,
   commitMessageSuggestion: null,
-  awaitingStatusAfterCommit: false,
+  commitAwaitingStatus: null,
   commitPushSafetyNotice: null,
   commitMessageGenerationError: "",
   generateContextDialog: emptyGenerateContextDialog,
@@ -2285,7 +2285,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         if (requestId !== requestIds.current.repo || !isSameRepoPath(status.repoPath, stateRef.current.repoPath)) return;
         acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
         refreshSucceeded = true;
-        updateState((current) => current.summary ? reconcileSelection({ ...current, awaitingStatusAfterCommit: false, summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
+        updateState((current) => current.summary ? reconcileSelection({ ...current, commitAwaitingStatus: settleCommitAwaitingStatus(current.commitAwaitingStatus, repoPath, requestId), summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
         loadRestoredDiff();
         return;
       }
@@ -2336,7 +2336,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           const summary = { ...current.summary!, ...section, ...("files" in section ? { statusUnread: null } : {}) };
           return reconcileGitHubUiState(reconcileSelection({
             ...current,
-            ...("files" in section ? { awaitingStatusAfterCommit: false } : {}),
+            ...("files" in section ? { commitAwaitingStatus: settleCommitAwaitingStatus(current.commitAwaitingStatus, repoPath, requestId) } : {}),
             summary,
             repoSyncStatuses: {
               ...current.repoSyncStatuses,
@@ -4221,6 +4221,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       cancellable?: boolean;
       successFeedback?: { action: "commit" | "push"; surface: OperationButtonFeedbackSurface };
       refreshAfter?: boolean;
+      /** Holds Quick Commit until a new status read shows which files the commit took. */
+      createsCommit?: boolean;
       /**
        * "status" marks an operation that changes only the index or working
        * tree, never refs, HEAD, remotes, or commits. On success it keeps
@@ -4329,8 +4331,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         if (succeeded && !statusOnly) {
           next = invalidateHistory(next);
         }
-        if (options.successFeedback?.surface === "commit-panel" && createdCommit(operationResult)) {
-          next = { ...next, awaitingStatusAfterCommit: true };
+        if (options.createsCommit && createdCommit(operationResult)) {
+          next = { ...next, commitAwaitingStatus: { repoPath, lastRequestId: requestIds.current.repo } };
         }
 
         return next;
@@ -5905,7 +5907,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       requireRemoteCheck ? "Checking remote and committing changes" : "Committing changes",
       null,
       (operationId) => commitStagedChanges(repoPath, message, operationId),
-      { successFeedback: { action: "commit", surface: "commit-panel" } }
+      { createsCommit: true, successFeedback: { action: "commit", surface: "commit-panel" } }
     ) as GitOperationResult | GitCommitWithRemoteCheckResult | null;
 
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) {
@@ -6138,7 +6140,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (!pendingUndo) updateState({ commitPushSafetyNotice: null });
     const result = await runRepoOperation("Generating quick commit message", null,
       (operationId) => window.githead.generateAndCommit({ repoPath, side, paths, ...(push ? { push } : {}), operationId }),
-      { successFeedback: { action: push ? "push" : "commit", surface: "commit-panel" } }
+      { createsCommit: true, successFeedback: { action: push ? "push" : "commit", surface: "commit-panel" } }
     ) as GenerateAndCommitResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result.exitCode === 0) updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
@@ -6199,7 +6201,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       "Checking remote, committing, and pushing",
       null,
       (operationId) => window.githead.commitAndPush({ repoPath, message, operationId }),
-      { cancellable: true, successFeedback: { action: "push", surface: "commit-panel" } }
+      { cancellable: true, createsCommit: true, successFeedback: { action: "push", surface: "commit-panel" } }
     ) as GitCommitAndPushResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
@@ -6702,7 +6704,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const result = await runRepoOperation(
         "Committing changes",
         null,
-        (operationId) => commitStagedChanges(repoPath, retryMessage, operationId)
+        (operationId) => commitStagedChanges(repoPath, retryMessage, operationId),
+        { createsCommit: true }
       );
 
       if (result?.exitCode === 0) {
@@ -8763,7 +8766,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       stagedCount={stagedFiles.length}
                       summary={state.summary}
                       selection={state.selection}
-                      awaitingStatus={state.awaitingStatusAfterCommit}
+                      awaitingStatus={state.commitAwaitingStatus !== null && isSameRepoPath(state.commitAwaitingStatus.repoPath, state.repoPath)}
                       quickCommitAiReady={canUseSelectedAiProvider(state.aiSettings)}
                       quickCommitPhase={getQuickCommitPhase(state)}
                       onQuickCommit={quickCommitSelectedFiles}
@@ -14648,7 +14651,7 @@ function CommitPanel({
   const [statusFilter] = usePersistentWorkspacePanelState<StatusFileFilter>("status-file-filter", "all");
   const quickCommitTarget = useMemo(() => getQuickCommitTarget(summary, selection, query, statusFilter), [summary, selection, query, statusFilter]);
   const quickCommitDisabledReason = useMemo(() => awaitingStatus
-    ? "Refreshing the changed files…"
+    ? "Waiting for the changed files to refresh."
     : getQuickCommitDisabledReason(summary, quickCommitTarget.side, quickCommitTarget.paths, quickCommitAiReady), [awaitingStatus, summary, quickCommitTarget, quickCommitAiReady]);
   const hasMessage = commitMessage.trim().length > 0;
   const primaryAction = getPrimaryCommitAction(summary, { hasMessage, canQuickCommit: quickCommitDisabledReason === null });
@@ -16398,6 +16401,11 @@ function getQuickCommitPhase(state: Pick<AppState, "activeOperation" | "runningO
   if (state.activeOperation?.label !== "Generating quick commit message") return null;
   if (state.runningOperation === "Committing selected files") return "committing";
   return state.runningOperation === "Pushing quick commit" ? "pushing" : "generating";
+}
+
+/** A read that started before the commit finished can still list the committed files. */
+function settleCommitAwaitingStatus(waiting: AppState["commitAwaitingStatus"], repoPath: string, requestId: number): AppState["commitAwaitingStatus"] {
+  return waiting && isSameRepoPath(waiting.repoPath, repoPath) && requestId > waiting.lastRequestId ? null : waiting;
 }
 
 function createdCommit(result: GitOperationResult | GitCommitAndPushResult | GenerateAndCommitResult | null): boolean {

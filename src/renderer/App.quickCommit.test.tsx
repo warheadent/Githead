@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { createStatusFile, createSummary, defer, githead, gitOutputCallback, repoPath } from "./AppTestHarness";
+import { createStatusFile, createSummary, defer, emitRepoChanged, githead, gitOutputCallback, repoPath } from "./AppTestHarness";
 import { App } from "./App";
 import type { GenerateAndCommitResult, GitCommitAndPushResult } from "../shared/types";
 
@@ -123,6 +123,28 @@ describe("File Status Quick Commit", () => {
     expect(screen.getByRole("button", { name: /Commit 1 file/ })).toHaveProperty("disabled", true);
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("next.ts", { isStaged: true, indexStatus: "M" })] }));
     await act(async () => refresh.resolve());
+    expect(await screen.findByRole("button", { name: /Quick Commit 1 file/ })).toHaveProperty("disabled", false);
+  });
+
+  it("ignores a status read that started before the commit finished", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [createStatusFile("staged.ts", { isStaged: true, indexStatus: "M" })] }));
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("button", { name: "Quick Commit 1 file" });
+    await user.type(screen.getByRole("textbox", { name: "Commit message" }), "Manual message");
+    const reads = [defer<void>(), defer<void>()];
+    const readStatus = vi.mocked(githead.getRepoStatus).getMockImplementation()!;
+    let started = 0;
+    vi.mocked(githead.getRepoStatus).mockClear();
+    vi.mocked(githead.getRepoStatus).mockImplementation(async (request) => { await reads[started++]?.promise; return readStatus(request); });
+    emitRepoChanged({ reason: "filesystem" });
+    await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Commit message" })).toHaveProperty("value", ""));
+    await act(async () => reads[0]!.resolve());
+    await waitFor(() => expect(githead.getRepoStatus).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: /Quick Commit 1 file/ })).toBeNull();
+    await act(async () => reads[1]!.resolve());
     expect(await screen.findByRole("button", { name: /Quick Commit 1 file/ })).toHaveProperty("disabled", false);
   });
 
