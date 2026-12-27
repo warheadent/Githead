@@ -2565,7 +2565,10 @@ describe("App", () => {
     await user.type(screen.getByRole("textbox", { name: "Commit message" }), "fix: raced push");
     fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
-    await user.click(await screen.findByRole("button", { name: "Undo commit" }));
+    const undo = await screen.findByRole("button", { name: "Undo commit" });
+    const message = screen.getByRole("textbox", { name: "Commit message" });
+    expect(message).toHaveProperty("value", "");
+    await user.click(undo);
 
     await waitFor(() => expect(githead.undoCommitAndKeepStaged).toHaveBeenCalledWith({
       repoPath,
@@ -2575,6 +2578,7 @@ describe("App", () => {
       operationId: expect.any(String)
     }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Undo commit" })).toBeNull());
+    expect(message).toHaveProperty("value", "fix: raced push");
   });
 
   it("does not apply a late commit-and-push result to a newly selected repository", async () => {

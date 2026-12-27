@@ -636,6 +636,8 @@ interface AppState {
 interface CommitPushSafetyNotice {
   message: string;
   undoRequest: GitUndoCommitRequest | null;
+  /** The typed message of the commit, which returns to the commit box after an undo. */
+  undoMessage?: string;
 }
 
 type QuickCommitPhase = "generating" | "committing" | "pushing";
@@ -6102,7 +6104,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       changes,
       message,
       operationId
-    }));
+    }), { createsCommit: true });
     if (result?.exitCode === 0 && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
       updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
     }
@@ -6136,7 +6138,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (commitMessageStore.get().trim()) return;
     if (currentTarget.side !== side || !areStringArraysEqual(paths, currentTarget.paths) || getQuickCommitDisabledReason(latest.summary, side, paths, canUseSelectedAiProvider(latest.aiSettings))) return;
     // An unpushed commit can still be undone until this attempt creates another one.
-    const pendingUndo = stateRef.current.commitPushSafetyNotice?.undoRequest ?? null;
+    const pendingNotice = stateRef.current.commitPushSafetyNotice;
+    const pendingUndo = pendingNotice?.undoRequest ?? null;
     if (!pendingUndo) updateState({ commitPushSafetyNotice: null });
     const result = await runRepoOperation("Generating quick commit message", null,
       (operationId) => window.githead.generateAndCommit({ repoPath, side, paths, ...(push ? { push } : {}), operationId }),
@@ -6154,7 +6157,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const notice = createCommitPushFailureNotice(repoPath, result.commitAndPush, "Quick Commit and push did not complete.");
       updateState({
         commitPushSafetyNotice: notice && !result.commitAndPush.commitCreated && pendingUndo?.branchName === result.commitAndPush.branchName
-          ? { ...notice, undoRequest: pendingUndo }
+          ? { ...notice, undoRequest: pendingUndo, ...(pendingNotice?.undoMessage ? { undoMessage: pendingNotice.undoMessage } : {}) }
           : notice
       });
       if (result.commitAndPush.commitCreated) {
@@ -6214,12 +6217,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       await openGitIdentityPrompt(repoPath, message);
     }
     if (result.commitCreated) void loadCommitHistory(true);
-    if (result.push?.branchSucceeded) {
-      commitMessageStore.set("");
-    }
+    // The commit has the message now. Left in the box, it would read as the message for the next commit.
+    if (result.commitCreated) commitMessageStore.set("");
+    const notice = createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.");
     updateState({
-      ...(result.push?.branchSucceeded ? { commitMessageSuggestion: null } : {}),
-      commitPushSafetyNotice: createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.")
+      ...(result.commitCreated ? { commitMessageSuggestion: null } : {}),
+      commitPushSafetyNotice: notice?.undoRequest ? { ...notice, undoMessage: message } : notice
     });
   }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, openGitIdentityPrompt, runAction, runRepoOperation, updateState]);
 
@@ -6233,9 +6236,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       (operationId) => window.githead.undoCommitAndKeepStaged({ ...request, operationId })
     );
     if (result?.exitCode === 0 && isSameRepoPath(request.repoPath, stateRef.current.repoPath)) {
+      if (notice.undoMessage && !commitMessageStore.get().trim()) commitMessageStore.set(notice.undoMessage);
       updateState({ commitPushSafetyNotice: null });
     }
-  }, [runRepoOperation, updateState]);
+  }, [commitMessageStore, runRepoOperation, updateState]);
 
   const generateCommitMessage = useCallback(async (additionalContext?: string): Promise<boolean> => {
     const current = stateRef.current;
