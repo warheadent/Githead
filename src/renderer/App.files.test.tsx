@@ -2568,6 +2568,7 @@ describe("App", () => {
     const undo = await screen.findByRole("button", { name: "Undo commit" });
     const message = screen.getByRole("textbox", { name: "Commit message" });
     expect(message).toHaveProperty("value", "");
+    await user.type(message, "next draft");
     await user.click(undo);
 
     await waitFor(() => expect(githead.undoCommitAndKeepStaged).toHaveBeenCalledWith({
@@ -2578,7 +2579,39 @@ describe("App", () => {
       operationId: expect.any(String)
     }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Undo commit" })).toBeNull());
-    expect(message).toHaveProperty("value", "fix: raced push");
+    expect(message).toHaveProperty("value", "fix: raced push\n\nnext draft");
+  });
+
+  it("keeps a draft typed during a failed push, and clears the alert once a push succeeds", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [createStatusFile("src/renderer/App.tsx", { indexStatus: "M", isStaged: true })]
+    }));
+    const pending = defer<GitCommitAndPushResult>();
+    vi.mocked(githead.commitAndPush).mockReturnValue(pending.promise);
+
+    render(<App />);
+
+    await screen.findByRole("option", { name: /src\/renderer\/App\.tsx/ });
+    const message = screen.getByRole("textbox", { name: "Commit message" });
+    await user.type(message, "fix: a");
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Commit & Push" }));
+    await waitFor(() => expect(githead.commitAndPush).toHaveBeenCalled());
+    fireEvent.change(message, { target: { value: "feat: b" } });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ files: [], ahead: 1, behind: 0 }));
+    await act(async () => pending.resolve({
+      ...createOperationResult({ exitCode: 1, stderr: "The network failed." }),
+      outcome: "push-failed", commitCreated: true, branchName: "main", ahead: 0, behind: 0,
+      previousHeadOid: "a".repeat(40), headOid: "b".repeat(40), canUndoCommit: true
+    }));
+    expect((await screen.findByRole("alert")).textContent).toContain("The network failed.");
+    expect(message).toHaveProperty("value", "feat: b");
+
+    const panel = screen.getByRole("region", { name: "Commit staged files" });
+    await user.click(await within(panel).findByRole("button", { name: /Push 1 commit/ }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(message).toHaveProperty("value", "feat: b");
   });
 
   it("does not apply a late commit-and-push result to a newly selected repository", async () => {

@@ -3656,6 +3656,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           feedbackSurface,
           lastResult.exitCode === 0 ? "success" : "error"
         ),
+        // The earlier commit is on the remote now, so its failed push and its undo no longer apply.
+        ...(action === "push" && !pushTarget && lastResult.exitCode === 0 ? { commitPushSafetyNotice: null } : {}),
         ...(lastResult.pullRecovery ? {
           pullRecovery: lastResult.pullRecovery,
           pullRecoveryOpen: true,
@@ -6218,7 +6220,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
     if (result.commitCreated) void loadCommitHistory(true);
     // The commit has the message now. Left in the box, it would read as the message for the next commit.
-    if (result.commitCreated) commitMessageStore.set("");
+    if (result.commitCreated && commitMessageStore.get() === message) commitMessageStore.set("");
     const notice = createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.");
     updateState({
       ...(result.commitCreated ? { commitMessageSuggestion: null } : {}),
@@ -6236,7 +6238,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       (operationId) => window.githead.undoCommitAndKeepStaged({ ...request, operationId })
     );
     if (result?.exitCode === 0 && isSameRepoPath(request.repoPath, stateRef.current.repoPath)) {
-      if (notice.undoMessage && !commitMessageStore.get().trim()) commitMessageStore.set(notice.undoMessage);
+      // Text typed since then stays below the restored message.
+      if (notice.undoMessage) commitMessageStore.set([notice.undoMessage, commitMessageStore.get().trim()].filter(Boolean).join("\n\n"));
       updateState({ commitPushSafetyNotice: null });
     }
   }, [commitMessageStore, runRepoOperation, updateState]);
