@@ -1,6 +1,5 @@
 import { FileCode2, Play, RotateCcw } from "lucide-react";
-import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { Badge } from "@/components/ui/badge";
+import { Fragment, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -16,7 +15,7 @@ import { Segmented } from "@/components/ui/segmented";
 import type { GitActionInputDefinition, GitConfiguredAction, GitConfiguredActionInputValue } from "../shared/types";
 import {
   buildScriptInputArguments,
-  formatInvocation,
+  formatCommandArgument,
   getInitialInputValue,
   getPromptedInputs,
   SCRIPT_RUNNER_LABELS
@@ -61,6 +60,7 @@ function ScriptActionPromptForm({
   onCancel: () => void;
   onRun: (action: GitConfiguredAction, values: ScriptActionValues) => void;
 }): ReactNode {
+  const optionsHeadingId = useId();
   const resolution = action.resolution;
   const prompted = useMemo(() => getPromptedInputs(action), [action]);
   const defaults = useMemo(() => getDefaultValues(prompted), [prompted]);
@@ -72,7 +72,7 @@ function ScriptActionPromptForm({
     () => buildScriptInputArguments(resolution?.inputs ?? [], values, resolution?.runner ?? null),
     [resolution, values]
   );
-  const invocation = formatInvocation([...(resolution?.invocation ?? []), ...preview.args]);
+  const invocation = [...(resolution?.invocation ?? []), ...preview.args].map(formatCommandArgument);
   const hasErrors = Object.keys(preview.errors).length > 0 || Boolean(resolution?.error);
   const isDefault = prompted.every((input) => values[input.id] === defaults[input.id]);
   const configured = (action.inputs?.length ?? 0) > 0;
@@ -103,52 +103,61 @@ function ScriptActionPromptForm({
           <DialogTitle className="truncate">{action.name}</DialogTitle>
         </div>
         <DialogDescription asChild>
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
             <code className="script-action-path" title={action.script}>{action.script}</code>
-            <Badge variant="secondary">{sourceLabel}</Badge>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="ml-auto"
-              disabled={isDefault}
-              onClick={() => {
-                setValues(defaults);
-                setSubmitted(false);
-              }}
-            >
-              <RotateCcw /> Reset
-            </Button>
+            <span>{sourceLabel}</span>
           </div>
         </DialogDescription>
       </DialogHeader>
 
-      <div className="grid max-h-[min(50vh,420px)] min-w-0 gap-4 overflow-y-auto px-0.5 py-0.5">
-        {prompted.map((input) => (
-          <ScriptInputField
-            key={input.id}
-            input={input}
-            value={values[input.id] ?? getInitialInputValue(input)}
-            error={submitted ? preview.errors[input.id] ?? "" : ""}
-            onChange={(value) => setValues((current) => ({ ...current, [input.id]: value }))}
-          />
-        ))}
-      </div>
+      <section className="grid min-w-0 gap-1" aria-labelledby={optionsHeadingId}>
+        <div className="flex min-h-6 items-center justify-between gap-2">
+          <h3 id={optionsHeadingId} className="text-sm font-medium">Options</h3>
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            className="-mr-2 disabled:invisible"
+            disabled={isDefault}
+            onClick={() => {
+              setValues(defaults);
+              setSubmitted(false);
+            }}
+          >
+            <RotateCcw /> Reset
+          </Button>
+        </div>
+        {/* The scroller reaches the dialog edges, so it does not clip focus rings. */}
+        <div className="-mx-6 grid max-h-[min(50vh,420px)] min-w-0 gap-4 overflow-y-auto px-6 py-1">
+          {prompted.map((input) => (
+            <ScriptInputField
+              key={input.id}
+              input={input}
+              value={values[input.id] ?? getInitialInputValue(input)}
+              error={submitted ? preview.errors[input.id] ?? "" : ""}
+              onChange={(value) => setValues((current) => ({ ...current, [input.id]: value }))}
+            />
+          ))}
+        </div>
+      </section>
 
       <div className="grid min-w-0 gap-1.5">
-        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>Resolved invocation</span>
-          <span>{resolution?.runner ? `${SCRIPT_RUNNER_LABELS[resolution.runner]} · separate arguments` : "No runner"}</span>
+        <div className="flex items-baseline justify-between gap-2">
+          <h3 className="text-sm font-medium">Command</h3>
+          <span className="text-xs text-muted-foreground">{resolution?.runner ? SCRIPT_RUNNER_LABELS[resolution.runner] : "No runner"}</span>
         </div>
-        <pre className="script-action-preview" aria-label="Resolved invocation" aria-live="polite">{invocation}</pre>
+        {/* Each argument is its own box, so lines break between arguments instead of inside them. */}
+        <pre className="script-action-preview" aria-label="Command" aria-live="polite">
+          {invocation.map((argument, index) => <Fragment key={index}>{index > 0 ? " " : null}<span>{argument}</span></Fragment>)}
+        </pre>
       </div>
 
       <div className="min-w-0">
         <MotionCollapse present={Boolean(resolution?.error)} className="pb-4">
           <p className="dialog-error" role="alert">{resolution?.error}</p>
         </MotionCollapse>
-        <DialogFooter className="items-center sm:justify-between">
-          <label className="flex items-center gap-2 text-sm">
+        <DialogFooter className="flex-row flex-wrap items-center justify-between sm:justify-between">
+          <label className="checkbox-row">
             <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
             Remember values
           </label>
@@ -181,9 +190,9 @@ function ScriptInputField({
   const describedBy = [input.description ? descriptionId : "", error ? errorId : ""].filter(Boolean).join(" ") || undefined;
   const binding = input.flag ?? `arg ${input.position ?? ""}`.trim();
   const label = (
-    <span className="flex min-w-0 items-baseline gap-2">
-      <span>{input.label}{input.required ? <span className="text-destructive" aria-hidden="true"> *</span> : null}</span>
-      <code className="truncate text-xs font-normal text-muted-foreground">{binding}</code>
+    <span className="flex min-w-0 flex-1 items-baseline justify-between gap-3">
+      <span className="min-w-0 wrap-anywhere text-foreground">{input.label}{input.required ? <span className="text-destructive" aria-hidden="true"> *</span> : null}</span>
+      <code className="max-w-1/2 shrink-0 truncate text-xs font-normal text-muted-foreground" title={binding}>{binding}</code>
     </span>
   );
   const footer = (
@@ -195,7 +204,7 @@ function ScriptInputField({
 
   if (input.type === "boolean") {
     return (
-      <label className="choice-card">
+      <label className="choice-card [.choice-card+&]:-mt-2">
         <input type="checkbox" checked={value === true} aria-describedby={describedBy} onChange={(event) => onChange(event.target.checked)} />
         <span className="grid gap-0.5">
           <strong className="font-medium">{label}</strong>

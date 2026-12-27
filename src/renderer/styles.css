@@ -1367,10 +1367,6 @@ textarea,
 .script-action-path {
   max-width: 100%;
   overflow: hidden;
-  padding: 1px 6px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--muted);
   color: var(--foreground);
   font-family: var(--font-code);
   font-size: 12px;
@@ -1391,7 +1387,12 @@ textarea,
   font-size: 12px;
   line-height: 18px;
   white-space: pre-wrap;
-  word-break: break-all;
+}
+
+.script-action-preview > span {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* A top-level folder's toggle row, shaped like the Changes group headers: chevron, name, count. */
@@ -4344,7 +4345,7 @@ a.branch-pr-state:hover,
   background: color-mix(in oklab, var(--destructive) 8%, var(--surface));
 }
 
-.choice-card:focus-within {
+.choice-card:has(> input:focus-visible) {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }

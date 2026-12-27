@@ -1916,7 +1916,7 @@ describe("App", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "Release > Deploy" });
     expect(within(dialog).getByText("Auto-detected from param()")).toBeTruthy();
-    const preview = within(dialog).getByLabelText("Resolved invocation");
+    const preview = within(dialog).getByLabelText("Command");
     expect(preview.textContent).toBe("pwsh -NoLogo -NoProfile -File scripts/deploy.ps1 -Environment staging -Internal x");
 
     await user.click(within(dialog).getByRole("button", { name: /Run script/ }));

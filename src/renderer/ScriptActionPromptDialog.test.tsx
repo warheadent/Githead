@@ -59,7 +59,7 @@ describe("ScriptActionPromptDialog", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "Notes" });
     expect(within(dialog).getByText("Defined in actions.toml")).toBeTruthy();
-    const preview = within(dialog).getByLabelText("Resolved invocation");
+    const preview = within(dialog).getByLabelText("Command");
     expect(preview.textContent).toBe("node scripts/notes.mjs --channel alpha --limit 10");
 
     // Five options use a select instead of a segmented control.
@@ -82,10 +82,10 @@ describe("ScriptActionPromptDialog", () => {
     rerender(<ScriptActionPromptDialog repoPath={repoPath} action={null} onOpenChange={vi.fn()} onRun={onRun} />);
     rerender(<ScriptActionPromptDialog repoPath={repoPath} action={action} onOpenChange={vi.fn()} onRun={onRun} />);
     const reopened = await screen.findByRole("dialog", { name: "Notes" });
-    expect(within(reopened).getByLabelText("Resolved invocation").textContent).toBe("node scripts/notes.mjs --channel delta --limit 25 --draft");
+    expect(within(reopened).getByLabelText("Command").textContent).toBe("node scripts/notes.mjs --channel delta --limit 25 --draft");
     expect((within(reopened).getByRole("checkbox", { name: "Remember values" }) as HTMLInputElement).checked).toBe(true);
 
     await user.click(within(reopened).getByRole("button", { name: "Reset" }));
-    expect(within(reopened).getByLabelText("Resolved invocation").textContent).toBe("node scripts/notes.mjs --channel alpha --limit 10");
+    expect(within(reopened).getByLabelText("Command").textContent).toBe("node scripts/notes.mjs --channel alpha --limit 10");
   });
 });
