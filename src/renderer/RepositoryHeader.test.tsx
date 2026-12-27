@@ -747,6 +747,29 @@ describe("RepositoryHeader", () => {
       expect(props.onManageActions).toHaveBeenCalledOnce();
     });
 
+    it("shows an action's description and script in a tooltip on keyboard focus", async () => {
+      const user = userEvent.setup();
+      const build = configuredAction("Build", { description: "Compile the editor", script: "scripts/build.ps1" });
+      renderHeader({
+        summary: createSummary({ actionsConfig: createActionsConfig({ actions: [configuredAction("Plain"), build] }) })
+      });
+
+      segment("Repository actions").focus();
+      await user.keyboard("{Enter}");
+      expect(screen.getByRole("menuitem", { name: "Plain" })).toBe(document.activeElement);
+      expect(screen.queryByRole("tooltip")).toBeNull();
+
+      await user.keyboard("{ArrowDown}");
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip.textContent).toContain("Compile the editor");
+      expect(tooltip.textContent).toContain("scripts/build.ps1");
+      const item = screen.getByRole("menuitem", { name: "Build" });
+      expect(item.querySelector("[title]")).toBeNull();
+      // The row itself shows only the name.
+      expect(within(item).getByText("Compile the editor").hidden).toBe(true);
+      expect(within(item).getByText("scripts/build.ps1").hidden).toBe(true);
+    });
+
     it("shows the config error or the empty state", async () => {
       const user = userEvent.setup();
       const { rerenderHeader } = renderHeader({

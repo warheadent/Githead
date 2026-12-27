@@ -22,7 +22,7 @@ import {
   Workflow,
   X
 } from "lucide-react";
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type Ref } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import {
   ContextMenu,
@@ -38,8 +38,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
-  DropdownMenuTrigger,
-  MenuItemDescription
+  DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 import { TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -958,8 +957,8 @@ function ConfiguredActionItem({
   const script = item.action.script;
   const describedBy = [description ? descriptionId : "", script ? scriptId : "", afterPull ? badgeId : ""].filter(Boolean).join(" ");
 
-  return (
-    <DropdownMenuItem
+  const menuItem = (
+    <ConfiguredActionMenuItem
       className="repo-actions-item"
       aria-label={`${[...item.path, item.label].join(CONFIGURED_ACTION_GROUP_SEPARATOR)}${prompts ? `…, ${promptedCount} ${promptedCount === 1 ? "input" : "inputs"}` : ""}`}
       aria-haspopup={prompts ? "dialog" : undefined}
@@ -982,10 +981,37 @@ function ConfiguredActionItem({
             </span>
           ) : null}
         </span>
-        {description ? <MenuItemDescription id={descriptionId} className="repo-actions-item-description" title={description}>{description}</MenuItemDescription> : null}
-        {script ? <span id={scriptId} className="repo-actions-item-script" title={script}>{script}</span> : null}
+        {/* The tooltip shows the description and script. These hidden copies describe the item while it is closed. */}
+        {description ? <span id={descriptionId} hidden>{description}</span> : null}
+        {script ? <span id={scriptId} hidden>{script}</span> : null}
       </span>
-    </DropdownMenuItem>
+    </ConfiguredActionMenuItem>
+  );
+
+  if (!description && !script) return menuItem;
+  return (
+    <Tooltip disableHoverableContent>
+      <TooltipTrigger asChild>{menuItem}</TooltipTrigger>
+      <TooltipContent side="left" sideOffset={10} className="repo-actions-tooltip">
+        {description ? <span>{description}</span> : null}
+        {script ? <span className="repo-actions-tooltip-script">{script}</span> : null}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+/**
+ * Menu items take focus when the pointer enters them, and a tooltip trigger opens at once on focus.
+ * Only keyboard focus reaches the trigger here, so hovering still waits for the tooltip delay.
+ */
+function ConfiguredActionMenuItem({ onFocus, ...props }: ComponentProps<typeof DropdownMenuItem>): ReactNode {
+  return (
+    <DropdownMenuItem
+      {...props}
+      onFocus={(event) => {
+        if (!event.currentTarget.matches(":hover")) onFocus?.(event);
+      }}
+    />
   );
 }
 
