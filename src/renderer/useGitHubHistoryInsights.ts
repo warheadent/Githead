@@ -20,6 +20,20 @@ interface GitHubHistoryScope {
 const EMPTY_INSIGHTS: GitHubHistoryInsights = { currentBranchPullRequests: [], commits: [], unavailableCommitShas: [] };
 const NO_PULL_REQUESTS: GitHubPullRequestAssociation[] = [];
 
+/** `key` names one request: the scope key followed by the commits it asked for. */
+type InsightsRequest =
+  | { kind: "idle" }
+  | { kind: "loading"; key: string }
+  | { kind: "failed"; scopeKey: string; error: string };
+
+interface InsightsState {
+  /** The last answer. It stays while more rows load in the same scope. */
+  result: { key: string; scopeKey: string; data: GitHubHistoryInsights } | null;
+  request: InsightsRequest;
+}
+
+const INITIAL_STATE: InsightsState = { result: null, request: { kind: "idle" } };
+
 /**
  * Prefix of the effect key for results that hold the current branch's pull requests. A branch keeps
  * its pull requests across new commits; a detached HEAD only matches the same commit.
@@ -33,25 +47,24 @@ function branchPullRequestKeyPrefix(scope: GitHubHistoryScope): string | null {
 export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
   const shasKey = useMemo(() => [...new Set(scope.commitShas)].sort().join(","), [scope.commitShas]);
   const [generation, setGeneration] = useState(0);
-  const [state, setState] = useState<{ data: GitHubHistoryInsights; loading: boolean; loaded: boolean; error: string; key: string }>({
-    data: EMPTY_INSIGHTS, loading: false, loaded: false, error: "", key: ""
-  });
+  const [state, setState] = useState(INITIAL_STATE);
+  const scopeKey = scope.repoPath && scope.githubFullName
+    ? `${scope.repoPath}\0${scope.githubFullName}\0${scope.currentBranch ?? ""}\0${scope.headSha ?? ""}\0`
+    : "";
   const requestGeneration = useRef(0);
   const retry = useCallback(() => setGeneration((value) => value + 1), []);
 
   useEffect(() => {
-    if (!scope.enabled || !scope.repoPath || !scope.githubFullName || !shasKey) return;
-    const scopeKey = `${scope.repoPath}\0${scope.githubFullName}\0${scope.currentBranch ?? ""}\0${scope.headSha ?? ""}\0`;
+    if (!scope.enabled || !scopeKey || !shasKey || typeof window.githead.getGitHubHistoryInsights !== "function") return;
     const key = `${scopeKey}${shasKey}`;
     const currentGeneration = ++requestGeneration.current;
     const requestId = `history-insights:${currentGeneration}:${Date.now()}`;
     // Loading more rows keeps the badges already shown; the main process serves them from its
     // per-commit cache and fetches only the new rows.
     setState((current) => ({
-      data: current.key.startsWith(scopeKey) ? current.data : EMPTY_INSIGHTS,
-      loading: true, loaded: current.key === key && current.loaded, error: "", key
+      result: current.result?.scopeKey === scopeKey ? current.result : null,
+      request: { kind: "loading", key }
     }));
-    if (typeof window.githead.getGitHubHistoryInsights !== "function") return;
     const program = tryPromise(() => window.githead.getGitHubHistoryInsights({
       repoPath: scope.repoPath, requestId, currentBranch: scope.currentBranch,
       headSha: scope.headSha, commitShas: shasKey.split(",")
@@ -63,27 +76,36 @@ export function useGitHubHistoryInsights(scope: GitHubHistoryScope) {
     const running = forkEffect(program);
     void running.promise.then((result) => {
       if (requestGeneration.current !== currentGeneration) return;
-      if (result.ok) setState({ data: result.data, loading: false, loaded: true, error: "", key });
-      else if (result.error.kind !== "cancelled") setState({ data: EMPTY_INSIGHTS, loading: false, loaded: false, error: result.error.message, key });
+      if (result.ok) setState({ result: { key, scopeKey, data: result.data }, request: { kind: "idle" } });
+      else if (result.error.kind === "cancelled") setState((current) => ({ ...current, request: { kind: "idle" } }));
+      else setState({ result: null, request: { kind: "failed", scopeKey, error: result.error.message } });
     }).catch((error: unknown) => {
       if (requestGeneration.current === currentGeneration) {
-        setState({ data: EMPTY_INSIGHTS, loading: false, loaded: false, error: error instanceof Error ? error.message : "GitHub history enrichment is unavailable.", key });
+        setState({ result: null, request: { kind: "failed", scopeKey, error: error instanceof Error ? error.message : "GitHub history enrichment is unavailable." } });
       }
     });
     return () => {
       requestGeneration.current += 1;
       running.interrupt();
+      // Nothing else ends the loading state when the scope is disabled instead of replaced.
+      setState((current) => current.request.kind === "loading" ? { ...current, request: { kind: "idle" } } : current);
     };
-  }, [generation, scope.currentBranch, scope.enabled, scope.githubFullName, scope.headSha, scope.publishRevision, scope.repoPath, shasKey]);
+  }, [generation, scope.currentBranch, scope.enabled, scope.githubFullName, scope.headSha, scope.publishRevision, scope.repoPath, scopeKey, shasKey]);
 
-  // Insights refresh only while History is open, so the last result can belong to another
-  // repository or branch. Branch pull requests are exposed only for the current scope.
+  // Insights refresh only while History is open, so the last state can belong to another repository or
+  // branch. Everything is exposed only for the current scope.
+  const { result, request } = state;
+  const answered = result !== null && (request.kind !== "loading" || request.key === result.key);
+  const data = result && result.scopeKey === scopeKey ? result.data : EMPTY_INSIGHTS;
+  const loaded = answered && result.scopeKey === scopeKey;
+  const loading = request.kind === "loading" && scopeKey !== "" && request.key.startsWith(scopeKey);
+  const error = request.kind === "failed" && request.scopeKey === scopeKey ? request.error : "";
   const branchKeyPrefix = branchPullRequestKeyPrefix(scope);
-  const branchPullRequestsLoaded = state.loaded && branchKeyPrefix !== null && state.key.startsWith(branchKeyPrefix);
-  const currentBranchPullRequests = branchPullRequestsLoaded ? state.data.currentBranchPullRequests : NO_PULL_REQUESTS;
+  const branchPullRequestsLoaded = answered && branchKeyPrefix !== null && result.scopeKey.startsWith(branchKeyPrefix);
+  const currentBranchPullRequests = branchPullRequestsLoaded ? result.data.currentBranchPullRequests : NO_PULL_REQUESTS;
 
   return useMemo(
-    () => ({ ...state, retry, currentBranchPullRequests, branchPullRequestsLoaded }),
-    [branchPullRequestsLoaded, currentBranchPullRequests, retry, state]
+    () => ({ data, loading, loaded, error, retry, currentBranchPullRequests, branchPullRequestsLoaded }),
+    [branchPullRequestsLoaded, currentBranchPullRequests, data, error, loaded, loading, retry]
   );
 }

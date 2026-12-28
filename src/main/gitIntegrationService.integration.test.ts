@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import type { GitIntegrationPreview, GitIntegrationPreviewRequest } from "../shared/types";
+import type { GitIntegrationExecuteRequest, GitIntegrationPreview, GitIntegrationPreviewRequest } from "../shared/types";
 import { GitIntegrationService } from "./gitIntegrationService";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
 import { GitService } from "./gitService";
@@ -182,13 +182,35 @@ describe("GitIntegrationService with real Git repositories", { timeout: 30_000 }
             ? { ...request, preserveMerges: false, expectedSnapshotId: preview.snapshotId }
             : { ...request, noCommit: false, expectedSnapshotId: preview.snapshotId };
         const result = await repo.service.execute(execution);
-        expect(result).toMatchObject({ outcome: "active", operationState: { kind, hasConflicts: true } });
+        expect(result).toMatchObject({ outcome: "active", operationState: { kind, phase: "conflicts" } });
         const restarted = new GitOperationRecoveryService(new NodeProcessRunner());
         const state = await restarted.detect(repo.path);
-        expect(state).toMatchObject({ kind, hasConflicts: true });
+        expect(state).toMatchObject({ kind, phase: "conflicts" });
         await expect(restarted.runAction({ repoPath: repo.path, expectedKind: kind, expectedStateId: state!.stateId, action: "abort" })).resolves.toMatchObject({ outcome: "completed" });
       });
     }
+  });
+
+  it.each(["squash merge", "cherry-pick without a commit"] as const)("says that a %s left conflicts without an operation to abort", async (operation) => {
+    await withConflictRepo(operation === "squash merge" ? "merge" : "cherry-pick", async (repo, request) => {
+      const { snapshotId: expectedSnapshotId } = await ready(repo, request);
+      const head = await repo.oid("HEAD");
+      const result = await repo.service.execute(request.kind === "merge"
+        ? { ...request, mode: "squash", expectedSnapshotId }
+        : { ...request, noCommit: true, expectedSnapshotId } as GitIntegrationExecuteRequest);
+
+      expect((await repo.run(["status", "--porcelain"])).stdout).toBe("UU conflict.txt\n");
+      expect(result).toMatchObject({ exitCode: 1, outcome: "conflicts", operationState: null, previousHeadOid: head, headOid: head });
+      expect(result.message).toContain(`The ${operation} left conflicts in 1 file: conflict.txt.`);
+      expect(result.message).toContain("no operation to continue or abort");
+      expect(result.stderr).toContain(result.message);
+
+      // The advice in the message works.
+      await fs.writeFile(path.join(repo.path, "conflict.txt"), "resolved\n");
+      await repo.run(["add", "conflict.txt"]);
+      expect(await repo.gitService.commitChanges({ repoPath: repo.path, message: "Resolved" })).toMatchObject({ exitCode: 0 });
+      expect((await repo.run(["status", "--porcelain"])).stdout).toBe("");
+    });
   });
 
   it("reports partial multi-commit cherry-pick progress", async () => {

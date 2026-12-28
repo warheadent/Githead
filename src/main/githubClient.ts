@@ -76,6 +76,12 @@ type GitHubAuthStrategy =
   | { kind: "token"; source: "GITHUB_TOKEN" | "GH_TOKEN" | "githubApp" | "gh"; token: string }
   | { kind: "anonymous" };
 
+/** Credentials and the generation they were found in. They travel together, so old credentials are never used under a new generation. */
+interface GitHubAuth {
+  generation: number;
+  strategy: GitHubAuthStrategy;
+}
+
 interface CacheEntry {
   repository: string;
   etag: string;
@@ -104,10 +110,13 @@ export interface DefaultGitHubClientOptions {
 }
 
 export class DefaultGitHubClient implements GitHubClient {
-  private authStrategy: GitHubAuthStrategy | undefined;
-  private authInFlight: Promise<GitHubAuthStrategy> | undefined;
+  /** The credentials of the current generation, once discovered. */
+  private auth: GitHubAuth | undefined;
+  private authInFlight: Promise<GitHubAuth> | undefined;
   private authGeneration = 0;
   private readonly responseCache = new Map<string, CacheEntry>();
+  /** Bumped by every repository invalidation so in-flight reads cannot cache older data. */
+  private readonly repositoryEpochs = new Map<string, number>();
   private readonly inFlight = new Map<string, Promise<GitHubClientResponse<unknown>>>();
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => number;
@@ -145,19 +154,18 @@ export class DefaultGitHubClient implements GitHubClient {
       throw new Error("GitHub POST requests cannot use response caching.");
     }
 
-    const auth = await this.resolveAuthStrategy(request.signal);
+    const auth = await this.resolveAuth(request.signal);
     request.signal?.throwIfAborted();
-    const generation = this.authGeneration;
-    const key = this.createKey(generation, repository, method, path);
+    const key = this.createKey(auth.generation, repository, method, path);
     // A caller-owned signal must not cancel another caller's shared request,
     // or attach a fresh request to one whose previous owner already cancelled.
     if (request.signal || method !== "GET" || this.inFlight.size >= this.maxInFlightRequests) {
-      return this.protectToken(this.performRequest<T>(repository, path, request, auth, generation, false), auth);
+      return this.protectToken(this.performRequest<T>(repository, path, request, auth, false), auth.strategy);
     }
 
     const existing = this.inFlight.get(key);
     if (existing) return existing as Promise<GitHubClientResponse<T>>;
-    const operation = this.protectToken(this.performRequest<T>(repository, path, request, auth, generation, false), auth);
+    const operation = this.protectToken(this.performRequest<T>(repository, path, request, auth, false), auth.strategy);
     this.inFlight.set(key, operation as Promise<GitHubClientResponse<unknown>>);
     void operation.finally(() => this.inFlight.delete(key)).catch(() => undefined);
     return operation;
@@ -186,6 +194,7 @@ export class DefaultGitHubClient implements GitHubClient {
 
   invalidateRepository(repository: GitHubRepository): void {
     const normalized = normalizeRepository(repository);
+    this.repositoryEpochs.set(normalized, this.repositoryEpoch(repository) + 1);
     for (const [key, entry] of this.responseCache) {
       if (entry.repository === normalized) this.responseCache.delete(key);
     }
@@ -196,7 +205,7 @@ export class DefaultGitHubClient implements GitHubClient {
   }
 
   resetAuthentication(): void {
-    this.authStrategy = undefined;
+    this.auth = undefined;
     this.authInFlight = undefined;
     this.authGeneration += 1;
     this.responseCache.clear();
@@ -204,7 +213,15 @@ export class DefaultGitHubClient implements GitHubClient {
 
   async getConnectionStatus(repository: GitHubRepository | null = null, signal?: AbortSignal): Promise<GitHubConnectionStatus> {
     signal?.throwIfAborted();
-    const auth = await this.resolveAuthStrategy(signal);
+    return this.checkConnection(await this.resolveAuth(signal), repository, signal, false);
+  }
+
+  private async checkConnection(
+    { generation, strategy: auth }: GitHubAuth,
+    repository: GitHubRepository | null,
+    signal: AbortSignal | undefined,
+    authRetried: boolean
+  ): Promise<GitHubConnectionStatus> {
     if (auth.kind === "anonymous") {
       return {
         state: "anonymous",
@@ -216,11 +233,11 @@ export class DefaultGitHubClient implements GitHubClient {
       };
     }
     try {
-      const viewer = await this.requestStatusJson<{ login?: string }>("/user", auth.token, false, signal);
+      const viewer = await this.requestStatusJson<{ login?: string }>("/user", auth.token, generation, false, signal);
       const accountLogin = viewer.payload.login?.trim() || null;
       if (repository) {
         try {
-          const access = await this.requestStatusJson(`/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`, auth.token, true, signal);
+          const access = await this.requestStatusJson(`/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`, auth.token, generation, true, signal);
           if (access.status === 404) {
             return {
               state: "unauthorized",
@@ -232,6 +249,7 @@ export class DefaultGitHubClient implements GitHubClient {
             };
           }
         } catch (error) {
+          if (isRejectedCredentials(error)) throw error;
           const failure = connectionFailureFromError(error);
           return {
             state: failure.kind === "rateLimited" ? "rateLimited" : failure.kind === "offline" || failure.kind === "transient" ? "offline" : "unauthorized",
@@ -252,6 +270,10 @@ export class DefaultGitHubClient implements GitHubClient {
         failure: null
       };
     } catch (error) {
+      // The credentials may have expired since they were read, so ask for them again, once.
+      if (!authRetried && isRejectedCredentials(error)) {
+        return this.checkConnection(await this.resolveAuth(signal), repository, signal, true);
+      }
       const failure = connectionFailureFromError(error);
       return {
         state: failure.kind === "rateLimited" ? "rateLimited" : failure.kind === "offline" || failure.kind === "transient" ? "offline" : "unauthorized",
@@ -265,25 +287,32 @@ export class DefaultGitHubClient implements GitHubClient {
   }
 
   /** Discovery is shared, so a caller's signal only stops that caller from waiting. */
-  private resolveAuthStrategy(signal?: AbortSignal): Promise<GitHubAuthStrategy> {
-    const strategy = this.resolveSharedAuthStrategy();
-    return signal ? waitForAbortable(strategy, signal) : strategy;
+  private resolveAuth(signal?: AbortSignal): Promise<GitHubAuth> {
+    const auth = this.resolveSharedAuth();
+    return signal ? waitForAbortable(auth, signal) : auth;
   }
 
-  private async resolveSharedAuthStrategy(): Promise<GitHubAuthStrategy> {
-    if (this.authStrategy) return this.authStrategy;
-    if (this.authInFlight) return this.authInFlight;
-    const generation = this.authGeneration;
-    const inFlight = this.discoverAuthStrategy();
-    this.authInFlight = inFlight;
-    try {
-      const strategy = await inFlight;
-      if (generation !== this.authGeneration) return this.resolveSharedAuthStrategy();
-      this.authStrategy = strategy;
-      return this.authStrategy;
-    } finally {
-      if (this.authInFlight === inFlight) this.authInFlight = undefined;
+  private async resolveSharedAuth(): Promise<GitHubAuth> {
+    while (!this.auth) {
+      const inFlight = this.authInFlight ?? this.startAuthDiscovery();
+      const auth = await inFlight;
+      // Everyone who waited checks this: the credentials may have changed during the discovery.
+      if (auth.generation === this.authGeneration) return auth;
     }
+    return this.auth;
+  }
+
+  private startAuthDiscovery(): Promise<GitHubAuth> {
+    const generation = this.authGeneration;
+    const inFlight = this.discoverAuthStrategy().then((strategy) => {
+      const auth: GitHubAuth = { generation, strategy };
+      if (generation === this.authGeneration) this.auth = auth;
+      return auth;
+    }).finally(() => {
+      if (this.authInFlight === inFlight) this.authInFlight = undefined;
+    });
+    this.authInFlight = inFlight;
+    return inFlight;
   }
 
   private async protectToken<T>(operation: Promise<T>, auth: GitHubAuthStrategy): Promise<T> {
@@ -316,11 +345,13 @@ export class DefaultGitHubClient implements GitHubClient {
     repository: GitHubRepository,
     path: string,
     request: GitHubClientRequest,
-    auth: GitHubAuthStrategy,
-    generation: number,
+    { generation, strategy: auth }: GitHubAuth,
     authRetried: boolean
   ): Promise<GitHubClientResponse<T>> {
     const method = request.method ?? "GET";
+    const epoch = this.repositoryEpoch(repository);
+    // False once the credentials or the repository's data changed after this read began.
+    const canCache = (): boolean => generation === this.authGeneration && epoch === this.repositoryEpoch(repository);
     const cacheEnabled = method === "GET" && request.cache?.mode === "conditional";
     const key = this.createKey(generation, repository, method, path);
     const cached = cacheEnabled ? this.getCacheEntry(key) : undefined;
@@ -350,16 +381,18 @@ export class DefaultGitHubClient implements GitHubClient {
     if (response.status === 401) {
       this.invalidateAuthenticationGeneration(generation);
       if (method === "GET" && !authRetried) {
-        const refreshed = await this.resolveAuthStrategy(request.signal);
+        const refreshed = await this.resolveAuth(request.signal);
         request.signal?.throwIfAborted();
-        return this.protectToken(this.performRequest(repository, path, request, refreshed, this.authGeneration, true), refreshed);
+        return this.protectToken(this.performRequest(repository, path, request, refreshed, true), refreshed.strategy);
       }
     }
 
     if (response.status === 304) {
       if (!cached) throw new Error("GitHub returned 304 without a cached response.");
-      cached.storedAt = this.now();
-      this.touchCacheEntry(key, cached);
+      if (canCache()) {
+        cached.storedAt = this.now();
+        this.touchCacheEntry(key, cached);
+      }
       return { payload: cached.payload as T, status: 304, headers: new Headers(cached.headers), source: "not-modified" };
     }
 
@@ -377,7 +410,7 @@ export class DefaultGitHubClient implements GitHubClient {
 
     if (cacheEnabled) {
       const etag = response.headers.get("etag");
-      if (etag) this.storeCacheEntry(key, repository, etag, payload, response.headers, bodySize(payload));
+      if (etag && canCache()) this.storeCacheEntry(key, repository, etag, payload, response.headers, bodySize(payload));
     }
     return { payload: payload as T, status: response.status, headers: new Headers(response.headers), source: "network" };
   }
@@ -423,13 +456,14 @@ export class DefaultGitHubClient implements GitHubClient {
   }
 
   private invalidateAuthenticationGeneration(generation: number): void {
-    if (generation !== this.authGeneration) return;
-    this.authStrategy = undefined;
-    this.authGeneration += 1;
-    this.responseCache.clear();
+    if (generation === this.authGeneration) this.resetAuthentication();
   }
 
-  private async requestStatusJson<T>(path: string, token: string, allowNotFound = false, signal?: AbortSignal): Promise<{ payload: T; status: number; headers: Headers }> {
+  private repositoryEpoch(repository: GitHubRepository): number {
+    return this.repositoryEpochs.get(normalizeRepository(repository)) ?? 0;
+  }
+
+  private async requestStatusJson<T>(path: string, token: string, generation: number, allowNotFound = false, signal?: AbortSignal): Promise<{ payload: T; status: number; headers: Headers }> {
     const result = await this.fetchJsonWithTimeout(`${GITHUB_API_BASE_URL}${path}`, {
       method: "GET",
       headers: {
@@ -440,6 +474,7 @@ export class DefaultGitHubClient implements GitHubClient {
       }
     }, signal, this.requestTimeoutMs, false);
     const { response } = result;
+    if (response.status === 401) this.invalidateAuthenticationGeneration(generation);
     if (!result.hasPayload) throw new GitHubResponseBodyError(response.status);
     const payload = result.payload as T;
     if (!response.ok && !(allowNotFound && response.status === 404)) {
@@ -607,6 +642,10 @@ function getStatusErrorMessage(status: number, payload: unknown): string {
   if (status === 401) return message || "GitHub authentication is no longer valid.";
   if (status === 403) return message || "GitHub rejected the request because access is not granted.";
   return message || `GitHub connection check failed with status ${status}.`;
+}
+
+function isRejectedCredentials(error: unknown): boolean {
+  return error instanceof GitHubHttpError && error.status === 401;
 }
 
 function connectionFailureFromError(error: unknown): GitHubFailure {

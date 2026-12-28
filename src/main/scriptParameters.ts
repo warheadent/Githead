@@ -173,6 +173,7 @@ function maskPowerShell(text: string): MaskedScript {
   let index = 0;
   while (index < text.length) {
     const char = text[index];
+    const hereStringEnd = char === "@" ? findHereStringEnd(text, index) : null;
     if (char === "<" && text[index + 1] === "#") {
       const close = text.indexOf("#>", index + 2);
       const end = close < 0 ? text.length : close + 2;
@@ -185,6 +186,9 @@ function maskPowerShell(text: string): MaskedScript {
       comments.push({ start: index, end, text: text.slice(index + 1, end).trim(), block: false });
       blank(index, end, false);
       index = end;
+    } else if (hereStringEnd !== null) {
+      blank(index, hereStringEnd, true);
+      index = hereStringEnd;
     } else if (char === "'" || char === "\"") {
       let end = index + 1;
       while (end < text.length) {
@@ -209,6 +213,19 @@ function maskPowerShell(text: string): MaskedScript {
   }
 
   return { masked: masked.join(""), uncommented: uncommented.join(""), comments };
+}
+
+/** Returns the index after the here-string (`@"` or `@'`) that starts at `start`, or null when none does. */
+function findHereStringEnd(text: string, start: number): number | null {
+  const quote = text[start + 1];
+  if (quote !== "\"" && quote !== "'") return null;
+  // Only white space may follow the opening delimiter on its line.
+  let headerEnd = start + 2;
+  while (/[^\S\n]/.test(text[headerEnd] ?? "")) headerEnd += 1;
+  if (text[headerEnd] !== "\n") return null;
+  // The closing delimiter counts only at the start of a line; quotes elsewhere are plain text.
+  const close = text.indexOf(`\n${quote}@`, headerEnd);
+  return close < 0 ? text.length : close + 3;
 }
 
 const OPENERS: Record<string, string> = { "(": ")", "[": "]", "{": "}" };

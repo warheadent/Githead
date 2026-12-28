@@ -40,17 +40,17 @@ export function RepositoryOmnibox(props: RepositoryOmniboxProps) {
   }
 
   const back = () => {
-    if (props.cloneRunning) return;
+    if (props.clone.status === "cloning") return;
     props.onAbandonCheck();
     setSelected(null);
   };
   const changeOpen = (open: boolean) => {
-    if (!open && props.cloneRunning) return;
+    if (!open && props.clone.status === "cloning") return;
     if (!open) props.onAbandonCheck();
     props.onOpenChange(open);
   };
   const openLocal = (path?: string) => {
-    if (props.disabled && !props.cloneCheckRunning) return;
+    if (props.disabled && props.clone.status !== "checking") return;
     changeOpen(false);
     props.onOpenLocal(path);
   };
@@ -68,7 +68,7 @@ export function RepositoryOmnibox(props: RepositoryOmniboxProps) {
       }}
       onInteractOutside={(event) => {
         // A running clone keeps the popover open, so the outside interaction must not count as a dismissal.
-        if (props.cloneRunning) { event.preventDefault(); return; }
+        if (props.clone.status === "cloning") { event.preventDefault(); return; }
         interactedOutsideRef.current = true;
       }}
       {...(returnFocusRef ? {
@@ -85,7 +85,7 @@ export function RepositoryOmnibox(props: RepositoryOmniboxProps) {
       } : {})}
       onEscapeKeyDown={(event) => {
         if (selected) { event.preventDefault(); back(); }
-        else if (props.cloneRunning) event.preventDefault();
+        else if (props.clone.status === "cloning") event.preventDefault();
       }}
       onKeyDown={(event) => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "o") {

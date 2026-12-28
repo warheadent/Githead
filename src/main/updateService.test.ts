@@ -107,6 +107,16 @@ async function createServiceFixture(
   };
 }
 
+async function createDownloadedFixture(resourcesPath: string): Promise<ServiceFixture> {
+  const fixture = await createServiceFixture(resourcesPath, { checkFirst: true });
+  fixture.updater.emit("update-available", { version: "0.1.1" });
+  fixture.updater.downloadUpdate.mockImplementation(async () => {
+    fixture.updater.emit("update-downloaded", { version: "0.1.1" });
+  });
+  await fixture.service.downloadUpdate();
+  return fixture;
+}
+
 async function writeExpectedUpdateConfig(resourcesPath: string): Promise<void> {
   await fs.writeFile(path.join(resourcesPath, "app-update.yml"), EXPECTED_UPDATE_CONFIG, "utf8");
 }
@@ -133,6 +143,14 @@ async function waitForUpdateState(
   }
 
   return service.getState();
+}
+
+/** electron-updater emits "error" and then also rejects with the same error. */
+function failLikeUpdater(updater: FakeUpdater, error: Error): () => Promise<never> {
+  return async () => {
+    updater.emit("error", error);
+    throw error;
+  };
 }
 
 function createDeferred<T>(): Deferred<T> {
@@ -757,18 +775,181 @@ describe("AppUpdateService", () => {
       await fs.writeFile(path.join(dir, "app-update.yml"), Buffer.alloc(123));
       updater.checkForUpdates
         .mockRejectedValueOnce(new Error("null byte is not allowed in input (1:1)\n\n1 | \u0000\n-----^"))
-        .mockResolvedValueOnce(null);
+        .mockImplementationOnce(async () => {
+          updater.emit("update-not-available", { version: "0.1.0" });
+        });
 
       await expect(service.checkForUpdates()).resolves.toMatchObject({
         checked: true,
         state: {
-          status: "checking",
+          status: "up-to-date",
           message: null
         }
       });
       expect(updater.checkForUpdates).toHaveBeenCalledTimes(2);
       expect(updater.updateConfigPath).toBe(path.join(dir, "app-update.yml"));
       await expect(fs.readFile(path.join(dir, "app-update.yml"), "utf8")).resolves.toBe(EXPECTED_UPDATE_CONFIG);
+      service.stop();
+    });
+  });
+
+  it.each(["check", "download"] as const)("reports a failed %s once although the updater both emits and rejects", async (operation) => {
+    const countMetric = vi.fn<OperationalErrorSink["countMetric"]>();
+    configureOperationalErrorReporter({ addBreadcrumb: vi.fn(), captureException: vi.fn(), captureMessage: vi.fn(), countMetric });
+    await withTempDir(async (dir) => {
+      const { service, updater, send } = await createServiceFixture(dir, { checkFirst: true });
+      const fail = failLikeUpdater(updater, new Error("net::ERR_CONNECTION_RESET"));
+      if (operation === "check") {
+        updater.checkForUpdates.mockImplementation(fail);
+        await service.checkForUpdates();
+      } else {
+        updater.emit("update-available", { version: "0.1.1" });
+        await waitForUpdateState(service, (state) => state.releaseNotes?.loading === false);
+        updater.downloadUpdate.mockImplementation(fail);
+        send.mockClear();
+        await service.downloadUpdate();
+      }
+
+      expect(service.getState()).toMatchObject({ status: operation === "check" ? "error" : "available", errorContext: operation, canRetry: true });
+      expect(countMetric.mock.calls.filter(([, attributes]) => attributes.operation === operation)).toHaveLength(1);
+      // The start and the failure, each sent once.
+      expect(send).toHaveBeenCalledTimes(2);
+      service.stop();
+    });
+  });
+
+  it("keeps showing the check while the update configuration is repaired and retried", async () => {
+    await withTempDir(async (dir) => {
+      const { service, updater, send } = await createServiceFixture(dir);
+      await fs.writeFile(path.join(dir, "app-update.yml"), Buffer.alloc(123));
+      updater.checkForUpdates
+        .mockImplementationOnce(failLikeUpdater(updater, new Error("null byte is not allowed in input (1:1)")))
+        .mockImplementationOnce(async () => {
+          updater.emit("update-not-available", { version: "0.1.0" });
+        });
+      send.mockClear();
+
+      await service.checkForUpdates();
+
+      expect(send.mock.calls.map(([, state]) => (state as AppUpdateState).status)).toEqual(["checking", "up-to-date"]);
+      service.stop();
+    });
+  });
+
+  it("keeps a known update downloadable while a background check runs and after it fails", async () => {
+    await withTempDir(async (dir) => {
+      const { service, updater } = await createServiceFixture(dir, {
+        checkFirst: true,
+        releaseNotesFetch: createReleaseNotesFetch({ name: "Githead 0.1.1", body: "Notes" })
+      });
+      updater.emit("update-available", { version: "0.1.1" });
+      await waitForUpdateState(service, (state) => state.releaseNotes?.loading === false);
+      const check = createDeferred<void>();
+      updater.checkForUpdates.mockImplementation(async () => {
+        await check.promise;
+        return failLikeUpdater(updater, new Error("net::ERR_INTERNET_DISCONNECTED"))();
+      });
+
+      const poll = service.checkForUpdates();
+      const known = { status: "available", availableVersion: "0.1.1", errorContext: null, message: null, releaseNotes: { body: "Notes" } };
+      expect(service.getState()).toMatchObject(known);
+      check.resolve();
+      await poll;
+      expect(service.getState()).toMatchObject(known);
+
+      updater.downloadUpdate.mockImplementation(async () => {
+        updater.emit("update-downloaded", { version: "0.1.1" });
+      });
+      await expect(service.downloadUpdate()).resolves.toMatchObject({ accepted: true, completed: true });
+      service.stop();
+    });
+  });
+
+  it.each(["update-available", "update-not-available", "error"])("does not let a background check that ends with %s disturb a download", async (outcome) => {
+    await withTempDir(async (dir) => {
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true });
+      updater.emit("update-available", { version: "0.1.1" });
+      const check = createDeferred<void>();
+      const download = createDeferred<void>();
+      updater.checkForUpdates.mockImplementation(async () => {
+        await check.promise;
+        if (outcome === "error") return failLikeUpdater(updater, new Error("net::ERR_INTERNET_DISCONNECTED"))();
+        updater.emit(outcome, { version: "0.1.2" });
+        return null;
+      });
+      updater.downloadUpdate.mockImplementation(async () => {
+        await download.promise;
+        updater.emit("update-downloaded", { version: "0.1.1" });
+      });
+
+      const poll = service.checkForUpdates();
+      const downloading = service.downloadUpdate();
+      expect(service.getState().status).toBe("downloading");
+      check.resolve();
+      await poll;
+      expect(service.getState()).toMatchObject({ status: "downloading", availableVersion: "0.1.1", errorContext: null });
+      download.resolve();
+      await expect(downloading).resolves.toMatchObject({ accepted: true, completed: true, state: { downloadedVersion: "0.1.1" } });
+      service.stop();
+    });
+  });
+
+  it("loads release notes again when a later check finds the same version", async () => {
+    await withTempDir(async (dir) => {
+      const releaseNotesFetch = vi.fn<NonNullable<AppUpdateServiceOptions["releaseNotesFetch"]>>()
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockImplementation(createReleaseNotesFetch({ name: "Githead 0.1.1", body: "Notes" }));
+      const { service, updater } = await createServiceFixture(dir, { releaseNotesFetch });
+      updater.checkForUpdates.mockImplementation(async () => {
+        updater.emit("update-available", { version: "0.1.1" });
+      });
+
+      await service.checkForUpdates();
+      await waitForUpdateState(service, (state) => state.releaseNotes?.loading === false);
+      expect(service.getState().releaseNotes?.error).toBeTruthy();
+      await service.checkForUpdates();
+      const state = await waitForUpdateState(service, (nextState) => nextState.releaseNotes?.loading === false);
+      expect(state.releaseNotes).toMatchObject({ body: "Notes", error: null });
+
+      await service.checkForUpdates();
+      expect(service.getState().releaseNotes).toBe(state.releaseNotes);
+      expect(releaseNotesFetch).toHaveBeenCalledTimes(2);
+      service.stop();
+    });
+  });
+
+  it("does not stay in the checking state when a check ends without a result", async () => {
+    await withTempDir(async (dir) => {
+      const { service } = await createServiceFixture(dir);
+
+      await expect(service.checkForUpdates()).resolves.toMatchObject({ checked: true, state: { status: "idle" } });
+      service.stop();
+    });
+  });
+
+  it("does not stay in the downloading state when a download ends without a result", async () => {
+    await withTempDir(async (dir) => {
+      const { service, updater } = await createServiceFixture(dir, { checkFirst: true });
+      updater.emit("update-available", { version: "0.1.1" });
+
+      await expect(service.downloadUpdate()).resolves.toMatchObject({
+        accepted: true,
+        completed: false,
+        state: { status: "available", availableVersion: "0.1.1", errorContext: "download", canRetry: true }
+      });
+      service.stop();
+    });
+  });
+
+  it("reports an install that fails after the updater started it, and allows another attempt", async () => {
+    await withTempDir(async (dir) => {
+      const { service, updater } = await createDownloadedFixture(dir);
+      await service.installUpdate();
+      updater.emit("error", new Error("spawn failed"));
+
+      expect(service.getState()).toMatchObject({ status: "downloaded", errorContext: "install", canRetry: true });
+      await expect(service.installUpdate()).resolves.toMatchObject({ accepted: true });
+      expect(updater.quitAndInstall).toHaveBeenCalledTimes(2);
       service.stop();
     });
   });
@@ -853,10 +1034,7 @@ describe("AppUpdateService", () => {
 
   it("keeps a failed install retryable from the downloaded state", async () => {
     await withTempDir(async (dir) => {
-      const { service, updater } = await createServiceFixture(dir, { checkFirst: true });
-      updater.emit("update-downloaded", {
-        version: "0.1.1"
-      });
+      const { service, updater } = await createDownloadedFixture(dir);
       updater.quitAndInstall.mockImplementation(() => {
         throw new Error("install failed");
       });

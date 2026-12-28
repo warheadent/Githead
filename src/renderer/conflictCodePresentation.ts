@@ -1,4 +1,4 @@
-import { getGitConflictMarkerKind } from "../shared/conflictMarkers";
+import { scanGitConflictLines } from "../shared/conflictMarkers";
 import { highlightCode, type HighlightedCode } from "./syntaxHighlighter";
 
 export type ConflictCodeLineKind = "context" | "delete" | "add" | "marker";
@@ -36,25 +36,14 @@ export function createConflictCodeLines({
     baseText === null ? null : splitCodeLines(baseText),
     textLines
   );
-  let conflictSection: "current" | "base" | "incoming" | null = null;
+  const conflictLines = tone === "result" ? scanGitConflictLines(textLines) : null;
 
   return textLines.map((_, index) => {
-    const markerKind = tone === "result" ? getGitConflictMarkerKind(textLines[index] ?? "") : null;
-
-    if (markerKind) {
-      if (markerKind === "current") conflictSection = "current";
-      if (markerKind === "base") conflictSection = "base";
-      if (markerKind === "separator") conflictSection = "incoming";
-      const line = createLine(index, "marker", "!", resolvedHighlightedLines[index]);
-      if (markerKind === "incoming") conflictSection = null;
-      return line;
-    }
-
-    if (tone === "result" && conflictSection) {
-      if (conflictSection === "current") return createLine(index, "delete", "-", resolvedHighlightedLines[index]);
-      if (conflictSection === "incoming") return createLine(index, "add", "+", resolvedHighlightedLines[index]);
-      return createLine(index, "marker", "!", resolvedHighlightedLines[index]);
-    }
+    const conflictLine = conflictLines?.[index];
+    if (conflictLine?.marker) return createLine(index, "marker", "!", resolvedHighlightedLines[index]);
+    if (conflictLine?.section === "current") return createLine(index, "delete", "-", resolvedHighlightedLines[index]);
+    if (conflictLine?.section === "incoming") return createLine(index, "add", "+", resolvedHighlightedLines[index]);
+    if (conflictLine?.section === "base") return createLine(index, "marker", "!", resolvedHighlightedLines[index]);
 
     if (!resolvedChangedLines[index]) return createLine(index, "context", "", resolvedHighlightedLines[index]);
     if (tone === "current") return createLine(index, "delete", "-", resolvedHighlightedLines[index]);

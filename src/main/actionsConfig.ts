@@ -584,46 +584,70 @@ function formatTomlString(value: string): string {
   return JSON.stringify(value);
 }
 
+type TomlScanMode = "outside" | "basic" | "literal" | "multiline-basic" | "multiline-literal";
+
+/**
+ * Whether a TOML file contains a comment, which a structured save would lose.
+ * Text that is not valid TOML counts as having one, because saving is then not safe.
+ */
 function hasTomlComment(text: string): boolean {
-  let quote: "\"" | "'" | null = null;
-  let escaped = false;
+  let mode: TomlScanMode = "outside";
+  let index = 0;
 
-  for (const char of text) {
-    if (quote === "\"") {
-      if (escaped) {
-        escaped = false;
+  while (index < text.length) {
+    const char = text[index];
+
+    if (mode === "outside") {
+      if (char === "#") {
+        return true;
+      }
+
+      if (char === "\"" || char === "'") {
+        const multiline = text.startsWith(char.repeat(3), index);
+        mode = char === "\""
+          ? multiline ? "multiline-basic" : "basic"
+          : multiline ? "multiline-literal" : "literal";
+        index += multiline ? 3 : 1;
         continue;
       }
 
-      if (char === "\\") {
-        escaped = true;
-        continue;
-      }
-
-      if (char === "\"") {
-        quote = null;
-      }
+      index += 1;
       continue;
     }
 
-    if (quote === "'") {
-      if (char === "'") {
-        quote = null;
+    if (char === "\\" && (mode === "basic" || mode === "multiline-basic")) {
+      index += 2;
+      continue;
+    }
+
+    const quote = mode === "basic" || mode === "multiline-basic" ? "\"" : "'";
+    if (mode === "basic" || mode === "literal") {
+      if (char === "\n" || char === "\r") {
+        return true;
       }
+
+      if (char === quote) {
+        mode = "outside";
+      }
+      index += 1;
       continue;
     }
 
-    if (char === "\"" || char === "'") {
-      quote = char;
-      continue;
+    let quotes = 0;
+    while (text[index + quotes] === quote) {
+      quotes += 1;
     }
-
-    if (char === "#") {
+    // The string can end with one or two quotes of its own just before the closing delimiter.
+    if (quotes > 5) {
       return true;
     }
+    if (quotes >= 3) {
+      mode = "outside";
+    }
+    index += Math.max(quotes, 1);
   }
 
-  return false;
+  return mode !== "outside";
 }
 
 async function readTextFileIfExists(filePath: string): Promise<string | null> {

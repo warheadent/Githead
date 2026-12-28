@@ -7,7 +7,10 @@ import type { GitPullRecovery, GitPullRecoveryAction } from "../shared/types";
 export interface PullRecoveryDialogProps {
   recovery: GitPullRecovery | null;
   open: boolean;
+  /** The recovery itself is running. */
   busy: boolean;
+  /** Any operation is running, so the recovery cannot start. */
+  blocked: boolean;
   error: string;
   onOpenChange: (open: boolean) => void;
   onAction: (action: GitPullRecoveryAction) => void;
@@ -17,10 +20,17 @@ export interface PullRecoveryDialogProps {
   onCancel: () => void;
 }
 
+const WORKING_FILES_LABELS: Record<GitPullRecovery["workingFiles"], string> = {
+  clean: "Clean",
+  changed: "Changes present",
+  unknown: "Could not be checked"
+};
+
 export function PullRecoveryDialog({
   recovery,
   open,
   busy,
+  blocked,
   error,
   onOpenChange,
   onAction,
@@ -31,8 +41,8 @@ export function PullRecoveryDialog({
 }: PullRecoveryDialogProps): ReactNode {
   const localCommitLabel = `${recovery?.localCommitCount ?? 0} local ${recovery?.localCommitCount === 1 ? "commit" : "commits"}`;
   const isConflict = recovery?.phase === "rebase-conflicts";
-  const canReapply = Boolean(recovery?.canReapply && recovery.localCommitCount > 0 && !recovery.hasWorkingChanges);
-  const canMatch = Boolean(recovery && !recovery.hasWorkingChanges);
+  const canReapply = Boolean(recovery?.canReapply && recovery.localCommitCount > 0 && recovery.workingFiles === "clean");
+  const canMatch = recovery?.workingFiles === "clean";
 
   return (
     <Dialog open={open && Boolean(recovery)} onOpenChange={(nextOpen) => { if (!busy) onOpenChange(nextOpen); }}>
@@ -60,7 +70,7 @@ export function PullRecoveryDialog({
                 <dt className="text-muted-foreground">Local work</dt>
                 <dd>{localCommitLabel}</dd>
                 <dt className="text-muted-foreground">Working files</dt>
-                <dd>{recovery.hasWorkingChanges ? "Changes present" : "Clean"}</dd>
+                <dd>{WORKING_FILES_LABELS[recovery.workingFiles]}</dd>
               </dl>
             </div>
 
@@ -72,10 +82,10 @@ export function PullRecoveryDialog({
                   <GitCompareArrows />Open Changes
                 </Button>
                 <div className="grid grid-cols-2 gap-2">
-                  <Button type="button" variant="outline" onClick={() => onAction("abort")} disabled={busy}>
+                  <Button type="button" variant="outline" onClick={() => onAction("abort")} disabled={blocked}>
                     <RotateCcw />Abort and restore
                   </Button>
-                  <Button type="button" onClick={() => onAction("continue")} disabled={busy}>
+                  <Button type="button" onClick={() => onAction("continue")} disabled={blocked}>
                     {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
                     Continue after resolution
                   </Button>
@@ -83,18 +93,20 @@ export function PullRecoveryDialog({
               </div>
             ) : (
               <div className="grid gap-2">
-                {recovery.hasWorkingChanges ? (
+                {recovery.workingFiles !== "clean" ? (
                   <p className="dialog-notice" data-tone="warning" role="status">
                     <AlertTriangle aria-hidden="true" />
-                    <span>Commit or stash working-file changes before recovery. Githead will not discard them.</span>
+                    <span>{recovery.workingFiles === "changed"
+                      ? "Commit or stash working-file changes before recovery. Githead will not discard them."
+                      : "Git could not check the working files for changes, so recovery is not available. Fix the problem that \"git status\" reports, then reopen this dialog."}</span>
                   </p>
                 ) : null}
-                <Button type="button" onClick={() => onAction(recovery.localCommitCount > 0 ? "reapply" : "match")} disabled={busy || (recovery.localCommitCount > 0 ? !canReapply : !canMatch)} className="justify-start">
+                <Button type="button" onClick={() => onAction(recovery.localCommitCount > 0 ? "reapply" : "match")} disabled={blocked || (recovery.localCommitCount > 0 ? !canReapply : !canMatch)} className="justify-start">
                   {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
                   {recovery.localCommitCount > 0 ? `Reapply my ${localCommitLabel}` : "Match the remote branch"}
                 </Button>
                 {recovery.localCommitCount > 0 ? (
-                  <Button type="button" variant="outline" onClick={() => onAction("match")} disabled={busy || !canMatch} className="justify-start">
+                  <Button type="button" variant="outline" onClick={() => onAction("match")} disabled={blocked || !canMatch} className="justify-start">
                     <RotateCcw />Match the remote branch
                   </Button>
                 ) : null}

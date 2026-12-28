@@ -211,6 +211,48 @@ describe("actionsConfig", () => {
     });
   });
 
+  it.each([
+    ["a quote in a multi-line string", 'command = """\necho 5" disk\n"""'],
+    ["an apostrophe in a multi-line literal string", "command = '''\necho don't\n'''"],
+    ["an escaped delimiter in a multi-line string", 'command = """\necho \\""" done\n"""'],
+    ["one extra quote before the closing delimiter", 'command = """echo "disk""""'],
+    ["two extra quotes before the closing delimiter", "command = '''echo 'a' ''b'''''"],
+    ["an escaped backslash before a closing quote", 'command = "dir C:\\\\"'],
+    ["a backslash at the end of a literal string", "command = 'dir C:\\'"],
+    ["empty strings", "command = \"echo\"\ndescription = ''"]
+  ])("keeps a comment that follows %s", async (_name, command) => {
+    const repoRoot = await createTempRepoRoot();
+    const filePath = path.join(repoRoot, ".githead", "actions.toml");
+    const action = `[[actions]]\nname = "Build"\n${command}\nshell = "bash"\n`;
+    await fs.mkdir(path.dirname(filePath));
+    await fs.writeFile(filePath, action, "utf8");
+    // Without a comment the file parses and can be edited.
+    await expect(readActionsConfig(repoRoot)).resolves.toMatchObject({ shared: { error: "", writable: true } });
+
+    const commented = `${action}# keep this comment\n`;
+    await fs.writeFile(filePath, commented, "utf8");
+    await expect(readActionsConfig(repoRoot)).resolves.toMatchObject({ shared: { error: "", writable: false } });
+    await expect(saveActionsConfigFile(repoRoot, {
+      repoPath: repoRoot,
+      target: "shared",
+      actions: [{ name: "Build", description: "", command: "make", shell: "bash" }]
+    })).resolves.toMatchObject({ exitCode: -1 });
+    await expect(fs.readFile(filePath, "utf8")).resolves.toBe(commented);
+  });
+
+  it("does not mistake a # inside any kind of string for a comment", async () => {
+    const repoRoot = await createTempRepoRoot();
+    await fs.mkdir(path.join(repoRoot, ".githead"));
+    await fs.writeFile(path.join(repoRoot, ".githead", "actions.toml"), [
+      ["Basic", '"echo \\" # a"'],
+      ["Literal", "'echo # b'"],
+      ["Lines", '"""\n# c "" \\"""\n"""'],
+      ["Literal lines", "'''\n# d ''\n'''"]
+    ].map(([name, command]) => `[[actions]]\nname = "${name}"\ncommand = ${command}\nshell = "bash"\n`).join("\n"), "utf8");
+
+    await expect(readActionsConfig(repoRoot)).resolves.toMatchObject({ shared: { error: "", writable: true } });
+  });
+
   it("blocks structured saves for commented or unknown-field files", async () => {
     const repoRoot = await createTempRepoRoot();
     const githeadDir = path.join(repoRoot, ".githead");

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { CircleAlert, Download, FolderOpen, GitBranch as GitBranchIcon, GitFork, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -8,30 +8,43 @@ import { Segmented } from "@/components/ui/segmented";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 import { ReferencePicker } from "./ReferencePicker";
 import { MotionCollapse } from "./motion";
+import type { OperationCancellation } from "./rendererOperation";
 import type { GitBranch, GitRemoteBranch, GitWorktree, GitWorktreeCreateDraft, GitWorktreeRemovalCheck, RepositoryGroup } from "../shared/types";
 
-export function WorktreeCreateDialog({ open, group, branches, remoteBranches, busy, cancelling = false, cancelError = "", onCancel, onOpenChange, onChooseParent, onCreate }: {
+export type WorktreeCreateResult =
+  | { status: "created" }
+  | { status: "cancelled" | "failed"; message: string };
+
+export type WorktreeRemoval =
+  | { status: "checking"; target: GitWorktree }
+  | { status: "decided"; target: GitWorktree; check: GitWorktreeRemovalCheck };
+
+export function WorktreeCreateDialog({ open, group, branches, remoteBranches, creating, blocked, cancellation, onOpenChange, onChooseParent, onCreate }: {
   open: boolean;
   group: RepositoryGroup | null;
   branches: GitBranch[];
   remoteBranches: GitRemoteBranch[];
-  busy: boolean;
-  cancelling?: boolean;
-  cancelError?: string;
-  onCancel: () => void;
+  /** This dialog's own operation is running. */
+  creating: boolean;
+  /** Any operation is running, so a worktree cannot be created yet. */
+  blocked: boolean;
+  cancellation: OperationCancellation;
+  /** Also cancels the operation while `creating`. */
   onOpenChange: (open: boolean) => void;
   onChooseParent: (defaultPath: string) => Promise<string | null>;
-  onCreate: (request: GitWorktreeCreateDraft) => Promise<string | null>;
+  onCreate: (request: GitWorktreeCreateDraft) => Promise<WorktreeCreateResult>;
 }): ReactNode {
   const [mode, setMode] = useState<"new-branch" | "existing-branch">("new-branch");
   const [branchName, setBranchName] = useState("");
   const [startPoint, setStartPoint] = useState("HEAD");
   const [destinationPath, setDestinationPath] = useState("");
   const [destinationEdited, setDestinationEdited] = useState(false);
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [phase, setPhase] = useState<WorktreeCreatePhase>(EDITING_WORKTREE);
   const [progress, setProgress] = useState("");
-  const active = saving || busy;
+  const submissionRef = useRef(0);
+  const active = creating || phase.status === "submitting";
+  const cancelling = cancellation.cancelStatus === "canceling";
+  const problem = phase.status === "editing" ? phase.problem : null;
   const mainPath = group?.worktrees.find((worktree) => worktree.isMain && !worktree.isBare)?.path ?? group?.anchorPath ?? "";
   const existingBranches = useMemo(() => branches.filter((branch) => !branch.worktreePath), [branches]);
   const effectiveBranch = mode === "existing-branch" ? branchName : branchName.trim();
@@ -43,8 +56,8 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
     setStartPoint("HEAD");
     setDestinationPath("");
     setDestinationEdited(false);
-    setError("");
-    setSaving(false);
+    submissionRef.current += 1;
+    setPhase(EDITING_WORKTREE);
     setProgress("");
   }, [open, group?.id]);
 
@@ -65,25 +78,25 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
 
   const submit = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    if (saving || busy) return;
+    if (active || blocked) return;
+    const fail = (message: string): void => setPhase({ status: "editing", problem: { status: "failed", message } });
     const name = branchName.trim();
-    if (!name) return setError(mode === "existing-branch" ? "Select a branch." : "Enter a branch name.");
-    if (!destinationPath.trim()) return setError("Enter a destination path.");
-    setSaving(true);
-    setError("");
+    if (!name) return fail(mode === "existing-branch" ? "Select a branch." : "Enter a branch name.");
+    if (!destinationPath.trim()) return fail("Enter a destination path.");
+    const submission = ++submissionRef.current;
+    setPhase({ status: "submitting" });
     setProgress("");
     const track = remoteBranches.some((branch) => branch.name === startPoint);
     const request: GitWorktreeCreateDraft = mode === "existing-branch"
       ? { mode, branchName: name, destinationPath: destinationPath.trim() }
       : { mode, branchName: name, destinationPath: destinationPath.trim(), startPoint, track };
+    let result: WorktreeCreateResult;
     try {
-      const nextError = await onCreate(request);
-      if (nextError) setError(nextError);
+      result = await onCreate(request);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to create worktree.");
-    } finally {
-      setSaving(false);
+      result = { status: "failed", message: cause instanceof Error ? cause.message : "Unable to create worktree." };
     }
+    if (submissionRef.current === submission) setPhase({ status: "editing", problem: result.status === "created" ? null : result });
   };
 
   const chooseParent = async (): Promise<void> => {
@@ -109,8 +122,8 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
               className="grid w-full grid-cols-2"
               value={mode}
               options={[
-                { value: "new-branch", label: "New branch", disabled: saving || busy },
-                { value: "existing-branch", label: "Existing branch", disabled: saving || busy }
+                { value: "new-branch", label: "New branch", disabled: active },
+                { value: "existing-branch", label: "Existing branch", disabled: active }
               ]}
               onChange={(nextMode) => {
                 setMode(nextMode);
@@ -124,20 +137,20 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
                 <ExistingBranchPicker
                   value={branchName}
                   branches={existingBranches}
-                  disabled={saving || busy}
+                  disabled={active}
                   onValueChange={(value) => { setBranchName(value); setDestinationEdited(false); }}
                 />
-              ) : <Input id="worktree-branch" value={branchName} onChange={(event) => { setBranchName(event.target.value); if (!destinationEdited) setDestinationEdited(false); }} placeholder="feature/worktrees" disabled={saving || busy} autoFocus />}
+              ) : <Input id="worktree-branch" value={branchName} onChange={(event) => { setBranchName(event.target.value); if (!destinationEdited) setDestinationEdited(false); }} placeholder="feature/worktrees" disabled={active} autoFocus />}
             </div>
             {mode === "new-branch" ? (
               <div className="grid gap-2">
                 <Label htmlFor="worktree-start">Start from</Label>
-                <StartPointPicker value={startPoint} branches={branches} remoteBranches={remoteBranches} disabled={saving || busy} onValueChange={setStartPoint} />
+                <StartPointPicker value={startPoint} branches={branches} remoteBranches={remoteBranches} disabled={active} onValueChange={setStartPoint} />
               </div>
             ) : null}
             <div className="grid gap-2">
               <Label htmlFor="worktree-destination">Destination</Label>
-              <div className="flex gap-2"><Input id="worktree-destination" value={destinationPath} onChange={(event) => { setDestinationPath(event.target.value); setDestinationEdited(true); }} disabled={saving || busy} /><Button type="button" variant="outline" size="icon" onClick={() => { void chooseParent(); }} disabled={saving || busy} aria-label="Choose worktree parent"><FolderOpen /></Button></div>
+              <div className="flex gap-2"><Input id="worktree-destination" value={destinationPath} onChange={(event) => { setDestinationPath(event.target.value); setDestinationEdited(true); }} disabled={active} /><Button type="button" variant="outline" size="icon" onClick={() => { void chooseParent(); }} disabled={active} aria-label="Choose worktree parent"><FolderOpen /></Button></div>
             </div>
             <p className="text-xs text-muted-foreground">Githead opens the new worktree when creation is complete.</p>
             {active ? <div className="dialog-notice" data-tone="neutral" role="status" aria-live="polite">
@@ -145,24 +158,30 @@ export function WorktreeCreateDialog({ open, group, branches, remoteBranches, bu
               <p className="break-words text-sm text-muted-foreground">{cancelling ? "Waiting for Git to stop. Keep this dialog open." : progress || "Preparing the branch and checking out files."}</p>
               {!cancelling ? <p className="text-xs text-muted-foreground">Large repositories can take several minutes. You can cancel at any time.</p> : null}
             </div> : null}
-            {error && !active ? <div className="dialog-notice" data-tone="danger" role="alert">
+            {problem && !active ? <div className="dialog-notice" data-tone="danger" role="alert">
               <CircleAlert aria-hidden="true" />
               <div className="grid min-w-0 gap-2">
-                <p className="dialog-notice-title">{error.includes("Worktree creation was cancelled.") ? "Worktree creation cancelled" : "Unable to create worktree"}</p>
-                <p className="max-h-24 overflow-y-auto break-words text-muted-foreground">{summarizeWorktreeError(error)}</p>
-                <details className="min-w-0 text-xs"><summary className="cursor-pointer text-muted-foreground">Show details</summary><pre className="dialog-code-block mt-2 max-h-36 overflow-auto whitespace-pre-wrap">{error.slice(-16_384)}</pre></details>
+                <p className="dialog-notice-title">{problem.status === "cancelled" ? "Worktree creation cancelled" : "Unable to create worktree"}</p>
+                <p className="max-h-24 overflow-y-auto break-words text-muted-foreground">{summarizeWorktreeError(problem.message)}</p>
+                <details className="min-w-0 text-xs"><summary className="cursor-pointer text-muted-foreground">Show details</summary><pre className="dialog-code-block mt-2 max-h-36 overflow-auto whitespace-pre-wrap">{problem.message.slice(-16_384)}</pre></details>
               </div>
             </div> : null}
-            <MotionCollapse present={Boolean(cancelError)}>
-              <p className="dialog-error" role="alert">{cancelError}</p>
+            <MotionCollapse present={Boolean(cancellation.cancelError)}>
+              <p className="dialog-error" role="alert">{cancellation.cancelError}</p>
             </MotionCollapse>
           </div>
-          <DialogFooter className="shrink-0 border-t pt-4"><Button type="button" variant="outline" disabled={cancelling} onClick={() => { if (active) onCancel(); else onOpenChange(false); }}>{cancelling ? "Cancelling..." : active ? "Cancel operation" : "Cancel"}</Button><Button type="submit" disabled={active || !effectiveBranch || !destinationPath.trim()}>{active ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <GitFork />}{active ? "Creating worktree..." : "Create worktree"}</Button></DialogFooter>
+          <DialogFooter className="shrink-0 border-t pt-4"><Button type="button" variant="outline" disabled={cancelling} onClick={() => onOpenChange(false)}>{cancelling ? "Cancelling..." : active ? "Cancel operation" : "Cancel"}</Button><Button type="submit" disabled={active || blocked || !effectiveBranch || !destinationPath.trim()}>{active ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <GitFork />}{active ? "Creating worktree..." : "Create worktree"}</Button></DialogFooter>
         </form>
       </DialogContent>
     </Dialog>
   );
 }
+
+type WorktreeCreatePhase =
+  | { status: "submitting" }
+  | { status: "editing"; problem: Exclude<WorktreeCreateResult, { status: "created" }> | null };
+
+const EDITING_WORKTREE: WorktreeCreatePhase = { status: "editing", problem: null };
 
 // These pickers build their options themselves because App keeps the dialog mounted while it is closed.
 // Dialog content renders only while the dialog is open or closing, so a closed dialog does no per-branch work.
@@ -216,14 +235,19 @@ function StartPointPicker({ value, branches, remoteBranches, disabled, onValueCh
   );
 }
 
-export function WorktreeRemoveDialog({ target, check, checking, busy, onClose, onRemove }: {
-  target: GitWorktree | null;
-  check: GitWorktreeRemovalCheck | null;
-  checking: boolean;
-  busy: boolean;
+export function WorktreeRemoveDialog({ removal, removing, blocked, onClose, onRemove }: {
+  removal: WorktreeRemoval | null;
+  /** This dialog's own operation is running. */
+  removing: boolean;
+  /** Any operation is running, so the worktree cannot be removed yet. */
+  blocked: boolean;
+  /** Also cancels the operation while `removing`. */
   onClose: () => void;
   onRemove: () => void;
 }): ReactNode {
+  const target = removal?.target ?? null;
+  const checking = removal?.status === "checking";
+  const check = removal?.status === "decided" ? removal.check : null;
   const [forceRemovalCountdown, setForceRemovalCountdown] = useState({ worktreePath: "", secondsRemaining: 3 });
 
   useEffect(() => {
@@ -247,7 +271,7 @@ export function WorktreeRemoveDialog({ target, check, checking, busy, onClose, o
   const forceRemovalArmed = secondsRemaining === 0;
   const canRemove = Boolean(check?.canRemove || (check?.canForceRemove && forceRemovalArmed));
   const removeLabel = check?.canForceRemove && !forceRemovalArmed ? `Remove worktree (${secondsRemaining})` : "Remove worktree";
-  return <Dialog open={Boolean(target)} onOpenChange={(open) => { if (!open) onClose(); }}><DialogContent aria-busy={busy}><DialogHeader><DialogTitle>Remove worktree?</DialogTitle><DialogDescription>This deletes the worktree folder from your computer. Its branch and committed changes remain in the repository.</DialogDescription></DialogHeader><div className="grid gap-1 rounded-lg border bg-surface p-3"><p className="font-medium">{target?.branch ?? "Detached worktree"}</p><p className="selectable-text break-all text-xs text-muted-foreground">{target?.path}</p></div>{checking ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Checking worktree…</p> : check?.reason ? <div className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><div className="grid gap-1"><p>{check.reason}</p>{check.canForceRemove && forceRemovalArmed ? <p>Removing it will permanently discard those files.</p> : null}</div></div> : <p className="text-sm text-muted-foreground">This worktree is clean and can be removed safely.</p>}<DialogFooter><Button type="button" variant="outline" onClick={onClose}>{busy ? "Cancel operation" : "Cancel"}</Button><Button type="button" variant="destructive" onClick={onRemove} disabled={busy || checking || !canRemove}>{busy ? <Loader2 className="animate-spin" /> : <Trash2 />}{removeLabel}</Button></DialogFooter></DialogContent></Dialog>;
+  return <Dialog open={Boolean(target)} onOpenChange={(open) => { if (!open) onClose(); }}><DialogContent aria-busy={removing}><DialogHeader><DialogTitle>Remove worktree?</DialogTitle><DialogDescription>This deletes the worktree folder from your computer. Its branch and committed changes remain in the repository.</DialogDescription></DialogHeader><div className="grid gap-1 rounded-lg border bg-surface p-3"><p className="font-medium">{target?.branch ?? "Detached worktree"}</p><p className="selectable-text break-all text-xs text-muted-foreground">{target?.path}</p></div>{checking ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Checking worktree…</p> : check?.reason ? <div className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><div className="grid gap-1"><p>{check.reason}</p>{check.canForceRemove && forceRemovalArmed ? <p>Removing it will permanently discard those files.</p> : null}</div></div> : check?.canRemove ? <p className="text-sm text-muted-foreground">This worktree is clean and can be removed safely.</p> : null}<DialogFooter><Button type="button" variant="outline" onClick={onClose}>{removing ? "Cancel operation" : "Cancel"}</Button><Button type="button" variant="destructive" onClick={onRemove} disabled={blocked || checking || !canRemove}>{removing ? <Loader2 className="animate-spin" /> : <Trash2 />}{removeLabel}</Button></DialogFooter></DialogContent></Dialog>;
 }
 
 function suggestWorktreePath(mainPath: string, branchName: string): string {
@@ -269,7 +293,7 @@ function getPathLeaf(value: string): string {
 
 function summarizeWorktreeError(error: string): string {
   const lines = error.split(/[\r\n]/).map((line) => line.trim()).filter(Boolean);
-  return lines.findLast((line) => /^(fatal:|error:|Worktree creation was cancelled\.)/i.test(line))
+  return lines.findLast((line) => /^(fatal:|error:)/i.test(line))
     ?? lines.at(-1)?.slice(-500)
     ?? "Git could not complete the operation. See details for more information.";
 }

@@ -15,8 +15,9 @@ import type {
   GitRebasePreview,
   GitRepositoryOperationState
 } from "../shared/types";
+import { gitOperationName } from "../shared/gitOperationName";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
-import { GitOperationRecoveryService } from "./gitOperationRecovery";
+import { GitOperationRecoveryService, parseOperationStatus } from "./gitOperationRecovery";
 import { LOCAL_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 
 const OID_PATTERN = /^[0-9a-fA-F]{7,64}$/;
@@ -138,7 +139,7 @@ export class GitIntegrationService {
         stdout: result.stdout,
         stderr,
         outcome: "active",
-        message: operation.hasConflicts
+        message: operation.phase === "conflicts"
           ? `${operation.summary} The operation was preserved for recovery.`
           : `${operation.summary} Use the recovery controls to continue or abort.`,
         previousHeadOid: context.headOid,
@@ -151,6 +152,18 @@ export class GitIntegrationService {
     }
 
     if (result.exitCode !== 0) {
+      // The working tree was clean before, so these conflicts come from this operation.
+      const { conflictedPaths } = parseOperationStatus(fresh.statusText);
+      if (conflictedPaths.length > 0) {
+        const message = formatLeftoverConflictMessage(request, conflictedPaths);
+        return {
+          ...failure(request, message, "conflicts", fresh.headOid),
+          exitCode: result.exitCode,
+          stdout: result.stdout,
+          stderr: [stderr.trim(), message].filter(Boolean).join("\n"),
+          previousHeadOid: context.headOid
+        };
+      }
       return {
         ...failure(request, stderr.trim() || "Git could not complete the operation.", "failed", fresh.headOid),
         exitCode: result.exitCode,
@@ -687,7 +700,7 @@ function commonBlockingReasons(snapshot: RepositorySnapshot, requireBranch: bool
   const reasons: string[] = [];
   if (requireBranch && !snapshot.branch) reasons.push("Check out a local branch first; merge and rebase are unavailable in detached HEAD state.");
   if (!snapshot.headOid) reasons.push("The repository does not have a commit at HEAD yet.");
-  if (snapshot.operation) reasons.push(`Finish or abort the active ${snapshot.operation.kind} before starting another integration operation.`);
+  if (snapshot.operation) reasons.push(`Finish or abort the active ${gitOperationName(snapshot.operation.kind)} before starting another integration operation.`);
   if (!isClean(snapshot.statusText)) reasons.push("Commit or stash staged and unstaged changes before continuing. Githead will not stash them automatically.");
   return reasons;
 }
@@ -737,6 +750,18 @@ function formatContainedCommitMessage(commitOids: string[]): string {
     return `Commit ${commitOids[0]!.slice(0, 7)} is already contained in the current branch.`;
   }
   return `${commitOids.length} selected commits are already contained in the current branch.`;
+}
+
+/** Git keeps no merge or cherry-pick state for a squash merge or for one commit picked without committing. */
+function formatLeftoverConflictMessage(request: GitIntegrationExecuteRequest, conflictedPaths: string[]): string {
+  const operation = request.kind === "merge" && request.mode === "squash"
+    ? "squash merge"
+    : request.kind === "cherry-pick" && request.noCommit ? "cherry-pick without a commit" : request.kind;
+  const shown = conflictedPaths.slice(0, 5).join(", ");
+  const files = conflictedPaths.length === 1 ? "1 file" : `${conflictedPaths.length} files`;
+  const list = conflictedPaths.length > 5 ? `${shown}, and ${conflictedPaths.length - 5} more` : shown;
+  return `The ${operation} left conflicts in ${files}: ${list}. They are in your working tree, and there is no operation to continue or abort. `
+    + "Resolve them in an editor, stage the files, and then commit. To drop the changes instead, hard reset the branch to its current commit.";
 }
 
 function commandFor(request: GitIntegrationExecuteRequest, context: ExecutionContext): string[] {

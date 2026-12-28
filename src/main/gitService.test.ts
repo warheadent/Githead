@@ -485,6 +485,33 @@ interface RealRecoveryFixture {
   run(args: string[]): Promise<ProcessResult>;
 }
 
+/** The reads that decide whether the branch `feature/recovery` still needs its pull recovery. */
+/** What a commit reads first: the branch, HEAD and the staged files. */
+function commitTargetReads(): ProcessResult[] {
+  return [ok("refs/heads/main\n"), ok(`${oid}\n`), ok("tree\n")];
+}
+
+function pullRecoveryReads({ oldUpstream, newUpstream, head, headHasNewUpstream = false }: {
+  oldUpstream: string;
+  newUpstream: string;
+  head: string;
+  headHasNewUpstream?: boolean;
+}): ProcessResult[] {
+  const notAncestor: ProcessResult = { exitCode: 1, stdout: "", stderr: "" };
+  return [
+    ok(`${oldUpstream}\n`),
+    ok(`origin/feature/recovery\0refs/remotes/origin/feature/recovery\0${head}\n`),
+    ok(`${newUpstream}\n`),
+    ok(`${"2".repeat(40)}\n`),
+    ok(),
+    ok("feature/recovery\n"),
+    notAncestor,
+    headHasNewUpstream ? notAncestor : ok(),
+    headHasNewUpstream ? ok() : notAncestor,
+    ok("2\n")
+  ];
+}
+
 async function createRealRecoveryFixture(
   dir: string,
   branchName: string,
@@ -824,7 +851,6 @@ describe("GitService", () => {
     const oldUpstream = "1".repeat(40);
     const newUpstream = "3".repeat(40);
     const head = "2".repeat(40);
-    const notAncestor: ProcessResult = { exitCode: 1, stdout: "", stderr: "" };
     const runner = new FakeRunner([
       ok("true\n"),
       ok("feature/recovery\n"),
@@ -833,16 +859,7 @@ describe("GitService", () => {
       ok(),
       ok(),
       failure("fatal: Not possible to fast-forward, aborting."),
-      ok(`${oldUpstream}\n`),
-      ok(`origin/feature/recovery\0${newUpstream}\n`),
-      notAncestor,
-      ok(`${head}\n`),
-      ok(),
-      ok("2\n"),
-      notAncestor,
-      ok(),
-      ok("feature/recovery\n"),
-      ok(`${head}\n`)
+      ...pullRecoveryReads({ oldUpstream, newUpstream, head })
     ]);
     const service = new GitService(runner);
 
@@ -856,7 +873,7 @@ describe("GitService", () => {
       newUpstreamOid: newUpstream,
       originalHeadOid: head,
       localCommitCount: 2,
-      hasWorkingChanges: false,
+      workingFiles: "clean",
       canReapply: true,
       phase: "ready"
     });
@@ -867,29 +884,25 @@ describe("GitService", () => {
     const oldUpstream = "1".repeat(40);
     const newUpstream = "3".repeat(40);
     const head = "2".repeat(40);
-    const notFound: ProcessResult = { exitCode: 1, stdout: "", stderr: "" };
     const runner = new FakeRunner([
       ok("true\n"),
       ok("feature/recovery\n"),
-      ok(`${oldUpstream}\n`),
-      ok(`origin/feature/recovery\0${newUpstream}\n`),
-      notFound,
-      ok(`${head}\n`),
-      ok(),
-      ok("2\n"),
-      notFound,
-      ok(),
+      ...pullRecoveryReads({ oldUpstream, newUpstream, head }),
+      ok("true\n"),
       ok("feature/recovery\n"),
-      ok(`${head}\n`),
+      ...pullRecoveryReads({ oldUpstream, newUpstream, head }),
       ok("feature/recovery\n"),
-      ok(`${head}\n`),
+      ok("D:\\Repo\n"),
+      ok(),
       ok(),
       ok("Successfully rebased.\n"),
+      ...pullRecoveryReads({ oldUpstream, newUpstream, head: "4".repeat(40), headHasNewUpstream: true }),
       ok(),
       ok()
     ]);
     const service = new GitService(runner);
 
+    await service.getPullRecovery("D:\\Repo");
     const result = await service.resolvePullRecovery({
       repoPath: "D:\\Repo",
       branchName: "feature/recovery",
@@ -902,9 +915,10 @@ describe("GitService", () => {
       recovery: null,
       recoveryRef: "refs/githead/recovery/feature/recovery"
     });
-    expect(runner.calls.map((call) => call.args)).toContainEqual([
-      "-C", "D:\\Repo", "update-ref", "refs/githead/recovery/feature/recovery", head
-    ]);
+    expect(runner.calls).toContainEqual(expect.objectContaining({
+      args: ["-C", "D:\\Repo", "update-ref", "--stdin"],
+      options: expect.objectContaining({ stdin: `verify HEAD ${head}\nupdate refs/githead/recovery/feature/recovery ${head}\n` })
+    }));
     expect(runner.calls.map((call) => call.args)).toContainEqual([
       "-C", "D:\\Repo", "rebase", "--onto", newUpstream, oldUpstream, "feature/recovery"
     ]);
@@ -3361,7 +3375,9 @@ describe("GitService", () => {
   ] as const)("resets the current branch to a commit with %s mode", async (mode, flag) => {
     const runner = new FakeRunner([
       ok("true\n"),
-      ok()
+      ok(),
+      ok("main\n"),
+      failure("fatal: 'refs/githead/pull-base/main' - not a valid ref")
     ]);
     const service = new GitService(runner);
 
@@ -3372,7 +3388,7 @@ describe("GitService", () => {
     });
 
     expect(result.exitCode).toBe(0);
-    expect(runner.calls.at(-1)?.args).toEqual([
+    expect(runner.calls[1]?.args).toEqual([
       "-C",
       "D:\\Repo",
       "reset",
@@ -3627,6 +3643,7 @@ describe("GitService", () => {
   it("commits with the commit message supplied on stdin", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
+      ...commitTargetReads(),
       ok("[main abc123] subject\n")
     ]);
     const service = new GitService(runner);
@@ -3661,6 +3678,7 @@ describe("GitService", () => {
       ok(indexEntry("src/a.ts") + indexEntry("src/a.test.ts")),
       ok(),
       ok("true\n"),
+      ...commitTargetReads(),
       ok("[main abc123] focused change\n")
     ]);
     const service = new GitService(runner);
@@ -3706,7 +3724,9 @@ describe("GitService", () => {
       ok(),
       ok(),
       ok("true\n"),
+      ...commitTargetReads(),
       failure("fatal: cannot lock ref"),
+      ok(`${oid}\n`),
       ok("true\n"),
       ok(`${oid}\n`),
       ok()
@@ -3743,6 +3763,7 @@ describe("GitService", () => {
       ok(),
       ok(),
       ok("true\n"),
+      ...commitTargetReads(),
       ok("[main abc123] update logo\n")
     ]);
     const service = new GitService(runner);
@@ -3842,12 +3863,14 @@ describe("GitService", () => {
   it("marks missing author identity commit failures", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
+      ...commitTargetReads(),
       failure([
         "Author identity unknown",
         "",
         "*** Please tell me who you are.",
         "fatal: unable to auto-detect email address"
-      ].join("\n"))
+      ].join("\n")),
+      ok(`${oid}\n`)
     ]);
     const service = new GitService(runner);
 
@@ -3858,14 +3881,17 @@ describe("GitService", () => {
 
     expect(result).toMatchObject({
       exitCode: 1,
-      errorKind: "missing-author-identity"
+      errorKind: "missing-author-identity",
+      commitTargetId: expect.any(String)
     });
   });
 
   it("leaves normal commit failures unclassified", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
-      failure("fatal: cannot lock ref")
+      ...commitTargetReads(),
+      failure("fatal: cannot lock ref"),
+      ok(`${oid}\n`)
     ]);
     const service = new GitService(runner);
 

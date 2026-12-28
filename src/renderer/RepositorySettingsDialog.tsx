@@ -1,7 +1,7 @@
 import { useGitConfigSettings } from "./useGitConfigSettings";
 import { GitConfigSettingsFields } from "./GitConfigSettingsFields";
 import { Bot, CircleAlert, GitCommitHorizontal, GitFork, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,10 +21,9 @@ import type {
   RepositorySyncSettings
 } from "../shared/types";
 import { AI_COMMIT_MESSAGE_PROVIDERS } from "../shared/types";
-import { DEFAULT_COMMIT_PLAN_GRANULARITY } from "../shared/types";
-import { DEFAULT_SOURCE_CONTROL_WRITING_STYLE } from "../shared/sourceControlWritingStyle";
 import { AiGenerationSettingsFields, type AiGenerationSettingsDraft } from "./AiGenerationSettingsFields";
 import { getAiProviderLabel } from "../shared/aiProvider";
+import { EmptyState } from "./EmptyState";
 import { GitIdentityFields } from "./GitIdentityFields";
 import { LoadingState } from "./LoadingState";
 import { SettingsCard, SettingsCategoryLayout, SettingsDialogFrame, SettingsPanel, type SettingsDialogStatus } from "./SettingsCategoryLayout";
@@ -47,25 +46,16 @@ const categories = [
   { id: "ai", label: "AI", icon: Bot }
 ] as const;
 
-const emptyDraft: RepositorySettingsDraft = {
-  gitIdentityEnabled: false,
-  gitIdentityName: "",
-  gitIdentityEmail: "",
-  syncEnabled: false,
-  autoFetchIntervalMinutes: "10",
-  aiEnabled: false,
-  selectedProvider: "openrouter",
-  commitPlanGranularity: DEFAULT_COMMIT_PLAN_GRANULARITY,
-  providerModels: createStringRecord(),
-  commitPlanModels: createStringRecord(),
-  commitPlanReasoningEfforts: createReasoningRecord(),
-  prDescriptionModels: createStringRecord(),
-  reasoningEfforts: createReasoningRecord(),
-  prDescriptionReasoningEfforts: createReasoningRecord(),
-  commitMessagePrompt: "",
-  prDescriptionPrompt: "",
-  sourceControlWritingStyle: { ...DEFAULT_SOURCE_CONTROL_WRITING_STYLE }
-};
+interface LoadedSettings {
+  baseline: RepositorySettingsDraft;
+  global: { identity: GitIdentitySettings["global"]; autoFetchIntervalMinutes: number };
+}
+
+type SettingsPhase =
+  | { kind: "loading" }
+  | { kind: "loadFailed"; message: string }
+  | { kind: "editing"; settings: LoadedSettings; draft: RepositorySettingsDraft; error: { category: RepositorySettingsCategory; message: string } | null }
+  | { kind: "saving"; settings: LoadedSettings; draft: RepositorySettingsDraft };
 
 export interface RepositorySettingsDialogProps {
   open: boolean;
@@ -83,54 +73,48 @@ export function RepositorySettingsDialog({
   onSaveGitIdentity = (request) => window.githead.saveGitIdentity(request)
 }: RepositorySettingsDialogProps): ReactNode {
   const gitConfig = useGitConfigSettings(open, repoPath, "repository");
-  const requestIdRef = useRef(0);
-  const baselineRef = useRef("");
-  const [draft, setDraft] = useState<RepositorySettingsDraft>(emptyDraft);
-  const [globalSettings, setGlobalSettings] = useState<{ identity: GitIdentitySettings["global"]; autoFetchIntervalMinutes: number }>({
-    identity: { name: "", email: "" },
-    autoFetchIntervalMinutes: 10
-  });
+  const [phase, setPhase] = useState<SettingsPhase>({ kind: "loading" });
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeCategory, setActiveCategory] = useState<RepositorySettingsCategory>("git-identity");
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const serializedDraft = serializeDraft(draft);
-  const dirty = open && baselineRef.current !== "" && (serializedDraft !== baselineRef.current || gitConfig.dirty);
-  const dirtyCategories = { ...getDirtyCategories(baselineRef.current, draft), "git-configuration": gitConfig.dirty };
+  const form = phase.kind === "editing" || phase.kind === "saving" ? phase : null;
+  const draft = form?.draft;
+  const saving = phase.kind === "saving";
+  const error = phase.kind === "editing" ? phase.error : null;
+  const dirty = open && form !== null && (serializeDraft(form.draft) !== serializeDraft(form.settings.baseline) || gitConfig.dirty);
+  const setDraft = (next: RepositorySettingsDraft): void => {
+    setPhase((current) => current.kind === "editing" ? { ...current, draft: next } : current);
+  };
 
   useEffect(() => {
     if (!open || !repoPath) return;
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-    baselineRef.current = "";
     setActiveCategory("git-identity");
     setConfirmDiscard(false);
-    setLoading(true);
-    setError("");
+  }, [open, repoPath]);
+
+  useEffect(() => {
+    if (!open || !repoPath) return;
+    let cancelled = false;
+    setPhase({ kind: "loading" });
     void Promise.all([
       window.githead.getGitIdentity(repoPath),
       window.githead.getRepositorySyncSettings({ repoPath }),
       window.githead.getRepositoryAiSettings({ repoPath }),
       window.githead.getAppSettings()
     ]).then(([identity, sync, ai, appSettings]) => {
-      if (requestIdRef.current !== requestId) return;
-      const nextDraft = createDraft(identity, sync, ai);
-      baselineRef.current = serializeDraft(nextDraft);
-      setDraft(nextDraft);
-      setGlobalSettings({
-        identity: identity.global,
-        autoFetchIntervalMinutes: appSettings.autoFetchIntervalMinutes
+      if (cancelled) return;
+      const baseline = createDraft(identity, sync, ai);
+      setPhase({
+        kind: "editing",
+        settings: { baseline, global: { identity: identity.global, autoFetchIntervalMinutes: appSettings.autoFetchIntervalMinutes } },
+        draft: baseline,
+        error: null
       });
     }).catch((loadError: unknown) => {
-      if (requestIdRef.current === requestId) {
-        setError(loadError instanceof Error ? loadError.message : "Unable to load repository settings.");
-      }
-    }).finally(() => {
-      if (requestIdRef.current === requestId) setLoading(false);
+      if (!cancelled) setPhase({ kind: "loadFailed", message: loadError instanceof Error ? loadError.message : "Unable to load repository settings." });
     });
-    return () => { requestIdRef.current += 1; };
-  }, [open, repoPath]);
+    return () => { cancelled = true; };
+  }, [loadAttempt, open, repoPath]);
 
   const requestClose = (): void => {
     if (saving || gitConfig.saving) return;
@@ -143,13 +127,23 @@ export function RepositorySettingsDialog({
 
   const save = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (loading || saving || gitConfig.loading || gitConfig.saving || !dirty) return;
-    setSaving(true);
-    setError("");
+    if (phase.kind !== "editing" || gitConfig.loading || gitConfig.saving || !dirty) return;
+    const { settings, draft } = phase;
+    const finish = (next: Pick<Extract<SettingsPhase, { kind: "editing" }>, "settings" | "error">): void => {
+      setPhase((current) => current.kind === "saving" ? { kind: "editing", draft, ...next } : current);
+    };
+    // The step that throws names the category that the error belongs to.
+    let category: RepositorySettingsCategory = "git-configuration";
+    setPhase({ kind: "saving", settings, draft });
     try {
-      if (!await gitConfig.save()) { setActiveCategory("git-configuration"); return; }
-      const dirtyState = getDirtyCategories(baselineRef.current, draft);
+      if (!await gitConfig.save()) {
+        setActiveCategory("git-configuration");
+        finish({ settings, error: null });
+        return;
+      }
+      const dirtyState = getDirtyCategories(settings.baseline, draft);
       if (dirtyState["git-identity"]) {
+        category = "git-identity";
         await onSaveGitIdentity({
           repoPath,
           scope: "repository",
@@ -160,6 +154,7 @@ export function RepositorySettingsDialog({
         });
       }
       if (dirtyState.sync) {
+        category = "sync";
         await window.githead.saveRepositorySyncSettings({
           repoPath,
           enabled: draft.syncEnabled,
@@ -167,6 +162,7 @@ export function RepositorySettingsDialog({
         });
       }
       if (dirtyState.ai) {
+        category = "ai";
         await window.githead.saveRepositoryAiSettings({
           repoPath,
           enabled: draft.aiEnabled,
@@ -183,21 +179,25 @@ export function RepositorySettingsDialog({
           sourceControlWritingStyle: draft.sourceControlWritingStyle
         });
       }
-      baselineRef.current = serializeDraft(draft);
+      finish({ settings: { ...settings, baseline: draft }, error: null });
       onSaved?.(repoPath);
       onOpenChange(false);
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "Unable to save repository settings.");
-    } finally {
-      setSaving(false);
+      setActiveCategory(category);
+      finish({ settings, error: { category, message: saveError instanceof Error ? saveError.message : "Unable to save repository settings." } });
     }
   };
 
-  const disabled = loading || saving || gitConfig.loading || gitConfig.saving;
-  const automaticFetchEnabled = Number(draft.autoFetchIntervalMinutes) > 0;
+  const busy = phase.kind === "loading" || saving || gitConfig.loading || gitConfig.saving;
+  const disabled = busy || phase.kind === "loadFailed";
+  // An empty field is an interval that is being typed, not "off".
+  const automaticFetchEnabled = draft !== undefined && (draft.autoFetchIntervalMinutes === "" || Number(draft.autoFetchIntervalMinutes) !== 0);
   const footerStatus: SettingsDialogStatus = error ? {
     key: "error",
-    content: <p className="flex items-start gap-2 text-destructive" role="alert"><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" /><span>{error}</span></p>
+    content: <p className="flex items-start gap-2 text-destructive" role="alert"><CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" /><span>{error.message}</span></p>
+  } : phase.kind === "loadFailed" ? {
+    key: "load-failed",
+    content: null
   } : dirty ? {
     key: "dirty",
     content: <p className="text-muted-foreground" role="status">You have unsaved changes.</p>
@@ -209,7 +209,7 @@ export function RepositorySettingsDialog({
   return <>
     <SettingsDialogFrame
       open={open}
-      busy={disabled}
+      busy={busy}
       title="Repository settings"
       repoPath={repoPath}
       status={footerStatus}
@@ -219,13 +219,21 @@ export function RepositorySettingsDialog({
       onRequestClose={requestClose}
       onSubmit={(event) => { void save(event); }}
     >
-          {loading ? <LoadingState label="Loading repository settings" className="min-h-40" /> : (
+          {phase.kind === "loading" ? <LoadingState label="Loading repository settings" className="min-h-40" /> : phase.kind === "loadFailed" ? (
+            <EmptyState
+              tone="error"
+              role="alert"
+              className="h-full"
+              title={phase.message}
+              action={<Button type="button" variant="outline" size="sm" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>Retry</Button>}
+            />
+          ) : form && draft ? (
             <SettingsCategoryLayout
               activeCategory={activeCategory}
               categories={categories}
               disabled={disabled}
-              dirtyCategories={dirtyCategories}
-              errorCategories={{ [activeCategory]: Boolean(error) }}
+              dirtyCategories={{ ...getDirtyCategories(form.settings.baseline, draft), "git-configuration": gitConfig.dirty }}
+              errorCategories={{ "git-configuration": Boolean(gitConfig.error), ...(error ? { [error.category]: true } : {}) }}
               onCategoryChange={setActiveCategory}
             >
               <SettingsPanel value="git-identity" title="Git identity">
@@ -233,7 +241,7 @@ export function RepositorySettingsDialog({
                   checked={draft.gitIdentityEnabled}
                   disabled={disabled}
                   title="Use repository identity"
-                  description={formatGlobalIdentity(globalSettings.identity)}
+                  description={formatGlobalIdentity(form.settings.global.identity)}
                   onChange={(gitIdentityEnabled) => setDraft({ ...draft, gitIdentityEnabled })}
                 />
                 <GitIdentityFields
@@ -242,7 +250,7 @@ export function RepositorySettingsDialog({
                   email={draft.gitIdentityEmail}
                   showScope={false}
                   disabled={disabled || !draft.gitIdentityEnabled}
-                  error={activeCategory === "git-identity" ? error : ""}
+                  error={error?.category === "git-identity" ? error.message : ""}
                   onChange={(patch) => setDraft({
                     ...draft,
                     ...(patch.name !== undefined ? { gitIdentityName: patch.name } : {}),
@@ -259,7 +267,7 @@ export function RepositorySettingsDialog({
                   checked={draft.syncEnabled}
                   disabled={disabled}
                   title="Use repository sync settings"
-                  description={formatInterval(globalSettings.autoFetchIntervalMinutes)}
+                  description={formatInterval(form.settings.global.autoFetchIntervalMinutes)}
                   onChange={(syncEnabled) => setDraft({ ...draft, syncEnabled })}
                 />
                 <SettingsCard title="Background fetch">
@@ -271,7 +279,7 @@ export function RepositorySettingsDialog({
                         onChange={(event) => setDraft({
                           ...draft,
                           autoFetchIntervalMinutes: event.target.checked
-                            ? String(globalSettings.autoFetchIntervalMinutes > 0 ? globalSettings.autoFetchIntervalMinutes : 10)
+                            ? String(form.settings.global.autoFetchIntervalMinutes > 0 ? form.settings.global.autoFetchIntervalMinutes : 10)
                             : "0"
                         })}
                       />
@@ -326,7 +334,7 @@ export function RepositorySettingsDialog({
                 </fieldset>
               </SettingsPanel>
             </SettingsCategoryLayout>
-          )}
+          ) : null}
     </SettingsDialogFrame>
 
     <Dialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
@@ -386,22 +394,16 @@ function createDraft(
   };
 }
 
-function getDirtyCategories(baseline: string, draft: RepositorySettingsDraft): Record<RepositorySettingsCategory, boolean> {
-  if (!baseline) return { "git-configuration": false, "git-identity": false, sync: false, ai: false };
-  try {
-    const saved = JSON.parse(baseline) as RepositorySettingsDraft;
-    return {
-      "git-configuration": false,
-      "git-identity": saved.gitIdentityEnabled !== draft.gitIdentityEnabled
-        || saved.gitIdentityName !== draft.gitIdentityName
-        || saved.gitIdentityEmail !== draft.gitIdentityEmail,
-      sync: saved.syncEnabled !== draft.syncEnabled
-        || saved.autoFetchIntervalMinutes !== draft.autoFetchIntervalMinutes,
-      ai: serializeAiSettings(saved) !== serializeAiSettings(draft)
-    };
-  } catch {
-    return { "git-configuration": false, "git-identity": false, sync: false, ai: false };
-  }
+function getDirtyCategories(saved: RepositorySettingsDraft, draft: RepositorySettingsDraft): Record<RepositorySettingsCategory, boolean> {
+  return {
+    "git-configuration": false,
+    "git-identity": saved.gitIdentityEnabled !== draft.gitIdentityEnabled
+      || saved.gitIdentityName !== draft.gitIdentityName
+      || saved.gitIdentityEmail !== draft.gitIdentityEmail,
+    sync: saved.syncEnabled !== draft.syncEnabled
+      || saved.autoFetchIntervalMinutes !== draft.autoFetchIntervalMinutes,
+    ai: serializeAiSettings(saved) !== serializeAiSettings(draft)
+  };
 }
 
 function serializeDraft(draft: RepositorySettingsDraft): string {
@@ -440,12 +442,4 @@ function createOperationId(): string {
 
 function mapProviders<T>(getValue: (provider: typeof AI_COMMIT_MESSAGE_PROVIDERS[number]) => T): Record<typeof AI_COMMIT_MESSAGE_PROVIDERS[number], T> {
   return AI_COMMIT_MESSAGE_PROVIDERS.reduce((result, provider) => { result[provider] = getValue(provider); return result; }, {} as Record<typeof AI_COMMIT_MESSAGE_PROVIDERS[number], T>);
-}
-
-function createStringRecord(): RepositorySettingsDraft["providerModels"] {
-  return mapProviders(() => "");
-}
-
-function createReasoningRecord(): RepositorySettingsDraft["reasoningEfforts"] {
-  return mapProviders(() => "low");
 }

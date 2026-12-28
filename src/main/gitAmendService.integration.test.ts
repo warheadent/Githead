@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import type { GitAmendPreview } from "../shared/types";
+import type { GitAmendPreview, GitAmendResult } from "../shared/types";
 import { GitService } from "./gitService";
 import { CancellableProcessRunner } from "./cancellableProcessRunner";
 import { NodeProcessRunner, type ProcessResult } from "./processRunner";
@@ -479,7 +479,76 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       step = "removing the repository";
     });
   });
+
+  it.each(["AbortError", "TimeoutError"])("reports an amend that finished before an %s", async (reason) => {
+    await withInterruptedAmend(reason, async ({ repo, oldHead, amend }) => {
+      const result = await amend();
+      const newHead = await repo.oid("HEAD");
+      expect(newHead).not.toBe(oldHead);
+      expect(result).toMatchObject({ exitCode: 0, outcome: "completed", previousHeadOid: oldHead, headOid: newHead });
+      expect(result.amendErrorKind).toBeUndefined();
+      expect(result.message).toContain("Git did not finish normally");
+    });
+  });
+
+  it("does not claim anything about HEAD when it cannot be read after an interrupted amend", async () => {
+    await withInterruptedAmend("TimeoutError", async ({ repo, oldHead, amend }) => {
+      const result = await amend((args) => args.includes("show"));
+      expect(result).toMatchObject({ outcome: "failed", amendErrorKind: "verification-failed", previousHeadOid: oldHead, headOid: null });
+      expect(result.message).toContain("could not check whether the commit was amended");
+      expect(result.message).not.toContain("verified that HEAD did not change");
+      expect(await repo.oid(result.recoveryRef!)).toBe(oldHead);
+    });
+  });
 });
+
+/** Amends with a post-commit hook that runs until the operation is stopped with `reason`. */
+async function withInterruptedAmend(
+  reason: string,
+  test: (fixture: {
+    repo: RepoFixture;
+    oldHead: string;
+    /** `isUnreadable` picks commands that fail once the amend has started. */
+    amend: (isUnreadable?: (args: string[]) => boolean) => Promise<GitAmendResult>;
+  }) => Promise<void>
+): Promise<void> {
+  await withRepo(async (repo) => {
+    const marker = path.join(repo.path, ".git", "githead-amend-hook-started");
+    const hooks = (await repo.run(["rev-parse", "--git-path", "hooks"])).stdout.trim();
+    await fs.writeFile(
+      path.resolve(repo.path, hooks, "post-commit"),
+      "#!/bin/sh\n{ cat /proc/$$/winpid 2>/dev/null || echo $$; } > .git/githead-amend-hook-started\nwhile [ -e .git/githead-amend-hook-started ]; do :; done\n",
+      { mode: 0o755 }
+    );
+    const node = new NodeProcessRunner(100, 100);
+    await test({
+      repo,
+      oldHead: await repo.oid("HEAD"),
+      amend: async (isUnreadable = () => false) => {
+        let amending = false;
+        const runner = new CancellableProcessRunner({
+          run: (command, args, options) => {
+            amending ||= args.includes("--amend");
+            return amending && isUnreadable(args)
+              ? Promise.resolve({ exitCode: 128, stdout: "", stderr: "fatal: unreadable" })
+              : node.run(command, args, options);
+          }
+        });
+        const service = new GitService(runner);
+        const preview = await ready({ ...repo, service }, "history", "message-only");
+        const controller = new AbortController();
+        const pending = runner.runWithSignal(controller.signal, () => service.amendLastCommit({
+          repoPath: repo.path, source: "history", mode: "message-only", message: "amended", expectedSnapshotId: preview.snapshotId
+        }));
+        await waitForHook(marker);
+        controller.abort(new DOMException("Stopped", reason));
+        const result = await pending;
+        await removeFileWhenReleased(marker);
+        return result;
+      }
+    });
+  });
+}
 
 interface RepoFixture {
   path: string;

@@ -1,5 +1,5 @@
 import { ArrowLeft, CircleDot, ExternalLink, FileText, Loader2, MessageCircleQuestion, Plus, TriangleAlert } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -34,47 +34,46 @@ interface Props {
   onSubmit(draft: CreateIssueDraft): void;
 }
 
-type DialogMode = "chooser" | "blank" | "template";
+interface IssueForm {
+  title: string;
+  body: string;
+  answers: GitHubIssueFormAnswers;
+  validationError: string;
+}
+
+type DialogStep =
+  | { kind: "loading" }
+  | { kind: "loadFailed"; message: string }
+  | { kind: "chooser"; templates: GitHubIssueTemplates }
+  | { kind: "blank"; templates: GitHubIssueTemplates; form: IssueForm }
+  | { kind: "template"; templates: GitHubIssueTemplates; template: GitHubIssueTemplate; form: IssueForm };
+
+function createBlankStep(templates: GitHubIssueTemplates): DialogStep {
+  return { kind: "blank", templates, form: { title: "", body: "", answers: {}, validationError: "" } };
+}
 
 export function CreateIssueDialog(props: Props): ReactNode {
-  const [templates, setTemplates] = useState<GitHubIssueTemplates | null>(null);
-  const [loadError, setLoadError] = useState("");
+  const [step, setStep] = useState<DialogStep>({ kind: "loading" });
   const [loadGeneration, setLoadGeneration] = useState(0);
-  const [mode, setMode] = useState<DialogMode>("chooser");
-  const [selectedTemplate, setSelectedTemplate] = useState<GitHubIssueTemplate | null>(null);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [answers, setAnswers] = useState<GitHubIssueFormAnswers>({});
-  const [validationError, setValidationError] = useState("");
   const requestIdRef = useRef("");
-
-  const resetDraft = useCallback(() => {
-    setMode("chooser");
-    setSelectedTemplate(null);
-    setTitle("");
-    setBody("");
-    setAnswers({});
-    setValidationError("");
-  }, []);
 
   useEffect(() => {
     if (!props.open || !props.repoPath) return;
-    resetDraft();
-    setTemplates(null);
-    setLoadError("");
+    setStep({ kind: "loading" });
     const requestId = issueTemplateRequestId();
     requestIdRef.current = requestId;
     let active = true;
     void window.githead.getGitHubIssueTemplates({ repoPath: props.repoPath, requestId }).then((result) => {
       if (!active || requestIdRef.current !== requestId) return;
       if (!result.ok) {
-        setLoadError(result.error.message);
+        setStep({ kind: "loadFailed", message: result.error.message });
         return;
       }
-      setTemplates(result.data);
-      if (result.data.templates.length === 0 && result.data.contactLinks.length === 0 && result.data.blankIssuesEnabled) setMode("blank");
+      const templates = result.data;
+      const onlyBlank = templates.templates.length === 0 && templates.contactLinks.length === 0 && templates.blankIssuesEnabled;
+      setStep(onlyBlank ? createBlankStep(templates) : { kind: "chooser", templates });
     }).catch((error: unknown) => {
-      if (active && requestIdRef.current === requestId) setLoadError(error instanceof Error ? error.message : "Unable to load issue templates.");
+      if (active && requestIdRef.current === requestId) setStep({ kind: "loadFailed", message: error instanceof Error ? error.message : "Unable to load issue templates." });
     });
     return () => {
       active = false;
@@ -83,45 +82,41 @@ export function CreateIssueDialog(props: Props): ReactNode {
         void window.githead.cancelGitHubRequest({ requestId });
       }
     };
-  }, [loadGeneration, props.open, props.repoPath, resetDraft]);
+  }, [loadGeneration, props.open, props.repoPath]);
 
+  const formStep = step.kind === "blank" || step.kind === "template" ? step : null;
+  const selectedTemplate = step.kind === "template" ? step.template : null;
   const selectedHasUnsupportedFeatures = Boolean(selectedTemplate?.unsupportedFeatures.length);
-  const visibleError = validationError || props.error;
-  const selectTemplate = (template: GitHubIssueTemplate): void => {
-    setSelectedTemplate(template);
-    setTitle(template.title);
-    setBody(template.body);
-    setAnswers(initialIssueFormAnswers(template));
-    setValidationError("");
-    props.onClearError();
-    setMode("template");
+  const visibleError = formStep?.form.validationError || props.error;
+  const updateForm = (update: (form: IssueForm) => IssueForm): void => {
+    setStep((current) => current.kind === "blank" || current.kind === "template" ? { ...current, form: update(current.form) } : current);
   };
-  const selectBlank = (): void => {
-    setSelectedTemplate(null);
-    setTitle("");
-    setBody("");
-    setAnswers({});
-    setValidationError("");
+  const editForm = (update: (form: IssueForm) => IssueForm): void => {
+    updateForm((form) => ({ ...update(form), validationError: "" }));
     props.onClearError();
-    setMode("blank");
   };
-  const updateAnswer = (id: string, value: string | string[]): void => {
-    setAnswers((current) => ({ ...current, [id]: value }));
-    setValidationError("");
+  const selectTemplate = (templates: GitHubIssueTemplates, template: GitHubIssueTemplate): void => {
+    setStep({
+      kind: "template",
+      templates,
+      template,
+      form: { title: template.title, body: template.body, answers: initialIssueFormAnswers(template), validationError: "" }
+    });
+    props.onClearError();
+  };
+  const selectBlank = (templates: GitHubIssueTemplates): void => {
+    setStep(createBlankStep(templates));
     props.onClearError();
   };
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    if (!title.trim()) {
-      setValidationError("Enter an issue title.");
+    if (!formStep) return;
+    const { title, body, answers } = formStep.form;
+    const validationError = !title.trim() ? "Enter an issue title."
+      : selectedTemplate?.kind === "form" ? validateIssueForm(selectedTemplate, answers) : "";
+    if (validationError) {
+      updateForm((form) => ({ ...form, validationError }));
       return;
-    }
-    if (selectedTemplate?.kind === "form") {
-      const formError = validateIssueForm(selectedTemplate, answers);
-      if (formError) {
-        setValidationError(formError);
-        return;
-      }
     }
     props.onSubmit({
       title: title.trim(),
@@ -139,29 +134,29 @@ export function CreateIssueDialog(props: Props): ReactNode {
       <form className="grid min-h-0 gap-4" onSubmit={submit}>
         <DialogHeader>
           <div className="flex items-center gap-2">
-            {mode !== "chooser" && templates && (templates.templates.length > 0 || templates.contactLinks.length > 0) ? (
-              <Button type="button" size="icon-sm" variant="ghost" aria-label="Back to templates" disabled={props.busy} onClick={() => { setMode("chooser"); setValidationError(""); }}><ArrowLeft /></Button>
+            {formStep && (formStep.templates.templates.length > 0 || formStep.templates.contactLinks.length > 0) ? (
+              <Button type="button" size="icon-sm" variant="ghost" aria-label="Back to templates" disabled={props.busy} onClick={() => setStep({ kind: "chooser", templates: formStep.templates })}><ArrowLeft /></Button>
             ) : null}
             <DialogTitle>New issue</DialogTitle>
           </div>
-          <DialogDescription>{mode === "chooser" ? `Choose a template for ${props.repositoryName}.` : `Create an issue in ${props.repositoryName}.`}</DialogDescription>
+          <DialogDescription>{formStep ? `Create an issue in ${props.repositoryName}.` : `Choose a template for ${props.repositoryName}.`}</DialogDescription>
         </DialogHeader>
 
-        {!templates && !loadError ? <div className="create-issue-loading"><Loader2 className="animate-spin" /><span>Loading issue templates…</span></div> : null}
-        {loadError ? <div className="create-issue-load-error" role="alert"><p>{loadError}</p><div className="flex gap-2"><Button type="button" variant="outline" onClick={() => setLoadGeneration((value) => value + 1)}>Retry</Button><Button type="button" variant="outline" onClick={() => props.onOpenExternalUrl(`${props.repositoryUrl}/issues/new`)}><ExternalLink />Open on GitHub</Button></div></div> : null}
+        {step.kind === "loading" ? <div className="create-issue-loading"><Loader2 className="animate-spin" /><span>Loading issue templates…</span></div> : null}
+        {step.kind === "loadFailed" ? <div className="create-issue-load-error" role="alert"><p>{step.message}</p><div className="flex gap-2"><Button type="button" variant="outline" onClick={() => setLoadGeneration((value) => value + 1)}>Retry</Button><Button type="button" variant="outline" onClick={() => props.onOpenExternalUrl(`${props.repositoryUrl}/issues/new`)}><ExternalLink />Open on GitHub</Button></div></div> : null}
 
-        {templates && mode === "chooser" ? <IssueTemplateChooser templates={templates} onSelectTemplate={selectTemplate} onSelectBlank={selectBlank} onOpenExternalUrl={props.onOpenExternalUrl} /> : null}
+        {step.kind === "chooser" ? <IssueTemplateChooser templates={step.templates} onSelectTemplate={(template) => selectTemplate(step.templates, template)} onSelectBlank={() => selectBlank(step.templates)} onOpenExternalUrl={props.onOpenExternalUrl} /> : null}
 
-        {templates && mode !== "chooser" ? <div className="create-issue-form-scroll">
+        {formStep ? <div className="create-issue-form-scroll">
           {selectedTemplate ? <div className="create-issue-template-heading"><FileText /><div><strong>{selectedTemplate.name}</strong>{selectedTemplate.description ? <p>{selectedTemplate.description}</p> : null}</div></div> : null}
           {selectedHasUnsupportedFeatures ? <div className="dialog-notice" data-tone="warning" role="alert"><TriangleAlert aria-hidden="true" /><span>This template uses {selectedTemplate?.unsupportedFeatures.join(", ")}. Complete it on GitHub so no template behavior is lost.</span></div> : null}
           <div className="grid gap-2">
             <Label htmlFor="create-issue-title">Title</Label>
-            <Input id="create-issue-title" autoFocus value={title} disabled={props.busy || selectedHasUnsupportedFeatures} placeholder="Briefly describe the problem or request" onChange={(event) => { setTitle(event.currentTarget.value); setValidationError(""); props.onClearError(); }} />
+            <Input id="create-issue-title" autoFocus value={formStep.form.title} disabled={props.busy || selectedHasUnsupportedFeatures} placeholder="Briefly describe the problem or request" onChange={(event) => { const title = event.currentTarget.value; editForm((form) => ({ ...form, title })); }} />
           </div>
           {selectedTemplate?.kind === "form"
-            ? selectedTemplate.fields.map((field, index) => <IssueFormField key={field.kind === "markdown" ? `markdown-${index}` : field.id} field={field} value={field.kind === "markdown" ? "" : answers[field.id]} disabled={props.busy || selectedHasUnsupportedFeatures} onChange={updateAnswer} />)
-            : <div className="grid gap-2"><Label htmlFor="create-issue-body">Description</Label><Textarea id="create-issue-body" className="resize-y field-sizing-fixed" rows={8} value={body} disabled={props.busy || selectedHasUnsupportedFeatures} placeholder="Add context, expected behavior, or steps to reproduce (optional)" onChange={(event) => { setBody(event.currentTarget.value); setValidationError(""); props.onClearError(); }} /><p className="text-xs text-muted-foreground">GitHub Markdown is supported.</p></div>}
+            ? selectedTemplate.fields.map((field, index) => <IssueFormField key={field.kind === "markdown" ? `markdown-${index}` : field.id} field={field} value={field.kind === "markdown" ? "" : formStep.form.answers[field.id]} disabled={props.busy || selectedHasUnsupportedFeatures} onChange={(id, value) => editForm((form) => ({ ...form, answers: { ...form.answers, [id]: value } }))} />)
+            : <div className="grid gap-2"><Label htmlFor="create-issue-body">Description</Label><Textarea id="create-issue-body" className="resize-y field-sizing-fixed" rows={8} value={formStep.form.body} disabled={props.busy || selectedHasUnsupportedFeatures} placeholder="Add context, expected behavior, or steps to reproduce (optional)" onChange={(event) => { const body = event.currentTarget.value; editForm((form) => ({ ...form, body })); }} /><p className="text-xs text-muted-foreground">GitHub Markdown is supported.</p></div>}
         </div> : null}
 
         <div className="grid min-h-5 gap-2">
@@ -173,7 +168,7 @@ export function CreateIssueDialog(props: Props): ReactNode {
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => props.onOpenChange(false)}>Cancel</Button>
           {selectedHasUnsupportedFeatures ? <Button type="button" onClick={() => props.onOpenExternalUrl(githubTemplateUrl)}><ExternalLink />Open on GitHub</Button> : null}
-          {templates && mode !== "chooser" && !selectedHasUnsupportedFeatures ? <Button type="submit" disabled={props.busy || !title.trim() || (props.outcomeUnknown && !props.unknownOutcomeReviewed)}>{props.busy ? <Loader2 className="animate-spin" /> : <CircleDot />}{props.busy ? "Creating…" : "Create issue"}</Button> : null}
+          {formStep && !selectedHasUnsupportedFeatures ? <Button type="submit" disabled={props.busy || !formStep.form.title.trim() || (props.outcomeUnknown && !props.unknownOutcomeReviewed)}>{props.busy ? <Loader2 className="animate-spin" /> : <CircleDot />}{props.busy ? "Creating…" : "Create issue"}</Button> : null}
         </DialogFooter>
       </form>
     </DialogContent>

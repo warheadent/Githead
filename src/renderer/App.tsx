@@ -3,7 +3,64 @@ import { repositoryName as getRepoDisplayName, organizeRepositories, repositoryL
 import { CheckoutTagDialog } from "./CheckoutTagDialog";
 import { RepositoryOmnibox } from "./RepositoryOmnibox";
 import { CloneOptions } from "./CloneOptions";
-import { emptyCloneDraft, type CloneDraft, type CloneRepositoryControls } from "./cloneRepository";
+import {
+  UNCHECKED_CLONE,
+  emptyCloneDraft,
+  getCloneBranches,
+  getCloneCancellation,
+  getCloneCheck,
+  getCloneError,
+  getClonePanelActivity,
+  type CloneAccessCheck,
+  type CloneDraft,
+  type ClonePanelActivity,
+  type CloneRepositoryControls
+} from "./cloneRepository";
+import {
+  EMPTY_HISTORY_LIST,
+  abandonHistoryLoad,
+  consumeHistoryPreload,
+  failHistoryLoad,
+  finishHistoryLoad,
+  getHistoryListing,
+  getHistoryRows,
+  invalidateHistoryList,
+  isHistoryCurrent,
+  isHistoryPreloaded,
+  readyHistory,
+  startHistoryLoad,
+  type CommitHistoryList,
+  type CommitHistoryListing
+} from "./commitHistoryList";
+import { CLOSED_CREATE_ISSUE_DIALOG, UnresolvedIssueCreations, type CreateIssueDialogState } from "./createIssueState";
+import { FileStatusFreshness } from "./fileStatusFreshness";
+import {
+  NO_CANCELLATION,
+  getCancellationFor,
+  getCreatePullRequestActivity,
+  getOperationAfter,
+  getQuickCommitPhase,
+  getRunningAction,
+  getRunningOperationLabel,
+  getStagingBesideFetch,
+  isOperationFor,
+  type ActiveRendererOperation,
+  type CreatePullRequestActivity,
+  type OperationCancellation,
+  type OperationPurpose,
+  type OperationWork,
+  type QuickCommitPhase
+} from "./rendererOperation";
+import {
+  NO_SELECTED_DIFF,
+  finishDiffLoad,
+  getShownDiff,
+  isShownDiffOutdated,
+  markDiffOutdated,
+  reconcileSelectedDiff,
+  startDiffLoad,
+  type SelectedDiff
+} from "./selectedDiff";
 import { inferCloneDirectoryName, isLoreSource, parseRepositorySource, resolveRepositorySourceBranch } from "../shared/repositorySource";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { isRepositoryMetadataPath } from "../shared/repositoryMetadataPaths";
@@ -255,10 +312,11 @@ import { CommitPlanView } from "./CommitPlanView";
 import { ListDetailLayout } from "./ListDetailLayout";
 import { SectionResizeHandle, usePersistentSectionHeight } from "./SectionResizeHandle";
 import { canStageStatusFile, resolveQuickCommitFiles } from "../shared/statusFiles";
+import { gitOperationName } from "../shared/gitOperationName";
 import { BranchManagementDialog } from "./BranchManagementDialog";
 import { GitIntegrationDialog } from "./GitIntegrationDialog";
 import { AmendDialog } from "./AmendDialog";
-import { WorktreeCreateDialog, WorktreeRemoveDialog } from "./WorktreeDialogs";
+import { WorktreeCreateDialog, WorktreeRemoveDialog, type WorktreeCreateResult, type WorktreeRemoval } from "./WorktreeDialogs";
 import { PullRecoveryDialog } from "./PullRecoveryDialog";
 import { GitOperationRecoveryBanner } from "./GitOperationRecoveryBanner";
 import { OperationBanner } from "./OperationBanner";
@@ -418,8 +476,6 @@ const HISTORY_LIMIT = 200;
 
 type HistoryColumnId = "graph" | "description" | "date" | "author" | "commit" | "references" | "pullRequest" | "checks";
 
-type IntegrationDialogState = { kind: "merge" | "rebase" | "cherry-pick"; commitHash?: string } | null;
-
 interface CommitFileDiffRead {
   requestId: number;
   diff: Promise<GitFileDiff>;
@@ -442,22 +498,55 @@ interface FileSelectionModifiers {
 type SettingsDraft = SettingsDialogDraft;
 
 interface GitIdentityPromptState {
-  open: boolean;
   repoPath: string;
   name: string;
   email: string;
   scope: GitIdentityScope;
   error: string;
-  retryMessage: string | null;
+  /** What runs again after the identity is saved. The operation that opened the prompt repeats its own request. */
+  retry: "commit" | "commit and push" | "amend" | null;
 }
 
-interface RepositoryActionManagerState {
+/** A recovery stays available after its dialog closes. */
+interface PullRecoveryState {
+  recovery: GitPullRecovery;
   open: boolean;
-  draft: RepositoryActionManagerDraft;
-  savingTarget: GitConfiguredActionFile | null;
-  concurrentSaveOperation: ActiveRendererOperation | null;
   error: string;
 }
+
+/** The one GitHub account request in progress. A new request replaces the whole value. */
+type GitHubConnectionRequest =
+  | { status: "idle" | "checking" | "requesting-code" | "verifying" | "disconnecting" }
+  | { status: "awaiting-authorization"; flow: GitHubDeviceFlow }
+  | { status: "failed"; message: string };
+
+type BranchUpstreamResult = { status: "done" } | { status: "failed"; message: string };
+
+interface RepositoryActionManagerState {
+  draft: RepositoryActionManagerDraft;
+  save: {
+    target: GitConfiguredActionFile;
+    token: number;
+    /** Set while the save runs beside a fetch or push, which keeps `activeOperation`. */
+    concurrentOperation: ActiveRendererOperation | null;
+  } | null;
+  error: string;
+}
+
+type SettingsDialogState =
+  | { status: "closed" }
+  | { status: "editing"; error: string }
+  | { status: "saving"; token: number };
+
+/** Dialogs about one repository. They are dropped together when another repository opens. */
+interface RepositoryDialogs {
+  integration: { kind: "merge" | "rebase" | "cherry-pick"; commitHash?: string } | null;
+  amendOpen: boolean;
+  forceLeaseOffer: GitForceWithLeaseOffer | null;
+  conflictPath: string | null;
+}
+
+const NO_REPOSITORY_DIALOGS: RepositoryDialogs = { integration: null, amendOpen: false, forceLeaseOffer: null, conflictPath: null };
 
 interface ResetCommitDialogState {
   open: boolean;
@@ -484,8 +573,8 @@ interface GenerateContextDialogState {
   context: string;
 }
 
+/** What the dialog is doing comes from the running operation (see getCreatePullRequestActivity). */
 interface CreatePrDialogState {
-  open: boolean;
   repoPath: string;
   templateId: string;
   templates: import("../shared/types").GitHubPullRequestTemplate[];
@@ -501,11 +590,9 @@ interface CreatePrDialogState {
   body: string;
   baseBranch: string;
   draft: boolean;
-  step: "idle" | "pushing" | "creating";
-  generating: "title" | "description" | null;
   error: string;
-  failure: GitHubFailure | null;
-  unknownOutcomeReviewed: boolean;
+  /** Set while GitHub may have created the pull request without Githead learning of it. */
+  unknownOutcome: { reviewed: boolean } | null;
 }
 
 interface AppState {
@@ -520,14 +607,9 @@ interface AppState {
   showSetup: boolean;
   setupError: string;
   safeDirectoryDialogOpen: boolean;
-  safeDirectoryRunning: boolean;
   cloneDraft: CloneDraft;
   cloneError: string;
-  cloneRunning: boolean;
-  cloneCheckRunning: boolean;
-  cloneCheckStatus: "idle" | "success" | "error";
-  cloneCheckMessage: string;
-  cloneBranches: string[];
+  cloneCheck: CloneAccessCheck;
   clonePanelOpen: boolean;
   summary: RepoSummary | null;
   branchDialogOpen: boolean;
@@ -537,34 +619,24 @@ interface AppState {
   branchError: string;
   branchCheckoutTarget: { kind: "remote"; remoteBranch: string } | { kind: "pullRequest"; pullRequest: GitHubPullRequest } | null;
   worktreeDialogOpen: boolean;
-  worktreeRemoveTarget: GitWorktree | null;
-  worktreeRemovalCheck: GitWorktreeRemovalCheck | null;
-  worktreeRemovalChecking: boolean;
-  upstreamError: string;
+  worktreeRemoval: WorktreeRemoval | null;
+  repositoryDialogs: RepositoryDialogs;
   publishDialogOpen: boolean;
   publishRemoteDraft: string;
   publishError: string;
   pushToBranchDialog: PushToBranchDialogState;
-  createPrDialog: CreatePrDialogState;
-  runningAction: string | null;
+  createPrDialog: CreatePrDialogState | null;
   configuredActionRuns: ConfiguredActionRun[];
   /** The last configured action run that settled in this repository, for the header's Actions button. */
   configuredActionOutcome: ConfiguredActionOutcome | null;
-  runningOperation: string | null;
   activeOperation: ActiveRendererOperation | null;
-  /** A stage or unstage running beside a fetch, which keeps `activeOperation`. */
-  stagingBesideFetch: ActiveRendererOperation | null;
   lastResult: GitRunResult | null;
   lastOperationResult: GitOperationResult | null;
   operationButtonFeedback: OperationButtonFeedbackEvent | null;
-  pullRecovery: GitPullRecovery | null;
-  pullRecoveryOpen: boolean;
-  pullRecoveryError: string;
+  pullRecovery: PullRecoveryState | null;
   repositoryOperationError: string;
   selection: FileSelection | null;
-  diff: GitFileDiff | null;
-  diffLoading: boolean;
-  diffChanged: boolean;
+  selectedDiff: SelectedDiff;
   commitMessageSuggestion: CommitMessageSuggestion | null;
   /** The last commit from the commit box, until a status read that started after it replaces the file list. */
   commitAwaitingStatus: { repoPath: string; lastRequestId: number } | null;
@@ -575,36 +647,19 @@ interface AppState {
   appSettings: AppSettings | null;
   repositorySyncSettings: RepositorySyncSettings | null;
   gitIdentity: GitIdentitySettings | null;
-  settingsOpen: boolean;
+  settingsDialog: SettingsDialogState;
   settingsCategory: SettingsCategory;
   settingsDraft: SettingsDraft;
-  settingsError: string;
-  settingsSaving: boolean;
   githubConnection: GitHubConnectionStatus | null;
-  githubConnectionLoading: boolean;
-  githubConnecting: boolean;
-  githubDeviceFlow: GitHubDeviceFlow | null;
-  githubConnectionError: string;
-  gitIdentityPrompt: GitIdentityPromptState;
-  gitIdentitySaving: boolean;
-  actionManager: RepositoryActionManagerState;
+  githubConnectionRequest: GitHubConnectionRequest;
+  gitIdentityPrompt: GitIdentityPromptState | null;
+  actionManager: RepositoryActionManagerState | null;
   remoteManager: RemoteManagerState;
   activeView: WorkspaceView;
   /** The view in the single guest slot of the view switch. It stays while Changes or History is active. */
   guestView: GuestView | null;
   historyScope: CommitHistoryScope;
-  /** The order the loaded `history` rows are in. It lags the grouping choice until the rows are read again. */
-  historyOrder: CommitHistoryOrder;
-  history: GitCommitGraphRow[];
-  /** Identifies the listing `history` came from, so later pages can extend it. */
-  historyTipsToken: string | null;
-  historyLoading: boolean;
-  historyLoadingMore: boolean;
-  historyLoaded: boolean;
-  historyHasMore: boolean;
-  /** Without a version tag there is nothing to group releases by. */
-  historyHasVersionTags: boolean;
-  historyError: string;
+  historyList: CommitHistoryList;
   selectedCommitHash: string | null;
   resetCommitDialog: ResetCommitDialogState;
   revertCommitDialog: RevertCommitDialogState;
@@ -630,7 +685,10 @@ interface AppState {
   fileBlame: GitFileBlameResult | null;
   fileBlameLoading: boolean;
   fileBlameError: string;
+  /** Owned by the main process. */
   appUpdate: AppUpdateState;
+  /** An update command that never reached the main process, until its next state arrives. */
+  appUpdateRequestError: { context: NonNullable<AppUpdateState["errorContext"]>; message: string } | null;
 }
 
 interface CommitPushSafetyNotice {
@@ -639,8 +697,6 @@ interface CommitPushSafetyNotice {
   /** The typed message of the commit, which returns to the commit box after an undo. */
   undoMessage?: string;
 }
-
-type QuickCommitPhase = "generating" | "committing" | "pushing";
 
 interface CommitMessageSuggestion {
   message: string;
@@ -722,33 +778,6 @@ type RendererCancellationTarget =
   | { kind: "configured"; id: number; operationId: string };
 
 
-type ActiveRendererOperationKind =
-  | "action"
-  | "repo-operation"
-  | "clone"
-  | "clone-check"
-  | "safe-directory"
-  | "action-save"
-  | "identity-save"
-  | "settings-save"
-  | "pr-generation"
-  | "pr-push"
-  | "pr-create";
-
-interface ActiveRendererOperation {
-  token: number;
-  operationId: string;
-  label: string;
-  repoPath: string;
-  kind: ActiveRendererOperationKind;
-  cancellable: boolean;
-  coordinated: boolean;
-  /** Shows the progress banner while the operation runs. */
-  showProgress: boolean;
-  cancelStatus: OperationCancelStatus;
-  cancelError: string;
-}
-
 interface PendingRepoTrustRequest {
   repoPath: string;
   promise: Promise<RepoTrustResult>;
@@ -764,55 +793,18 @@ function createRendererOperationId(token: number): string {
   return `renderer-${uniquePart}`;
 }
 
+/** Ends the running operation and the dialog states that only exist while it runs. */
 function clearActiveRendererOperation(state: AppState, operation: ActiveRendererOperation): AppState {
   const next: AppState = {
     ...state,
-    activeOperation: null
+    activeOperation: getOperationAfter(operation)
   };
 
-  if (operation.kind === "action") {
-    next.runningAction = null;
-    if (state.stagingBesideFetch) {
-      // The staging outlasted the fetch, so it is now the running operation.
-      next.activeOperation = state.stagingBesideFetch;
-      next.runningOperation = state.stagingBesideFetch.label;
-      next.stagingBesideFetch = null;
-    }
-  } else if (operation.kind === "repo-operation") {
-    next.runningOperation = null;
-  } else if (operation.kind === "clone") {
-    next.cloneRunning = false;
-  } else if (operation.kind === "clone-check") {
-    next.cloneCheckRunning = false;
-  } else if (operation.kind === "safe-directory") {
-    next.safeDirectoryRunning = false;
-  } else if (operation.kind === "action-save") {
-    next.actionManager = {
-      ...next.actionManager,
-      savingTarget: null
-    };
-  } else if (operation.kind === "identity-save") {
-    next.gitIdentitySaving = false;
-  } else if (operation.kind === "settings-save") {
-    next.settingsSaving = false;
-  } else if (operation.kind === "pr-generation") {
-    next.runningOperation = null;
-    next.createPrDialog = {
-      ...next.createPrDialog,
-      generating: null
-    };
-  } else if (operation.kind === "pr-push") {
-    next.runningAction = null;
-    next.createPrDialog = {
-      ...next.createPrDialog,
-      step: next.createPrDialog.open ? "idle" : next.createPrDialog.step
-    };
-  } else if (operation.kind === "pr-create") {
-    next.runningOperation = null;
-    next.createPrDialog = {
-      ...next.createPrDialog,
-      step: next.createPrDialog.open ? "idle" : next.createPrDialog.step
-    };
+  if (operation.kind === "action-save" && next.actionManager?.save) {
+    // A save that reported its result has already ended here.
+    next.actionManager = { ...next.actionManager, save: null, error: LOST_ACTION_SAVE_MESSAGE };
+  } else if (operation.kind === "settings-save" && next.settingsDialog.status === "saving") {
+    next.settingsDialog = { status: "editing", error: "" };
   }
 
   return next;
@@ -874,25 +866,9 @@ const emptySettingsDraft: SettingsDraft = {
   gitIdentityScope: "repository"
 };
 
-const emptyGitIdentityPrompt: GitIdentityPromptState = {
-  open: false,
-  repoPath: "",
-  name: "",
-  email: "",
-  scope: "repository",
-  error: "",
-  retryMessage: null
-};
-
-const emptyActionManager: RepositoryActionManagerState = {
-  open: false,
-  draft: {
-    shared: [],
-    local: []
-  },
-  savingTarget: null,
-  concurrentSaveOperation: null,
-  error: ""
+const emptyActionManagerDraft: RepositoryActionManagerDraft = {
+  shared: [],
+  local: []
 };
 
 const emptyResetCommitDialog: ResetCommitDialogState = {
@@ -936,7 +912,6 @@ const emptyGenerateContextDialog: GenerateContextDialogState = {
 };
 
 const emptyCreatePrDialog: CreatePrDialogState = {
-  open: false,
   repoPath: "",
   templateId: "",
   templates: [],
@@ -951,11 +926,8 @@ const emptyCreatePrDialog: CreatePrDialogState = {
   body: "",
   baseBranch: "",
   draft: false,
-  step: "idle",
-  generating: null,
   error: "",
-  failure: null,
-  unknownOutcomeReviewed: false
+  unknownOutcome: null
 };
 
 const emptyRemoteManager: RemoteManagerState = {
@@ -970,6 +942,8 @@ const emptyStashComposer: StashComposerState = {
   paths: []
 };
 
+const LOST_ACTION_SAVE_MESSAGE = "The action save ended before its result arrived. Review the saved file before retrying.";
+const OPERATION_IN_PROGRESS_MESSAGE = "Wait for the current operation to finish, then try again.";
 const REPOSITORY_TRUST_REQUIRED_MESSAGE = "Repository trust is required before Githead can run Git operations that may execute configured hooks or local Git configuration.";
 const OPERATION_RECONCILE_INITIAL_DELAY_MS = 3_000;
 const OPERATION_RECONCILE_INTERVAL_MS = 10_000;
@@ -986,14 +960,9 @@ const initialState: AppState = {
   showSetup: true,
   setupError: "",
   safeDirectoryDialogOpen: false,
-  safeDirectoryRunning: false,
   cloneDraft: emptyCloneDraft,
   cloneError: "",
-  cloneRunning: false,
-  cloneCheckRunning: false,
-  cloneCheckStatus: "idle",
-  cloneCheckMessage: "",
-  cloneBranches: [],
+  cloneCheck: UNCHECKED_CLONE,
   clonePanelOpen: false,
   summary: null,
   branchDialogOpen: false,
@@ -1003,32 +972,23 @@ const initialState: AppState = {
   branchError: "",
   branchCheckoutTarget: null,
   worktreeDialogOpen: false,
-  worktreeRemoveTarget: null,
-  worktreeRemovalCheck: null,
-  worktreeRemovalChecking: false,
-  upstreamError: "",
+  worktreeRemoval: null,
+  repositoryDialogs: NO_REPOSITORY_DIALOGS,
   publishDialogOpen: false,
   publishRemoteDraft: "",
   publishError: "",
   pushToBranchDialog: emptyPushToBranchDialog,
-  createPrDialog: emptyCreatePrDialog,
-  runningAction: null,
+  createPrDialog: null,
   configuredActionRuns: [],
   configuredActionOutcome: null,
-  runningOperation: null,
   activeOperation: null,
-  stagingBesideFetch: null,
   lastResult: null,
   lastOperationResult: null,
   operationButtonFeedback: null,
   pullRecovery: null,
-  pullRecoveryOpen: false,
-  pullRecoveryError: "",
   repositoryOperationError: "",
   selection: null,
-  diff: null,
-  diffLoading: false,
-  diffChanged: false,
+  selectedDiff: NO_SELECTED_DIFF,
   commitMessageSuggestion: null,
   commitAwaitingStatus: null,
   commitPushSafetyNotice: null,
@@ -1038,32 +998,18 @@ const initialState: AppState = {
   appSettings: null,
   repositorySyncSettings: null,
   gitIdentity: null,
-  settingsOpen: false,
+  settingsDialog: { status: "closed" },
   settingsCategory: "git-identity",
   settingsDraft: emptySettingsDraft,
-  settingsError: "",
-  settingsSaving: false,
   githubConnection: null,
-  githubConnectionLoading: false,
-  githubConnecting: false,
-  githubDeviceFlow: null,
-  githubConnectionError: "",
-  gitIdentityPrompt: emptyGitIdentityPrompt,
-  gitIdentitySaving: false,
-  actionManager: emptyActionManager,
+  githubConnectionRequest: { status: "idle" },
+  gitIdentityPrompt: null,
+  actionManager: null,
   remoteManager: emptyRemoteManager,
   activeView: "status",
   guestView: null,
   historyScope: "current",
-  historyOrder: "topology",
-  history: [],
-  historyTipsToken: null,
-  historyLoading: false,
-  historyLoadingMore: false,
-  historyLoaded: false,
-  historyHasMore: false,
-  historyHasVersionTags: false,
-  historyError: "",
+  historyList: EMPTY_HISTORY_LIST,
   selectedCommitHash: null,
   resetCommitDialog: emptyResetCommitDialog,
   revertCommitDialog: emptyRevertCommitDialog,
@@ -1089,7 +1035,8 @@ const initialState: AppState = {
   fileBlame: null,
   fileBlameLoading: false,
   fileBlameError: "",
-  appUpdate: createInitialRendererUpdateState()
+  appUpdate: createInitialRendererUpdateState(),
+  appUpdateRequestError: null
 };
 
 const initialWindowState: AppWindowState = {
@@ -1109,18 +1056,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   );
   const [workspacePanelStateStore] = useState(() => new WorkspacePanelStateStore());
   const [commitMessageStore] = useState(() => new CommitMessageStore());
+  const [unresolvedIssueCreations] = useState(() => new UnresolvedIssueCreations());
   const [performanceDiagnosticsOpen, setPerformanceDiagnosticsOpen] = useState(false);
-  const [conflictResolverPath, setConflictResolverPath] = useState<string | null>(null);
   /** The script action whose input prompt is open, with the repository it belongs to. */
   const [scriptActionPrompt, setScriptActionPrompt] = useState<{ repoPath: string; action: GitConfiguredAction } | null>(null);
   const [statusWorkspaceMode, setStatusWorkspaceMode] = useState<"files" | "plan">("files");
   const [workingTreeChangeVersion, setWorkingTreeChangeVersion] = useState(0);
   const [stashComposer, setStashComposer] = useState<StashComposerState>(emptyStashComposer);
   const [repositorySettingsPath, setRepositorySettingsPath] = useState("");
-  const [integrationDialog, setIntegrationDialog] = useState<IntegrationDialogState>(null);
-  const [amendDialogOpen, setAmendDialogOpen] = useState(false);
   const amendReturnFocusRef = useRef<HTMLElement | null>(null);
-  const [forceLeaseOffer, setForceLeaseOffer] = useState<GitForceWithLeaseOffer | null>(null);
   const [workflowQuery, setWorkflowQuery] = useState<GitHubWorkflowRunQuery>({ ...DEFAULT_WORKFLOW_QUERY });
   const [workflowSearch, setWorkflowSearch] = useState("");
   const [workflowPreset, setWorkflowPreset] = useState("all");
@@ -1146,13 +1090,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     Boolean(state.summary?.isValid && state.summary.capabilities.stashes),
     state.activeView === "stashes"
   );
+  const historyListing = getHistoryListing(state.historyList);
+  const history = getHistoryRows(state.historyList);
+  const historyCurrent = isHistoryCurrent(state.historyList);
+  const historyLoading = state.historyList.status === "loading";
+  const historyError = state.historyList.status === "failed" ? state.historyList.error : "";
   const historyCommitShas = useMemo(
-    () => state.history.map((commit) => commit.hash),
-    [state.history]
+    () => history.map((commit) => commit.hash),
+    [history]
   );
   const currentHistoryHeadSha = useMemo(
-    () => getCurrentHistoryHeadSha(state.history, state.historyScope, state.summary?.branch ?? null),
-    [state.history, state.historyScope, state.summary?.branch]
+    () => getCurrentHistoryHeadSha(history, state.historyScope, state.summary?.branch ?? null),
+    [history, state.historyScope, state.summary?.branch]
   );
   const historyInsights = useGitHubHistoryInsights({
     repoPath: githubRepository?.repoPath ?? "",
@@ -1161,21 +1110,26 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     headSha: currentHistoryHeadSha,
     commitShas: historyCommitShas,
     publishRevision: `${state.summary?.upstream ?? ""}\0${state.summary?.ahead ?? ""}`,
-    enabled: state.activeView === "history" && state.historyRoute.kind === "repository" && state.historyLoaded && Boolean(githubRepository)
+    enabled: state.activeView === "history" && state.historyRoute.kind === "repository" && historyCurrent && Boolean(githubRepository)
   });
   const [windowState, setWindowState] = useState<AppWindowState>(initialWindowState);
-  const appearanceMode = state.settingsOpen
+  const settingsOpen = state.settingsDialog.status !== "closed";
+  const appearanceMode = settingsOpen
     ? state.settingsDraft.appearanceMode
     : state.appSettings?.appearanceMode ?? "system";
   useAppearanceModeClass(appearanceMode);
-  const uiFont = state.settingsOpen ? state.settingsDraft.uiFont : state.appSettings?.uiFont ?? DEFAULT_UI_FONT;
-  const codeFont = state.settingsOpen ? state.settingsDraft.codeFont : state.appSettings?.codeFont ?? DEFAULT_CODE_FONT;
+  const uiFont = settingsOpen ? state.settingsDraft.uiFont : state.appSettings?.uiFont ?? DEFAULT_UI_FONT;
+  const codeFont = settingsOpen ? state.settingsDraft.codeFont : state.appSettings?.codeFont ?? DEFAULT_CODE_FONT;
   useFontPreferences(uiFont, codeFont);
   const stateRef = useRef(state);
   stateRef.current = state;
   const githubConnectionGenerationRef = useRef(0);
   const appSettingsSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const appSettingsPreferenceSaveId = useRef(0);
+  /** What the settings file holds, which a failed preference save returns to. */
+  const persistedAppSettingsRef = useRef(initialAppSettings);
+  const repoRecentsOrderSaveId = useRef(0);
+  const persistedRepoRecentsRef = useRef<string[] | null>(null);
   const requestIds = useRef<RequestIds>({
     repo: 0,
     repositoryGroups: 0,
@@ -1194,7 +1148,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     remoteConfigs: 0,
     commitPlanValidation: 0
   });
-  const preloadedHistoryRequestId = useRef<number | null>(null);
   const repositorySnapshots = useRef(new RepositorySnapshotCache());
   const lastRepositoryRefreshRef = useRef<{ repoPath: string; succeeded: boolean } | null>(null);
   const runRepoRefreshRef = useRef<(
@@ -1220,13 +1173,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const autoFetchInFlightRef = useRef(false);
   const remoteCheckRequestRef = useRef<{ target: string; operationId: string; requestedAt: number } | null>(null);
   const rendererOperationTokenRef = useRef(0);
-  const actionManagerSaveTokenRef = useRef(0);
-  const [remoteMutationRunning, setRemoteMutationRunning] = useState(false);
-  const [branchMutationRunning, setBranchMutationRunning] = useState(false);
-  const settingsSaveTokenRef = useRef(0);
   const configuredActionRunIdRef = useRef(0);
-  const fileStatusGenerationRef = useRef(0);
-  const acknowledgedFileStatusGenerationRef = useRef(0);
+  const fileStatusFreshness = useRef(new FileStatusFreshness());
+  /** Set when an operation held back a check of the selected diff. */
+  const diffCheckPendingRef = useRef(false);
+  /** Continues the operation that is waiting for the Git identity prompt. */
+  const gitIdentityPromptReplyRef = useRef<((saved: boolean) => void) | null>(null);
+  /** The repository whose pull recovery was read since it opened, and the branch it was read for. */
+  const pullRecoveryReadRef = useRef<{ repoPath: string; branch: string | null } | null>(null);
+  const pullRecoveryRequestRef = useRef({ id: 0, open: false });
   // While a hunk is applied, the refreshed status moves the selection to the other group in the same
   // update that removes the file from its group, so the selection never passes through null.
   const hunkSelectionFollowRef = useRef<{ repoPath: string; selection: FileSelection } | null>(null);
@@ -1252,8 +1207,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const repositoryGroupSequence = useRef(new RefreshSequence());
   const updateState = useCallback((updater: AppStateUpdater): void => {
     const base = stateRef.current;
-    // Every write goes through the guest reconcile, so any path that activates a guest view also puts it in the slot.
-    const optimistic = reconcileGuestView(typeof updater === "function" ? updater(base) : {
+    // Every write is reconciled: an active guest view takes the guest slot, and a diff leaves with its file.
+    const optimistic = reconcileState(typeof updater === "function" ? updater(base) : {
       ...base,
       ...updater
     });
@@ -1261,66 +1216,108 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     setState((current) => {
       const next = current === base
         ? optimistic
-        : reconcileGuestView(typeof updater === "function"
+        : reconcileState(typeof updater === "function"
           ? updater(current)
           : { ...current, ...updater });
       stateRef.current = next;
       return next;
     });
   }, []);
+  const updateRepositoryDialogs = useCallback((patch: Partial<RepositoryDialogs>): void => {
+    updateState((current) => ({ ...current, repositoryDialogs: { ...current.repositoryDialogs, ...patch } }));
+  }, [updateState]);
+  /** Does nothing after the dialog closed, so a late result cannot reopen it. */
+  const updateCreatePrDialog = useCallback((updater: (dialog: CreatePrDialogState, state: AppState) => CreatePrDialogState): void => {
+    updateState((current) => current.createPrDialog
+      ? { ...current, createPrDialog: updater(current.createPrDialog, current) }
+      : current);
+  }, [updateState]);
 
   useEffect(() => {
     const dialog = state.createPrDialog;
-    if (!dialog.open || !dialog.repoPath) return;
+    if (!dialog?.repoPath) return;
     let active = true;
     const requestId = crypto.randomUUID();
-    updateState((latest) => ({ ...latest, createPrDialog: { ...latest.createPrDialog, templatesLoading: true, templateError: "" } }));
+    updateCreatePrDialog((current) => ({ ...current, templatesLoading: true, templateError: "" }));
     void window.githead.getGitHubPullRequestTemplates({ repoPath: dialog.repoPath, requestId }).then((result) => {
       if (!active) return;
-      updateState((latest) => {
-        const current = latest.createPrDialog;
-        if (!result.ok) return { ...latest, createPrDialog: { ...current, templatesLoading: false, templateError: result.error.message } };
+      updateCreatePrDialog((current, latest) => {
+        if (!result.ok) return { ...current, templatesLoading: false, templateError: result.error.message };
         const selected = result.data.find((template) => template.isDefault) ?? (result.data.length === 1 ? result.data[0] : undefined);
-        const apply = current.applyDefaultTemplate && !current.body && current.generating === null && current.step === "idle";
-        return { ...latest, createPrDialog: {
+        const apply = current.applyDefaultTemplate && !current.body && getCreatePullRequestActivity(latest.activeOperation) === "idle";
+        return {
           ...current,
           templates: result.data,
           templatesLoading: false,
           ...(apply ? { templateId: selected?.id ?? "", body: selected?.body ?? "", applyDefaultTemplate: false } : {})
-        } };
+        };
       });
     }).catch((error: unknown) => {
-      if (active) updateState((latest) => ({ ...latest, createPrDialog: { ...latest.createPrDialog, templatesLoading: false, templateError: error instanceof Error ? error.message : "Unable to load pull request templates." } }));
+      if (active) updateCreatePrDialog((current) => ({ ...current, templatesLoading: false, templateError: error instanceof Error ? error.message : "Unable to load pull request templates." }));
     });
     return () => {
       active = false;
       void window.githead.cancelGitHubRequest({ requestId }).catch(() => undefined);
     };
-  }, [state.createPrDialog.open, state.createPrDialog.repoPath, state.createPrDialog.headBranch, state.createPrDialog.templateRequest, updateState]);
+  }, [state.createPrDialog?.repoPath, state.createPrDialog?.headBranch, state.createPrDialog?.templateRequest, updateCreatePrDialog]);
 
+  const creatingPullRequest = state.activeOperation?.kind === "pr-create";
   useEffect(() => {
     const dialog = state.createPrDialog;
-    if (!dialog.open || !dialog.repoPath) return;
+    if (!dialog?.repoPath) return;
     const saved = savePullRequestDraft(dialog.repoPath, dialog.headBranch, {
-      ...dialog, outcomeUnknown: dialog.step === "creating" || Boolean(dialog.failure?.outcomeUnknown)
+      ...dialog, outcomeUnknown: creatingPullRequest || dialog.unknownOutcome !== null
     });
-    if (dialog.draftSaveError === saved) updateState((latest) => ({ ...latest, createPrDialog: { ...latest.createPrDialog, draftSaveError: !saved } }));
-  }, [state.createPrDialog, updateState]);
+    if (dialog.draftSaveError === saved) updateCreatePrDialog((current) => ({ ...current, draftSaveError: !saved }));
+  }, [creatingPullRequest, state.createPrDialog, updateCreatePrDialog]);
 
+  /**
+   * Reads the pull recovery again, because a commit, a stash or a branch switch changes what it allows.
+   * Returns undefined when a newer read replaced this one. That read then also opens the dialog.
+   */
+  const loadPullRecovery = useCallback(async (repoPath: string, open: boolean): Promise<GitPullRecovery | null | undefined> => {
+    const request = pullRecoveryRequestRef.current;
+    const requestId = ++request.id;
+    request.open ||= open;
+    const recovery = await window.githead.getPullRecovery(repoPath).catch(() => stateRef.current.pullRecovery?.recovery ?? null);
+    if (requestId !== request.id || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return undefined;
+    const openDialog = request.open;
+    request.open = false;
+    updateState((current) => ({
+      ...current,
+      pullRecovery: recovery ? {
+        recovery,
+        open: openDialog || current.pullRecovery?.open === true,
+        error: openDialog ? "" : current.pullRecovery?.error ?? ""
+      } : null
+    }));
+    return recovery;
+  }, [updateState]);
+
+  /** Stores the recovery that an operation returned, which is newer than any read that is still running. */
+  const setPullRecovery = useCallback((pullRecovery: PullRecoveryState | null): void => {
+    // Reads that are still running hold this object, so it must change in place.
+    const request = pullRecoveryRequestRef.current;
+    request.id += 1;
+    request.open = false;
+    updateState({ pullRecovery });
+  }, [updateState]);
+
+  const pullRecoveryRepoPath = state.summary?.isValid && state.summary.kind === "git" ? state.repoPath : "";
+  const summaryBranch = state.summary?.branch ?? null;
+  const summaryFiles = state.summary?.files;
   useEffect(() => {
-    if (!state.summary?.isValid || state.summary.kind !== "git") return;
-    const repoPath = state.repoPath;
-    let cancelled = false;
-    void window.githead.getPullRecovery(repoPath).then((recovery) => {
-      if (cancelled || !recovery || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
-      updateState({
-        pullRecovery: recovery,
-        pullRecoveryOpen: true,
-        pullRecoveryError: ""
-      });
-    }).catch(() => undefined);
-    return () => { cancelled = true; };
-  }, [state.repoPath, state.summary?.isValid, state.summary?.kind, updateState]);
+    if (!pullRecoveryRepoPath) {
+      pullRecoveryReadRef.current = null;
+      return;
+    }
+    const read = pullRecoveryReadRef.current;
+    const opened = !read || !isSameRepoPath(read.repoPath, pullRecoveryRepoPath);
+    // A new file list follows every status read, but only a known recovery depends on it.
+    if (!opened && read.branch === summaryBranch && !stateRef.current.pullRecovery) return;
+    pullRecoveryReadRef.current = { repoPath: pullRecoveryRepoPath, branch: summaryBranch };
+    void loadPullRecovery(pullRecoveryRepoPath, opened);
+  }, [loadPullRecovery, pullRecoveryRepoPath, summaryBranch, summaryFiles]);
 
   const saveAppSettingsPreference = useCallback((
     patch: Partial<Pick<AppSettings, "statusFileViewMode" | "wrapDiffLines" | "zoomFactor">>,
@@ -1343,20 +1340,30 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     appSettingsSaveQueue.current = appSettingsSaveQueue.current.then(async () => {
       try {
         const appSettings = await window.githead.saveAppSettings(desired);
+        persistedAppSettingsRef.current = appSettings;
         if (saveId === appSettingsPreferenceSaveId.current) updateState({ appSettings });
       } catch (error) {
-        if (saveId === appSettingsPreferenceSaveId.current && desired.zoomFactor !== previous.zoomFactor) {
-          void window.githead.setWindowZoomFactor(previous.zoomFactor).catch(() => undefined);
+        if (saveId !== appSettingsPreferenceSaveId.current) return;
+        // An earlier change in the queue may have failed too, so go back to what the file holds.
+        const persisted = persistedAppSettingsRef.current ?? previous;
+        if (stateRef.current.settingsDialog.status === "closed" && stateRef.current.appSettings?.zoomFactor !== persisted.zoomFactor) {
+          void window.githead.setWindowZoomFactor(persisted.zoomFactor).catch(() => undefined);
         }
-        if (saveId === appSettingsPreferenceSaveId.current) updateState({
-          appSettings: previous,
+        updateState((current) => ({
+          ...current,
+          appSettings: {
+            ...(current.appSettings ?? persisted),
+            statusFileViewMode: persisted.statusFileViewMode,
+            wrapDiffLines: persisted.wrapDiffLines,
+            zoomFactor: persisted.zoomFactor
+          },
           lastOperationResult: {
-            repoPath: stateRef.current.repoPath,
+            repoPath: current.repoPath,
             exitCode: -1,
             stdout: "",
             stderr: error instanceof Error ? error.message : failureMessage
           }
-        });
+        }));
       }
     });
   }, [updateState]);
@@ -1367,12 +1374,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   useZoomShortcuts((action) => {
     const current = stateRef.current;
-    const settingsOpen = current.settingsOpen;
-    if (settingsOpen && current.settingsSaving) return;
-    const from = settingsOpen ? current.settingsDraft.zoomFactor : current.appSettings?.zoomFactor ?? DEFAULT_ZOOM_FACTOR;
+    const draftOpen = current.settingsDialog.status !== "closed";
+    if (current.settingsDialog.status === "saving") return;
+    const from = draftOpen ? current.settingsDraft.zoomFactor : current.appSettings?.zoomFactor ?? DEFAULT_ZOOM_FACTOR;
     const zoomFactor = action === "zoom-reset" ? DEFAULT_ZOOM_FACTOR : stepAppZoomFactor(from, action === "zoom-in" ? 1 : -1);
     if (zoomFactor === from) return;
-    if (!settingsOpen) {
+    if (!draftOpen) {
       saveAppSettingsPreference({ zoomFactor }, "Unable to save the interface scale.");
       return;
     }
@@ -1477,8 +1484,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
     activityLogStore.append({ ...event, repoPath: event.repoPath ?? stateRef.current.repoPath });
     if (event.runId === stateRef.current.activeOperation?.operationId) {
-      if (event.action === "quick-commit-committing") updateState({ runningOperation: "Committing selected files" });
-      if (event.action === "quick-commit-pushing") updateState({ runningOperation: "Pushing quick commit" });
+      const quickCommit = event.action === "quick-commit-committing" ? { quickCommitPhase: "committing", label: "Committing selected files" } as const
+        : event.action === "quick-commit-pushing" ? { quickCommitPhase: "pushing", label: "Pushing quick commit" } as const
+        : null;
+      if (quickCommit) updateState((current) => current.activeOperation?.kind === "repo-operation" && current.activeOperation.operationId === event.runId
+        ? { ...current, activeOperation: { ...current.activeOperation, ...quickCommit } }
+        : current);
     }
   }, [activityLogStore, operationProgressStore, updateState]);
 
@@ -1504,22 +1515,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   useEffect(() => {
     let cancelled = false;
     const cleanupUpdateState = window.githead.onUpdateState((appUpdate) => {
-      updateState({
-        appUpdate
-      });
+      updateState({ appUpdate, appUpdateRequestError: null });
     });
 
     void window.githead.getUpdateState()
       .then((appUpdate) => {
         if (!cancelled) {
-          updateState({
-            appUpdate
-          });
+          updateState({ appUpdate, appUpdateRequestError: null });
         }
       })
       .catch((error) => {
         if (!cancelled) {
-          updateState((current) => markAppUpdateError(current, "check", error));
+          updateState({ appUpdateRequestError: createAppUpdateRequestError("check", error) });
         }
       });
 
@@ -1690,44 +1697,35 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   ): Promise<boolean> => {
     const current = stateRef.current;
     if (!current.summary?.isValid) {
-      updateState({
-        history: [],
-        historyTipsToken: null,
-        historyLoaded: false,
-        historyHasMore: false,
-        historyError: current.summary?.validationErrors.join(" ") ?? ""
-      });
+      const error = current.summary?.validationErrors.join(" ") ?? "";
+      updateState({ historyList: error ? { status: "failed", error, listing: null } : EMPTY_HISTORY_LIST });
       return false;
     }
 
-    if (loadMore && (current.historyLoading || !current.historyHasMore)) return false;
+    const baseListing = getHistoryListing(current.historyList);
+    const baseHistory = getHistoryRows(current.historyList);
+    const baseHasMore = baseListing?.hasMore ?? false;
+    if (loadMore && (current.historyList.status === "loading" || !baseHasMore)) return false;
 
     const order = getHistoryOrder(historyGroupingRef.current);
-    const orderChanged = current.historyOrder !== order;
-    if (current.historyLoaded && !force && !orderChanged) {
+    const orderChanged = baseListing !== null && baseListing.order !== order;
+    if (isHistoryCurrent(current.historyList) && !force && !orderChanged) {
       return true;
     }
 
     const repoPath = current.repoPath;
     const scope = current.historyScope;
-    const baseHistory = current.history;
-    const baseHasMore = current.historyHasMore;
     // Extend or refresh the loaded rows only while the listing they came from
     // is unchanged. Otherwise reread the full prefix so graph order stays exact.
     let read = orderChanged
       ? fullHistoryRead(baseHistory.length, loadMore)
-      : planHistoryRead(baseHistory, current.historyTipsToken, loadMore);
+      : planHistoryRead(baseHistory, baseListing?.tipsToken ?? null, loadMore);
     const repoRequestId = requestIds.current.repo;
 
-    preloadedHistoryRequestId.current = null;
     cancelRepositoryRead("history", requestIds.current.history);
     const requestId = requestIds.current.history + 1;
     requestIds.current.history = requestId;
-    updateState({
-      historyLoading: true,
-      historyLoadingMore: loadMore,
-      historyError: ""
-    });
+    updateState((latest) => ({ ...latest, historyList: startHistoryLoad(latest.historyList, requestId, loadMore) }));
 
     let commitHashToLoad: string | null = null;
 
@@ -1755,11 +1753,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       const latest = stateRef.current;
       // Paged results extend the rows they were planned from.
-      if (!applied || (read.kind !== "full" && latest.history !== baseHistory)) {
+      if (!applied || (read.kind !== "full" && getHistoryRows(latest.historyList) !== baseHistory)) {
         return false;
       }
-      preloadedHistoryRequestId.current = preload && repoRequestId === requestIds.current.repo && latest.activeView !== "history" ? requestId : null;
-      const history = reuseCommitHistoryRows(latest.history, applied.history);
+      const preloaded = preload && repoRequestId === requestIds.current.repo && latest.activeView !== "history";
+      const history = reuseCommitHistoryRows(getHistoryRows(latest.historyList), applied.history);
+      const listing: CommitHistoryListing = {
+        rows: history,
+        order,
+        tipsToken: applied.tipsToken,
+        hasMore: applied.hasMore,
+        hasVersionTags: applied.hasVersionTags
+      };
       const selectedCommitHash = history.some((commit) => commit.hash === latest.selectedCommitHash)
         ? latest.selectedCommitHash
         : history[0]?.hash ?? null;
@@ -1769,65 +1774,45 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         && !(latest.commitDetailsLoading && latest.selectedCommitHash === selectedCommitHash);
 
       if (selectionChanged && latest.selectedCommitHash) invalidateCommitDetailReads();
-      updateState(selectionChanged ? {
-        history,
-        historyOrder: order,
-        historyTipsToken: applied.tipsToken,
-        historyHasMore: applied.hasMore,
-        historyHasVersionTags: applied.hasVersionTags,
-        historyLoaded: true,
-        historyError: "",
-        selectedCommitHash,
-        commitDetails: null,
-        commitDetailsLoading: false,
-        commitDetailsError: "",
-        selectedCommitFilePath: null,
-        commitFileDiff: null,
-        commitFileDiffLoading: false,
-        commitFileDiffError: ""
-      } : {
-        history,
-        historyOrder: order,
-        historyTipsToken: applied.tipsToken,
-        historyHasMore: applied.hasMore,
-        historyHasVersionTags: applied.hasVersionTags,
-        historyLoaded: true,
-        historyError: ""
-      });
+      updateState((current) => ({
+        ...current,
+        historyList: finishHistoryLoad(current.historyList, requestId, listing, preloaded),
+        ...(selectionChanged ? {
+          selectedCommitHash,
+          commitDetails: null,
+          commitDetailsLoading: false,
+          commitDetailsError: "",
+          selectedCommitFilePath: null,
+          commitFileDiff: null,
+          commitFileDiffLoading: false,
+          commitFileDiffError: ""
+        } : {})
+      }));
 
       if (selectionChanged || detailsNeedLoading) {
         commitHashToLoad = selectedCommitHash;
       }
     } catch (error) {
       if (requestId === requestIds.current.history) {
-        const historyError = error instanceof Error ? error.message : "Unable to read commit history.";
-        if (stateRef.current.history.length > 0) {
-          updateState({
-            historyLoaded: true,
-            historyError
-          });
-        } else {
-          updateState({
-            history: [],
-            historyTipsToken: null,
-            historyLoaded: false,
-            historyHasMore: false,
-            historyError,
+        const message = error instanceof Error ? error.message : "Unable to read commit history.";
+        const keepsRows = getHistoryRows(stateRef.current.historyList).length > 0;
+        updateState((current) => ({
+          ...current,
+          historyList: failHistoryLoad(current.historyList, requestId, message),
+          ...(keepsRows ? {} : {
             selectedCommitHash: null,
             commitDetails: null,
             selectedCommitFilePath: null,
             commitFileDiff: null
-          });
-        }
+          })
+        }));
       }
       return false;
     } finally {
-      if (requestId === requestIds.current.history) {
-        updateState({
-          historyLoading: false,
-          historyLoadingMore: false
-        });
-      }
+      updateState((current) => {
+        const historyList = abandonHistoryLoad(current.historyList, requestId);
+        return historyList === current.historyList ? current : { ...current, historyList };
+      });
     }
 
     if (commitHashToLoad && stateRef.current.activeView === "history") {
@@ -1841,9 +1826,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (
       state.repoLoading ||
       !state.summary?.isValid ||
-      state.historyLoaded ||
-      state.historyLoading ||
-      state.historyError ||
+      historyCurrent ||
+      historyLoading ||
+      historyError ||
       typeof window.requestIdleCallback !== "function"
     ) {
       return;
@@ -1856,9 +1841,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (
         !isSameRepoPath(repoPath, latest.repoPath) ||
         latest.historyScope !== scope ||
-        latest.historyLoaded ||
-        latest.historyLoading ||
-        latest.historyError ||
+        isHistoryCurrent(latest.historyList) ||
+        latest.historyList.status === "loading" ||
+        latest.historyList.status === "failed" ||
         !latest.summary?.isValid
       ) {
         return;
@@ -1869,7 +1854,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     return () => {
       window.cancelIdleCallback(idleCallbackId);
     };
-  }, [loadCommitHistory, state.historyError, state.historyLoaded, state.historyLoading, state.historyScope, state.repoLoading, state.repoPath, state.summary?.isValid]);
+  }, [historyCurrent, historyError, historyLoading, loadCommitHistory, state.historyScope, state.repoLoading, state.repoPath, state.summary?.isValid]);
 
   const changeHistoryScope = useCallback(async (scope: CommitHistoryScope): Promise<void> => {
     let current = stateRef.current;
@@ -1884,13 +1869,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     invalidateCommitDetailReads();
     updateState({
       historyScope: scope,
-      history: [],
-      historyTipsToken: null,
-      historyLoading: false,
-      historyLoadingMore: false,
-      historyLoaded: false,
-      historyHasMore: false,
-      historyError: "",
+      historyList: EMPTY_HISTORY_LIST,
       commitDetails: null,
       commitDetailsLoading: false,
       commitDetailsError: "",
@@ -1915,52 +1894,33 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     cancelRepositoryRead("diff-freshness", requestIds.current.diffFreshness);
     requestIds.current.diffFreshness += 1;
     if (!selection || !stateRef.current.summary?.isValid) {
-      updateState({
-        diff: null,
-        diffLoading: false,
-        diffChanged: false
-      });
+      updateState({ selectedDiff: NO_SELECTED_DIFF });
       return;
     }
 
     cancelRepositoryRead("diff", requestIds.current.diff);
     const requestId = requestIds.current.diff + 1;
     requestIds.current.diff = requestId;
-    updateState({
-      diffLoading: true
+    const finish = (diff: GitFileDiff): void => updateState((current) => {
+      const selectedDiff = finishDiffLoad(current.selectedDiff, requestId, diff);
+      return selectedDiff === current.selectedDiff ? current : { ...current, selectedDiff };
     });
+    updateState((current) => ({ ...current, selectedDiff: startDiffLoad(current.selectedDiff, selection, requestId) }));
 
     try {
-      const diff = await window.githead.getFileDiff({
+      finish(await window.githead.getFileDiff({
         repoPath: stateRef.current.repoPath,
         path: selection.path,
         side: selection.side,
         requestId: repositoryReadRequestId("diff", requestId)
-      });
-
-      if (requestId === requestIds.current.diff) {
-        updateState({
-          diff,
-          diffChanged: false
-        });
-      }
+      }));
     } catch (error) {
-      if (requestId === requestIds.current.diff) {
-        updateState({
-          diff: {
-            path: selection.path,
-            side: selection.side,
-            kind: "error",
-            text: error instanceof Error ? error.message : "Unable to read diff."
-          }
-        });
-      }
-    } finally {
-      if (requestId === requestIds.current.diff) {
-        updateState({
-          diffLoading: false
-        });
-      }
+      finish({
+        path: selection.path,
+        side: selection.side,
+        kind: "error",
+        text: error instanceof Error ? error.message : "Unable to read diff."
+      });
     }
   }, [updateState]);
 
@@ -1968,25 +1928,27 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const loadRestoredDiff = useCallback((): void => {
     if (!restoredDiffPendingRef.current) return;
     restoredDiffPendingRef.current = false;
-    const { selection, diff, diffLoading } = stateRef.current;
-    if (selection && !diff && !diffLoading) void loadSelectedDiff(selection);
+    const { selection, selectedDiff } = stateRef.current;
+    if (selection && selectedDiff.status === "none") void loadSelectedDiff(selection);
   }, [loadSelectedDiff]);
 
   const checkSelectedDiffFreshness = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const selection = current.selection;
-    const loadedDiff = current.diff;
+    const loadedDiff = current.selectedDiff.status === "loaded" && !current.selectedDiff.loaded.outdated ? current.selectedDiff.loaded.diff : null;
     if (
       current.activeView !== "status" ||
       !current.summary?.isValid ||
       !selection ||
-      !loadedDiff ||
-      current.diffLoading ||
-      current.diffChanged ||
-      isOperationRunning(current)
+      !loadedDiff
     ) {
       return;
     }
+    if (isOperationRunning(current)) {
+      diffCheckPendingRef.current = true;
+      return;
+    }
+    diffCheckPendingRef.current = false;
 
     cancelRepositoryRead("diff-freshness", requestIds.current.diffFreshness);
     const requestId = requestIds.current.diffFreshness + 1;
@@ -2004,8 +1966,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         isSameRepoPath(repoPath, latest.repoPath) &&
         latest.selection?.path === selection.path &&
         latest.selection.side === selection.side &&
-        latest.diff === loadedDiff;
+        getShownDiff(latest.selectedDiff) === loadedDiff;
     };
+    const markOutdated = (): void => updateState((latest) => ({ ...latest, selectedDiff: markDiffOutdated(latest.selectedDiff, loadedDiff) }));
 
     try {
       // A fingerprint read avoids transferring the whole diff, including both
@@ -2014,15 +1977,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         const { fingerprint } = await window.githead.getFileDiffFingerprint(request);
         if (!isCurrent()) return;
         if (fingerprint !== null) {
-          if (fingerprint !== loadedDiff.fingerprint) updateState({ diffChanged: true });
+          if (fingerprint !== loadedDiff.fingerprint) markOutdated();
           return;
         }
       }
       const latestDiff = await window.githead.getFileDiff(request);
       if (!isCurrent()) return;
-      if (!areFileDiffsEqual(loadedDiff, latestDiff)) {
-        updateState({ diffChanged: true });
-      }
+      if (!areFileDiffsEqual(loadedDiff, latestDiff)) markOutdated();
     } catch {
       // A failed background comparison must not replace the loaded diff.
     }
@@ -2228,15 +2189,21 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     void loadScopedRepoSyncStatuses(group ? getRepositoryWorkspacePaths([group], [group.anchorPath]) : [repoPath]);
   }, [loadScopedRepoSyncStatuses]);
 
+  const dropHistoryPreload = useCallback((): void => {
+    if (isHistoryPreloaded(stateRef.current.historyList)) {
+      updateState((current) => ({ ...current, historyList: consumeHistoryPreload(current.historyList) }));
+    }
+  }, [updateState]);
+
   const runRepoRefresh = useCallback(async (
     repoPath: string,
     options: AppRepositoryRefreshRequest,
     signal: AbortSignal
   ): Promise<void> => {
-    preloadedHistoryRequestId.current = null;
+    dropHistoryPreload();
     const requestId = requestIds.current.repo + 1;
     requestIds.current.repo = requestId;
-    const fileStatusGeneration = fileStatusGenerationRef.current;
+    const fileStatusVersion = fileStatusFreshness.current.version;
     const showSetupOnFailure = options.showSetupOnFailure ?? stateRef.current.showSetup;
     let refreshSucceeded = false;
     // Records whether every section refreshed. A status-only refresh reads one
@@ -2285,7 +2252,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         ) return;
         const status = await window.githead.getRepoStatus({ repoPath, generation: requestId, statusOnly: true, requestId: repositoryReadRequestId("status", requestId) });
         if (requestId !== requestIds.current.repo || !isSameRepoPath(status.repoPath, stateRef.current.repoPath)) return;
-        acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
+        fileStatusFreshness.current.markCovered(fileStatusVersion);
         refreshSucceeded = true;
         updateState((current) => current.summary ? reconcileSelection({ ...current, commitAwaitingStatus: settleCommitAwaitingStatus(current.commitAwaitingStatus, repoPath, requestId), summary: { ...current.summary, ...status, statusUnread: null } }, getFollowSelection()) : current);
         loadRestoredDiff();
@@ -2351,7 +2318,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const [statusResult, metadataResult] = await Promise.allSettled([
         window.githead.getRepoStatus({ repoPath, generation: requestId, requestId: repositoryReadRequestId("status", requestId) }).then((status) => {
           if (!applySection(status)) return null;
-          acknowledgedFileStatusGenerationRef.current = Math.max(acknowledgedFileStatusGenerationRef.current, fileStatusGeneration);
+          fileStatusFreshness.current.markCovered(fileStatusVersion);
           refreshSucceeded = true;
           loadRestoredDiff();
           return status;
@@ -2443,29 +2410,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           },
           showSetup: showSetupOnFailure,
           setupError: error instanceof Error ? error.message : "Unable to read repository state.",
-          selection: null,
-          diff: null,
-          diffChanged: false
+          selection: null
         }));
       }
     } finally {
       signal.removeEventListener("abort", cancelRefreshReads);
       if (requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
         repoRefreshInFlightRef.current = false;
-        if (!options.silent) {
+        // A silent refresh can replace the queued refresh of a repository switch, which showed the loading state.
+        if (stateRef.current.repoLoading) {
           updateState({
             repoLoading: false
           });
         }
-        if (
-          refreshSucceeded &&
-          acknowledgedFileStatusGenerationRef.current < fileStatusGenerationRef.current
-        ) {
+        if (refreshSucceeded && fileStatusFreshness.current.isDirty) {
           queueMicrotask(() => void refreshDirtyFileStatusRef.current());
         }
       }
     }
-  }, [ensureTrustedRepo, loadCommitHistory, loadRepoSyncStatuses, loadRestoredDiff, updateState]);
+  }, [dropHistoryPreload, ensureTrustedRepo, loadCommitHistory, loadRepoSyncStatuses, loadRestoredDiff, updateState]);
 
   runRepoRefreshRef.current = runRepoRefresh;
 
@@ -2493,18 +2456,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     force?: boolean;
     reason?: "filesystem" | "focus" | "user";
   } = {}): Promise<void> => {
-    if (
-      options.force &&
-      acknowledgedFileStatusGenerationRef.current === fileStatusGenerationRef.current
-    ) {
-      fileStatusGenerationRef.current += 1;
-    }
+    const freshness = fileStatusFreshness.current;
+    if (options.force && !freshness.isDirty) freshness.markChanged();
+    if (!freshness.isDirty) return;
 
+    // A change during an operation stays dirty until the operation ends, which calls this again.
     const current = stateRef.current;
-    if (acknowledgedFileStatusGenerationRef.current === fileStatusGenerationRef.current) {
-      return;
-    }
-
     if (
       !current.summary?.isValid ||
       isOperationRunning(current)
@@ -2520,13 +2477,21 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [refreshRepo]);
   refreshDirtyFileStatusRef.current = refreshDirtyFileStatus;
 
+  const operationRunning = isOperationRunning(state);
+  useEffect(() => {
+    if (operationRunning) return;
+    // Catches up with changes that arrived during the operation. A refresh that is already running does this itself.
+    if (!repoRefreshInFlightRef.current) void refreshDirtyFileStatus();
+    if (diffCheckPendingRef.current) void checkSelectedDiffFreshness();
+  }, [checkSelectedDiffFreshness, operationRunning, refreshDirtyFileStatus]);
+
   useEffect(() => {
     const cleanupRepoChanged = window.githead.onRepoChanged((event) => {
       if (!isSameRepoPath(event.repoPath, stateRef.current.repoPath)) {
         return;
       }
 
-      fileStatusGenerationRef.current += 1;
+      fileStatusFreshness.current.markChanged();
       if (event.reason === "filesystem") {
         setWorkingTreeChangeVersion((current) => current + 1);
       }
@@ -2535,7 +2500,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (event.reason === "filesystem") {
         void refreshDirtyFileStatus({ reason: "filesystem" });
       } else {
-        preloadedHistoryRequestId.current = null;
+        dropHistoryPreload();
         void refreshRepo({ reason: "repository-change", silent: true });
         // Refs or worktrees changed in this repository only; other recent repositories are not probed.
         void refreshActiveRepositoryGroup();
@@ -2543,7 +2508,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     });
 
     return cleanupRepoChanged;
-  }, [checkSelectedDiffFreshness, refreshActiveRepositoryGroup, refreshDirtyFileStatus, refreshRepo]);
+  }, [checkSelectedDiffFreshness, dropHistoryPreload, refreshActiveRepositoryGroup, refreshDirtyFileStatus, refreshRepo]);
 
   useEffect(() => {
     setWorkflowQuery({ ...DEFAULT_WORKFLOW_QUERY });
@@ -2615,14 +2580,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     const leaving = stateRef.current;
     if (leaving.summary?.isValid && leaving.repoPath) {
+      const listing = getHistoryListing(leaving.historyList);
       repositorySnapshots.current.set(leaving.repoPath, {
         summary: leaving.summary,
-        history: leaving.history,
-        historyTipsToken: leaving.historyTipsToken,
-        historyHasMore: leaving.historyHasMore,
-        historyHasVersionTags: leaving.historyHasVersionTags,
+        history: listing?.rows ?? [],
+        historyTipsToken: listing?.tipsToken ?? null,
+        historyHasMore: listing?.hasMore ?? false,
+        historyHasVersionTags: listing?.hasVersionTags ?? false,
         historyScope: leaving.historyScope,
-        historyOrder: leaving.historyOrder,
+        historyOrder: listing?.order ?? "topology",
         selection: leaving.selection,
         activeView: leaving.activeView === "history" ? "history" : "status"
       });
@@ -2634,20 +2600,22 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       void repositoryRefreshCoordinator.disposeRepository(leaving.repoPath);
     }
 
-    if (changingRepositories && leaving.settingsOpen) {
+    if (changingRepositories && leaving.settingsDialog.status !== "closed") {
       applyColorTheme(leaving.appSettings?.colorTheme ?? "githead");
       void window.githead.setWindowZoomFactor(leaving.appSettings?.zoomFactor ?? 1).catch(() => undefined);
     }
 
-    if (changingRepositories && leaving.actionManager.concurrentSaveOperation) {
-      void window.githead.cancelGitOperation({ operationId: leaving.actionManager.concurrentSaveOperation.operationId }).catch(() => undefined);
+    const leavingActionSave = leaving.actionManager?.save?.concurrentOperation;
+    if (changingRepositories && leavingActionSave) {
+      void window.githead.cancelGitOperation({ operationId: leavingActionSave.operationId }).catch(() => undefined);
     }
     if (changingRepositories && remoteCheckRequestRef.current) {
       void window.githead.cancelGitOperation({ operationId: remoteCheckRequestRef.current.operationId }).catch(() => undefined);
       remoteCheckRequestRef.current = null;
     }
-    if (changingRepositories && leaving.stagingBesideFetch) {
-      void window.githead.cancelGitOperation({ operationId: leaving.stagingBesideFetch.operationId }).catch(() => undefined);
+    const leavingStaging = getStagingBesideFetch(leaving.activeOperation);
+    if (changingRepositories && leavingStaging) {
+      void window.githead.cancelGitOperation({ operationId: leavingStaging.operationId }).catch(() => undefined);
     }
     const detachedOperation = leaving.activeOperation;
     if (
@@ -2677,8 +2645,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     requestIds.current.fileHistoryDiff += 1;
     requestIds.current.fileBlame += 1;
     requestIds.current.remoteConfigs += 1;
-    fileStatusGenerationRef.current = 0;
-    acknowledgedFileStatusGenerationRef.current = 0;
+    fileStatusFreshness.current.reset();
+    diffCheckPendingRef.current = false;
     restoredDiffPendingRef.current = Boolean(cached?.selection);
 
     updateState((current) => {
@@ -2689,7 +2657,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         !isSameRepoPath(operation.repoPath, nextRepoPath)
       );
       const base = operationBelongsToLeavingRepo && operation
-        ? clearActiveRendererOperation({ ...current, stagingBesideFetch: null }, operation)
+        ? { ...clearActiveRendererOperation(current, operation), activeOperation: null }
         : current;
       const reset = resetGitHubUiState(resetHistoryState({
       ...base,
@@ -2698,7 +2666,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       showSetup: false,
       setupError: "",
       safeDirectoryDialogOpen: false,
-      safeDirectoryRunning: false,
       cloneError: "",
       clonePanelOpen: false,
       summary: cached?.summary ?? null,
@@ -2709,10 +2676,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       branchError: "",
       branchCheckoutTarget: null,
       worktreeDialogOpen: false,
-      worktreeRemoveTarget: null,
-      worktreeRemovalCheck: null,
-      worktreeRemovalChecking: false,
-      upstreamError: "",
+      worktreeRemoval: null,
+      repositoryDialogs: changingRepositories ? NO_REPOSITORY_DIALOGS : base.repositoryDialogs,
       publishDialogOpen: false,
       publishRemoteDraft: "",
       publishError: "",
@@ -2720,33 +2685,37 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       lastResult: null,
       lastOperationResult: null,
       operationButtonFeedback: null,
-      pullRecovery: null,
-      pullRecoveryOpen: false,
-      pullRecoveryError: "",
+      pullRecovery: changingRepositories ? null : base.pullRecovery,
       repositoryOperationError: "",
       commitPushSafetyNotice: null,
       commitMessageSuggestion: null,
       commitMessageGenerationError: "",
-      repositorySyncSettings: null,
-      gitIdentity: null,
-      gitIdentityPrompt: emptyGitIdentityPrompt,
-      gitIdentitySaving: false,
-      settingsOpen: changingRepositories ? false : base.settingsOpen,
+      // Opening the same repository again does not reload these, so they stay.
+      repositorySyncSettings: changingRepositories ? null : base.repositorySyncSettings,
+      gitIdentity: changingRepositories ? null : base.gitIdentity,
+      gitIdentityPrompt: null,
+      settingsDialog: changingRepositories ? { status: "closed" } : base.settingsDialog,
       settingsDraft: changingRepositories ? emptySettingsDraft : base.settingsDraft,
-      settingsError: changingRepositories ? "" : base.settingsError,
-      settingsSaving: changingRepositories ? false : base.settingsSaving,
-      actionManager: changingRepositories ? emptyActionManager : base.actionManager,
+      actionManager: changingRepositories ? null : base.actionManager,
       remoteManager: emptyRemoteManager,
       activeView: cached?.activeView ?? (isGitHubView(current.activeView) || current.activeView === "stashes" ? "status" : current.activeView),
       // Another repository starts without a guest view; the reconcile restores one that stays active.
       guestView: changingRepositories ? null : base.guestView,
       configuredActionOutcome: changingRepositories ? null : base.configuredActionOutcome,
       selection: cached?.selection ?? null,
-      diff: null,
-      diffLoading: false,
-      diffChanged: false
+      selectedDiff: NO_SELECTED_DIFF
       }));
-      const restored = cached ? { ...reset, history: cached.history, historyTipsToken: cached.historyTipsToken, historyScope: cached.historyScope, historyOrder: cached.historyOrder, historyLoaded: cached.history.length > 0, historyHasMore: cached.historyHasMore, historyHasVersionTags: cached.historyHasVersionTags, selection: cached.selection } : reset;
+      const restored = cached ? {
+        ...reset,
+        historyScope: cached.historyScope,
+        historyList: cached.history.length > 0 ? readyHistory({
+          rows: cached.history,
+          tipsToken: cached.historyTipsToken,
+          hasMore: cached.historyHasMore,
+          hasVersionTags: cached.historyHasVersionTags,
+          order: cached.historyOrder
+        }) : EMPTY_HISTORY_LIST
+      } : reset;
       return options.location ? { ...restored, ...options.location } : restored;
     });
 
@@ -2825,6 +2794,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     try {
       const appSettings = await window.githead.getAppSettings();
       if (startupAttempt !== startupAttemptRef.current) return;
+      persistedAppSettingsRef.current = appSettings;
       publishTelemetryPreference(appSettings.privacy.shareAnonymousDiagnostics);
       updateState((current) => ({
         ...current, appSettings,
@@ -2978,10 +2948,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [loadRepositoryGroups, state.gitExecutableStatus, state.repoRecents.join("\0")]);
 
   useEffect(() => {
-    if (!state.settingsOpen && state.appSettings) {
+    if (!settingsOpen && state.appSettings) {
       applyColorTheme(state.appSettings.colorTheme);
     }
-  }, [state.appSettings, state.settingsOpen]);
+  }, [settingsOpen, state.appSettings]);
 
   useEffect(() => {
     if (!state.gitExecutableStatus?.available) {
@@ -3007,38 +2977,41 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     pendingRepoTrustRequestRef.current = null;
   }, [repositoryRefreshCoordinator]);
 
-  const createActiveOperation = useCallback((
+  const createActiveOperation = useCallback(<Work extends OperationWork>(
     label: string,
     repoPath: string,
-    kind: ActiveRendererOperationKind,
-    options: { cancellable?: boolean; coordinated?: boolean; showProgress?: boolean } = {}
-  ): ActiveRendererOperation => {
+    work: Work,
+    options: { purpose?: OperationPurpose; cancellable?: boolean; coordinated?: boolean; showProgress?: boolean } = {}
+  ) => {
     const token = ++rendererOperationTokenRef.current;
     return {
       token,
       operationId: createRendererOperationId(token),
       label,
       repoPath,
-      kind,
+      purpose: options.purpose ?? null,
       cancellable: options.cancellable ?? true,
       coordinated: options.coordinated ?? true,
       showProgress: options.showProgress ?? false,
-      cancelStatus: "idle",
-      cancelError: ""
+      ...NO_CANCELLATION,
+      ...work
     };
   }, []);
 
-  const isActiveOperationCurrent = useCallback((token: number): boolean => (
-    stateRef.current.activeOperation?.token === token || stateRef.current.stagingBesideFetch?.token === token
-  ), []);
+  const isActiveOperationCurrent = useCallback((token: number): boolean => {
+    const active = stateRef.current.activeOperation;
+    return active?.token === token || getStagingBesideFetch(active)?.token === token;
+  }, []);
 
   const finishActiveOperation = useCallback((
     token: number,
     updater: (state: AppState) => AppState = (current) => current
   ): void => {
     updateState((current) => {
-      if (current.stagingBesideFetch?.token === token) return { ...updater(current), stagingBesideFetch: null };
       const operation = current.activeOperation;
+      if (operation?.kind === "action" && operation.action === "fetch" && operation.staging?.token === token) {
+        return { ...updater(current), activeOperation: { ...operation, staging: null } };
+      }
       if (!operation || operation.token !== token) {
         return current;
       }
@@ -3057,22 +3030,30 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const belongsToCurrentRepository = (repoPath: string): boolean => Boolean(
         repoPath && current.repoPath && isSameRepoPath(repoPath, current.repoPath)
       );
-      const staging = current.stagingBesideFetch;
-      if (staging && missingIds.has(staging.operationId)) {
+      const staging = getStagingBesideFetch(current.activeOperation);
+      if (staging && missingIds.has(staging.operationId) && next.activeOperation?.kind === "action" && next.activeOperation.action === "fetch") {
         refreshCurrentRepository ||= belongsToCurrentRepository(staging.repoPath);
-        next = { ...next, stagingBesideFetch: null };
+        next = { ...next, activeOperation: { ...next.activeOperation, staging: null } };
       }
-      const active = current.activeOperation;
+      const active = next.activeOperation;
       if (active && missingIds.has(active.operationId)) {
         refreshCurrentRepository ||= belongsToCurrentRepository(active.repoPath);
         next = clearActiveRendererOperation(next, active);
+        // Nothing says whether GitHub received the request, so it must be checked before a retry.
+        if (active.kind === "pr-create" && next.createPrDialog) {
+          next = { ...next, createPrDialog: {
+            ...next.createPrDialog,
+            error: "The pull request request ended before its result arrived. Check GitHub before retrying; the pull request may have been created.",
+            unknownOutcome: { reviewed: false }
+          } };
+        }
       }
 
-      const actionSave = next.actionManager.concurrentSaveOperation;
-      if (actionSave && missingIds.has(actionSave.operationId)) {
+      const actionSave = next.actionManager?.save?.concurrentOperation;
+      if (next.actionManager && actionSave && missingIds.has(actionSave.operationId)) {
         refreshCurrentRepository ||= belongsToCurrentRepository(actionSave.repoPath);
-        next = { ...next, actionManager: { ...next.actionManager, savingTarget: null, concurrentSaveOperation: null,
-          error: "The action save ended before its result arrived. Review the saved file before retrying." } };
+        next = { ...next, actionManager: { ...next.actionManager, save: null,
+          error: LOST_ACTION_SAVE_MESSAGE } };
       }
 
       const configuredActionRuns = next.configuredActionRuns.filter((run) => {
@@ -3099,10 +3080,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [refreshActiveRepoSyncStatuses, refreshRepo, updateState]);
 
+  const stagingBesideFetch = getStagingBesideFetch(state.activeOperation);
+  const concurrentActionSave = state.actionManager?.save?.concurrentOperation;
   const coordinatedOperationKey = [
     ...(state.activeOperation?.coordinated ? [state.activeOperation.operationId] : []),
-    ...(state.stagingBesideFetch ? [state.stagingBesideFetch.operationId] : []),
-    ...(state.actionManager.concurrentSaveOperation ? [state.actionManager.concurrentSaveOperation.operationId] : []),
+    ...(stagingBesideFetch ? [stagingBesideFetch.operationId] : []),
+    ...(concurrentActionSave ? [concurrentActionSave.operationId] : []),
     ...state.configuredActionRuns.map((run) => run.operationId)
   ].join("\0");
 
@@ -3141,14 +3124,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   useEffect(() => {
     if (!state.summary?.isValid) {
-      acknowledgedFileStatusGenerationRef.current = fileStatusGenerationRef.current;
+      fileStatusFreshness.current.markCovered();
       void window.githead.unwatchRepoChanges(state.repoPath).catch(() => undefined);
       return;
     }
 
     const watchedRepoPath = state.summary.repoPath;
     void window.githead.watchRepoChanges(watchedRepoPath).catch(() => {
-      fileStatusGenerationRef.current += 1;
+      fileStatusFreshness.current.markChanged();
     });
 
     return () => {
@@ -3180,7 +3163,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeSafeDirectoryDialog = useCallback((): void => {
-    if (stateRef.current.safeDirectoryRunning) {
+    if (isOperationFor(stateRef.current.activeOperation, "safe-directory")) {
       return;
     }
 
@@ -3192,18 +3175,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const allowSafeDirectory = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const safeDirectory = current.summary?.safeDirectory;
-    if (!safeDirectory?.required || current.safeDirectoryRunning) {
+    if (!safeDirectory?.required || isOperationRunning(current)) {
       return;
     }
 
     const operation = createActiveOperation(
       "Adding safe directory",
       safeDirectory.path,
-      "safe-directory"
+      { kind: "safe-directory" },
+      { purpose: "safe-directory" }
     );
     updateState({
       activeOperation: operation,
-      safeDirectoryRunning: true,
       setupError: ""
     });
 
@@ -3247,7 +3230,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const source = stateRef.current.cloneDraft.source;
     try {
       const parentPath = await window.githead.chooseCloneParent(stateRef.current.cloneDraft.parentPath);
-      if (!parentPath || stateRef.current.cloneDraft.source !== source || stateRef.current.cloneRunning) return;
+      if (!parentPath || stateRef.current.cloneDraft.source !== source || stateRef.current.activeOperation?.kind === "clone") return;
       updateState((current) => ({ ...current,
         cloneDraft: { ...current.cloneDraft, parentPath },
         appSettings: current.appSettings ? { ...current.appSettings, cloneParentPath: parentPath } : null,
@@ -3265,11 +3248,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const resetCloneCheckState = useCallback((): void => {
-    updateState({
-      cloneCheckStatus: "idle",
-      cloneCheckMessage: "",
-      cloneBranches: []
-    });
+    updateState({ cloneCheck: UNCHECKED_CLONE });
   }, [updateState]);
 
   const abandonCloneCheck = useCallback((): void => {
@@ -3284,7 +3263,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   const setClonePanelOpen = useCallback((clonePanelOpen: boolean): void => {
     const current = stateRef.current;
-    if (!clonePanelOpen && current.cloneRunning) {
+    if (!clonePanelOpen && current.activeOperation?.kind === "clone") {
       return;
     }
     if (!clonePanelOpen) abandonCloneCheck();
@@ -3306,15 +3285,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const operation = createActiveOperation(
       "Checking repository access",
       current.repoPath,
-      "clone-check"
+      { kind: "clone-check" }
     );
 
     updateState({
       activeOperation: operation,
-      cloneCheckRunning: true,
-      cloneCheckStatus: "idle",
-      cloneCheckMessage: "",
-      cloneBranches: [],
+      cloneCheck: UNCHECKED_CLONE,
       cloneError: ""
     });
 
@@ -3329,11 +3305,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }
 
       if (result.exitCode !== 0) {
-        updateState({
-          cloneCheckStatus: "error",
-          cloneCheckMessage: getRepositoryAccessCheckFailureMessage(result),
-          cloneBranches: []
-        });
+        updateState({ cloneCheck: { status: "error", message: getRepositoryAccessCheckFailureMessage(result) } });
         return;
       }
 
@@ -3344,19 +3316,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           branchName: resolveRepositorySourceBranch(latest.cloneDraft.sourceRefPath || parsed?.refPath || "", result.branches,
             latest.cloneDraft.branchName.trim() || parsed?.branchName || result.defaultBranch || "")
         },
-        cloneCheckStatus: "success",
-        cloneCheckMessage: "Repository is accessible.",
-        cloneBranches: result.branches
+        cloneCheck: { status: "success", branches: result.branches }
       }));
     } catch (error) {
       if (!isActiveOperationCurrent(operation.token) || stateRef.current.cloneDraft.source !== sourceDraft) {
         return;
       }
-      updateState({
-        cloneCheckStatus: "error",
-        cloneCheckMessage: error instanceof Error ? error.message : "Unable to check repository access.",
-        cloneBranches: []
-      });
+      updateState({ cloneCheck: { status: "error", message: error instanceof Error ? error.message : "Unable to check repository access." } });
     } finally {
       finishActiveOperation(operation.token);
     }
@@ -3381,12 +3347,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const operation = createActiveOperation(
       "Cloning repository",
       current.repoPath,
-      "clone"
+      { kind: "clone" }
     );
 
     updateState({
       activeOperation: operation,
-      cloneRunning: true,
       cloneError: "",
       lastOperationResult: null
     });
@@ -3440,9 +3405,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           ...latest,
           cloneDraft: { ...emptyCloneDraft, parentPath: submittedDraft.parentPath },
           cloneError: "",
-          cloneCheckStatus: "idle",
-          cloneCheckMessage: "",
-          cloneBranches: [],
+          cloneCheck: UNCHECKED_CLONE,
           clonePanelOpen: false
         };
       });
@@ -3540,7 +3503,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [loadRepoSyncStatuses, switchRepo, updateState]);
 
   const reorderRepositories = useCallback(async (repoPaths: string[]): Promise<void> => {
-    const previousRepoRecents = stateRef.current.repoRecents;
+    const saveId = ++repoRecentsOrderSaveId.current;
+    // Set only while a save is pending. It holds the order to return to when the last save fails.
+    persistedRepoRecentsRef.current ??= stateRef.current.repoRecents;
     updateState({
       repoRecents: repoPaths
     });
@@ -3548,15 +3513,23 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     try {
       const recents = await window.githead.reorderRepoRecents(repoPaths);
       const repoRecents = recents.map((recent) => recent.anchorPath);
+      if (saveId !== repoRecentsOrderSaveId.current) {
+        persistedRepoRecentsRef.current = repoRecents;
+        return;
+      }
+      persistedRepoRecentsRef.current = null;
       updateState({
         repoRecents,
         repoSyncStatuses: pruneRepoSyncStatusMap(repoRecents, stateRef.current.repoSyncStatuses)
       });
       void loadRepoSyncStatuses(repoRecents);
     } catch (error) {
+      if (saveId !== repoRecentsOrderSaveId.current) return;
+      const persisted = persistedRepoRecentsRef.current;
+      persistedRepoRecentsRef.current = null;
       updateState((current) => ({
         ...current,
-        repoRecents: previousRepoRecents,
+        repoRecents: persisted ?? current.repoRecents,
         lastOperationResult: {
           repoPath: current.repoPath,
           exitCode: -1,
@@ -3587,7 +3560,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const runAction = useCallback(async (
     action: GitAction,
     pushTarget?: GitPushTarget,
-    feedbackSurface: OperationButtonFeedbackSurface = "action-bar"
+    feedbackSurface: OperationButtonFeedbackSurface = "action-bar",
+    purpose?: OperationPurpose
   ): Promise<GitRunResult | null> => {
     const current = stateRef.current;
     if (!current.summary?.isValid || isOperationRunning(current)) {
@@ -3621,11 +3595,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     let completedResult: GitRunResult | null = null;
-    const operation = createActiveOperation(capitalize(action), repoPath, "action");
+    const operation = createActiveOperation(
+      capitalize(action),
+      repoPath,
+      action === "fetch" ? { kind: "action", action, staging: null } : { kind: "action", action },
+      purpose ? { purpose } : {}
+    );
     updateState((latest) => ({
       ...latest,
       activeOperation: operation,
-      runningAction: action,
       lastResult: null,
       operationButtonFeedback: null
     }));
@@ -3660,13 +3638,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           feedbackSurface,
           lastResult.exitCode === 0 ? "success" : "error"
         ),
-        ...(pushedNoticeBranch ? { commitPushSafetyNotice: null } : {}),
-        ...(lastResult.pullRecovery ? {
-          pullRecovery: lastResult.pullRecovery,
-          pullRecoveryOpen: true,
-          pullRecoveryError: ""
-        } : {})
+        ...(pushedNoticeBranch ? { commitPushSafetyNotice: null } : {})
       });
+      if (lastResult.pullRecovery) setPullRecovery({ recovery: lastResult.pullRecovery, open: true, error: "" });
       completedResult = lastResult;
     } catch (error) {
       if (!isActiveOperationCurrent(operation.token)) {
@@ -3721,7 +3695,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }
     }
     return isSameRepoPath(repoPath, stateRef.current.repoPath) ? completedResult : null;
-  }, [activityLogStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, refreshRepo, updateState]);
+  }, [activityLogStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, refreshRepo, setPullRecovery, updateState]);
 
   const runAutomaticFetch = useCallback(async (): Promise<void> => {
     if (autoFetchInFlightRef.current) {
@@ -3760,11 +3734,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         return;
       }
 
-      operation = createActiveOperation("Fetch", repoPath, "action");
-      updateState({
-        activeOperation: operation,
-        runningAction: "fetch"
-      });
+      operation = createActiveOperation("Fetch", repoPath, { kind: "action", action: "fetch", staging: null });
+      updateState({ activeOperation: operation });
       fetchStarted = true;
 
       const lastResult = await window.githead.runGitAction({
@@ -3965,197 +3936,169 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     updateState({
       actionManager: {
-        open: true,
         draft: createRepositoryActionManagerDraft(current.summary),
-        savingTarget: null,
-        concurrentSaveOperation: null,
+        save: null,
         error: ""
       }
     });
   }, [updateState]);
 
+  /** Does nothing after the editor closed, so a late result cannot reopen it. */
+  const updateActionManager = useCallback((updater: (manager: RepositoryActionManagerState) => RepositoryActionManagerState): void => {
+    updateState((current) => current.actionManager
+      ? { ...current, actionManager: updater(current.actionManager) }
+      : current);
+  }, [updateState]);
+
   const closeActionManager = useCallback((): void => {
     const manager = stateRef.current.actionManager;
-    if (manager.savingTarget) {
-      const operation = manager.concurrentSaveOperation;
-      if (operation && operation.cancelStatus !== "canceling") {
-        updateState({ actionManager: { ...manager, concurrentSaveOperation: { ...operation, cancelStatus: "canceling" } } });
-        void window.githead.cancelGitOperation({ operationId: operation.operationId }).then((result) => {
-          if (!result.accepted) {
-            if (result.state === "not-found") recoverMissingOperations([operation.operationId]);
-            else throw new Error("This window cannot cancel the action save.");
-          }
-        }).catch((error: unknown) => {
-          updateState((latest) => latest.actionManager.concurrentSaveOperation?.token === operation.token
-            ? { ...latest, actionManager: { ...latest.actionManager, error: error instanceof Error ? error.message : "Unable to cancel action save.", concurrentSaveOperation: { ...operation, cancelStatus: "error" } } }
-            : latest);
-        });
-      }
+    if (!manager?.save) {
+      updateState({ actionManager: null });
       return;
     }
 
-    updateState({
-      actionManager: emptyActionManager
+    const operation = manager.save.concurrentOperation;
+    if (!operation || operation.cancelStatus === "canceling") return;
+    const setCancellation = (cancellation: OperationCancellation, error?: string): void => updateActionManager((latest) => (
+      latest.save?.concurrentOperation?.token === operation.token
+        ? { ...latest, ...(error ? { error } : {}), save: { ...latest.save, concurrentOperation: { ...latest.save.concurrentOperation, ...cancellation } } }
+        : latest
+    ));
+    setCancellation({ cancelStatus: "canceling", cancelError: "" });
+    void window.githead.cancelGitOperation({ operationId: operation.operationId }).then((result) => {
+      if (!result.accepted) {
+        if (result.state === "not-found") recoverMissingOperations([operation.operationId]);
+        else throw new Error("This window cannot cancel the action save.");
+      }
+    }).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "Unable to cancel action save.";
+      setCancellation({ cancelStatus: "error", cancelError: message }, message);
     });
-  }, [recoverMissingOperations, updateState]);
+  }, [recoverMissingOperations, updateActionManager, updateState]);
 
   const updateActionManagerDraft = useCallback((
     target: GitConfiguredActionFile,
     index: number,
     patch: RepositoryActionDraftPatch
   ): void => {
-    updateState((current) => ({
-      ...current,
-      actionManager: {
-        ...current.actionManager,
-        error: "",
-        draft: {
-          ...current.actionManager.draft,
-          [target]: current.actionManager.draft[target].map((action, actionIndex) => (
-            actionIndex === index ? applyRepositoryActionDraftPatch(action, patch) : action
-          ))
-        }
+    updateActionManager((manager) => ({
+      ...manager,
+      error: "",
+      draft: {
+        ...manager.draft,
+        [target]: manager.draft[target].map((action, actionIndex) => (
+          actionIndex === index ? applyRepositoryActionDraftPatch(action, patch) : action
+        ))
       }
     }));
-  }, [updateState]);
+  }, [updateActionManager]);
 
   const addRepositoryAction = useCallback((target: GitConfiguredActionFile): void => {
-    updateState((current) => ({
-      ...current,
-      actionManager: {
-        ...current.actionManager,
-        error: "",
-        draft: {
-          ...current.actionManager.draft,
-          [target]: [
-            ...current.actionManager.draft[target],
-            createEmptyRepositoryActionDraft()
-          ]
-        }
+    updateActionManager((manager) => ({
+      ...manager,
+      error: "",
+      draft: {
+        ...manager.draft,
+        [target]: [
+          ...manager.draft[target],
+          createEmptyRepositoryActionDraft()
+        ]
       }
     }));
-  }, [updateState]);
+  }, [updateActionManager]);
 
   const deleteRepositoryAction = useCallback((target: GitConfiguredActionFile, index: number): void => {
-    updateState((current) => ({
-      ...current,
-      actionManager: {
-        ...current.actionManager,
-        error: "",
-        draft: {
-          ...current.actionManager.draft,
-          [target]: current.actionManager.draft[target].filter((_, actionIndex) => actionIndex !== index)
-        }
+    updateActionManager((manager) => ({
+      ...manager,
+      error: "",
+      draft: {
+        ...manager.draft,
+        [target]: manager.draft[target].filter((_, actionIndex) => actionIndex !== index)
       }
     }));
-  }, [updateState]);
+  }, [updateActionManager]);
 
   const restoreRepositoryAction = useCallback((
     target: GitConfiguredActionFile,
     index: number,
     action: RepositoryActionDraft
   ): void => {
-    updateState((current) => {
-      const actions = [...current.actionManager.draft[target]];
+    updateActionManager((manager) => {
+      const actions = [...manager.draft[target]];
       actions.splice(Math.min(index, actions.length), 0, action);
-      return {
-        ...current,
-        actionManager: {
-          ...current.actionManager,
-          error: "",
-          draft: {
-            ...current.actionManager.draft,
-            [target]: actions
-          }
-        }
-      };
+      return { ...manager, error: "", draft: { ...manager.draft, [target]: actions } };
     });
-  }, [updateState]);
+  }, [updateActionManager]);
 
   const moveRepositoryAction = useCallback((target: GitConfiguredActionFile, index: number, direction: -1 | 1): void => {
-    updateState((current) => {
-      const actions = [
-        ...current.actionManager.draft[target]
-      ];
+    updateActionManager((manager) => {
+      const actions = [...manager.draft[target]];
       const nextIndex = index + direction;
       if (nextIndex < 0 || nextIndex >= actions.length) {
-        return current;
+        return manager;
       }
 
       const [action] = actions.splice(index, 1);
       if (!action) {
-        return current;
+        return manager;
       }
 
       actions.splice(nextIndex, 0, action);
-      return {
-        ...current,
-        actionManager: {
-          ...current.actionManager,
-          error: "",
-          draft: {
-            ...current.actionManager.draft,
-            [target]: actions
-          }
-        }
-      };
+      return { ...manager, error: "", draft: { ...manager.draft, [target]: actions } };
     });
-  }, [updateState]);
+  }, [updateActionManager]);
 
   const saveRepositoryActions = useCallback(async (target: GitConfiguredActionFile): Promise<void> => {
     const current = stateRef.current;
-    if (!current.summary?.isValid || current.actionManager.savingTarget) {
+    if (!current.summary?.isValid || !current.actionManager || current.actionManager.save) {
       return;
     }
 
-    const actions = stripRepositoryActionDrafts(current.actionManager.draft[target]);
-    const validationError = validateRepositoryActionDrafts(target, actions);
-    if (validationError) {
-      updateState({
-        actionManager: {
-          ...current.actionManager,
-          error: validationError
-        }
-      });
-      return;
-    }
-    if (!(await ensureTrustedRepo(current.repoPath)) || !isSameRepoPath(current.repoPath, stateRef.current.repoPath)
-      || stateRef.current.actionManager.savingTarget || !stateRef.current.actionManager.open) return;
+    /** Returns the actions to save, or null after it reported why they cannot be saved. */
+    const readValidActions = (manager: RepositoryActionManagerState): GitConfiguredAction[] | null => {
+      const actions = stripRepositoryActionDrafts(manager.draft[target]);
+      const validationError = validateRepositoryActionDrafts(target, actions);
+      if (validationError) updateActionManager((latest) => ({ ...latest, error: validationError }));
+      return validationError ? null : actions;
+    };
+    if (!readValidActions(current.actionManager)) return;
+    if (!(await ensureTrustedRepo(current.repoPath)) || !isSameRepoPath(current.repoPath, stateRef.current.repoPath)) return;
     const latest = stateRef.current;
+    if (!latest.actionManager || latest.actionManager.save) return;
+    // The editor stays usable during the trust check, so the save takes the draft as it is now.
+    const actions = readValidActions(latest.actionManager);
+    if (!actions) return;
     const concurrent = isOperationRunning(latest);
-    if (concurrent && !(latest.summary?.kind === "git" && latest.activeOperation?.kind === "action"
-      && (latest.runningAction === "fetch" || latest.runningAction === "push"))) {
-      updateState({ actionManager: { ...latest.actionManager, error: "Wait for the current operation to finish before saving action files. Your changes are kept in this editor." } });
+    const runningAction = latest.activeOperation?.kind === "action" ? latest.activeOperation.action : null;
+    if (concurrent && !(latest.summary?.kind === "git" && (runningAction === "fetch" || runningAction === "push"))) {
+      updateActionManager((manager) => ({ ...manager, error: "Wait for the current operation to finish before saving action files. Your changes are kept in this editor." }));
       return;
     }
 
-    const saveToken = ++actionManagerSaveTokenRef.current;
     const operation = createActiveOperation(
       `Saving ${target} actions`,
       current.repoPath,
-      "action-save"
+      { kind: "action-save" },
+      { purpose: "repository-actions" }
     );
 
-    updateState({
+    updateState((state) => state.actionManager ? {
+      ...state,
       ...(!concurrent ? { activeOperation: operation } : {}),
       actionManager: {
-        ...current.actionManager,
-        savingTarget: target,
-        concurrentSaveOperation: concurrent ? operation : null,
+        ...state.actionManager,
+        save: { target, token: operation.token, concurrentOperation: concurrent ? operation : null },
         error: ""
       }
-    });
+    } : state);
 
-    const isSaveCurrent = (): boolean => saveToken === actionManagerSaveTokenRef.current
-      && isSameRepoPath(current.repoPath, stateRef.current.repoPath)
-      && (concurrent ? stateRef.current.actionManager.savingTarget === target : isActiveOperationCurrent(operation.token));
-    const finishSave = (updater: (state: AppState) => AppState): void => {
+    const isSaveCurrent = (): boolean => stateRef.current.actionManager?.save?.token === operation.token
+      && isSameRepoPath(current.repoPath, stateRef.current.repoPath);
+    /** Ends the save, with an error when it failed. */
+    const finishSave = (error: string): void => {
       if (!isSaveCurrent()) return;
-      if (!concurrent) finishActiveOperation(operation.token, updater);
-      else updateState((latest) => {
-        const next = updater(latest);
-        return { ...next, actionManager: { ...next.actionManager, savingTarget: null, concurrentSaveOperation: null } };
-      });
+      updateActionManager((manager) => ({ ...manager, error, save: null }));
+      finishActiveOperation(operation.token);
     };
 
     try {
@@ -4169,37 +4112,19 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         return;
       }
       if (result.exitCode !== 0) {
-        finishSave((latest) => ({
-          ...latest,
-          actionManager: {
-            ...latest.actionManager,
-            error: result.stderr || "Unable to save repository actions."
-          }
-        }));
+        finishSave(result.stderr || "Unable to save repository actions.");
         return;
       }
 
-      finishSave((latest) => ({
-        ...latest,
-        actionManager: {
-          ...latest.actionManager,
-          error: ""
-        }
-      }));
+      finishSave("");
       void refreshRepo({ reason: "operation" });
     } catch (error) {
       if (!isSaveCurrent()) {
         return;
       }
-      finishSave((latest) => ({
-        ...latest,
-        actionManager: {
-          ...latest.actionManager,
-          error: error instanceof Error ? error.message : "Unable to save repository actions."
-        }
-      }));
+      finishSave(error instanceof Error ? error.message : "Unable to save repository actions.");
     }
-  }, [createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, refreshRepo, updateState]);
+  }, [createActiveOperation, ensureTrustedRepo, finishActiveOperation, refreshRepo, updateActionManager, updateState]);
 
   const runIndependentOperation = useCallback(async (
     label: string,
@@ -4224,6 +4149,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     nextSelection: FileSelection | null | undefined,
     operation: (operationId: string) => Promise<GitOperationResult>,
     options: {
+      /** The dialog that started the operation, which alone can cancel it and shows it as its own. */
+      purpose?: OperationPurpose;
+      quickCommit?: boolean;
       requireValidRepo?: boolean;
       cancellable?: boolean;
       successFeedback?: { action: "commit" | "push"; surface: OperationButtonFeedbackSurface };
@@ -4256,18 +4184,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     repositorySnapshots.current.delete(current.repoPath);
     const repoPath = current.repoPath;
-    const activeOperation = createActiveOperation(label, repoPath, "repo-operation", {
+    const activeOperation = createActiveOperation(label, repoPath, {
+      kind: "repo-operation",
+      quickCommitPhase: options.quickCommit ? "generating" : null
+    }, {
+      ...(options.purpose ? { purpose: options.purpose } : {}),
       cancellable: options.cancellable ?? true,
       showProgress: options.showProgress ?? false
     });
 
     let operationResult: GitOperationResult | null = null;
 
-    updateState({
-      ...(besideFetch ? { stagingBesideFetch: activeOperation } : { activeOperation, runningOperation: label }),
+    updateState((latest) => ({
+      ...latest,
+      activeOperation: besideFetch && latest.activeOperation?.kind === "action" && latest.activeOperation.action === "fetch"
+        ? { ...latest.activeOperation, staging: activeOperation }
+        : activeOperation,
       lastOperationResult: null,
       ...(options.successFeedback ? { operationButtonFeedback: null } : {})
-    });
+    }));
 
     try {
       const lastOperationResult = await operation(activeOperation.operationId);
@@ -4330,8 +4265,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           next = {
             ...next,
             selection: nextSelection,
-            diff: null,
-            diffChanged: false
+            selectedDiff: NO_SELECTED_DIFF
           };
         }
 
@@ -4359,7 +4293,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (!(await ensureTrustedRepo(repoPath))) return null;
     if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return null;
     const label = request.kind === "merge" ? "Merging branch" : request.kind === "rebase" ? "Rebasing branch" : "Cherry-picking commit";
-    const result = await runRepoOperation(label, undefined, (operationId) => window.githead.runIntegration({ ...request, operationId })) as GitIntegrationResult | null;
+    const result = await runRepoOperation(label, undefined, (operationId) => window.githead.runIntegration({ ...request, operationId }), { purpose: "integration" }) as GitIntegrationResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return result;
     if (result.operationState) {
       updateState((latest) => ({
@@ -4368,22 +4302,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repositoryOperationError: ""
       }));
     }
-    if (result.forceWithLease) setForceLeaseOffer(result.forceWithLease);
+    if (result.forceWithLease) updateRepositoryDialogs({ forceLeaseOffer: result.forceWithLease });
     if (result.outcome === "staged") updateState({ activeView: "status" });
+    if (result.outcome === "conflicts") {
+      updateState({ activeView: "status", commitPushSafetyNotice: { message: result.message, undoRequest: null } });
+    }
     return result;
-  }, [ensureTrustedRepo, runRepoOperation, updateState]);
+  }, [ensureTrustedRepo, runRepoOperation, updateRepositoryDialogs, updateState]);
 
   const publishRebasedBranch = useCallback(async (): Promise<void> => {
-    const offer = forceLeaseOffer;
+    const offer = stateRef.current.repositoryDialogs.forceLeaseOffer;
     const repoPath = stateRef.current.repoPath;
     if (!offer || isOperationRunning(stateRef.current)) return;
     const result = await runRepoOperation("Publishing rewritten branch with force-with-lease", undefined, (operationId) => window.githead.pushWithForceLease({
       repoPath,
       ...offer,
       operationId
-    }));
-    if (result?.exitCode === 0) setForceLeaseOffer(null);
-  }, [forceLeaseOffer, runRepoOperation]);
+    }), { purpose: "force-lease" });
+    if (result?.exitCode === 0) updateRepositoryDialogs({ forceLeaseOffer: null });
+  }, [runRepoOperation, updateRepositoryDialogs]);
 
   const createStash = useCallback(async (draft: StashCreateDraft): Promise<string | null> => {
     const current = stateRef.current;
@@ -4436,13 +4373,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   const resolvePullRecovery = useCallback(async (action: GitPullRecoveryAction): Promise<void> => {
     const current = stateRef.current;
-    const recovery = current.pullRecovery;
+    const recovery = current.pullRecovery?.recovery;
     if (!recovery || isOperationRunning(current)) return;
     const repoPath = current.repoPath;
     if (!(await ensureTrustedRepo(repoPath))) return;
-    if (!isSameRepoPath(repoPath, stateRef.current.repoPath) || stateRef.current.pullRecovery?.branchName !== recovery.branchName) return;
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath) || stateRef.current.pullRecovery?.recovery.branchName !== recovery.branchName) return;
 
-    updateState({ pullRecoveryError: "" });
+    updateState((latest) => latest.pullRecovery ? { ...latest, pullRecovery: { ...latest.pullRecovery, error: "" } } : latest);
     const result = await runRepoOperation(
       action === "continue" ? "Continuing pull recovery" : action === "abort" ? "Aborting pull recovery" : "Resolving remote history",
       undefined,
@@ -4450,18 +4387,20 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath,
         branchName: recovery.branchName,
         action,
+        reviewed: { newUpstreamOid: recovery.newUpstreamOid, originalHeadOid: recovery.originalHeadOid },
         operationId
-      })
+      }),
+      { purpose: "pull-recovery" }
     ) as GitPullRecoveryResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
-    updateState((latest) => ({
-      ...latest,
-      pullRecovery: result.recovery,
-      pullRecoveryOpen: result.outcome !== "complete",
-      pullRecoveryError: result.exitCode === 0 ? "" : result.stderr.trim() || "Unable to resolve the remote history change."
-    }));
-  }, [ensureTrustedRepo, runRepoOperation, updateState]);
+    // Without a recovery there is no dialog to show the failure in. The operation result reports it.
+    setPullRecovery(result.recovery ? {
+      recovery: result.recovery,
+      open: result.outcome !== "complete",
+      error: result.exitCode === 0 ? "" : result.stderr.trim() || "Unable to resolve the remote history change."
+    } : null);
+  }, [ensureTrustedRepo, runRepoOperation, setPullRecovery, updateState]);
 
   const resolveRepositoryOperation = useCallback(async (action: GitRepositoryOperationAction): Promise<void> => {
     const current = stateRef.current;
@@ -4485,7 +4424,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           ? "Keeping empty commit for"
           : "Aborting";
     const result = await runRepoOperation(
-      `${actionLabel} ${operationState.kind}`,
+      `${actionLabel} ${gitOperationName(operationState.kind)}`,
       undefined,
       (operationId) => window.githead.resolveRepositoryOperation({
         repoPath,
@@ -4493,13 +4432,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         expectedStateId: operationState.stateId,
         action,
         operationId
-      })
+      }),
+      { purpose: "repository-operation" }
     ) as GitRepositoryOperationActionResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
-    let pullRecovery = stateRef.current.pullRecovery;
     if (operationState.kind === "rebase") {
-      pullRecovery = await window.githead.getPullRecovery(repoPath).catch(() => pullRecovery);
+      await loadPullRecovery(repoPath, true);
       if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     }
     updateState((latest) => ({
@@ -4509,13 +4448,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         : latest.summary,
       repositoryOperationError: result.outcome === "completed"
         ? ""
-        : result.stderr.trim() || "Git could not complete the recovery action. The operation may still be active.",
-      ...(operationState.kind === "rebase" ? {
-        pullRecovery,
-        pullRecoveryOpen: Boolean(pullRecovery)
-      } : {})
+        : result.stderr.trim() || "Git could not complete the recovery action. The operation may still be active."
     }));
-  }, [ensureTrustedRepo, runRepoOperation, updateState]);
+  }, [ensureTrustedRepo, loadPullRecovery, runRepoOperation, updateState]);
 
   const openWorktreeDialog = useCallback((): void => {
     const current = stateRef.current;
@@ -4524,73 +4459,69 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeWorktreeDialog = useCallback((): void => {
-    if (!isOperationRunning(stateRef.current)) updateState({ worktreeDialogOpen: false });
+    if (!isOperationFor(stateRef.current.activeOperation, "worktree-create")) updateState({ worktreeDialogOpen: false });
   }, [updateState]);
 
-  const createWorktree = useCallback(async (request: GitWorktreeCreateDraft): Promise<string | null> => {
+  const createWorktree = useCallback(async (request: GitWorktreeCreateDraft): Promise<WorktreeCreateResult> => {
     const repoPath = stateRef.current.repoPath;
     const repositoryGroup = stateRef.current.repositoryGroups.find((group) =>
       group.worktrees.some((worktree) => isSameRepoPath(worktree.path, repoPath)));
-    if (!(await ensureTrustedRepo(repoPath))) return "Trust this workspace before creating a worktree.";
-    if (!isInvocationCurrent(repoPath, (latest) => latest.worktreeDialogOpen)) return "The active repository changed. Reopen Add worktree and try again.";
-    const result = await runRepoOperation("Creating worktree", undefined, (operationId) => window.githead.createWorktree({ ...request, repoPath, operationId } as GitWorktreeCreateRequest & { operationId: string }));
-    if (!result) return "Another repository operation is already running.";
+    if (!(await ensureTrustedRepo(repoPath))) return { status: "failed", message: "Trust this workspace before creating a worktree." };
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath) || !stateRef.current.worktreeDialogOpen) return { status: "failed", message: "The active repository changed. Reopen Add worktree and try again." };
+    const result = await runRepoOperation("Creating worktree", undefined, (operationId) => window.githead.createWorktree({ ...request, repoPath, operationId } as GitWorktreeCreateRequest & { operationId: string }), { purpose: "worktree-create" });
+    if (!result) return { status: "failed", message: "Another repository operation is already running." };
     if (result.exitCode !== 0) {
       await refreshActiveRepositoryGroup();
       return result.errorKind === "cancelled"
-        ? "Worktree creation was cancelled. Check the destination before retrying. Git may have left a folder or created the branch."
-        : result.stderr || "Unable to create worktree.";
+        ? { status: "cancelled", message: "Check the destination before retrying. Git may have left a folder or created the branch." }
+        : { status: "failed", message: result.stderr || "Unable to create worktree." };
     }
-    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return "The active repository changed. Reopen Add worktree and try again.";
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return { status: "failed", message: "The active repository changed. Reopen Add worktree and try again." };
     updateState({ worktreeDialogOpen: false });
     await refreshActiveRepositoryGroup();
-    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return null;
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return { status: "created" };
     await switchRepo(request.destinationPath, {
       addToRecents: true,
       ...(repositoryGroup ? { recentAnchorPath: repositoryGroup.anchorPath } : {})
     });
-    return null;
-  }, [ensureTrustedRepo, isInvocationCurrent, refreshActiveRepositoryGroup, runRepoOperation, switchRepo, updateState]);
+    return { status: "created" };
+  }, [ensureTrustedRepo, refreshActiveRepositoryGroup, runRepoOperation, switchRepo, updateState]);
 
   const openWorktreeRemoval = useCallback(async (worktree: GitWorktree): Promise<void> => {
     const repoPath = stateRef.current.repoPath;
     if (!(await ensureTrustedRepo(repoPath))) return;
     if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
-    updateState({ worktreeRemoveTarget: worktree, worktreeRemovalCheck: null, worktreeRemovalChecking: true });
+    const checking: WorktreeRemoval = { status: "checking", target: worktree };
+    updateState({ worktreeRemoval: checking });
+    const decide = (check: GitWorktreeRemovalCheck): void => updateState((current) => current.worktreeRemoval === checking
+      ? { ...current, worktreeRemoval: { status: "decided", target: worktree, check } }
+      : current);
     try {
-      const check = await window.githead.checkWorktreeRemoval({ repoPath, worktreePath: worktree.path });
-      if (!isSameRepoPath(repoPath, stateRef.current.repoPath) || !isSameRepoPath(worktree.path, stateRef.current.worktreeRemoveTarget?.path ?? "")) return;
-      updateState({ worktreeRemovalCheck: check, worktreeRemovalChecking: false });
+      decide(await window.githead.checkWorktreeRemoval({ repoPath, worktreePath: worktree.path }));
     } catch (error) {
-      if (isSameRepoPath(worktree.path, stateRef.current.worktreeRemoveTarget?.path ?? "")) {
-        updateState({
-          worktreeRemovalCheck: { repoPath, worktreePath: worktree.path, canRemove: false, canForceRemove: false, isClean: false, reason: error instanceof Error ? error.message : "Unable to check worktree." },
-          worktreeRemovalChecking: false
-        });
-      }
+      decide({ repoPath, worktreePath: worktree.path, canRemove: false, canForceRemove: false, isClean: false, reason: error instanceof Error ? error.message : "Unable to check worktree." });
     }
   }, [ensureTrustedRepo, updateState]);
 
   const closeWorktreeRemoval = useCallback((): void => {
-    if (!isOperationRunning(stateRef.current)) updateState({ worktreeRemoveTarget: null, worktreeRemovalCheck: null, worktreeRemovalChecking: false });
+    if (!isOperationFor(stateRef.current.activeOperation, "worktree-remove")) updateState({ worktreeRemoval: null });
   }, [updateState]);
 
   const removeWorktree = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
-    const target = current.worktreeRemoveTarget;
-    const removalCheck = current.worktreeRemovalCheck;
-    if (!target || (!removalCheck?.canRemove && !removalCheck?.canForceRemove) || !(await ensureTrustedRepo(current.repoPath))) return;
-    if (!isInvocationCurrent(current.repoPath, (latest) => (
-      isSameRepoPath(latest.worktreeRemoveTarget?.path ?? "", target.path) &&
-      latest.worktreeRemovalCheck === removalCheck
-    ))) return;
-    const result = await runRepoOperation("Removing worktree", undefined, (operationId) => window.githead.removeWorktree({ repoPath: current.repoPath, worktreePath: target.path, force: !removalCheck.canRemove, operationId }));
+    const removal = current.worktreeRemoval;
+    if (removal?.status !== "decided" || (!removal.check.canRemove && !removal.check.canForceRemove) || !(await ensureTrustedRepo(current.repoPath))) return;
+    if (!isInvocationCurrent(current.repoPath, (latest) => latest.worktreeRemoval === removal)) return;
+    const { target, check } = removal;
+    const result = await runRepoOperation("Removing worktree", undefined, (operationId) => window.githead.removeWorktree({ repoPath: current.repoPath, worktreePath: target.path, force: !check.canRemove, operationId }), { purpose: "worktree-remove" });
     if (result?.exitCode === 0) {
       repositorySnapshots.current.delete(target.path);
-      updateState({ worktreeRemoveTarget: null, worktreeRemovalCheck: null, worktreeRemovalChecking: false });
+      updateState({ worktreeRemoval: null });
       await refreshActiveRepositoryGroup();
     } else if (result) {
-      updateState({ worktreeRemovalCheck: { ...removalCheck, canRemove: false, reason: result.stderr || "Unable to remove worktree." } });
+      updateState((latest) => latest.worktreeRemoval === removal
+        ? { ...latest, worktreeRemoval: { ...removal, check: { ...check, canRemove: false, reason: result.stderr || "Unable to remove worktree." } } }
+        : latest);
     }
   }, [ensureTrustedRepo, isInvocationCurrent, refreshActiveRepositoryGroup, runRepoOperation, updateState]);
 
@@ -4695,22 +4626,17 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (stateRef.current.repoPath !== repoPath || !stateRef.current.remoteManager.open) {
       return "The active repository changed. Reopen Manage remotes and try again.";
     }
-    setRemoteMutationRunning(true);
-    try {
-      const result = await runRepoOperation(label, undefined, (operationId) => operation(repoPath, operationId));
-      if (!result) {
-        return "Another repository operation is already running.";
-      }
-      if (result.exitCode !== 0) {
-        return result.stderr || `${label} failed.`;
-      }
-      if (stateRef.current.repoPath === repoPath && stateRef.current.remoteManager.open) {
-        await loadRemoteConfigs(repoPath);
-      }
-      return null;
-    } finally {
-      setRemoteMutationRunning(false);
+    const result = await runRepoOperation(label, undefined, (operationId) => operation(repoPath, operationId), { purpose: "remote-manager" });
+    if (!result) {
+      return "Another repository operation is already running.";
     }
+    if (result.exitCode !== 0) {
+      return result.stderr || `${label} failed.`;
+    }
+    if (stateRef.current.repoPath === repoPath && stateRef.current.remoteManager.open) {
+      await loadRemoteConfigs(repoPath);
+    }
+    return null;
   }, [ensureTrustedRepo, loadRemoteConfigs, runRepoOperation]);
 
   const showRecentRepositoryInExplorer = useCallback(async (repoPath: string): Promise<void> => {
@@ -4743,7 +4669,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeBranchDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "branch")) {
       return;
     }
 
@@ -4771,26 +4697,21 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const latest = stateRef.current;
     if (latest.repoPath !== repoPath || !latest.branchManagerOpen) return "The active repository changed. Reopen Manage branches and try again.";
     if (action === "remove" && latest.summary?.branch && branchNames.includes(latest.summary.branch)) return "Switch to another branch before removing this branch.";
-    setBranchMutationRunning(true);
-    try {
-      const result = await runRepoOperation(label, undefined, (operationId) => operation(repoPath, operationId));
-      if (!result) return "Another repository operation is already running.";
-      if (result.exitCode === 0) return null;
-      if (action === "remove" && /not fully merged/i.test(result.stderr)) {
-        if (branchNames.length === 1) return "This branch has commits that haven’t been merged. Merge them into another branch before deleting it.";
-        // git branch -d keeps going after a refusal, so only the named branches remain.
-        const unmerged = [...result.stderr.matchAll(/branch '([^']+)' is not fully merged/gi)].map((match) => match[1]);
-        const kept = unmerged.length ? `${unmerged.join(", ")} ${unmerged.length === 1 ? "has" : "have"}` : "Some branches have";
-        return `${kept} commits that haven’t been merged and ${unmerged.length === 1 ? "was" : "were"} kept. Merge them into another branch or use force delete.`;
-      }
-      return result.stderr.trim() || `${label} failed.`;
-    } finally {
-      setBranchMutationRunning(false);
+    const result = await runRepoOperation(label, undefined, (operationId) => operation(repoPath, operationId), { purpose: "branch-manager" });
+    if (!result) return "Another repository operation is already running.";
+    if (result.exitCode === 0) return null;
+    if (action === "remove" && /not fully merged/i.test(result.stderr)) {
+      if (branchNames.length === 1) return "This branch has commits that haven’t been merged. Merge them into another branch before deleting it.";
+      // git branch -d keeps going after a refusal, so only the named branches remain.
+      const unmerged = [...result.stderr.matchAll(/branch '([^']+)' is not fully merged/gi)].map((match) => match[1]);
+      const kept = unmerged.length ? `${unmerged.join(", ")} ${unmerged.length === 1 ? "has" : "have"}` : "Some branches have";
+      return `${kept} commits that haven’t been merged and ${unmerged.length === 1 ? "was" : "were"} kept. Merge them into another branch or use force delete.`;
     }
+    return result.stderr.trim() || `${label} failed.`;
   }, [ensureTrustedRepo, runRepoOperation]);
 
   const closePublishDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "publish")) {
       return;
     }
 
@@ -4912,7 +4833,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closePushToBranchDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "push-to-branch")) {
       return;
     }
     updateState({
@@ -4928,12 +4849,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     updateState({ tagCheckoutOpen: true });
   }, [ensureTrustedRepo, isInvocationCurrent, updateState]);
 
+  const closeTagCheckout = useCallback((): void => {
+    if (!isOperationFor(stateRef.current.activeOperation, "tag-checkout")) updateState({ tagCheckoutOpen: false });
+  }, [updateState]);
+
   const checkoutTag = useCallback(async (request: GitTagCheckoutRequest): Promise<string | null> => {
     const current = stateRef.current;
     if (!isSameRepoPath(request.repoPath, current.repoPath) || !current.tagCheckoutOpen || isOperationRunning(current)) return "The repository changed or is busy. Try again.";
     if (!(await ensureTrustedRepo(request.repoPath)) || !isInvocationCurrent(request.repoPath)) return "Repository is no longer available.";
     const result = await runRepoOperation(`Checking out tag ${request.tagName}`, null, (operationId) =>
-      window.githead.checkoutTag({ ...request, operationId }), { showProgress: true });
+      window.githead.checkoutTag({ ...request, operationId }), { purpose: "tag-checkout", showProgress: true });
     if (result?.exitCode !== 0) return getOperationFailureMessage(result, "Unable to check out tag.");
     if (isSameRepoPath(request.repoPath, stateRef.current.repoPath)) updateState({ tagCheckoutOpen: false });
     return null;
@@ -4965,32 +4890,24 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     );
   }, [ensureTrustedRepo, isInvocationCurrent, runRepoOperation]);
 
-  const setBranchUpstream = useCallback(async (upstream: string | null): Promise<void> => {
+  const setBranchUpstream = useCallback(async (upstream: string | null): Promise<BranchUpstreamResult> => {
     const current = stateRef.current;
     const summary = current.summary;
 
-    if (!summary?.isValid || isOperationRunning(current) || !summary.branch) {
-      return;
-    }
+    if (!summary?.isValid || !summary.branch) return { status: "failed", message: "No branch is checked out." };
+    if (isOperationRunning(current)) return { status: "failed", message: OPERATION_IN_PROGRESS_MESSAGE };
 
     const branchName = summary.branch;
-    if (upstream === summary.upstream) {
-      return;
-    }
-
+    if (upstream === summary.upstream) return { status: "done" };
     if (upstream !== null && !summary.remoteBranches.some((remoteBranch) => remoteBranch.name === upstream)) {
-      return;
+      return { status: "failed", message: "That remote branch no longer exists. Fetch and try again." };
     }
 
-    updateState({ upstreamError: "" });
     const repoPath = current.repoPath;
-    if (!(await ensureTrustedRepo(repoPath))) {
-      return;
+    if (!(await ensureTrustedRepo(repoPath))) return { status: "failed", message: "Repository trust is required before changing the upstream." };
+    if (!isInvocationCurrent(repoPath, (latest) => latest.summary?.branch === branchName)) {
+      return { status: "failed", message: "The branch changed or the repository is busy. Try again." };
     }
-
-    if (!isInvocationCurrent(repoPath, (latest) => (
-      latest.summary?.branch === branchName
-    ))) return;
 
     const label = upstream ? `Changing upstream to ${upstream}` : "Clearing upstream";
     const result = await runRepoOperation(label, null, (operationId) =>
@@ -5001,16 +4918,20 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         operationId
       })
     );
-    if (result?.exitCode !== 0 && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
-      updateState({ upstreamError: getOperationFailureMessage(result, "Unable to change upstream.") });
-    }
-  }, [ensureTrustedRepo, isInvocationCurrent, runRepoOperation, updateState]);
+    return result?.exitCode === 0
+      ? { status: "done" }
+      : { status: "failed", message: getOperationFailureMessage(result, "Unable to change upstream.") };
+  }, [ensureTrustedRepo, isInvocationCurrent, runRepoOperation]);
 
   const publishBranch = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const summary = current.summary;
 
-    if (!summary?.isValid || isOperationRunning(current) || !summary.branch) {
+    if (!summary?.isValid || !summary.branch) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "publish")) updateState({ publishError: OPERATION_IN_PROGRESS_MESSAGE });
       return;
     }
 
@@ -5041,10 +4962,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     let completedResult: GitRunResult | null = null;
-    const activeOperation = createActiveOperation("Publish", current.repoPath, "action");
+    const activeOperation = createActiveOperation("Publish", current.repoPath, { kind: "action", action: "publish" }, { purpose: "publish" });
     updateState({
       activeOperation,
-      runningAction: "publish",
       lastResult: null,
       publishError: ""
     });
@@ -5110,9 +5030,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       !dialog.open ||
       !summary?.isValid ||
       !summary.capabilities.pushToBranch ||
-      !summary.branch ||
-      isOperationRunning(current)
+      !summary.branch
     ) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "push-to-branch")) updateState({ pushToBranchDialog: { ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
@@ -5198,7 +5121,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       sourceBranch: dialog.sourceBranch,
       remoteName,
       destinationBranch
-    });
+    }, "action-bar", "push-to-branch");
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (completedResult?.exitCode === 0) {
       updateState({
         pushToBranchDialog: emptyPushToBranchDialog
@@ -5225,44 +5149,55 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     const defaultBranch = getRemoteDefaultBranch(summary);
-    const latestCommitSubject = current.history[0]?.subject.trim() ?? "";
+    const latestCommitSubject = getHistoryRows(current.historyList)[0]?.subject.trim() ?? "";
     const saved = loadPullRequestDraft(current.repoPath, summary.branch);
     updateState({
       createPrDialog: {
         ...emptyCreatePrDialog,
-        open: true,
         repoPath: current.repoPath,
         templatesLoading: true,
         applyDefaultTemplate: !saved,
         headBranch: summary.branch,
         title: latestCommitSubject || summary.branch,
         baseBranch: defaultBranch?.branch ?? "",
-        ...saved,
+        ...(saved ? {
+          title: saved.title,
+          body: saved.body,
+          baseBranch: saved.baseBranch,
+          draft: saved.draft,
+          templateId: saved.templateId,
+          undoBody: saved.undoBody,
+          applyDefaultTemplate: saved.applyDefaultTemplate
+        } : {}),
         ...(saved?.outcomeUnknown ? {
           error: "A previous creation may have reached GitHub. Check Pull Requests before retrying.",
-          failure: { kind: "unexpected" as const, message: "Previous creation outcome unknown.", retryable: false, retryAfterAt: null, outcomeUnknown: true, source: "combined" as const, rateLimit: null }
+          unknownOutcome: { reviewed: false }
         } : {})
       }
     });
   }, [updateState]);
 
   const closeCreatePrDialog = useCallback((): void => {
-    const dialog = stateRef.current.createPrDialog;
-    if (dialog.step !== "idle" || dialog.generating !== null) {
+    if (isOperationFor(stateRef.current.activeOperation, "create-pull-request")) {
       return;
     }
 
-    updateState({
-      createPrDialog: emptyCreatePrDialog
-    });
+    updateState({ createPrDialog: null });
   }, [updateState]);
+
+  const reportCreatePrBusy = useCallback((): void => {
+    if (isOperationFor(stateRef.current.activeOperation, "create-pull-request")) return;
+    updateCreatePrDialog((dialog) => ({ ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE }));
+  }, [updateCreatePrDialog]);
 
   const generatePrDescriptionForDialog = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const dialog = current.createPrDialog;
     const summary = current.summary;
 
-    if (!dialog.open || dialog.templatesLoading || dialog.generating !== null || dialog.step !== "idle" || isOperationRunning(current)) {
+    if (!dialog || dialog.templatesLoading) return;
+    if (isOperationRunning(current)) {
+      reportCreatePrBusy();
       return;
     }
 
@@ -5271,13 +5206,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (!dialog.baseBranch) {
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          error: "Select a base branch."
-        }
-      }));
+      updateCreatePrDialog((latest) => ({ ...latest, error: "Select a base branch." }));
       return;
     }
 
@@ -5286,18 +5215,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const activeOperation = createActiveOperation(
       "Generating pull request description",
       current.repoPath,
-      "pr-generation"
+      { kind: "pr-generation", field: "description" },
+      { purpose: "create-pull-request" }
     );
-    updateState((latest) => ({
-      ...latest,
-      activeOperation,
-      runningOperation: "Generating pull request description",
-      createPrDialog: {
-        ...latest.createPrDialog,
-        generating: "description",
-        error: ""
-      }
-    }));
+    updateState({ activeOperation });
+    updateCreatePrDialog((latest) => ({ ...latest, error: "" }));
 
     try {
       const result = await window.githead.generatePrDescription({
@@ -5313,50 +5235,27 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         return;
       }
       appendOperationLog("Generating pull request description", result);
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: !latest.createPrDialog.open
-          ? latest.createPrDialog
-          : result.exitCode === 0
-          ? {
-              ...latest.createPrDialog,
-              body: result.stdout.trim(),
-              undoBody: dialog.body,
-              applyDefaultTemplate: false
-            }
-          : {
-              ...latest.createPrDialog,
-              error: result.stderr.trim() || "Unable to generate pull request description."
-            }
-      }));
+      updateCreatePrDialog((latest) => result.exitCode === 0
+        ? { ...latest, body: result.stdout.trim(), undoBody: dialog.body, applyDefaultTemplate: false }
+        : { ...latest, error: result.stderr.trim() || "Unable to generate pull request description." });
     } catch (error) {
       if (!isActiveOperationCurrent(activeOperation.token)) {
         return;
       }
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          error: error instanceof Error ? error.message : "Unable to generate pull request description."
-        }
-      }));
+      updateCreatePrDialog((latest) => ({ ...latest, error: error instanceof Error ? error.message : "Unable to generate pull request description." }));
     } finally {
-      finishActiveOperation(activeOperation.token, (latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          generating: null
-        }
-      }));
+      finishActiveOperation(activeOperation.token);
     }
-  }, [appendOperationLog, createActiveOperation, finishActiveOperation, isActiveOperationCurrent, updateState]);
+  }, [appendOperationLog, createActiveOperation, finishActiveOperation, isActiveOperationCurrent, reportCreatePrBusy, updateCreatePrDialog, updateState]);
 
   const generatePrTitleForDialog = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const dialog = current.createPrDialog;
     const summary = current.summary;
 
-    if (!dialog.open || dialog.templatesLoading || dialog.generating !== null || dialog.step !== "idle" || isOperationRunning(current)) {
+    if (!dialog || dialog.templatesLoading) return;
+    if (isOperationRunning(current)) {
+      reportCreatePrBusy();
       return;
     }
 
@@ -5365,13 +5264,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (!dialog.baseBranch) {
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          error: "Select a base branch."
-        }
-      }));
+      updateCreatePrDialog((latest) => ({ ...latest, error: "Select a base branch." }));
       return;
     }
 
@@ -5379,18 +5272,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const activeOperation = createActiveOperation(
       "Generating pull request title",
       current.repoPath,
-      "pr-generation"
+      { kind: "pr-generation", field: "title" },
+      { purpose: "create-pull-request" }
     );
-    updateState((latest) => ({
-      ...latest,
-      activeOperation,
-      runningOperation: "Generating pull request title",
-      createPrDialog: {
-        ...latest.createPrDialog,
-        generating: "title",
-        error: ""
-      }
-    }));
+    updateState({ activeOperation });
+    updateCreatePrDialog((latest) => ({ ...latest, error: "" }));
 
     try {
       const result = await window.githead.generatePrTitle({
@@ -5403,52 +5289,31 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         return;
       }
       appendOperationLog("Generating pull request title", result);
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: !latest.createPrDialog.open
-          ? latest.createPrDialog
-          : result.exitCode === 0
-          ? {
-              ...latest.createPrDialog,
-              title: result.stdout.trim()
-            }
-          : {
-              ...latest.createPrDialog,
-              error: result.stderr.trim() || "Unable to generate pull request title."
-            }
-      }));
+      updateCreatePrDialog((latest) => result.exitCode === 0
+        ? { ...latest, title: result.stdout.trim() }
+        : { ...latest, error: result.stderr.trim() || "Unable to generate pull request title." });
     } catch (error) {
       if (!isActiveOperationCurrent(activeOperation.token)) {
         return;
       }
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          error: error instanceof Error ? error.message : "Unable to generate pull request title."
-        }
-      }));
+      updateCreatePrDialog((latest) => ({ ...latest, error: error instanceof Error ? error.message : "Unable to generate pull request title." }));
     } finally {
-      finishActiveOperation(activeOperation.token, (latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          generating: null
-        }
-      }));
+      finishActiveOperation(activeOperation.token);
     }
-  }, [appendOperationLog, createActiveOperation, finishActiveOperation, isActiveOperationCurrent, updateState]);
+  }, [appendOperationLog, createActiveOperation, finishActiveOperation, isActiveOperationCurrent, reportCreatePrBusy, updateCreatePrDialog, updateState]);
 
   const submitCreatePullRequest = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const dialog = current.createPrDialog;
     const summary = current.summary;
 
-    if (!dialog.open || dialog.templatesLoading || dialog.step !== "idle" || dialog.generating !== null || isOperationRunning(current)) {
+    if (!dialog || dialog.templatesLoading) return;
+    if (isOperationRunning(current)) {
+      reportCreatePrBusy();
       return;
     }
 
-    if (dialog.failure?.outcomeUnknown && !dialog.unknownOutcomeReviewed) {
+    if (dialog.unknownOutcome && !dialog.unknownOutcome.reviewed) {
       return;
     }
 
@@ -5456,16 +5321,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return;
     }
 
-    const setDialogError = (error: string): void => {
-      updateState((latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          step: "idle",
-          error
-        }
-      }));
-    };
+    const setDialogError = (error: string): void => updateCreatePrDialog((latest) => ({ ...latest, error }));
 
     if (summary.branch !== dialog.headBranch) {
       setDialogError("The current branch changed. Close this dialog and try again.");
@@ -5485,16 +5341,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     const repoPath = current.repoPath;
     if (!(await ensureTrustedRepo(repoPath))) {
-      if (isSameRepoPath(repoPath, stateRef.current.repoPath) && stateRef.current.createPrDialog.open) {
+      if (isSameRepoPath(repoPath, stateRef.current.repoPath)) {
         setDialogError("Repository trust is required before creating a pull request.");
       }
       return;
     }
 
     if (!isInvocationCurrent(repoPath, (latest) => (
-      latest.createPrDialog.open &&
-      latest.createPrDialog.step === "idle" &&
-      latest.createPrDialog.generating === null &&
+      latest.createPrDialog !== null &&
       latest.createPrDialog.headBranch === dialog.headBranch &&
       latest.createPrDialog.baseBranch === dialog.baseBranch &&
       latest.createPrDialog.title.trim() === title &&
@@ -5511,19 +5365,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const pushOperation = createActiveOperation(
         needsPublish ? "Publish" : "Push",
         repoPath,
-        "pr-push"
+        { kind: "pr-push", action: needsPublish ? "publish" : "push" },
+        { purpose: "create-pull-request" }
       );
-      updateState((latest) => ({
-        ...latest,
-        activeOperation: pushOperation,
-        runningAction: needsPublish ? "publish" : "push",
-        lastResult: null,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          step: "pushing",
-          error: ""
-        }
-      }));
+      updateState({ activeOperation: pushOperation, lastResult: null });
+      setDialogError("");
 
       let pushResult: GitRunResult;
       try {
@@ -5551,7 +5397,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }
         const message = error instanceof Error ? error.message : "Unable to push branch.";
         activityLogStore.appendOperationResult(needsPublish ? "Publish" : "Push", { repoPath, exitCode: -1, stdout: "", stderr: message });
-          finishActiveOperation(pushOperation.token, invalidateHistory);
+        finishActiveOperation(pushOperation.token, invalidateHistory);
         void refreshRepo({ reason: "operation" });
         setDialogError(message);
         return;
@@ -5565,7 +5411,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         return;
       }
 
-      if (!isSameRepoPath(repoPath, stateRef.current.repoPath) || !stateRef.current.createPrDialog.open) {
+      if (!isSameRepoPath(repoPath, stateRef.current.repoPath) || !stateRef.current.createPrDialog) {
         return;
       }
     }
@@ -5573,20 +5419,22 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const createOperation = createActiveOperation(
       "Creating pull request",
       repoPath,
-      "pr-create"
+      { kind: "pr-create" },
+      { purpose: "create-pull-request" }
     );
-    updateState((latest) => ({
-      ...latest,
-      activeOperation: createOperation,
-      runningOperation: "Creating pull request",
-      createPrDialog: {
-        ...latest.createPrDialog,
-        step: "creating",
-        error: "",
-        failure: null
-      }
-    }));
+    updateState({ activeOperation: createOperation });
+    updateCreatePrDialog((latest) => ({ ...latest, error: "", unknownOutcome: null }));
 
+    const failCreation = (message: string, outcomeUnknown: boolean): void => {
+      finishActiveOperation(createOperation.token, (latest) => latest.createPrDialog ? {
+        ...latest,
+        createPrDialog: {
+          ...latest.createPrDialog,
+          error: outcomeUnknown ? `${message} Check GitHub before retrying; the pull request may have been created.` : message,
+          unknownOutcome: outcomeUnknown ? { reviewed: false } : null
+        }
+      } : latest);
+    };
     try {
       const result = await runGitHubChange(window.githead.createGitHubPullRequest({
         repoPath,
@@ -5606,26 +5454,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }
 
       if (!result.ok) {
-        const errorMessage = result.error.outcomeUnknown
-          ? `${result.error.message} Check GitHub before retrying; the pull request may have been created.`
-          : result.error.message;
-        finishActiveOperation(createOperation.token, (latest) => ({
-          ...latest,
-          createPrDialog: {
-            ...latest.createPrDialog,
-            step: "idle",
-            error: errorMessage,
-            failure: result.error,
-            unknownOutcomeReviewed: !result.error.outcomeUnknown
-          }
-        }));
+        failCreation(result.error.message, result.error.outcomeUnknown);
         return;
       }
 
       removePullRequestDraft(repoPath, dialog.headBranch);
       finishActiveOperation(createOperation.token, (latest) => ({
         ...latest,
-        createPrDialog: emptyCreatePrDialog,
+        createPrDialog: null,
         lastOperationResult: {
           repoPath,
           exitCode: 0,
@@ -5641,34 +5477,19 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (!isActiveOperationCurrent(createOperation.token)) {
         return;
       }
-      const message = error instanceof Error ? error.message : "Unable to create pull request.";
-      const failure: GitHubFailure = {
-        kind: "unexpected",
-        message,
-        retryable: false,
-        retryAfterAt: null,
-        outcomeUnknown: true,
-        source: "combined",
-        rateLimit: null
-      };
-      finishActiveOperation(createOperation.token, (latest) => ({
-        ...latest,
-        createPrDialog: {
-          ...latest.createPrDialog,
-          step: "idle",
-          error: `${message} Check GitHub before retrying; the pull request may have been created.`,
-          failure,
-          unknownOutcomeReviewed: false
-        }
-      }));
+      failCreation(error instanceof Error ? error.message : "Unable to create pull request.", true);
     }
-  }, [activityLogStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, github, isActiveOperationCurrent, isInvocationCurrent, refreshRepo, updateState]);
+  }, [activityLogStore, createActiveOperation, ensureTrustedRepo, finishActiveOperation, github, isActiveOperationCurrent, isInvocationCurrent, refreshRepo, reportCreatePrBusy, updateCreatePrDialog, updateState]);
 
   const createBranch = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const branchName = current.branchNameDraft.trim();
 
-    if (!current.summary?.isValid || isOperationRunning(current)) {
+    if (!current.summary?.isValid) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "branch")) updateState({ branchError: OPERATION_IN_PROGRESS_MESSAGE });
       return;
     }
 
@@ -5707,8 +5528,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       ? window.githead.checkoutRemoteBranch({ repoPath, branchName, remoteBranch: target.remoteBranch, operationId })
       : target?.kind === "pullRequest"
         ? window.githead.checkoutGitHubPullRequest({ repoPath, branchName, pullRequestNumber: target.pullRequest.number, sourceBranch: target.pullRequest.sourceBranch, sourceRepositoryFullName: target.pullRequest.sourceRepositoryFullName, operationId })
-        : window.githead.createBranch({ repoPath, branchName, operationId }), { showProgress: Boolean(target) });
+        : window.githead.createBranch({ repoPath, branchName, operationId }), { purpose: "branch", showProgress: Boolean(target) });
 
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result?.exitCode === 0) {
       updateState({
         branchDialogOpen: false,
@@ -5779,7 +5601,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const applySelectedHunk = useCallback(async (patch: string, discard = false): Promise<void> => {
     const current = stateRef.current;
     const selection = current.selection;
-    if (!selection || current.diffChanged || (discard && selection.side !== "unstaged")) {
+    if (!selection || isShownDiffOutdated(current.selectedDiff) || (discard && selection.side !== "unstaged")) {
       return;
     }
     const repoPath = current.repoPath;
@@ -5820,8 +5642,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       nextSelection = resolvePostHunkSelection(stateRef.current.summary, selection);
       updateState({
         selection: nextSelection,
-        diff: null,
-        diffChanged: false
+        selectedDiff: NO_SELECTED_DIFF
       });
     } finally {
       if (hunkSelectionFollowRef.current === follow) hunkSelectionFollowRef.current = null;
@@ -5832,43 +5653,86 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [loadSelectedDiff, runRepoOperation, updateState]);
 
-  const openGitIdentityPrompt = useCallback(async (repoPath: string, retryMessage: string | null): Promise<void> => {
+  /** Closes the prompt and tells the operation that opened it whether an identity was saved. */
+  const settleGitIdentityPrompt = useCallback((saved: boolean): void => {
+    const reply = gitIdentityPromptReplyRef.current;
+    gitIdentityPromptReplyRef.current = null;
+    if (stateRef.current.gitIdentityPrompt) updateState({ gitIdentityPrompt: null });
+    reply?.(saved);
+  }, [updateState]);
+
+  /**
+   * Asks for the missing Git identity. Resolves to true once it is saved and the caller can repeat its own request,
+   * so an amend stays an amend and a push is not forgotten.
+   */
+  const requestGitIdentity = useCallback(async (repoPath: string, retry: GitIdentityPromptState["retry"]): Promise<boolean> => {
     const current = stateRef.current;
     if (!isSameRepoPath(repoPath, current.repoPath) || !current.summary?.isValid) {
-      return;
+      return false;
     }
 
     const gitIdentity = current.gitIdentity ?? await loadGitIdentity(repoPath);
     const latest = stateRef.current;
     if (!isSameRepoPath(repoPath, latest.repoPath) || !latest.summary?.isValid) {
-      return;
+      return false;
     }
 
+    settleGitIdentityPrompt(false);
     updateState({
       gitIdentityPrompt: {
-        open: true,
         repoPath,
         name: gitIdentity?.name ?? "",
         email: gitIdentity?.email ?? "",
         scope: gitIdentity?.scope ?? "repository",
         error: "",
-        retryMessage
+        retry
       }
     });
-  }, [loadGitIdentity, updateState]);
+    const saved = await new Promise<boolean>((resolve) => {
+      gitIdentityPromptReplyRef.current = resolve;
+    });
+    return saved && isInvocationCurrent(repoPath);
+  }, [isInvocationCurrent, loadGitIdentity, settleGitIdentityPrompt, updateState]);
+
+  /**
+   * Repeats a commit that failed because Git does not know the author. The branch or the staged files can change
+   * elsewhere while the prompt is open, so the repeated commit names the ones that the user reviewed.
+   */
+  const retryWithGitIdentity = useCallback(async <T extends GitOperationResult>(
+    repoPath: string,
+    result: T | null,
+    retry: "commit" | "commit and push",
+    repeat: (expectedTargetId: string) => Promise<T | null>
+  ): Promise<T | null> => {
+    if (result?.errorKind !== "missing-author-identity") return result;
+    const { commitTargetId } = result;
+    const saved = await requestGitIdentity(repoPath, commitTargetId ? retry : null);
+    return saved && commitTargetId ? repeat(commitTargetId) : result;
+  }, [requestGitIdentity]);
+
+  // A repository switch drops the prompt without an answer.
+  useEffect(() => {
+    if (!state.gitIdentityPrompt) settleGitIdentityPrompt(false);
+  }, [settleGitIdentityPrompt, state.gitIdentityPrompt]);
+  useEffect(() => () => {
+    gitIdentityPromptReplyRef.current?.(false);
+    gitIdentityPromptReplyRef.current = null;
+  }, []);
 
   const commitStagedChanges = useCallback((
     repoPath: string,
     message: string,
-    operationId: string
+    operationId: string,
+    expectedTargetId?: string
   ): Promise<GitOperationResult | GitCommitWithRemoteCheckResult> => {
     const current = stateRef.current;
     const requireRemoteCheck = isSameRepoPath(repoPath, current.repoPath)
       && current.summary?.kind === "git"
       && requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors);
+    const request = { repoPath, message, operationId, ...(expectedTargetId ? { expectedTargetId } : {}) };
     return requireRemoteCheck
-      ? window.githead.commitWithRemoteCheck({ repoPath, message, operationId })
-      : window.githead.commitChanges({ repoPath, message, operationId });
+      ? window.githead.commitWithRemoteCheck(request)
+      : window.githead.commitChanges(request);
   }, []);
 
   /** Starts the remote check while the user writes the message, so Commit does not have to wait for the network. */
@@ -5894,6 +5758,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     void window.githead.prepareRemoteCheck({ repoPath: summary.repoPath, operationId }).catch(() => undefined);
   }, []);
 
+  /** Empties the commit box after its message became a commit. Text typed since then belongs to the next commit. */
+  const settleSubmittedMessage = useCallback((message: string): void => {
+    if (commitMessageStore.get() === message) commitMessageStore.set("");
+    updateState({ commitMessageSuggestion: null });
+  }, [commitMessageStore, updateState]);
+
   const commitChanges = useCallback(async (): Promise<GitOperationResult | null> => {
     const current = stateRef.current;
     const message = commitMessageStore.get();
@@ -5910,31 +5780,26 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       && requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors);
     updateState({ commitPushSafetyNotice: null });
 
-    const result = await runRepoOperation(
+    const commit = (expectedTargetId?: string): Promise<GitOperationResult | GitCommitWithRemoteCheckResult | null> => runRepoOperation(
       requireRemoteCheck ? "Checking remote and committing changes" : "Committing changes",
       null,
-      (operationId) => commitStagedChanges(repoPath, message, operationId),
+      (operationId) => commitStagedChanges(repoPath, message, operationId, expectedTargetId),
       { createsCommit: true, successFeedback: { action: "commit", surface: "commit-panel" } }
-    ) as GitOperationResult | GitCommitWithRemoteCheckResult | null;
+    );
+    const result = await retryWithGitIdentity(repoPath, await commit(), "commit", commit);
 
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) {
       return null;
     }
 
+    if (createdCommit(result)) settleSubmittedMessage(message);
     if (result.exitCode === 0) {
       // The next message asks the remote again, so a remote that recovered is noticed.
       if (remoteCheckRequestRef.current) remoteCheckRequestRef.current.requestedAt = 0;
-      commitMessageStore.set("");
-      updateState({
-        commitMessageSuggestion: null,
-        commitPushSafetyNotice: createRemoteCheckNotice(result)
-      });
+      updateState({ commitPushSafetyNotice: createCommitNotice(result) });
       return result;
     }
 
-    if (result.errorKind === "missing-author-identity") {
-      await openGitIdentityPrompt(repoPath, message);
-    }
     if (requireRemoteCheck && "commitCreated" in result && !result.commitCreated && result.outcome !== "commit-failed") {
       updateState({
         commitPushSafetyNotice: {
@@ -5944,14 +5809,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       });
     }
     return result;
-  }, [commitMessageStore, commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, openGitIdentityPrompt, runRepoOperation, updateState]);
+  }, [commitMessageStore, commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, retryWithGitIdentity, runRepoOperation, settleSubmittedMessage, updateState]);
 
   const openAmendDialog = useCallback((commitHash: string): void => {
     const current = stateRef.current;
     if (!current.summary?.isValid || current.summary.kind !== "git" || !current.summary.hasHead) return;
     amendReturnFocusRef.current = document.querySelector<HTMLElement>(`[data-commit-hash="${commitHash}"]`);
-    setAmendDialogOpen(true);
-  }, []);
+    updateRepositoryDialogs({ amendOpen: true });
+  }, [updateRepositoryDialogs]);
 
   const refreshAfterAmend = useCallback(async (repoPath: string): Promise<boolean> => {
     await refreshRepo({ reason: "operation", preserveWorkspaceOnFailure: true });
@@ -5975,21 +5840,22 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const repoPath = current.repoPath;
     if (!current.summary?.isValid || current.summary.kind !== "git" || isOperationRunning(current)) return null;
     if (!(await ensureTrustedRepo(repoPath)) || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return null;
-    const result = await runRepoOperation(
+    const amend = (): Promise<GitAmendResult | null> => runRepoOperation(
       "Amending last commit",
       undefined,
       (operationId) => window.githead.amendLastCommit({ ...request, operationId }),
-      { refreshAfter: false }
-    ) as GitAmendResult | null;
+      { purpose: "amend", refreshAfter: false }
+    ) as Promise<GitAmendResult | null>;
+    let result = await amend();
+    if (result?.amendErrorKind === "missing-author-identity" && await requestGitIdentity(repoPath, "amend")) {
+      result = await amend();
+    }
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return result;
     const refreshed = await refreshAfterAmend(repoPath);
-    if (result.amendErrorKind === "missing-author-identity") {
-      await openGitIdentityPrompt(repoPath, request.message);
-    }
     return result.outcome === "completed" && !refreshed
       ? { ...result, viewRefreshWarning: "The commit was amended, but Githead could not refresh every view. The view may be stale. Reopen the repository before you retry any operation." }
       : result;
-  }, [ensureTrustedRepo, openGitIdentityPrompt, refreshAfterAmend, runRepoOperation]);
+  }, [ensureTrustedRepo, refreshAfterAmend, requestGitIdentity, runRepoOperation]);
 
   const restoreAmendRecovery = useCallback(async (request: GitAmendRestoreRequest): Promise<GitAmendRestoreResult | null> => {
     const current = stateRef.current;
@@ -6000,7 +5866,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       "Restoring amend recovery point",
       undefined,
       (operationId) => window.githead.restoreAmendRecovery({ ...request, operationId }),
-      { refreshAfter: false }
+      { purpose: "amend", refreshAfter: false }
     ) as GitAmendRestoreResult | null;
     if (result && isSameRepoPath(repoPath, stateRef.current.repoPath)) await refreshAfterAmend(repoPath);
     return result;
@@ -6012,10 +5878,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const repoPath = current.repoPath;
     if (!(await ensureTrustedRepo(repoPath)) || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return null;
     if (isOperationRunning(stateRef.current)) return null;
-    const activeOperation = createActiveOperation("Generating commit plan", repoPath, "repo-operation");
+    const activeOperation = createActiveOperation("Generating commit plan", repoPath, { kind: "repo-operation", quickCommitPhase: null });
     updateState({
       activeOperation,
-      runningOperation: "Generating commit plan",
       lastOperationResult: null
     });
 
@@ -6104,20 +5969,24 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const operationLabel = requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors)
       ? "Checking remote and creating quick commit"
       : "Creating quick commit";
-    const result = await runRepoOperation(operationLabel, null, (operationId) => window.githead.quickCommitFiles({
+    const planned = await runRepoOperation(operationLabel, null, (operationId) => window.githead.quickCommitFiles({
       repoPath,
       changes,
       message,
       operationId
     }), { createsCommit: true });
+    // This failure leaves the planned files staged, so an ordinary commit completes the group.
+    const result = await retryWithGitIdentity(repoPath, planned, "commit", (expectedTargetId) => runRepoOperation(
+      "Committing changes",
+      null,
+      (operationId) => commitStagedChanges(repoPath, message, operationId, expectedTargetId),
+      { createsCommit: true }
+    ));
     if (result?.exitCode === 0 && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
-      updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
-    }
-    if (result?.errorKind === "missing-author-identity") {
-      await openGitIdentityPrompt(repoPath, message);
+      updateState({ commitPushSafetyNotice: createCommitNotice(result) });
     }
     return result;
-  }, [ensureTrustedRepo, openGitIdentityPrompt, runRepoOperation, updateState]);
+  }, [commitStagedChanges, ensureTrustedRepo, retryWithGitIdentity, runRepoOperation, updateState]);
 
   const quickCommitSelectedFiles = useCallback(async (side: GitDiffSide, paths: string[], push: boolean): Promise<void> => {
     const current = stateRef.current;
@@ -6148,10 +6017,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (!pendingUndo) updateState({ commitPushSafetyNotice: null });
     const result = await runRepoOperation("Generating quick commit message", null,
       (operationId) => window.githead.generateAndCommit({ repoPath, side, paths, ...(push ? { push } : {}), operationId }),
-      { createsCommit: true, successFeedback: { action: push ? "push" : "commit", surface: "commit-panel" } }
+      { createsCommit: true, quickCommit: true, successFeedback: { action: push ? "push" : "commit", surface: "commit-panel" } }
     ) as GenerateAndCommitResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
-    if (result.exitCode === 0) updateState({ commitPushSafetyNotice: createRemoteCheckNotice(result) });
+    if (result.exitCode === 0) updateState({ commitPushSafetyNotice: createCommitNotice(result) });
     if (result.exitCode === 0 || result.commitAndPush?.commitCreated) {
       // An earlier failed attempt left its message for a retry, which this commit completes if it has the same files.
       updateState((latest) => latest.commitMessageSuggestion?.paths?.every((path) => paths.includes(path))
@@ -6174,9 +6043,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (result.exitCode !== 0 && typeof result.generatedMessage === "string") {
       updateState({ commitMessageSuggestion: { message: result.generatedMessage, reason: "quick-commit-failed", paths } });
       // A normal identity retry commits the entire index, which may include unselected files.
-      if (result.errorKind === "missing-author-identity") await openGitIdentityPrompt(repoPath, null);
+      if (result.errorKind === "missing-author-identity") void requestGitIdentity(repoPath, null);
     }
-  }, [commitMessageStore, ensureTrustedRepo, loadCommitHistory, openGitIdentityPrompt, runRepoOperation, updateState, workspacePanelStateStore]);
+  }, [commitMessageStore, ensureTrustedRepo, loadCommitHistory, requestGitIdentity, runRepoOperation, updateState, workspacePanelStateStore]);
 
   const commitAndPush = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
@@ -6205,31 +6074,25 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return;
     }
     updateState({ commitPushSafetyNotice: null });
-    const result = await runRepoOperation(
+    const commitThenPush = (expectedTargetId?: string): Promise<GitCommitAndPushResult | null> => runRepoOperation(
       "Checking remote, committing, and pushing",
       null,
-      (operationId) => window.githead.commitAndPush({ repoPath, message, operationId }),
+      (operationId) => window.githead.commitAndPush({ repoPath, message, operationId, ...(expectedTargetId ? { expectedTargetId } : {}) }),
       { cancellable: true, createsCommit: true, successFeedback: { action: "push", surface: "commit-panel" } }
-    ) as GitCommitAndPushResult | null;
+    ) as Promise<GitCommitAndPushResult | null>;
+    const result = await retryWithGitIdentity(repoPath, await commitThenPush(), "commit and push", commitThenPush);
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
+    // The commit has the message now. Left in the box, it would read as the message for the next commit.
+    if (createdCommit(result)) settleSubmittedMessage(message);
     if (result.exitCode === 0) {
-      commitMessageStore.set("");
-      updateState({ commitMessageSuggestion: null, commitPushSafetyNotice: null });
+      updateState({ commitPushSafetyNotice: null });
       return;
     }
-    if (result.errorKind === "missing-author-identity") {
-      await openGitIdentityPrompt(repoPath, message);
-    }
     if (result.commitCreated) void loadCommitHistory(true);
-    // The commit has the message now. Left in the box, it would read as the message for the next commit.
-    if (result.commitCreated && commitMessageStore.get() === message) commitMessageStore.set("");
     const notice = createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.");
-    updateState({
-      ...(result.commitCreated ? { commitMessageSuggestion: null } : {}),
-      commitPushSafetyNotice: notice?.undoRequest ? { ...notice, undoMessage: message } : notice
-    });
-  }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, openGitIdentityPrompt, runAction, runRepoOperation, updateState]);
+    updateState({ commitPushSafetyNotice: notice?.undoRequest ? { ...notice, undoMessage: message } : notice });
+  }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, retryWithGitIdentity, runAction, runRepoOperation, settleSubmittedMessage, updateState]);
 
   const undoFailedCommitPush = useCallback(async (): Promise<void> => {
     const notice = stateRef.current.commitPushSafetyNotice;
@@ -6259,12 +6122,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const activeOperation = createActiveOperation(
       "Generating commit message",
       current.repoPath,
-      "repo-operation"
+      { kind: "repo-operation", quickCommitPhase: null },
+      { purpose: "commit-message" }
     );
     const startingCommitMessage = commitMessageStore.get();
     updateState({
       activeOperation,
-      runningOperation: "Generating commit message",
       lastOperationResult: null,
       commitMessageSuggestion: null,
       commitMessageGenerationError: ""
@@ -6360,8 +6223,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return failure("Repository trust is required before generating a stash message.");
     }
 
-    const activeOperation = createActiveOperation("Generating stash message", current.repoPath, "repo-operation");
-    updateState({ activeOperation, runningOperation: "Generating stash message", lastOperationResult: null });
+    const activeOperation = createActiveOperation("Generating stash message", current.repoPath, { kind: "repo-operation", quickCommitPhase: null });
+    updateState({ activeOperation, lastOperationResult: null });
 
     try {
       const result = await window.githead.generateCommitMessage({
@@ -6387,93 +6250,86 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [appendOperationLog, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, updateState]);
 
-  const loadGitHubConnection = useCallback(async (): Promise<void> => {
+  /** Starts a request that replaces any earlier one. The returned function ignores updates after it is replaced itself. */
+  const startGitHubConnectionRequest = useCallback((initial: GitHubConnectionRequest): {
+    isCurrent: () => boolean;
+    update: (request: GitHubConnectionRequest, connection?: GitHubConnectionStatus) => void;
+  } => {
     const generation = ++githubConnectionGenerationRef.current;
-    const current = stateRef.current;
-    updateState({ githubConnectionLoading: true, githubConnectionError: "" });
-    try {
-      const connection = await window.githead.getGitHubConnection(
-        current.summary?.isValid ? { repoPath: current.repoPath } : {}
-      );
-      if (githubConnectionGenerationRef.current !== generation) return;
-      updateState({ githubConnection: connection, githubConnectionLoading: false });
-    } catch (error) {
-      if (githubConnectionGenerationRef.current !== generation) return;
-      updateState({
-        githubConnectionLoading: false,
-        githubConnectionError: error instanceof Error ? error.message : "Unable to check the GitHub connection."
-      });
-    }
+    const isCurrent = (): boolean => githubConnectionGenerationRef.current === generation;
+    updateState({ githubConnectionRequest: initial });
+    return {
+      isCurrent,
+      update: (githubConnectionRequest, connection) => {
+        if (isCurrent()) updateState({ githubConnectionRequest, ...(connection ? { githubConnection: connection } : {}) });
+      }
+    };
   }, [updateState]);
 
+  const readGitHubConnection = useCallback((): Promise<GitHubConnectionStatus> => {
+    const current = stateRef.current;
+    return window.githead.getGitHubConnection(current.summary?.isValid ? { repoPath: current.repoPath } : {});
+  }, []);
+
+  const loadGitHubConnection = useCallback(async (): Promise<void> => {
+    const request = startGitHubConnectionRequest({ status: "checking" });
+    try {
+      request.update({ status: "idle" }, await readGitHubConnection());
+    } catch (error) {
+      request.update({ status: "failed", message: error instanceof Error ? error.message : "Unable to check the GitHub connection." });
+    }
+  }, [readGitHubConnection, startGitHubConnectionRequest]);
+
   const connectGitHub = useCallback(async (): Promise<void> => {
-    const generation = ++githubConnectionGenerationRef.current;
-    updateState({ githubConnecting: true, githubDeviceFlow: null, githubConnectionError: "" });
+    const request = startGitHubConnectionRequest({ status: "requesting-code" });
     try {
       let flow = await window.githead.beginGitHubDeviceFlow();
-      if (githubConnectionGenerationRef.current !== generation) return;
-      updateState({ githubDeviceFlow: flow });
+      if (!request.isCurrent()) return;
+      request.update({ status: "awaiting-authorization", flow });
       void window.githead.openExternalUrl({ url: flow.verificationUri });
-      while (githubConnectionGenerationRef.current === generation) {
+      while (request.isCurrent()) {
         await waitForMilliseconds(flow.intervalSeconds * 1_000);
-        if (githubConnectionGenerationRef.current !== generation) return;
+        if (!request.isCurrent()) return;
         const result = await window.githead.pollGitHubDeviceFlow({ flowId: flow.flowId });
         // The account has changed even if Settings was closed meanwhile.
         if (result.state === "connected") gitHubQueryStore.clear();
-        if (githubConnectionGenerationRef.current !== generation) return;
         if (result.state === "pending") {
           flow = { ...flow, intervalSeconds: result.intervalSeconds };
-          updateState({ githubDeviceFlow: flow });
+          request.update({ status: "awaiting-authorization", flow });
           continue;
         }
         if (result.state === "error") {
-          updateState({ githubConnecting: false, githubDeviceFlow: null, githubConnectionError: result.message });
+          request.update({ status: "failed", message: result.message });
           return;
         }
-        updateState({ githubConnection: result.connection, githubDeviceFlow: null });
-        const current = stateRef.current;
-        const connection = await window.githead.getGitHubConnection(
-          current.summary?.isValid ? { repoPath: current.repoPath } : {}
-        );
-        if (githubConnectionGenerationRef.current !== generation) return;
-        updateState({ githubConnection: connection, githubConnecting: false, githubConnectionError: "" });
+        if (!request.isCurrent()) return;
+        request.update({ status: "verifying" }, result.connection);
+        request.update({ status: "idle" }, await readGitHubConnection());
         return;
       }
     } catch (error) {
-      if (githubConnectionGenerationRef.current !== generation) return;
-      updateState({
-        githubConnecting: false,
-        githubDeviceFlow: null,
-        githubConnectionError: error instanceof Error ? error.message : "Unable to connect GitHub."
-      });
+      request.update({ status: "failed", message: error instanceof Error ? error.message : "Unable to connect GitHub." });
     }
-  }, [updateState]);
+  }, [readGitHubConnection, startGitHubConnectionRequest]);
 
   const disconnectGitHub = useCallback(async (): Promise<void> => {
-    const generation = ++githubConnectionGenerationRef.current;
-    updateState({ githubConnecting: true, githubDeviceFlow: null, githubConnectionError: "" });
+    const request = startGitHubConnectionRequest({ status: "disconnecting" });
     try {
       const connection = await window.githead.disconnectGitHub();
       gitHubQueryStore.clear();
-      if (githubConnectionGenerationRef.current !== generation) return;
-      updateState({ githubConnection: connection, githubConnecting: false });
+      request.update({ status: "idle" }, connection);
     } catch (error) {
-      if (githubConnectionGenerationRef.current !== generation) return;
-      updateState({
-        githubConnecting: false,
-        githubConnectionError: error instanceof Error ? error.message : "Unable to disconnect GitHub."
-      });
+      request.update({ status: "failed", message: error instanceof Error ? error.message : "Unable to disconnect GitHub." });
     }
-  }, [updateState]);
+  }, [startGitHubConnectionRequest]);
 
   const openSettingsDialog = useCallback((category: SettingsCategory = "git-identity"): void => {
     const settings = stateRef.current.aiSettings;
     const appSettings = stateRef.current.appSettings;
     const gitIdentity = stateRef.current.gitIdentity;
     updateState({
-      settingsOpen: true,
+      settingsDialog: { status: "editing", error: "" },
       settingsCategory: category,
-      settingsError: "",
       settingsDraft: {
         selectedProvider: settings?.selectedProvider ?? "openrouter",
         commitPlanGranularity: settings?.commitPlanGranularity ?? DEFAULT_COMMIT_PLAN_GRANULARITY,
@@ -6509,79 +6365,79 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     void loadGitHubConnection();
   }, [loadGitHubConnection, updateState]);
 
+  /** Every way out of Settings ends here, so a pending GitHub sign-in never outlives the dialog that shows it. */
+  const endSettingsDialog = useCallback((): void => {
+    startGitHubConnectionRequest({ status: "idle" });
+    updateState({ settingsDialog: { status: "closed" } });
+  }, [startGitHubConnectionRequest, updateState]);
+
   const closeSettingsDialog = useCallback((): void => {
-    if (stateRef.current.settingsSaving) {
+    if (stateRef.current.settingsDialog.status === "saving") {
       return;
     }
 
-    githubConnectionGenerationRef.current += 1;
-    updateState({
-      settingsOpen: false,
-      settingsError: "",
-      githubConnecting: false,
-      githubDeviceFlow: null,
-      githubConnectionError: ""
-    });
+    endSettingsDialog();
     applyColorTheme(stateRef.current.appSettings?.colorTheme ?? "githead");
     void window.githead.setWindowZoomFactor(stateRef.current.appSettings?.zoomFactor ?? 1).catch(() => undefined);
-  }, [updateState]);
+  }, [endSettingsDialog]);
 
   const saveSettings = useCallback(async (): Promise<void> => {
     const initial = stateRef.current;
-    if (initial.settingsSaving) {
+    if (initial.settingsDialog.status !== "editing") {
       return;
     }
 
     const draft = initial.settingsDraft;
     const repoPath = initial.repoPath;
     const concurrent = isOperationRunning(initial);
-    const saveToken = ++settingsSaveTokenRef.current;
     if (concurrent && hasGitIdentityChanges(draft, initial.gitIdentity)) {
-      updateState({ settingsError: "Wait for the current operation to finish before changing Git identity." });
+      updateState({ settingsDialog: { status: "editing", error: "Wait for the current operation to finish before changing Git identity." } });
+      return;
+    }
+    const shouldSaveAppSettings = hasAppSettingsChanges(draft, initial.appSettings);
+    // The sections are saved one after another, so nothing may be written while one of them is still invalid.
+    let autoFetchIntervalMinutes = 0;
+    try {
+      if (shouldSaveAppSettings) autoFetchIntervalMinutes = parseAutoFetchIntervalDraft(draft.autoFetchIntervalMinutes);
+    } catch (error) {
+      updateState({ settingsDialog: { status: "editing", error: error instanceof Error ? error.message : "Unable to save settings." } });
       return;
     }
     // Settings can remain in renderer-only preflight and preference writes for
     // their full lifetime, so the repository coordinator cannot track them.
-    const operation = createActiveOperation("Saving settings", repoPath, "settings-save", {
+    const operation = createActiveOperation("Saving settings", repoPath, { kind: "settings-save" }, {
+      purpose: "settings",
       coordinated: false
     });
     updateState({
       ...(!concurrent ? { activeOperation: operation } : {}),
-      settingsError: "",
-      settingsSaving: true
+      settingsDialog: { status: "saving", token: operation.token }
     });
 
-    const isSaveCurrent = (): boolean => (
-      saveToken === settingsSaveTokenRef.current &&
-      (concurrent ? stateRef.current.settingsSaving : isActiveOperationCurrent(operation.token)) &&
-      isSameRepoPath(repoPath, stateRef.current.repoPath)
-    );
+    const isSaveCurrent = (): boolean => stateRef.current.settingsDialog.status === "saving"
+      && stateRef.current.settingsDialog.token === operation.token;
 
     try {
       const shouldSaveAiSettings = hasAiSettingsChanges(draft, initial.aiSettings);
-      const shouldSaveAppSettings = hasAppSettingsChanges(draft, initial.appSettings);
       const hasGitIdentityValues = draft.gitIdentityName.trim().length > 0 || draft.gitIdentityEmail.trim().length > 0;
       const shouldSaveGitIdentity = hasGitIdentityValues && hasGitIdentityChanges(draft, initial.gitIdentity);
-      let gitIdentity = initial.gitIdentity;
-      let aiSettings = initial.aiSettings;
-      let appSettings = initial.appSettings;
 
+      // Each section reaches the app as soon as it is saved, even when the dialog closed meanwhile. Otherwise a later
+      // failure or a cancel would leave the app working with values that the settings files no longer hold.
       if (shouldSaveGitIdentity) {
-        gitIdentity = await window.githead.saveGitIdentity({
+        const gitIdentity = await window.githead.saveGitIdentity({
           repoPath,
           name: draft.gitIdentityName,
           email: draft.gitIdentityEmail,
           scope: "global",
           operationId: operation.operationId
         });
-        if (!isSaveCurrent()) {
-          return;
-        }
+        if (isSameRepoPath(repoPath, stateRef.current.repoPath)) updateState({ gitIdentity });
+        if (!isSaveCurrent()) return;
       }
 
       if (shouldSaveAiSettings) {
-        if (!isSaveCurrent()) return;
-        aiSettings = await window.githead.saveAiSettings({
+        const aiSettings = await window.githead.saveAiSettings({
           selectedProvider: draft.selectedProvider,
           commitPlanGranularity: draft.commitPlanGranularity,
           providerModels: draft.providerModels,
@@ -6596,12 +6452,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           prDescriptionPrompt: draft.prDescriptionPrompt,
           sourceControlWritingStyle: draft.sourceControlWritingStyle
         });
+        updateState({ aiSettings });
         if (!isSaveCurrent()) return;
       }
       if (shouldSaveAppSettings) {
-        if (!isSaveCurrent()) return;
-        appSettings = await window.githead.saveAppSettings({
-          autoFetchIntervalMinutes: parseAutoFetchIntervalDraft(draft.autoFetchIntervalMinutes),
+        const appSettings = await window.githead.saveAppSettings({
+          autoFetchIntervalMinutes,
           colorTheme: draft.colorTheme,
           appearanceMode: draft.appearanceMode,
           visualEffects: draft.visualEffects,
@@ -6609,8 +6465,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           uiFont: draft.uiFont,
           codeFont: draft.codeFont,
           zoomFactor: draft.zoomFactor,
-          statusFileViewMode: initial.appSettings?.statusFileViewMode ?? "list",
-          wrapDiffLines: initial.appSettings?.wrapDiffLines ?? false,
+          statusFileViewMode: stateRef.current.appSettings?.statusFileViewMode ?? "list",
+          wrapDiffLines: stateRef.current.appSettings?.wrapDiffLines ?? false,
           gitBehaviors: {
             tagPushBehavior: draft.tagPushBehavior,
             requireUpToDateUpstreamBeforeCommit: draft.requireUpToDateUpstreamBeforeCommit,
@@ -6619,42 +6475,30 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           },
           privacy: { shareAnonymousDiagnostics: draft.shareAnonymousDiagnostics }
         });
-        if (!isSaveCurrent()) return;
+        persistedAppSettingsRef.current = appSettings;
+        updateState({ appSettings });
         publishTelemetryPreference(appSettings.privacy.shareAnonymousDiagnostics);
       }
-      if (!isSaveCurrent()) return;
-      updateState({
-        gitIdentity,
-        aiSettings,
-        appSettings,
-        settingsOpen: false
-      });
+      if (isSaveCurrent()) endSettingsDialog();
     } catch (error) {
-      if (!isSaveCurrent()) return;
-      updateState({
-        settingsError: error instanceof Error ? error.message : "Unable to save settings."
-      });
+      if (isSaveCurrent()) updateState({ settingsDialog: { status: "editing", error: error instanceof Error ? error.message : "Unable to save settings." } });
     } finally {
-      if (concurrent) {
-        if (isSaveCurrent()) updateState({ settingsSaving: false });
-      } else finishActiveOperation(operation.token);
+      finishActiveOperation(operation.token);
     }
-  }, [createActiveOperation, finishActiveOperation, isActiveOperationCurrent, updateState]);
+  }, [createActiveOperation, endSettingsDialog, finishActiveOperation, updateState]);
 
   const closeGitIdentityPrompt = useCallback((): void => {
-    if (stateRef.current.gitIdentitySaving) {
+    if (isOperationFor(stateRef.current.activeOperation, "git-identity")) {
       return;
     }
 
-    updateState({
-      gitIdentityPrompt: emptyGitIdentityPrompt
-    });
-  }, [updateState]);
+    settleGitIdentityPrompt(false);
+  }, [settleGitIdentityPrompt]);
 
   const saveGitIdentityPrompt = useCallback(async (): Promise<void> => {
     const current = stateRef.current;
     const prompt = current.gitIdentityPrompt;
-    if (!prompt.open || current.gitIdentitySaving) {
+    if (!prompt || isOperationFor(current.activeOperation, "git-identity")) {
       return;
     }
 
@@ -6665,23 +6509,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (prompt.scope === "repository" && !(await ensureTrustedRepo(repoPath))) {
       return;
     }
-
-    if (!isInvocationCurrent(repoPath, (latest) => (
-      latest.gitIdentityPrompt.open
-      && isSameRepoPath(latest.gitIdentityPrompt.repoPath, repoPath)
-      && latest.gitIdentityPrompt.name === prompt.name
-      && latest.gitIdentityPrompt.email === prompt.email
-      && latest.gitIdentityPrompt.scope === prompt.scope
-      && latest.gitIdentityPrompt.retryMessage === prompt.retryMessage
-    ))) {
+    if (stateRef.current.gitIdentityPrompt !== prompt) return;
+    if (isOperationRunning(stateRef.current)) {
+      updateState({ gitIdentityPrompt: { ...prompt, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
-    const operation = createActiveOperation("Saving Git identity", repoPath, "identity-save");
+    const operation = createActiveOperation("Saving Git identity", repoPath, { kind: "identity-save" }, { purpose: "git-identity" });
 
     updateState({
       activeOperation: operation,
-      gitIdentitySaving: true,
       gitIdentityPrompt: {
         ...prompt,
         error: ""
@@ -6699,46 +6536,22 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (!isActiveOperationCurrent(operation.token)) {
         return;
       }
-      const retryMessage = prompt.retryMessage;
 
-      finishActiveOperation(operation.token, (latest) => ({
-        ...latest,
-        gitIdentity,
-        gitIdentityPrompt: emptyGitIdentityPrompt
-      }));
-
-      if (retryMessage === null || !isInvocationCurrent(repoPath)) {
-        return;
-      }
-
-      const result = await runRepoOperation(
-        "Committing changes",
-        null,
-        (operationId) => commitStagedChanges(repoPath, retryMessage, operationId),
-        { createsCommit: true }
-      );
-
-      if (result?.exitCode === 0) {
-        commitMessageStore.set("");
-        updateState({
-          commitMessageSuggestion: null
-        });
-      }
+      finishActiveOperation(operation.token, (latest) => ({ ...latest, gitIdentity }));
+      settleGitIdentityPrompt(true);
     } catch (error) {
       if (!isActiveOperationCurrent(operation.token)) {
         return;
       }
-      updateState((latest) => ({
+      finishActiveOperation(operation.token, (latest) => ({
         ...latest,
-        gitIdentityPrompt: {
+        gitIdentityPrompt: latest.gitIdentityPrompt ? {
           ...latest.gitIdentityPrompt,
           error: error instanceof Error ? error.message : "Unable to save Git identity."
-        }
+        } : null
       }));
-    } finally {
-      finishActiveOperation(operation.token);
     }
-  }, [commitMessageStore, commitStagedChanges, createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, isInvocationCurrent, runRepoOperation, updateState]);
+  }, [createActiveOperation, ensureTrustedRepo, finishActiveOperation, isActiveOperationCurrent, settleGitIdentityPrompt, updateState]);
 
   const openExternalUrl = useCallback((url: string): void => {
     void window.githead.openExternalUrl({
@@ -6786,7 +6599,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       if (!latest.fileHistoryLoading && latest.fileHistoryEntries.length === 0) void loadFileHistory(latest.historyRoute.origin);
     } else if (view === "history" && latest.historyRoute.kind === "blame") {
       if (!latest.fileBlameLoading && !latest.fileBlame) void loadFileBlame(latest.historyRoute.target, latest.historyRoute.returnTo);
-    } else if (view === "history" && !latest.historyLoading) {
+    } else if (view === "history" && latest.historyList.status !== "loading") {
       if (
         latest.selectedCommitHash &&
         latest.commitDetails?.hash !== latest.selectedCommitHash &&
@@ -6795,15 +6608,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         void loadCommitDetails(latest.selectedCommitHash);
       }
       // Consume an idle preload once. Reopening the tab still refreshes it.
-      const hasPreloadedHistory = latest.historyLoaded && preloadedHistoryRequestId.current === requestIds.current.history;
-      preloadedHistoryRequestId.current = null;
+      const hasPreloadedHistory = isHistoryPreloaded(latest.historyList);
+      dropHistoryPreload();
       if (!hasPreloadedHistory) void loadCommitHistory(true);
     }
     if (view === "stashes") void stashWorkspace.refresh();
     if (view === "workflows") void github.ensure("workflowRuns");
     if (view === "pullRequests") void github.ensure("pullRequests");
     if (view === "issues") void github.ensure("issues");
-  }, [activityLogStore, github.ensure, loadCommitDetails, loadCommitHistory, loadFileBlame, loadFileHistory, refreshDirtyFileStatus, stashWorkspace.refresh, updateState]);
+  }, [activityLogStore, dropHistoryPreload, github.ensure, loadCommitDetails, loadCommitHistory, loadFileBlame, loadFileHistory, refreshDirtyFileStatus, stashWorkspace.refresh, updateState]);
 
   /** Empties the guest slot. A guest that is the active view hands over to Changes first. */
   const closeGuestView = useCallback((): void => {
@@ -6960,20 +6773,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     );
 
     if (!selection) {
-      requestIds.current.diff += 1;
-      updateState({
-        selection: null,
-        diff: null,
-        diffLoading: false,
-        diffChanged: false
-      });
+      updateState({ selection: null });
       return;
     }
 
     updateState({
       selection,
-      diff: null,
-      diffChanged: false
+      selectedDiff: NO_SELECTED_DIFF
     });
     void loadSelectedDiff(selection);
   }, [loadSelectedDiff, updateState]);
@@ -6994,8 +6800,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const operation = stateRef.current.summary?.operationState;
     if (!operation?.conflictedPaths.includes(filePath)) return;
     selectRepositoryOperationConflict(filePath);
-    setConflictResolverPath(filePath);
-  }, [selectRepositoryOperationConflict]);
+    updateRepositoryDialogs({ conflictPath: filePath });
+  }, [selectRepositoryOperationConflict, updateRepositoryDialogs]);
 
   const openRepositoryOperationConflictFile = useCallback((filePath: string): void => {
     const current = stateRef.current;
@@ -7012,7 +6818,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return "Repository trust is required before saving and staging a conflict resolution.";
     }
     const result = await runRepoOperation(`Resolving ${request.path}`, undefined, (operationId) =>
-      window.githead.saveConflictResolution({ ...request, operationId }));
+      window.githead.saveConflictResolution({ ...request, operationId }), { purpose: "conflict-resolution" });
     if (!result || result.exitCode !== 0) {
       return getOperationFailureMessage(result, "Unable to save and stage the conflict resolution.");
     }
@@ -7063,7 +6869,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeTagDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "tag")) {
       return;
     }
 
@@ -7083,7 +6889,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeResetCommitDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "reset-commit")) {
       return;
     }
 
@@ -7103,7 +6909,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeRevertCommitDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "revert-commit")) {
       return;
     }
 
@@ -7131,7 +6937,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   }, [updateState]);
 
   const closeResetCommitFileDialog = useCallback((): void => {
-    if (isOperationRunning(stateRef.current)) {
+    if (isOperationFor(stateRef.current.activeOperation, "reset-files")) {
       return;
     }
 
@@ -7168,7 +6974,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     if (action === "cherry-pick") {
-      setIntegrationDialog({ kind: "cherry-pick", commitHash: commit.hash });
+      updateRepositoryDialogs({ integration: { kind: "cherry-pick", commitHash: commit.hash } });
       return;
     }
 
@@ -7178,7 +6984,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
 
     void copyCommitShaToClipboard(commit);
-  }, [copyCommitShaToClipboard, openAmendDialog, openResetCommitDialog, openRevertCommitDialog, openTagDialog, selectCommit]);
+  }, [copyCommitShaToClipboard, openAmendDialog, openResetCommitDialog, openRevertCommitDialog, openTagDialog, selectCommit, updateRepositoryDialogs]);
 
   const runCommitFileContextAction = useCallback((file: GitCommitChangedFile, action: CommitFileContextActionKind): void => {
     const repoPath = stateRef.current.repoPath;
@@ -7242,7 +7048,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const tagName = dialog.tagName.trim();
     const repoPath = current.repoPath;
 
-    if (!current.summary?.isValid || isOperationRunning(current) || !dialog.hash) {
+    if (!current.summary?.isValid || !dialog.hash) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "tag")) updateState({ tagDialog: { ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
@@ -7290,9 +7100,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         force: dialog.force,
         pushRemote: dialog.pushRemote,
         operationId
-      })
+      }),
+      { purpose: "tag" }
     );
 
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result?.exitCode === 0) {
       updateState({
         tagDialog: emptyTagDialog
@@ -7314,7 +7126,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const tagName = dialog.deleteTagName.trim();
     const repoPath = current.repoPath;
 
-    if (!current.summary?.isValid || isOperationRunning(current) || !dialog.hash) {
+    if (!current.summary?.isValid || !dialog.hash) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "tag")) updateState({ tagDialog: { ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
@@ -7370,9 +7186,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         tagName,
         pushRemote: dialog.deletePushRemote,
         operationId
-      })
+      }),
+      { purpose: "tag" }
     );
 
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result?.exitCode === 0) {
       updateState({
         tagDialog: emptyTagDialog
@@ -7393,7 +7211,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const dialog = current.resetCommitDialog;
     const repoPath = current.repoPath;
 
-    if (!current.summary?.isValid || isOperationRunning(current) || !dialog.hash) {
+    if (!current.summary?.isValid || !dialog.hash) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "reset-commit")) updateState({ resetCommitDialog: { ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
@@ -7427,9 +7249,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         hash: dialog.hash,
         mode: dialog.mode,
         operationId
-      })
+      }),
+      { purpose: "reset-commit" }
     );
 
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result?.exitCode === 0) {
       updateState({
         resetCommitDialog: emptyResetCommitDialog
@@ -7450,7 +7274,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const dialog = current.resetCommitFileDialog;
     const repoPath = current.repoPath;
 
-    if (!current.summary?.isValid || isOperationRunning(current) || !dialog.hash || dialog.paths.length === 0) {
+    if (!current.summary?.isValid || !dialog.hash || dialog.paths.length === 0) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "reset-files")) updateState({ resetCommitFileDialog: { ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
@@ -7487,9 +7315,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         hash: dialog.hash,
         paths: dialog.paths,
         operationId
-      })
+      }),
+      { purpose: "reset-files" }
     );
 
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result?.exitCode === 0) {
       updateState({
         resetCommitFileDialog: emptyResetCommitFileDialog
@@ -7529,7 +7359,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const dialog = current.revertCommitDialog;
     const repoPath = current.repoPath;
 
-    if (!current.summary?.isValid || isOperationRunning(current) || !dialog.hash) {
+    if (!current.summary?.isValid || !dialog.hash) {
+      return;
+    }
+    if (isOperationRunning(current)) {
+      if (!isOperationFor(current.activeOperation, "revert-commit")) updateState({ revertCommitDialog: { ...dialog, error: OPERATION_IN_PROGRESS_MESSAGE } });
       return;
     }
 
@@ -7560,9 +7394,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath,
         hash: dialog.hash,
         operationId
-      })
+      }),
+      { purpose: "revert-commit" }
     );
 
+    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
     if (result?.exitCode === 0) {
       updateState({
         revertCommitDialog: emptyRevertCommitDialog
@@ -7724,33 +7560,27 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const checkForAppUpdates = useCallback(async (): Promise<void> => {
     try {
       const result = await window.githead.checkForUpdates();
-      updateState({
-        appUpdate: result.state
-      });
+      updateState({ appUpdate: result.state, appUpdateRequestError: null });
     } catch (error) {
-      updateState((current) => markAppUpdateError(current, "check", error));
+      updateState({ appUpdateRequestError: createAppUpdateRequestError("check", error) });
     }
   }, [updateState]);
 
   const downloadAppUpdate = useCallback(async (): Promise<void> => {
     try {
       const result = await window.githead.downloadUpdate();
-      updateState({
-        appUpdate: result.state
-      });
+      updateState({ appUpdate: result.state, appUpdateRequestError: null });
     } catch (error) {
-      updateState((current) => markAppUpdateError(current, "download", error));
+      updateState({ appUpdateRequestError: createAppUpdateRequestError("download", error) });
     }
   }, [updateState]);
 
   const installAppUpdate = useCallback(async (): Promise<void> => {
     try {
       const result = await window.githead.installUpdate();
-      updateState({
-        appUpdate: result.state
-      });
+      updateState({ appUpdate: result.state, appUpdateRequestError: null });
     } catch (error) {
-      updateState((current) => markAppUpdateError(current, "install", error));
+      updateState({ appUpdateRequestError: createAppUpdateRequestError("install", error) });
     }
   }, [updateState]);
 
@@ -7776,12 +7606,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   ): Promise<void> => {
     const current = stateRef.current;
     const active = current.activeOperation?.cancellable ? current.activeOperation : null;
-    const hasUnrelatedOwner = Boolean(
-      current.activeOperation || current.runningAction || current.runningOperation ||
-      current.cloneRunning || current.cloneCheckRunning || current.safeDirectoryRunning ||
-      current.settingsSaving || current.gitIdentitySaving || current.actionManager.savingTarget
-    );
-    const configured = active || hasUnrelatedOwner ? null : current.configuredActionRuns.at(-1) ?? null;
+    const configured = isOperationRunning(current) ? null : current.configuredActionRuns.at(-1) ?? null;
     const target = requestedTarget ?? (active
       ? { kind: "active" as const, token: active.token, operationId: active.operationId }
       : configured
@@ -7865,17 +7690,18 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [recoverMissingOperations, updateState]);
 
+  /** Closes a dialog, or cancels the operation that this dialog started. Other operations keep running. */
   const requestModalClose = useCallback((
-    operationKinds: readonly ActiveRendererOperationKind[],
+    purpose: OperationPurpose,
     close: () => void
   ): void => {
     const active = stateRef.current.activeOperation;
-    if (!active || !operationKinds.includes(active.kind)) {
+    if (!active || active.purpose !== purpose) {
       close();
       return;
     }
 
-    if (active.cancellable) {
+    if (active.cancellable && active.cancelStatus !== "canceling") {
       void cancelRunningOperation({
         kind: "active",
         token: active.token,
@@ -7887,7 +7713,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const stagedFiles = useMemo(() => getStagedFiles(state.summary), [state.summary]);
   const unstagedFiles = useMemo(() => getUnstagedFiles(state.summary), [state.summary]);
   const pendingFileCount = state.summary?.files.length ?? 0;
-  const running = isOperationRunning(state);
+  const running = operationRunning;
+  const { activeOperation } = state;
+  const runningAction = getRunningAction(activeOperation);
+  const generatingCommitMessage = isOperationFor(activeOperation, "commit-message");
+  const pullRecovery = getCurrentPullRecovery(state);
   const isValid = state.summary?.isValid ?? false;
   const disableActions = running || !isValid;
   const disableStaging = disableActions && !canStageBesideFetch(state);
@@ -7896,21 +7726,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const actionHeading = getActionHeading(state);
   const cancellationTarget = state.activeOperation
     ? state.activeOperation.cancellable ? state.activeOperation : null
-    : state.runningAction || state.runningOperation || state.cloneRunning || state.cloneCheckRunning ||
-      state.safeDirectoryRunning || state.settingsSaving || state.gitIdentitySaving || state.actionManager.savingTarget
-      ? null
-      : state.configuredActionRuns.at(-1) ?? null;
+    : running ? null : state.configuredActionRuns.at(-1) ?? null;
   const cancellationRequestTarget: RendererCancellationTarget | null = cancellationTarget
     ? "token" in cancellationTarget
       ? { kind: "active", token: cancellationTarget.token, operationId: cancellationTarget.operationId }
       : { kind: "configured", id: cancellationTarget.id, operationId: cancellationTarget.operationId }
     : null;
-  const cloneCancellation = state.activeOperation?.kind === "clone" || state.activeOperation?.kind === "clone-check"
-    ? state.activeOperation
-    : null;
-  const cloneCancellationRequestTarget: RendererCancellationTarget | null = cloneCancellation
-    ? { kind: "active", token: cloneCancellation.token, operationId: cloneCancellation.operationId }
-    : null;
+  const clonePanel = useMemo(
+    () => getClonePanelActivity(activeOperation, state.cloneCheck, state.cloneError),
+    [activeOperation, state.cloneCheck, state.cloneError]
+  );
   const progressOperation = state.activeOperation?.showProgress ? state.activeOperation : null;
   const renderProgress = (className?: string, present = true): ReactNode => (
     <MotionCollapse present={present && progressOperation !== null}>
@@ -7941,6 +7766,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const [quickSwitcherMode, setQuickSwitcherMode] = useState<QuickSwitcherMode | null>(null);
   repositoryListVisibleRef.current = state.showSetup || quickSwitcherMode === "all";
   const [quickSwitcherOpenId, setQuickSwitcherOpenId] = useState(0);
+  /** Why the last upstream change failed. Every opening of the switcher starts without it. */
+  const [upstreamError, setUpstreamError] = useState("");
   const [showHiddenRepositories, setShowHiddenRepositories] = useState(false);
   const [recentBranches, setRecentBranches] = useState<string[]>([]);
   const [lastFetchedAtByRepo, setLastFetchedAtByRepo] = useState<Record<string, number>>({});
@@ -7979,6 +7806,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     switcherFocusesViewRef.current = false;
     setQuickSwitcherOpenId((id) => id + 1);
     setQuickSwitcherMode(mode);
+    setUpstreamError("");
     if (mode === "all") refreshRepositoryListIfDue();
   }, [refreshRepositoryListIfDue]);
 
@@ -8040,6 +7868,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     : []), [activityLogAttentionState, issueTabCount, pullRequestTabCount, stashWorkspace.state.entries.length, state.activeView, state.summary]);
   const openGuestView = useCallback((view: GuestView): void => setWorkspaceView(view), [setWorkspaceView]);
 
+  const appUpdate = useMemo(
+    () => getShownAppUpdate(state.appUpdate, state.appUpdateRequestError),
+    [state.appUpdate, state.appUpdateRequestError]
+  );
   const quickSwitcherSectionInput = useMemo(() => quickSwitcherMode ? {
     repoPath: state.repoPath,
     repoRecents: state.repoRecents,
@@ -8056,7 +7888,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     activeView: state.activeView,
     branchPullRequests: historyInsights.currentBranchPullRequests,
     hasPullRequestData: historyInsights.branchPullRequestsLoaded,
-    appUpdate: state.appUpdate,
+    appUpdate,
     canGoBack: navigation.canGoBack,
     canGoForward: navigation.canGoForward
   } : null, [
@@ -8073,7 +7905,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     showHiddenRepositories,
     stashWorkspace.state.entries.length,
     state.activeView,
-    state.appUpdate,
+    appUpdate,
     state.repoPath,
     state.repoRecents,
     state.repoSyncStatuses,
@@ -8153,8 +7985,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
     if (item.kind === "upstream") {
       // The switcher stays open so a failure shows in it, and closes once the upstream changed.
-      void setBranchUpstream(item.payload.upstream).then(() => {
-        if (!stateRef.current.upstreamError) setQuickSwitcherMode((mode) => mode === "upstream" ? null : mode);
+      setUpstreamError("");
+      void setBranchUpstream(item.payload.upstream).then((result) => {
+        if (result.status === "failed") setUpstreamError(result.message);
+        else setQuickSwitcherMode((mode) => mode === "upstream" ? null : mode);
       });
       return;
     }
@@ -8187,10 +8021,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             openBranchDialog(item.payload.initialName ?? "");
             return;
           case "merge":
-            setIntegrationDialog({ kind: "merge" });
+            updateRepositoryDialogs({ integration: { kind: "merge" } });
             return;
           case "rebase":
-            setIntegrationDialog({ kind: "rebase" });
+            updateRepositoryDialogs({ integration: { kind: "rebase" } });
             return;
           case "checkout-tag":
             void openTagCheckout();
@@ -8282,7 +8116,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const quickSwitcherBranchFetch = useMemo((): QuickSwitcherBranchFetchControl | undefined => {
     if (quickSwitcherMode !== "branches" || !state.summary) return undefined;
     const canFetch = Boolean(state.summary.isValid && state.summary.capabilities.fetch && hasFetchRemote(state.summary));
-    const fetching = state.runningAction === "fetch";
+    const fetching = runningAction === "fetch";
     const blockedReason = getOperationBlockedReason({
       running,
       operationState: state.summary.operationState
@@ -8296,7 +8130,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       lastFetchedAt: repoKey ? (lastFetchedAtByRepo[repoKey] ?? null) : null,
       onFetch: () => { void runAction("fetch", undefined, "action-bar"); }
     };
-  }, [lastFetchedAtByRepo, quickSwitcherMode, repositoryOperationActive, runAction, running, state.repoPath, state.runningAction, state.summary]);
+  }, [lastFetchedAtByRepo, quickSwitcherMode, repositoryOperationActive, runAction, running, runningAction, state.repoPath, state.summary]);
 
   const restoreQuickSwitcherFocus = useCallback(
     (): boolean => switcherFocusesViewRef.current && focusActiveViewTab(),
@@ -8361,8 +8195,6 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       : state.guestView === "issues" ? issueTabCount : null;
   const repoSwitcherRef = useRef<HTMLButtonElement>(null);
   const repositoryAdditionDisabled = running || repositoryOperationActive;
-  const cloneCancelStatus = cloneCancellation?.cancelStatus ?? "idle";
-  const cloneCancelError = cloneCancellation?.cancelError ?? "";
   const cancelCloneOperation = useCallback((): void => {
     const operation = stateRef.current.activeOperation;
     if (operation?.kind !== "clone" && operation?.kind !== "clone-check") return;
@@ -8395,14 +8227,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       onConnectGitHub={connectGitHubFromOmnibox}
       onAbandonCheck={abandonCloneCheck}
       cloneDraft={state.cloneDraft}
-      cloneError={state.cloneError}
-      cloneRunning={state.cloneRunning}
-      cloneCheckRunning={state.cloneCheckRunning}
-      cloneCheckStatus={state.cloneCheckStatus}
-      cloneCheckMessage={state.cloneCheckMessage}
-      cloneBranches={state.cloneBranches}
-      cancelStatus={cloneCancelStatus}
-      cancelError={cloneCancelError}
+      clone={clonePanel}
       onCloneDraftChange={updateCloneDraft}
       onCloneSourceChange={changeCloneSource}
       onChooseCloneParent={chooseCloneParentFromOmnibox}
@@ -8416,31 +8241,26 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     changeCloneSource,
     checkRepositoryAccess,
     chooseCloneParentFromOmnibox,
-    cloneCancelError,
-    cloneCancelStatus,
+    clonePanel,
     connectGitHubFromOmnibox,
     openLocalRepository,
     repositoryAdditionDisabled,
     setClonePanelOpen,
-    state.cloneBranches,
-    state.cloneCheckMessage,
-    state.cloneCheckRunning,
-    state.cloneCheckStatus,
     state.cloneDraft,
-    state.cloneError,
     state.clonePanelOpen,
-    state.cloneRunning,
     submitClone,
     updateCloneDraft
   ]);
   const runHeaderAction = useCallback((action: GitAction): void => {
     // Pull during a pull recovery reopens the recovery instead of pulling again.
-    if (action === "pull" && stateRef.current.pullRecovery) {
-      updateState({ pullRecoveryOpen: true, pullRecoveryError: "" });
+    if (action === "pull" && getCurrentPullRecovery(stateRef.current)) {
+      void loadPullRecovery(stateRef.current.repoPath, true).then((recovery) => {
+        if (recovery === null) void runAction(action, undefined, "action-bar");
+      });
     } else {
       void runAction(action, undefined, "action-bar");
     }
-  }, [runAction, updateState]);
+  }, [loadPullRecovery, runAction]);
   const runHeaderPullWithAction = useCallback((action: GitConfiguredAction): void => {
     void runPullWithConfiguredAction(action);
   }, [runPullWithConfiguredAction]);
@@ -8458,7 +8278,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const downloadHeaderAppUpdate = useCallback((): void => { void downloadAppUpdate(); }, [downloadAppUpdate]);
   const installHeaderAppUpdate = useCallback((): void => { void installAppUpdate(); }, [installAppUpdate]);
 
-  const visualPreferences = state.settingsOpen ? state.settingsDraft : state.appSettings ?? defaultVisualPreferences;
+  const visualPreferences = settingsOpen ? state.settingsDraft : state.appSettings ?? defaultVisualPreferences;
   if (state.startupStatus === "loading") {
     return (
       <AppChrome
@@ -8509,16 +8329,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           selectedRepoPath={state.repoPath}
           setupError={state.setupError}
           safeDirectory={state.summary?.safeDirectory ?? null}
-          safeDirectoryRunning={state.safeDirectoryRunning}
+          safeDirectoryRunning={isOperationFor(activeOperation, "safe-directory")}
           cloneDraft={state.cloneDraft}
-          cloneError={state.cloneError}
-          cloneRunning={state.cloneRunning}
-          cloneCheckRunning={state.cloneCheckRunning}
-          cloneCheckStatus={state.cloneCheckStatus}
-          cloneCheckMessage={state.cloneCheckMessage}
-          cloneBranches={state.cloneBranches}
-          cancelStatus={cloneCancellation?.cancelStatus ?? "idle"}
-          cancelError={cloneCancellation?.cancelError ?? ""}
+          clone={clonePanel}
           running={running}
           onChooseRepo={() => {
             void chooseRepo();
@@ -8556,15 +8369,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             event.preventDefault();
             void cloneRepository();
           }}
-          onCancelOperation={() => {
-            if (cloneCancellationRequestTarget) void cancelRunningOperation(cloneCancellationRequestTarget);
-          }}
+          onCancelOperation={cancelCloneOperation}
         />
         <SafeDirectoryDialog
           open={state.safeDirectoryDialogOpen}
           safeDirectory={state.summary?.safeDirectory ?? null}
-          saving={state.safeDirectoryRunning}
-          onCancel={() => requestModalClose(["safe-directory"], closeSafeDirectoryDialog)}
+          saving={isOperationFor(activeOperation, "safe-directory")}
+          onCancel={() => requestModalClose("safe-directory", closeSafeDirectoryDialog)}
           onAllow={() => {
             void allowSafeDirectory();
           }}
@@ -8590,6 +8401,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     requestIds.current.fileHistoryDiff += 1;
     requestIds.current.fileBlame += 1;
     updateState({ historyRoute: repositoryHistoryRoute });
+  };
+
+  const closePullRecoveryDialog = (): void => {
+    updateState((current) => current.pullRecovery ? { ...current, pullRecovery: { ...current.pullRecovery, open: false, error: "" } } : current);
+  };
+  const { forceLeaseOffer, conflictPath } = state.repositoryDialogs;
+  const publishingForceLease = isOperationFor(activeOperation, "force-lease");
+  const closeForceLeaseOffer = (): void => {
+    if (!isOperationFor(stateRef.current.activeOperation, "force-lease")) updateRepositoryDialogs({ forceLeaseOffer: null });
   };
 
   return (
@@ -8621,17 +8441,17 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           guestCount={headerGuestCount}
           activityAttention={activityLogAttentionState}
           actionHeading={actionHeading}
-          runningAction={state.runningAction}
+          runningAction={runningAction}
           feedbackEvent={state.operationButtonFeedback?.repoPath === state.repoPath ? state.operationButtonFeedback : null}
           configuredActionRuns={state.configuredActionRuns}
           configuredActionOutcome={state.configuredActionOutcome}
           disabled={disableUnrelatedMutations}
-          pullRecovery={state.pullRecovery}
+          pullRecovery={pullRecovery}
           cancellable={Boolean(cancellationTarget)}
           cancelStatus={cancellationTarget?.cancelStatus ?? "idle"}
-          cancelLabel={state.runningOperation === "Generating commit message" ? "Stop" : "Cancel"}
-          cancelingLabel={state.runningOperation === "Generating commit message" ? "Stopping…" : "Cancelling"}
-          appUpdate={state.appUpdate}
+          cancelLabel={generatingCommitMessage ? "Stop" : "Cancel"}
+          cancelingLabel={generatingCommitMessage ? "Stopping…" : "Cancelling"}
+          appUpdate={appUpdate}
           repoSwitcherRef={repoSwitcherRef}
           wrapRepoSwitcher={wrapRepoSwitcher}
           renderRepositoryMenuItems={renderHeaderRepositoryMenuItems}
@@ -8670,7 +8490,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             {state.summary?.operationState ? (
               <GitOperationRecoveryBanner
                 state={state.summary.operationState}
-                busy={running}
+                busy={isOperationFor(activeOperation, "repository-operation")}
+                blocked={running}
                 cancellable={Boolean(cancellationRequestTarget)}
                 error={state.repositoryOperationError}
                 onAction={(action) => { void resolveRepositoryOperation(action); }}
@@ -8705,9 +8526,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   unstagedFiles={unstagedFiles}
                   summary={state.summary}
                   selection={state.selection}
-                  diff={state.diff}
-                  diffLoading={state.diffLoading}
-                  diffChanged={state.diffChanged}
+                  diff={getShownDiff(state.selectedDiff)}
+                  diffLoading={state.selectedDiff.status === "loading"}
+                  diffChanged={isShownDiffOutdated(state.selectedDiff)}
                   disabled={disableActions}
                   stagingDisabled={disableStaging}
                   recoveryMode={repositoryOperationActive}
@@ -8742,7 +8563,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   canGeneratePlan={canUseSelectedAiProvider(state.aiSettings)}
                   generatePlanTitle={getCommitPlanGenerateTitle(state)}
                   repositoryChangeVersion={workingTreeChangeVersion}
-                  repositoryStatusVersion={fileStatusGenerationRef.current}
+                  repositoryStatusVersion={fileStatusFreshness.current.version}
                   onGeneratePlan={generateCommitPlan}
                   onValidatePlan={validateCommitPlan}
                   onQuickCommit={quickCommitPlannedFiles}
@@ -8771,14 +8592,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       commitMessageSuggestion={state.commitMessageSuggestion}
                       commitPushSafetyNotice={state.commitPushSafetyNotice}
                       generationError={state.commitMessageGenerationError}
-                      generating={state.runningOperation === "Generating commit message"}
+                      generating={generatingCommitMessage}
                       disabled={disableUnrelatedMutations}
                       stagedCount={stagedFiles.length}
                       summary={state.summary}
                       selection={state.selection}
                       awaitingStatus={state.commitAwaitingStatus !== null && isSameRepoPath(state.commitAwaitingStatus.repoPath, state.repoPath)}
                       quickCommitAiReady={canUseSelectedAiProvider(state.aiSettings)}
-                      quickCommitPhase={getQuickCommitPhase(state)}
+                      quickCommitPhase={getQuickCommitPhase(activeOperation)}
                       onQuickCommit={quickCommitSelectedFiles}
                       pushableCommitCount={getPushableCommitCount(state.summary)}
                       feedbackEvent={state.operationButtonFeedback?.repoPath === state.repoPath ? state.operationButtonFeedback : null}
@@ -8922,15 +8743,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                   summary={state.summary}
                   historyScope={state.historyScope}
                   historyGrouping={historyGrouping}
-                  historyOrder={state.historyOrder}
-                  history={state.history}
-                  historyHasMore={state.historyHasMore}
-                  historyHasVersionTags={state.historyHasVersionTags}
+                  historyOrder={historyListing?.order ?? "topology"}
+                  history={history}
+                  historyHasMore={historyListing?.hasMore ?? false}
+                  historyHasVersionTags={historyListing?.hasVersionTags ?? false}
                   onLoadMoreHistory={handleLoadMoreHistory}
                   onRetryHistory={handleRetryHistory}
-                  historyLoading={state.historyLoading}
-                  historyLoadingMore={state.historyLoadingMore}
-                  historyError={state.historyError}
+                  historyLoading={historyLoading}
+                  historyLoadingMore={state.historyList.status === "loading" && state.historyList.more}
+                  historyError={historyError}
                   selectedCommitHash={state.selectedCommitHash}
                   commitDetails={state.commitDetails}
                   commitDetailsLoading={state.commitDetailsLoading}
@@ -9076,6 +8897,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
                       onRefresh={() => {
                         void Promise.allSettled([github.refresh("issues"), github.refresh("openCounts")]);
                       }}
+                      unresolvedIssueCreations={unresolvedIssueCreations}
+                      onCreated={(repoPath) => {
+                        if (isSameRepoPath(repoPath, stateRef.current.repoPath)) void Promise.allSettled([github.refresh("issues"), github.refresh("openCounts")]);
+                      }}
                       onConnectGitHub={() => openSettingsDialog("integrations")}
                       onReviewAccess={() => { void window.githead.openExternalUrl({ url: GITHUB_APP_INSTALL_URL }); }}
                       onCheckRemote={openRemoteManager}
@@ -9111,7 +8936,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             recentBranches={recentBranches}
             branchFetch={quickSwitcherBranchFetch}
             restoreFocus={restoreQuickSwitcherFocus}
-            upstreamError={state.upstreamError}
+            upstreamError={upstreamError}
           />
         ) : null}
       </DialogPresence>
@@ -9130,21 +8955,19 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       <SafeDirectoryDialog
         open={state.safeDirectoryDialogOpen}
         safeDirectory={state.summary?.safeDirectory ?? null}
-        saving={state.safeDirectoryRunning}
-        onCancel={() => requestModalClose(["safe-directory"], closeSafeDirectoryDialog)}
+        saving={isOperationFor(activeOperation, "safe-directory")}
+        onCancel={() => requestModalClose("safe-directory", closeSafeDirectoryDialog)}
         onAllow={() => { void allowSafeDirectory(); }}
       />
       <GenerateWithContextDialog
         open={state.generateContextDialog.open}
         context={state.generateContextDialog.context}
-        generating={state.runningOperation === "Generating commit message"}
-        cancelStatus={state.runningOperation === "Generating commit message"
-          ? state.activeOperation?.cancelStatus ?? "idle"
-          : "idle"}
+        generating={generatingCommitMessage}
+        cancelStatus={getCancellationFor(activeOperation, "commit-message").cancelStatus}
         error={state.commitMessageGenerationError}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["repo-operation"], () => updateState({
+            requestModalClose("commit-message", () => updateState({
               generateContextDialog: emptyGenerateContextDialog
             }));
           }
@@ -9175,15 +8998,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       />
 
       <DialogPresence>
-        {amendDialogOpen ? (
+        {state.repositoryDialogs.amendOpen ? (
           <AmendDialog
             open
             repoPath={state.repoPath}
             source="history"
-            busy={running}
+            busy={isOperationFor(activeOperation, "amend")}
+            blocked={running}
             returnFocusRef={amendReturnFocusRef}
             onOpenChange={(open) => {
-              if (!open) requestModalClose(["repo-operation"], () => setAmendDialogOpen(false));
+              if (!open) requestModalClose("amend", () => updateRepositoryDialogs({ amendOpen: false }));
             }}
             onRun={amendLastCommit}
             onRestore={restoreAmendRecovery}
@@ -9193,15 +9017,15 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       <RedesignedSettingsDialog
         repoPath={state.repoPath}
-        open={state.settingsOpen}
+        open={settingsOpen}
         initialCategory={state.settingsCategory}
         draft={state.settingsDraft}
         aiSettings={state.aiSettings}
-        saving={state.settingsSaving}
-        error={state.settingsError}
+        saving={state.settingsDialog.status === "saving"}
+        error={state.settingsDialog.status === "editing" ? state.settingsDialog.error : ""}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["settings-save"], closeSettingsDialog);
+            requestModalClose("settings", closeSettingsDialog);
           }
         }}
         onDraftChange={(settingsDraft) => {
@@ -9219,10 +9043,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }}
         onOpenPerformanceDiagnostics={() => setPerformanceDiagnosticsOpen(true)}
         githubConnection={state.githubConnection}
-        githubConnectionLoading={state.githubConnectionLoading}
-        githubConnecting={state.githubConnecting}
-        githubDeviceFlow={state.githubDeviceFlow}
-        githubConnectionError={state.githubConnectionError}
+        githubConnectionLoading={state.githubConnectionRequest.status === "checking"}
+        githubConnecting={["requesting-code", "awaiting-authorization", "verifying", "disconnecting"].includes(state.githubConnectionRequest.status)}
+        githubDeviceFlow={state.githubConnectionRequest.status === "awaiting-authorization" ? state.githubConnectionRequest.flow : null}
+        githubConnectionError={state.githubConnectionRequest.status === "failed" ? state.githubConnectionRequest.message : ""}
         githubRepository={state.summary?.githubRepository ?? null}
         onConnectGitHub={() => { void connectGitHub(); }}
         onDisconnectGitHub={() => { void disconnectGitHub(); }}
@@ -9254,15 +9078,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           repoPath={state.repoPath}
           remotes={state.remoteManager.remotes}
           loading={state.remoteManager.loading}
-          busy={remoteMutationRunning}
+          busy={isOperationFor(activeOperation, "remote-manager")}
           mutationBlocked={running || repositoryOperationActive}
           loadError={state.remoteManager.error}
           hasGitHubOrigin={Boolean(state.summary?.githubRepository)}
           onOpenChange={(open) => {
-            if (!open) {
-              if (remoteMutationRunning) requestModalClose(["repo-operation"], closeRemoteManager);
-              else closeRemoteManager();
-            }
+            if (!open) requestModalClose("remote-manager", closeRemoteManager);
           }}
           onReload={() => {
             void loadRemoteConfigs();
@@ -9300,37 +9121,37 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         branches={state.summary?.branches ?? []}
         summary={state.summary}
         onOpenExternalUrl={openExternalUrl}
-        busy={branchMutationRunning}
+        busy={isOperationFor(activeOperation, "branch-manager")}
         mutationBlocked={running || repositoryOperationActive}
         onOpenChange={(open) => {
-          if (!open) {
-            if (branchMutationRunning) requestModalClose(["repo-operation"], closeBranchManager);
-            else closeBranchManager();
-          }
+          if (!open) requestModalClose("branch-manager", closeBranchManager);
         }}
         onRename={(branchName, newBranchName) => runBranchOperation("rename", `Renaming branch ${branchName}`, [branchName], (repoPath, operationId) => window.githead.renameBranch({ repoPath, branchName, newBranchName, operationId }))}
         onRemove={(branchNames, force) => runBranchOperation("remove", `${force ? "Force deleting" : "Removing"} ${branchNames.length === 1 ? `branch ${branchNames[0]}` : `${branchNames.length} branches`}`, branchNames, (repoPath, operationId) => window.githead.deleteBranch({ repoPath, branchNames, force, operationId }))}
       />
 
       <DialogPresence>
-        {integrationDialog ? (
+        {state.repositoryDialogs.integration ? (
           <GitIntegrationDialog
             open
-            kind={integrationDialog.kind}
+            kind={state.repositoryDialogs.integration.kind}
             repoPath={state.repoPath}
             currentBranch={state.summary?.branch ?? null}
             branches={state.summary?.branches ?? []}
             remoteBranches={state.summary?.remoteBranches ?? []}
-            commit={integrationDialog.commitHash ? getCommitByHash(state.history, integrationDialog.commitHash) : null}
+            commit={state.repositoryDialogs.integration.commitHash ? getCommitByHash(history, state.repositoryDialogs.integration.commitHash) : null}
             allowAlreadyContainedCherryPick={state.appSettings?.gitBehaviors?.allowCherryPickingContainedCommits ?? false}
-            busy={running}
-            onOpenChange={(open) => { if (!open && !running) setIntegrationDialog(null); }}
+            busy={isOperationFor(activeOperation, "integration")}
+            blocked={running}
+            onOpenChange={(open) => {
+              if (!open && !isOperationFor(stateRef.current.activeOperation, "integration")) updateRepositoryDialogs({ integration: null });
+            }}
             onRun={runIntegration}
           />
         ) : null}
       </DialogPresence>
 
-      <Dialog open={Boolean(forceLeaseOffer)} onOpenChange={(open) => { if (!open && !running) setForceLeaseOffer(null); }}>
+      <Dialog open={Boolean(forceLeaseOffer)} onOpenChange={(open) => { if (!open) closeForceLeaseOffer(); }}>
         <DialogContent>
           <DialogHeader>
             <p className="eyebrow">Rebase complete</p>
@@ -9341,46 +9162,46 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           </DialogHeader>
           {forceLeaseOffer ? <div className="dialog-notice" data-tone="warning"><TriangleAlert aria-hidden="true" /><div><p className="dialog-notice-title">{forceLeaseOffer.branchName} → {forceLeaseOffer.remoteName}/{forceLeaseOffer.remoteBranchName}</p><p className="text-muted-foreground">Plain force is never used. No push has happened yet.</p></div></div> : null}
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={running} onClick={() => setForceLeaseOffer(null)}>Not now</Button>
-            <Button type="button" variant="destructive" disabled={running || !forceLeaseOffer} onClick={() => { void publishRebasedBranch(); }}>{running ? <Loader2 className="animate-spin" /> : <Upload />}Publish with force-with-lease</Button>
+            <Button type="button" variant="outline" disabled={publishingForceLease} onClick={closeForceLeaseOffer}>Not now</Button>
+            <Button type="button" variant="destructive" disabled={running || !forceLeaseOffer} onClick={() => { void publishRebasedBranch(); }}>{publishingForceLease ? <Loader2 className="animate-spin" /> : <Upload />}Publish with force-with-lease</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       <ConflictResolutionDialog
-        open={Boolean(conflictResolverPath)}
+        open={Boolean(conflictPath)}
         repoPath={state.repoPath}
-        initialPath={conflictResolverPath}
+        initialPath={conflictPath}
         operation={state.summary?.operationState ?? null}
-        busy={running}
-        onOpenChange={(open) => { if (!open) setConflictResolverPath(null); }}
+        busy={isOperationFor(activeOperation, "conflict-resolution")}
+        blocked={running}
+        onOpenChange={(open) => { if (!open) updateRepositoryDialogs({ conflictPath: null }); }}
         onOpenFile={openRepositoryOperationConflictFile}
         onSave={saveRepositoryOperationConflict}
       />
 
       <PullRecoveryDialog
-        recovery={state.pullRecovery}
-        open={state.pullRecoveryOpen}
-        busy={running}
-        error={state.pullRecoveryError}
-        onOpenChange={(open) => updateState({ pullRecoveryOpen: open, ...(open ? {} : { pullRecoveryError: "" }) })}
+        recovery={pullRecovery}
+        open={state.pullRecovery?.open ?? false}
+        busy={isOperationFor(activeOperation, "pull-recovery")}
+        blocked={running}
+        error={state.pullRecovery?.error ?? ""}
+        onOpenChange={(open) => { if (!open) closePullRecoveryDialog(); }}
         onAction={(action) => { void resolvePullRecovery(action); }}
         onReview={() => {
-          updateState({ pullRecoveryOpen: false });
+          closePullRecoveryDialog();
           setWorkspaceView("history");
           void changeHistoryScope("all");
         }}
         onOpenFileStatus={() => {
-          updateState({ pullRecoveryOpen: false });
+          closePullRecoveryDialog();
           setWorkspaceView("status");
         }}
         onOpenActivityLog={() => {
-          updateState({ pullRecoveryOpen: false });
+          closePullRecoveryDialog();
           setWorkspaceView("activity");
         }}
-        onCancel={() => {
-          if (cancellationRequestTarget) void cancelRunningOperation(cancellationRequestTarget);
-        }}
+        onCancel={() => requestModalClose("pull-recovery", () => undefined)}
       />
 
       <WorktreeCreateDialog
@@ -9388,31 +9209,28 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         group={findRepositoryGroup(state.repositoryGroups, state.repoPath)}
         branches={state.summary?.branches ?? []}
         remoteBranches={state.summary?.remoteBranches ?? []}
-        busy={running}
-        cancelling={state.activeOperation?.cancelStatus === "canceling"}
-        cancelError={state.activeOperation?.cancelError ?? ""}
-        onCancel={() => { void cancelRunningOperation(); }}
-        onOpenChange={(open) => { if (!open) requestModalClose(["repo-operation"], closeWorktreeDialog); }}
+        creating={isOperationFor(activeOperation, "worktree-create")}
+        blocked={running}
+        cancellation={getCancellationFor(activeOperation, "worktree-create")}
+        onOpenChange={(open) => { if (!open) requestModalClose("worktree-create", closeWorktreeDialog); }}
         onChooseParent={(defaultPath) => window.githead.chooseWorktreeParent(defaultPath)}
         onCreate={createWorktree}
       />
 
       <WorktreeRemoveDialog
-        target={state.worktreeRemoveTarget}
-        check={state.worktreeRemovalCheck}
-        checking={state.worktreeRemovalChecking}
-        busy={running}
-        onClose={() => requestModalClose(["repo-operation"], closeWorktreeRemoval)}
+        removal={state.worktreeRemoval}
+        removing={isOperationFor(activeOperation, "worktree-remove")}
+        blocked={running}
+        onClose={() => requestModalClose("worktree-remove", closeWorktreeRemoval)}
         onRemove={() => { void removeWorktree(); }}
       />
 
       <GitIdentityDialog
-        open={state.gitIdentityPrompt.open}
         state={state.gitIdentityPrompt}
-        saving={state.gitIdentitySaving}
+        saving={isOperationFor(activeOperation, "git-identity")}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["identity-save"], closeGitIdentityPrompt);
+            requestModalClose("git-identity", closeGitIdentityPrompt);
           }
         }}
         onStateChange={(gitIdentityPrompt) => {
@@ -9439,14 +9257,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       />
 
       <RepositoryActionsDialog
-        open={state.actionManager.open}
+        open={state.actionManager !== null}
         summary={state.summary}
-        draft={state.actionManager.draft}
-        savingTarget={state.actionManager.savingTarget}
-        error={state.actionManager.error}
+        draft={state.actionManager?.draft ?? emptyActionManagerDraft}
+        savingTarget={state.actionManager?.save?.target ?? null}
+        error={state.actionManager?.error ?? ""}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["action-save"], closeActionManager);
+            requestModalClose("repository-actions", closeActionManager);
           }
         }}
         onDraftChange={updateActionManagerDraft}
@@ -9463,12 +9281,12 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         open={state.branchDialogOpen}
         branchName={state.branchNameDraft}
         checkout={state.branchCheckoutTarget !== null}
-        saving={state.branchDialogOpen && state.runningOperation !== null}
-        progress={renderProgress("is-inline")}
+        saving={isOperationFor(activeOperation, "branch")}
+        progress={renderProgress("is-inline", isOperationFor(activeOperation, "branch"))}
         error={state.branchError}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["repo-operation"], closeBranchDialog);
+            requestModalClose("branch", closeBranchDialog);
           }
         }}
         onBranchNameChange={(branchNameDraft) => {
@@ -9488,11 +9306,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         branchName={state.summary?.branch ?? null}
         remotes={getPushRemotes(state.summary)}
         remote={state.publishRemoteDraft}
-        saving={state.runningAction === "publish"}
+        saving={isOperationFor(activeOperation, "publish")}
         error={state.publishError}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["action"], closePublishDialog);
+            requestModalClose("publish", closePublishDialog);
           }
         }}
         onRemoteChange={(publishRemoteDraft) => {
@@ -9516,10 +9334,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           remotes={getPushRemotes(state.summary)}
           remoteBranches={state.summary?.remoteBranches ?? []}
           currentUpstream={state.summary?.upstream ?? null}
-          saving={state.runningAction === "push" && state.pushToBranchDialog.open}
+          saving={isOperationFor(activeOperation, "push-to-branch")}
           onOpenChange={(open) => {
             if (!open) {
-              requestModalClose(["action"], closePushToBranchDialog);
+              requestModalClose("push-to-branch", closePushToBranchDialog);
             }
           }}
           onStateChange={(pushToBranchDialog) => {
@@ -9536,6 +9354,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       <CreatePullRequestDialog
         state={state.createPrDialog}
+        activity={getCreatePullRequestActivity(activeOperation)}
         baseBranches={getCreatePrBaseBranches(state.summary)}
         needsPush={shouldPublishInsteadOfPush(state.summary) || hasUnpushedCommits(state.summary)}
         canGenerate={canUseSelectedAiProvider(state.aiSettings)}
@@ -9545,7 +9364,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["pr-generation", "pr-push", "pr-create"], closeCreatePrDialog);
+            requestModalClose("create-pull-request", closeCreatePrDialog);
           }
         }}
         onStateChange={(createPrDialog) => {
@@ -9559,10 +9378,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         onReviewUnknownOutcome={() => {
           const repository = stateRef.current.summary?.githubRepository;
           if (repository) void window.githead.openExternalUrl({ url: `${repository.webUrl}/pulls` });
-          updateState((latest) => ({
-            ...latest,
-            createPrDialog: { ...latest.createPrDialog, unknownOutcomeReviewed: true }
-          }));
+          updateCreatePrDialog((dialog) => dialog.unknownOutcome ? { ...dialog, unknownOutcome: { reviewed: true } } : dialog);
         }}
         onSubmit={(event) => {
           event.preventDefault();
@@ -9575,20 +9391,20 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           key={state.repoPath}
           repoPath={state.repoPath}
           remotes={state.summary.remotes}
-          busy={isOperationRunning(state)}
-          onClose={() => requestModalClose(["repo-operation"], () => { if (!isOperationRunning(stateRef.current)) updateState({ tagCheckoutOpen: false }); })}
-          progress={renderProgress("is-inline")}
+          busy={isOperationFor(activeOperation, "tag-checkout")}
+          onClose={() => requestModalClose("tag-checkout", closeTagCheckout)}
+          progress={renderProgress("is-inline", isOperationFor(activeOperation, "tag-checkout"))}
           onCheckout={checkoutTag}
         /> : null}
       </DialogPresence>
       <TagDialog
         state={state.tagDialog}
-        commit={getCommitByHash(state.history, state.tagDialog.hash)}
+        commit={getCommitByHash(history, state.tagDialog.hash)}
         remotes={getPushRemotes(state.summary)}
-        saving={Boolean(state.runningOperation?.startsWith("Creating tag ") || state.runningOperation?.startsWith("Removing tag "))}
+        saving={isOperationFor(activeOperation, "tag")}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["repo-operation"], closeTagDialog);
+            requestModalClose("tag", closeTagDialog);
           }
         }}
         onStateChange={(tagDialog) => {
@@ -9608,13 +9424,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       <ResetCommitDialog
         state={state.resetCommitDialog}
-        commit={getCommitByHash(state.history, state.resetCommitDialog.hash)}
+        commit={getCommitByHash(history, state.resetCommitDialog.hash)}
         branchName={state.summary?.branch ?? null}
-        saving={state.runningOperation === "Resetting branch to commit"}
+        saving={isOperationFor(activeOperation, "reset-commit")}
         resetModesEnabled={state.summary?.capabilities.resetModes ?? true}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["repo-operation"], closeResetCommitDialog);
+            requestModalClose("reset-commit", closeResetCommitDialog);
           }
         }}
         onStateChange={(resetCommitDialog) => {
@@ -9630,10 +9446,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       <ResetCommitFileDialog
         state={state.resetCommitFileDialog}
-        saving={state.runningOperation === "Resetting file to commit" || state.runningOperation === "Resetting files to commit"}
+        saving={isOperationFor(activeOperation, "reset-files")}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["repo-operation"], closeResetCommitFileDialog);
+            requestModalClose("reset-files", closeResetCommitFileDialog);
           }
         }}
         onCopy={() => {
@@ -9647,11 +9463,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
       <RevertCommitDialog
         state={state.revertCommitDialog}
-        commit={getCommitByHash(state.history, state.revertCommitDialog.hash)}
-        saving={state.runningOperation === "Reversing commit"}
+        commit={getCommitByHash(history, state.revertCommitDialog.hash)}
+        saving={isOperationFor(activeOperation, "revert-commit")}
         onOpenChange={(open) => {
           if (!open) {
-            requestModalClose(["repo-operation"], closeRevertCommitDialog);
+            requestModalClose("revert-commit", closeRevertCommitDialog);
           }
         }}
         onReverse={(event) => {
@@ -9898,14 +9714,7 @@ function RepositorySetupScreen({
   safeDirectory,
   safeDirectoryRunning,
   cloneDraft,
-  cloneError,
-  cloneRunning,
-  cloneCheckRunning,
-  cloneCheckStatus,
-  cloneCheckMessage,
-  cloneBranches,
-  cancelStatus,
-  cancelError,
+  clone,
   running,
   onChooseRepo,
   onOpenSafeDirectoryDialog,
@@ -9930,14 +9739,7 @@ function RepositorySetupScreen({
   safeDirectory: GitSafeDirectoryInfo | null;
   safeDirectoryRunning: boolean;
   cloneDraft: CloneDraft;
-  cloneError: string;
-  cloneRunning: boolean;
-  cloneCheckRunning: boolean;
-  cloneCheckStatus: "idle" | "success" | "error";
-  cloneCheckMessage: string;
-  cloneBranches: string[];
-  cancelStatus: OperationCancelStatus;
-  cancelError: string;
+  clone: ClonePanelActivity;
   running: boolean;
   onChooseRepo: () => void;
   onOpenSafeDirectoryDialog: () => void;
@@ -9958,7 +9760,7 @@ function RepositorySetupScreen({
   const [step, setStep] = useState<"welcome" | "clone">("welcome");
   const cloneButtonRef = useRef<HTMLButtonElement>(null);
   const clonePanelRef = useRef<HTMLDivElement>(null);
-  const cloneBusy = cloneRunning || cloneCheckRunning;
+  const cloneBusy = clone.status !== "editing";
 
   useEffect(() => {
     if (step === "clone") clonePanelRef.current?.querySelector("input")?.focus();
@@ -9981,14 +9783,7 @@ function RepositorySetupScreen({
             <CloneRepositoryForm
               idPrefix="clone"
               cloneDraft={cloneDraft}
-              cloneError={cloneError}
-              cloneRunning={cloneRunning}
-              cloneCheckRunning={cloneCheckRunning}
-              cloneCheckStatus={cloneCheckStatus}
-              cloneCheckMessage={cloneCheckMessage}
-              cloneBranches={cloneBranches}
-              cancelStatus={cancelStatus}
-              cancelError={cancelError}
+              clone={clone}
               onCloneDraftChange={onCloneDraftChange}
               onCloneSourceChange={onCloneSourceChange}
               onChooseCloneParent={onChooseCloneParent}
@@ -10118,6 +9913,12 @@ interface RecentRepositoryRowProps {
   onRecover: (repoPath: string, reason: string) => void;
 }
 
+/** A repository whose drag handle is pressed or dragged, and the row it would move beside. */
+interface RepositoryDrag {
+  repoPath: string;
+  target: { repoPath: string; position: RepositoryDropPosition } | null;
+}
+
 function RepositoryList({
   className = "repo-recents",
   disabled,
@@ -10135,10 +9936,24 @@ function RepositoryList({
   onOpenRepositorySettings,
   onRemoveWorktree
 }: RepositoryListProps): ReactNode {
-  const draggedRepoPathRef = useRef<string | null>(null);
   const repositoryRowsRef = useRef(new Map<string, HTMLDivElement>());
-  const [draggedRepoPath, setDraggedRepoPath] = useState<string | null>(null);
-  const [dropTarget, setDropTarget] = useState<{ repoPath: string; position: RepositoryDropPosition } | null>(null);
+  const [drag, setDragState] = useState<RepositoryDrag | null>(null);
+  // Drag events arrive faster than renders, so they read the latest value here.
+  const dragRef = useRef<RepositoryDrag | null>(null);
+  const setDrag = useCallback((next: RepositoryDrag | null): void => {
+    dragRef.current = next;
+    setDragState(next);
+  }, []);
+  const draggedRepoPath = drag?.repoPath ?? null;
+  const dropTarget = drag?.target ?? null;
+  const pointerPressed = drag !== null;
+  useEffect(() => {
+    if (!pointerPressed) return;
+    // A press that ends outside the list must not turn the next click into a move. The list handles its own mouseup first.
+    const endPress = (): void => setDrag(null);
+    window.addEventListener("mouseup", endPress);
+    return () => window.removeEventListener("mouseup", endPress);
+  }, [pointerPressed, setDrag]);
   const repositoryOrganization = useRepositoryOrganization();
   const { organization, update: updateOrganization, saveError } = repositoryOrganization;
   const [query, setQuery] = useState("");
@@ -10199,13 +10014,11 @@ function RepositoryList({
   const startDrag = (event: DragEvent<HTMLButtonElement>, dragRepoPath: string): void => {
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", dragRepoPath);
-    draggedRepoPathRef.current = dragRepoPath;
-    setDraggedRepoPath(dragRepoPath);
+    setDrag({ repoPath: dragRepoPath, target: null });
   };
 
   const startPointerDrag = (dragRepoPath: string): void => {
-    draggedRepoPathRef.current = dragRepoPath;
-    setDraggedRepoPath(dragRepoPath);
+    setDrag({ repoPath: dragRepoPath, target: null });
   };
 
   const getDragTarget = (event: DragEvent<HTMLElement> | MouseEvent<HTMLElement>): { repoPath: string; element: HTMLElement } | null => {
@@ -10220,7 +10033,7 @@ function RepositoryList({
   };
 
   const updateDropTarget = (event: DragEvent<HTMLElement>, targetRepoPath: string, targetElement: HTMLElement): void => {
-    const sourceRepoPath = draggedRepoPathRef.current ?? draggedRepoPath ?? event.dataTransfer.getData("text/plain");
+    const sourceRepoPath = dragRef.current?.repoPath ?? event.dataTransfer.getData("text/plain");
     if (!sourceRepoPath || isSameRepoPath(sourceRepoPath, targetRepoPath)) {
       return;
     }
@@ -10228,17 +10041,12 @@ function RepositoryList({
     event.preventDefault();
     const position = getDropPosition(event.clientY, targetElement);
     event.dataTransfer.dropEffect = "move";
-    setDropTarget({
-      repoPath: targetRepoPath,
-      position
-    });
+    setDrag({ repoPath: sourceRepoPath, target: { repoPath: targetRepoPath, position } });
   };
 
   const dropRepository = (event: DragEvent<HTMLElement>, targetRepoPath: string, targetElement: HTMLElement): void => {
-    const sourceRepoPath = draggedRepoPathRef.current ?? draggedRepoPath ?? event.dataTransfer.getData("text/plain");
-    draggedRepoPathRef.current = null;
-    setDraggedRepoPath(null);
-    setDropTarget(null);
+    const sourceRepoPath = dragRef.current?.repoPath ?? event.dataTransfer.getData("text/plain");
+    setDrag(null);
     if (!sourceRepoPath) {
       return;
     }
@@ -10248,11 +10056,9 @@ function RepositoryList({
   };
 
   const finishPointerDrag = (event: MouseEvent<HTMLElement>): void => {
-    const sourceRepoPath = draggedRepoPathRef.current;
+    const sourceRepoPath = dragRef.current?.repoPath;
     const target = getDragTarget(event);
-    draggedRepoPathRef.current = null;
-    setDraggedRepoPath(null);
-    setDropTarget(null);
+    setDrag(null);
     if (!sourceRepoPath || !target) {
       return;
     }
@@ -10285,7 +10091,7 @@ function RepositoryList({
             onToggle={() => updateOrganization((current) => ({ ...current, expandedWorktrees: current.expandedWorktrees.includes(group.id) ? current.expandedWorktrees.filter((id) => id !== group.id) : [...current.expandedWorktrees, group.id] }))}
             onDragStart={startDrag}
             onPointerDragStart={startPointerDrag}
-            onDragEnd={() => { draggedRepoPathRef.current = null; setDraggedRepoPath(null); setDropTarget(null); }}
+            onDragEnd={() => setDrag(null)}
             onKeyboardMove={moveRepositoryByKeyboard}
             onSelect={onSelect}
             onRecover={(reason) => openRecovery(group.anchorPath, reason)}
@@ -10320,11 +10126,7 @@ function RepositoryList({
               dropPosition={currentDropPosition}
               onDragStart={startDrag}
               onPointerDragStart={startPointerDrag}
-              onDragEnd={() => {
-                draggedRepoPathRef.current = null;
-                setDraggedRepoPath(null);
-                setDropTarget(null);
-              }}
+              onDragEnd={() => setDrag(null)}
               onKeyboardMove={moveRepositoryByKeyboard}
               onSelect={onSelect}
               onRecover={openRecovery}
@@ -10494,8 +10296,8 @@ function RecentRepositoryRow({
               onDragStart={(event) => {
                 onDragStart(event, repoPath);
               }}
-              onMouseDown={() => {
-                onPointerDragStart(repoPath);
+              onMouseDown={(event) => {
+                if (event.button === 0) onPointerDragStart(repoPath);
               }}
               onDragEnd={onDragEnd}
               onKeyDown={handleKeyDown}
@@ -10565,14 +10367,7 @@ interface CloneRepositoryFormProps extends CloneRepositoryControls {
 function CloneRepositoryForm({
   idPrefix,
   cloneDraft,
-  cloneError,
-  cloneRunning,
-  cloneCheckRunning,
-  cloneCheckStatus,
-  cloneCheckMessage,
-  cloneBranches,
-  cancelStatus,
-  cancelError,
+  clone,
   onCloneDraftChange,
   onCloneSourceChange,
   onChooseCloneParent,
@@ -10580,7 +10375,13 @@ function CloneRepositoryForm({
   onClone,
   onCancelOperation
 }: CloneRepositoryFormProps): ReactNode {
+  const cloneRunning = clone.status === "cloning";
+  const cloneCheckRunning = clone.status === "checking";
   const cloneBusy = cloneRunning || cloneCheckRunning;
+  const cloneError = getCloneError(clone);
+  const check = getCloneCheck(clone);
+  const { cancelStatus, cancelError } = getCloneCancellation(clone);
+  const cloneCheckMessage = check.status === "success" ? "Repository is accessible." : check.status === "error" ? check.message : "";
   const sourceId = `${idPrefix}-source`;
   const parentId = `${idPrefix}-parent`;
   const directoryId = `${idPrefix}-directory`;
@@ -10682,7 +10483,7 @@ function CloneRepositoryForm({
                   {...(cloneDraft.branchName ? { displayValue: cloneDraft.branchName } : {})}
                   options={[
                     { value: "", label: "Default branch", icon: <GitBranchIcon /> },
-                    ...cloneBranches.map((branch) => ({ value: branch, label: branch, icon: <GitBranchIcon /> }))
+                    ...getCloneBranches(clone).map((branch) => ({ value: branch, label: branch, icon: <GitBranchIcon /> }))
                   ]}
                   disabled={cloneRunning}
                   ariaLabel="Choose branch"
@@ -10705,9 +10506,9 @@ function CloneRepositoryForm({
       </MotionCollapse>
       <MotionSwap
         item={cloneCheckMessage ? {
-          key: `${cloneCheckStatus}:${cloneCheckMessage}`,
+          key: `${check.status}:${cloneCheckMessage}`,
           content: (
-            <p className={`${cloneCheckStatus === "success" ? "setup-success" : "setup-error"} selectable-text`} role={cloneCheckStatus === "error" ? "alert" : "status"}>
+            <p className={`${check.status === "success" ? "setup-success" : "setup-error"} selectable-text`} role={check.status === "error" ? "alert" : "status"}>
               {cloneCheckMessage}
             </p>
           )
@@ -13201,11 +13002,13 @@ function IssuesView({
   query,
   preset,
   viewerLogin,
+  unresolvedIssueCreations,
   onQueryChange,
   onPresetChange,
   onLoadMore,
   onOpenExternalUrl,
   onRefresh,
+  onCreated,
   onConnectGitHub,
   onReviewAccess,
   onCheckRemote
@@ -13225,11 +13028,14 @@ function IssuesView({
   query: GitHubIssueQuery;
   preset: string;
   viewerLogin: string | null;
+  unresolvedIssueCreations: UnresolvedIssueCreations;
   onQueryChange: (query: GitHubIssueQuery) => void;
   onPresetChange: (value: string) => void;
   onLoadMore: () => void;
   onOpenExternalUrl: (url: string) => void;
   onRefresh: () => void;
+  /** Runs after GitHub created an issue in `repoPath`, even if the dialog or the repository was left meanwhile. */
+  onCreated: (repoPath: string) => void;
   onConnectGitHub: () => void;
   onReviewAccess: () => void;
   onCheckRemote: () => void;
@@ -13237,15 +13043,22 @@ function IssuesView({
   const repository = summary?.githubRepository ?? null;
   const listRef = useGitHubListRef(summary?.repoPath, query);
   const [selectedIssue, setSelectedIssue] = useGitHubSelection<GitHubIssue>(summary);
-  const [createIssueDialog, setCreateIssueDialog] = useState<CreateIssueDialogState>(EMPTY_CREATE_ISSUE_DIALOG);
-  const createIssueOperationRef = useRef<string | null>(null);
-  const createIssueGenerationRef = useRef(0);
-  const abandonCreateIssueMutation = useCallback((): void => {
-    createIssueGenerationRef.current += 1;
-    const operationId = createIssueOperationRef.current;
-    createIssueOperationRef.current = null;
-    if (operationId) void window.githead.cancelGitOperation({ operationId });
+  const issueRepoPath = summary?.repoPath ?? "";
+  const [createIssueDialog, setCreateIssueDialogState] = useState<CreateIssueDialogState>(CLOSED_CREATE_ISSUE_DIALOG);
+  const createIssueDialogRef = useRef(createIssueDialog);
+  const setCreateIssueDialog = useCallback((next: CreateIssueDialogState): void => {
+    createIssueDialogRef.current = next;
+    setCreateIssueDialogState(next);
   }, []);
+  /** Closes the dialog. A creation that may have reached GitHub stays recorded for the next one. */
+  const closeCreateIssueDialog = useCallback((): void => {
+    const dialog = createIssueDialogRef.current;
+    if (dialog.status === "creating") {
+      unresolvedIssueCreations.add(issueRepoPath, dialog.operationId);
+      void window.githead.cancelGitOperation({ operationId: dialog.operationId }).catch(() => undefined);
+    }
+    if (dialog.status !== "closed") setCreateIssueDialog(CLOSED_CREATE_ISSUE_DIALOG);
+  }, [issueRepoPath, setCreateIssueDialog, unresolvedIssueCreations]);
   const filtered = Object.keys(query).some((key) => !["sort", "direction"].includes(key)) || query.sort !== "updated" || query.direction !== "desc";
   const countLabel = loaded ? (filtered && totalCount !== null ? `${totalCount} matching` : formatLoadedCount(issues.length, openCount, "open issue", "open issues")) : "-";
   const activeFilterCount = Object.entries(query).filter(([key, value]) => !["search", "sort", "direction"].includes(key) && value !== undefined && value !== "").length;
@@ -13256,29 +13069,41 @@ function IssuesView({
     else if (value === "unassigned") onQueryChange({ ...DEFAULT_ISSUE_QUERY, unassigned: true });
     else onQueryChange({ ...DEFAULT_ISSUE_QUERY });
   };
-  useEffect(() => {
-    setCreateIssueDialog(EMPTY_CREATE_ISSUE_DIALOG);
-    return abandonCreateIssueMutation;
-  }, [abandonCreateIssueMutation, summary?.repoPath]);
+  // Runs when the repository changes and when the view unmounts.
+  useEffect(() => closeCreateIssueDialog, [closeCreateIssueDialog]);
   const closeDetail = (): void => {
     const number = selectedIssue?.number;
     setSelectedIssue(null);
     if (number !== undefined) focusGitHubRowLater(`issue:${number}`);
   };
-  const closeCreateIssueDialog = (): void => {
-    abandonCreateIssueMutation();
-    setCreateIssueDialog(EMPTY_CREATE_ISSUE_DIALOG);
-  };
+  const openCreateIssueDialog = (): void => setCreateIssueDialog(unresolvedIssueCreations.has(issueRepoPath)
+    ? { status: "outcome-unknown", error: "A previous creation may have reached GitHub. Check Issues before retrying.", reviewed: false }
+    : { status: "editing", error: "" });
   const submitCreateIssue = async (draft: CreateIssueDraft): Promise<void> => {
-    if (!repository || !summary?.repoPath || createIssueDialog.busy || (createIssueDialog.outcomeUnknown && !createIssueDialog.unknownOutcomeReviewed)) return;
+    const dialog = createIssueDialogRef.current;
+    if (!repository || !issueRepoPath || !(dialog.status === "editing" || (dialog.status === "outcome-unknown" && dialog.reviewed))) return;
 
-    const repoPath = summary.repoPath;
+    const repoPath = issueRepoPath;
     const operationId = createIssueOperationId();
-    const generation = createIssueGenerationRef.current + 1;
-    createIssueGenerationRef.current = generation;
-    createIssueOperationRef.current = operationId;
-    setCreateIssueDialog((current) => ({ ...current, busy: true, error: "", outcomeUnknown: false, unknownOutcomeReviewed: true }));
+    const creating: CreateIssueDialogState = { status: "creating", operationId };
+    setCreateIssueDialog(creating);
+    unresolvedIssueCreations.resolve(repoPath);
 
+    /** Without an error, GitHub created the issue. */
+    const settle = (failure: { message: string; outcomeUnknown: boolean } | null): void => {
+      if (createIssueDialogRef.current !== creating) {
+        // The dialog closed first. Only a known result clears the warning for the next one.
+        if (!failure?.outcomeUnknown) unresolvedIssueCreations.resolve(repoPath, operationId);
+      } else if (!failure) {
+        setCreateIssueDialog(CLOSED_CREATE_ISSUE_DIALOG);
+      } else if (failure.outcomeUnknown) {
+        unresolvedIssueCreations.add(repoPath, operationId);
+        setCreateIssueDialog({ status: "outcome-unknown", error: `${failure.message} Check GitHub before retrying; the issue may have been created.`, reviewed: false });
+      } else {
+        setCreateIssueDialog({ status: "editing", error: failure.message });
+      }
+      if (!failure) onCreated(repoPath);
+    };
     try {
       const result = await runGitHubChange(window.githead.createGitHubIssue({
         repoPath,
@@ -13288,34 +13113,9 @@ function IssuesView({
         ...(draft.assignees.length ? { assignees: draft.assignees } : {}),
         operationId
       }));
-      if (createIssueOperationRef.current !== operationId || createIssueGenerationRef.current !== generation) return;
-      createIssueOperationRef.current = null;
-      if (!result.ok) {
-        const outcomeUnknown = result.error.outcomeUnknown;
-        setCreateIssueDialog((current) => ({
-          ...current,
-          busy: false,
-          error: outcomeUnknown
-            ? `${result.error.message} Check GitHub before retrying; the issue may have been created.`
-            : result.error.message,
-          outcomeUnknown,
-          unknownOutcomeReviewed: !outcomeUnknown
-        }));
-        return;
-      }
-      setCreateIssueDialog(EMPTY_CREATE_ISSUE_DIALOG);
-      onRefresh();
+      settle(result.ok ? null : result.error);
     } catch (error) {
-      if (createIssueOperationRef.current !== operationId || createIssueGenerationRef.current !== generation) return;
-      createIssueOperationRef.current = null;
-      const message = error instanceof Error ? error.message : "Unable to create the issue.";
-      setCreateIssueDialog((current) => ({
-        ...current,
-        busy: false,
-        error: `${message} Check GitHub before retrying; the issue may have been created.`,
-        outcomeUnknown: true,
-        unknownOutcomeReviewed: false
-      }));
+      settle({ message: error instanceof Error ? error.message : "Unable to create the issue.", outcomeUnknown: true });
     }
   };
 
@@ -13372,7 +13172,7 @@ function IssuesView({
         <GitHubListFooter label="issues" nextPage={nextPage} loading={loadingMore} error="" disabled={busy} onLoadMore={onLoadMore} />
       </div>
       <GitHubListCaption countLabel={countLabel}>
-        <Button type="button" variant="outline" className="github-list-caption-action" disabled={!repository} onClick={() => setCreateIssueDialog({ ...EMPTY_CREATE_ISSUE_DIALOG, open: true })}>
+        <Button type="button" variant="outline" className="github-list-caption-action" disabled={!repository} onClick={openCreateIssueDialog}>
           New issue
         </Button>
       </GitHubListCaption>
@@ -13380,42 +13180,32 @@ function IssuesView({
       )}
     />
     <CreateIssueDialog
-      open={createIssueDialog.open}
-      repoPath={summary?.repoPath ?? ""}
+      open={createIssueDialog.status !== "closed"}
+      repoPath={issueRepoPath}
       repositoryName={repository?.fullName ?? ""}
       repositoryUrl={repository?.webUrl ?? ""}
-      busy={createIssueDialog.busy}
-      error={createIssueDialog.error}
-      outcomeUnknown={createIssueDialog.outcomeUnknown}
-      unknownOutcomeReviewed={createIssueDialog.unknownOutcomeReviewed}
+      busy={createIssueDialog.status === "creating"}
+      error={"error" in createIssueDialog ? createIssueDialog.error : ""}
+      outcomeUnknown={createIssueDialog.status === "outcome-unknown"}
+      unknownOutcomeReviewed={createIssueDialog.status !== "outcome-unknown" || createIssueDialog.reviewed}
       onOpenChange={(open) => { if (!open) closeCreateIssueDialog(); }}
       onOpenExternalUrl={onOpenExternalUrl}
-      onClearError={() => setCreateIssueDialog((current) => ({ ...current, error: "" }))}
+      onClearError={() => {
+        const dialog = createIssueDialogRef.current;
+        // The warning about an earlier creation stays until the user has checked GitHub.
+        if ("error" in dialog && dialog.error && (dialog.status === "editing" || dialog.reviewed)) setCreateIssueDialog({ ...dialog, error: "" });
+      }}
       onReviewUnknownOutcome={() => {
         if (repository) onOpenExternalUrl(`${repository.webUrl}/issues`);
-        setCreateIssueDialog((current) => ({ ...current, unknownOutcomeReviewed: true }));
+        const dialog = createIssueDialogRef.current;
+        if (dialog.status === "outcome-unknown") setCreateIssueDialog({ ...dialog, reviewed: true });
+        unresolvedIssueCreations.resolve(issueRepoPath);
       }}
       onSubmit={(draft) => { void submitCreateIssue(draft); }}
     />
     </>
   );
 }
-
-interface CreateIssueDialogState {
-  open: boolean;
-  busy: boolean;
-  error: string;
-  outcomeUnknown: boolean;
-  unknownOutcomeReviewed: boolean;
-}
-
-const EMPTY_CREATE_ISSUE_DIALOG: CreateIssueDialogState = {
-  open: false,
-  busy: false,
-  error: "",
-  outcomeUnknown: false,
-  unknownOutcomeReviewed: true
-};
 
 function createIssueOperationId(): string {
   const suffix = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -15241,7 +15031,8 @@ function PublishBranchDialog({
 }
 
 function CreatePullRequestDialog({
-  state,
+  state: dialog,
+  activity,
   baseBranches,
   needsPush,
   canGenerate,
@@ -15253,7 +15044,8 @@ function CreatePullRequestDialog({
   onReviewUnknownOutcome,
   onSubmit
 }: {
-  state: CreatePrDialogState;
+  state: CreatePrDialogState | null;
+  activity: CreatePullRequestActivity;
   baseBranches: string[];
   needsPush: boolean;
   canGenerate: boolean;
@@ -15265,23 +15057,26 @@ function CreatePullRequestDialog({
   onReviewUnknownOutcome: () => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
 }): ReactNode {
-  const busy = state.step !== "idle";
-  const generatingTitle = state.generating === "title";
-  const generatingDescription = state.generating === "description";
-  const generating = state.generating !== null;
+  const state = useLastPresent(dialog);
+  if (!state) return null;
+  const busy = activity === "pushing" || activity === "creating";
+  const generatingTitle = activity === "generating-title";
+  const generatingDescription = activity === "generating-description";
+  const generating = generatingTitle || generatingDescription;
+  const outcomeUnreviewed = state.unknownOutcome?.reviewed === false;
   const selectedTemplate = state.templates.find((template) => template.id === state.templateId);
   const templateUnavailable = Boolean(state.templateId && !selectedTemplate);
   const descriptionAction = state.body.trim() ? "Update description" : "Generate description";
-  const submitLabel = state.step === "pushing"
+  const submitLabel = activity === "pushing"
     ? "Pushing…"
-    : state.step === "creating"
+    : activity === "creating"
     ? "Creating…"
     : needsPush
     ? "Push & create"
     : "Create pull request";
 
   return (
-    <Dialog open={state.open} onOpenChange={onOpenChange}>
+    <Dialog open={dialog !== null} onOpenChange={onOpenChange}>
       <DialogContent className="create-pr-dialog sm:max-w-[720px]">
         <form onSubmit={onSubmit}>
           <div className="create-pr-content">
@@ -15427,7 +15222,7 @@ function CreatePullRequestDialog({
             <MotionCollapse present={Boolean(state.error)}>
               <p className="dialog-error" role="alert">{state.error}</p>
             </MotionCollapse>
-            {state.failure?.outcomeUnknown && !state.unknownOutcomeReviewed ? (
+            {outcomeUnreviewed ? (
               <Button type="button" variant="outline" className="w-fit" onClick={onReviewUnknownOutcome}><ExternalLink />Open pull requests</Button>
             ) : null}
           </div>
@@ -15439,7 +15234,7 @@ function CreatePullRequestDialog({
             </label>
             <DialogFooter>
               <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Close draft</Button>
-              <Button type="submit" disabled={busy || generating || state.templatesLoading || !state.title.trim() || !state.baseBranch || Boolean(state.failure?.outcomeUnknown && !state.unknownOutcomeReviewed)}>
+              <Button type="submit" disabled={busy || generating || state.templatesLoading || !state.title.trim() || !state.baseBranch || outcomeUnreviewed}>
                 {busy ? <Loader2 className="animate-spin" /> : <GitPullRequest />}
                 {submitLabel}
               </Button>
@@ -15498,23 +15293,30 @@ function SafeDirectoryDialog({
   );
 }
 
+/** Keeps the last value, so that a dialog still has its content while it animates out. */
+function useLastPresent<T>(value: T | null): T | null {
+  const [last, setLast] = useState(value);
+  if (value !== null && value !== last) setLast(value);
+  return value ?? last;
+}
+
 function GitIdentityDialog({
-  open,
-  state,
+  state: prompt,
   saving,
   onOpenChange,
   onStateChange,
   onSave
 }: {
-  open: boolean;
-  state: GitIdentityPromptState;
+  state: GitIdentityPromptState | null;
   saving: boolean;
   onOpenChange: (open: boolean) => void;
   onStateChange: (state: GitIdentityPromptState) => void;
   onSave: (event: FormEvent<HTMLFormElement>) => void;
 }): ReactNode {
+  const state = useLastPresent(prompt);
+  if (!state) return null;
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={prompt !== null} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[520px]">
         <form className="grid gap-4" onSubmit={onSave}>
           <DialogHeader>
@@ -15547,7 +15349,7 @@ function GitIdentityDialog({
             </Button>
             <Button type="submit" disabled={saving}>
               {saving ? <Loader2 className="animate-spin" /> : <Save />}
-              {saving ? "Saving" : state.retryMessage === null ? "Save identity" : "Save and retry commit"}
+              {saving ? "Saving" : state.retry ? `Save and retry ${state.retry}` : "Save identity"}
             </Button>
           </DialogFooter>
         </form>
@@ -15822,21 +15624,27 @@ function createInitialRendererUpdateState(): AppUpdateState {
   };
 }
 
-function markAppUpdateError(
-  state: AppState,
-  errorContext: NonNullable<AppUpdateState["errorContext"]>,
-  error: unknown
-): AppState {
+/** The recovery of the branch that is checked out, or of the rebase that detached it. */
+function getCurrentPullRecovery(state: AppState): GitPullRecovery | null {
+  const recovery = state.pullRecovery?.recovery;
+  return recovery && (recovery.phase === "rebase-conflicts" || recovery.branchName === state.summary?.branch) ? recovery : null;
+}
+
+function createAppUpdateRequestError(context: NonNullable<AppUpdateState["errorContext"]>, error: unknown): AppState["appUpdateRequestError"] {
+  return { context, message: error instanceof Error ? error.message : "Unable to update Githead." };
+}
+
+/** Shows a failed request over the state from the main process, which stays unchanged. */
+function getShownAppUpdate(appUpdate: AppUpdateState, requestError: AppState["appUpdateRequestError"]): AppUpdateState {
+  if (!requestError) return appUpdate;
   return {
-    ...state,
-    appUpdate: {
-      ...state.appUpdate,
-      status: errorContext === "install" ? "downloaded" : "error",
-      message: error instanceof Error ? error.message : "Unable to update Githead.",
-      errorContext,
-      canRetry: true,
-      downloadPercent: errorContext === "download" ? null : state.appUpdate.downloadPercent
-    }
+    ...appUpdate,
+    // A failed request does not take away an update that is already known.
+    status: appUpdate.downloadedVersion ? "downloaded" : appUpdate.availableVersion ? "available" : "error",
+    message: requestError.message,
+    errorContext: requestError.context,
+    canRetry: true,
+    downloadPercent: requestError.context === "download" ? null : appUpdate.downloadPercent
   };
 }
 
@@ -15850,7 +15658,7 @@ function reconcileSelection(state: AppState, followSelection: FileSelection | nu
   if (followSelection && followSelection.side === state.selection.side && followSelection.path === state.selection.path) {
     const followed = resolvePostHunkSelection(state.summary, state.selection);
     if (followed && followed.side !== state.selection.side) {
-      return { ...state, selection: followed, diff: null, diffChanged: false };
+      return { ...state, selection: followed };
     }
   }
 
@@ -15859,9 +15667,7 @@ function reconcileSelection(state: AppState, followSelection: FileSelection | nu
   if (selectedPaths.length === 0) {
     return {
       ...state,
-      selection: null,
-      diff: null,
-      diffChanged: false
+      selection: null
     };
   }
 
@@ -15877,9 +15683,7 @@ function reconcileSelection(state: AppState, followSelection: FileSelection | nu
 
   return {
     ...state,
-    selection: createFileSelection(state.selection.side, selectedPaths, path, anchorPath),
-    diff: path === state.selection.path ? state.diff : null,
-    diffChanged: path === state.selection.path ? state.diffChanged : false
+    selection: createFileSelection(state.selection.side, selectedPaths, path, anchorPath)
   };
 }
 
@@ -15968,16 +15772,21 @@ function areStringArraysEqual(left: readonly string[], right: readonly string[])
 function invalidateHistory(state: AppState): AppState {
   return {
     ...state,
-    historyLoaded: false,
-    historyError: ""
+    historyList: invalidateHistoryList(state.historyList)
   };
 }
 
 function resetGitHubUiState(state: AppState): AppState {
   return {
     ...state,
-    createPrDialog: emptyCreatePrDialog
+    createPrDialog: null
   };
+}
+
+function reconcileState(state: AppState): AppState {
+  const next = reconcileGuestView(state);
+  const selectedDiff = reconcileSelectedDiff(next.selectedDiff, next.selection);
+  return selectedDiff === next.selectedDiff ? next : { ...next, selectedDiff };
 }
 
 /** Puts an active guest view into the guest slot. Returns the same state when nothing changes. */
@@ -16018,14 +15827,7 @@ function resetHistoryState(state: AppState): AppState {
   return {
     ...state,
     historyScope: "current",
-    history: [],
-    historyTipsToken: null,
-    historyLoading: false,
-    historyLoadingMore: false,
-    historyLoaded: false,
-    historyHasMore: false,
-    historyHasVersionTags: false,
-    historyError: "",
+    historyList: EMPTY_HISTORY_LIST,
     selectedCommitHash: null,
     resetCommitDialog: emptyResetCommitDialog,
     revertCommitDialog: emptyRevertCommitDialog,
@@ -16408,12 +16210,6 @@ function getPushDisabledReason(summary: RepoSummary | null): string | null {
   return null;
 }
 
-function getQuickCommitPhase(state: Pick<AppState, "activeOperation" | "runningOperation">): QuickCommitPhase | null {
-  if (state.activeOperation?.label !== "Generating quick commit message") return null;
-  if (state.runningOperation === "Committing selected files") return "committing";
-  return state.runningOperation === "Pushing quick commit" ? "pushing" : "generating";
-}
-
 /** A read that started before the commit finished can still list the committed files. */
 function settleCommitAwaitingStatus(waiting: AppState["commitAwaitingStatus"], repoPath: string, requestId: number): AppState["commitAwaitingStatus"] {
   return waiting && isSameRepoPath(waiting.repoPath, repoPath) && requestId > waiting.lastRequestId ? null : waiting;
@@ -16467,8 +16263,13 @@ function createCommitPushFailureNotice(repoPath: string, result: GitCommitAndPus
   };
 }
 
-function createRemoteCheckNotice(result: GitOperationResult): CommitPushSafetyNotice | null {
-  return result.remoteCheckWarning ? { message: result.remoteCheckWarning, undoRequest: null } : null;
+/** What the user should know about a commit that was created. */
+function createCommitNotice(result: GitOperationResult): CommitPushSafetyNotice | null {
+  const message = [
+    result.remoteCheckWarning,
+    result.interruptedCommit === "created" ? "The commit was created, but it was stopped before Git finished. A hook that runs after the commit may be incomplete." : ""
+  ].filter(Boolean).join(" ");
+  return message ? { message, undoRequest: null } : null;
 }
 
 function canCommitStaged(state: AppState): boolean {
@@ -16578,32 +16379,23 @@ function getStashGenerateMessageTitle(state: AppState): string {
   return "Generate a stash message from the selected changes.";
 }
 
+/** Settings and action files can also be saved beside another operation, so they count on their own. */
 function isOperationRunning(state: AppState): boolean {
-  return Boolean(
-    state.activeOperation ||
-    state.runningAction ||
-    state.runningOperation ||
-    state.cloneRunning ||
-    state.cloneCheckRunning ||
-    state.safeDirectoryRunning ||
-    state.settingsSaving ||
-    state.gitIdentitySaving ||
-    state.actionManager.savingTarget
-  );
+  return state.activeOperation !== null || state.settingsDialog.status === "saving" || Boolean(state.actionManager?.save);
 }
 
 /** True while a fetch is the only thing running: it never touches the index, so files can be staged and unstaged. */
 function canStageBesideFetch(state: AppState): boolean {
   return state.summary?.isValid === true && state.summary.kind === "git"
-    && state.activeOperation?.kind === "action" && state.runningAction === "fetch"
-    && !state.stagingBesideFetch
-    && !isOperationRunning({ ...state, activeOperation: null, runningAction: null });
+    && state.activeOperation?.kind === "action" && state.activeOperation.action === "fetch"
+    && !state.activeOperation.staging
+    && !isOperationRunning({ ...state, activeOperation: null });
 }
 
 function getAmendDisabledReason(state: AppState): string | null {
   const operation = state.summary?.operationState;
   if (operation) {
-    return `Finish or abort the active ${operation.kind === "cherry-pick" ? "cherry-pick" : operation.kind} first.`;
+    return `Finish or abort the active ${gitOperationName(operation.kind)} first.`;
   }
   if (isOperationRunning(state)) {
     return "Wait for the current Git operation to finish.";
@@ -16675,12 +16467,14 @@ function getDropPosition(clientY: number, element: HTMLElement): RepositoryDropP
 
 
 function getActionHeading(state: AppState): string {
-  if (state.runningAction) {
-    return `${capitalize(state.runningAction)} running`;
+  const runningAction = getRunningAction(state.activeOperation);
+  if (runningAction) {
+    return `${capitalize(runningAction)} running`;
   }
 
-  if (state.runningOperation) {
-    return state.runningOperation;
+  const runningOperation = getRunningOperationLabel(state.activeOperation);
+  if (runningOperation) {
+    return runningOperation;
   }
 
   const configuredActionHeading = getConfiguredActionRunningHeading(state.configuredActionRuns);
@@ -16691,7 +16485,7 @@ function getActionHeading(state: AppState): string {
   if (state.summary?.operationState) {
     const kind = state.summary.operationState.kind === "cherry-pick"
       ? "Cherry-pick"
-      : capitalize(state.summary.operationState.kind);
+      : capitalize(gitOperationName(state.summary.operationState.kind));
     return `${kind} recovery required`;
   }
 
@@ -16703,12 +16497,14 @@ function getActionHeading(state: AppState): string {
 }
 
 function getActivityLogOperationStatus(state: AppState): string | null {
-  if (state.runningAction) {
-    return `${capitalize(state.runningAction)} running`;
+  const runningAction = getRunningAction(state.activeOperation);
+  if (runningAction) {
+    return `${capitalize(runningAction)} running`;
   }
 
-  if (state.runningOperation) {
-    return `${state.runningOperation} running`;
+  const runningOperation = getRunningOperationLabel(state.activeOperation);
+  if (runningOperation) {
+    return `${runningOperation} running`;
   }
 
   const configuredActionHeading = getConfiguredActionRunningHeading(state.configuredActionRuns);

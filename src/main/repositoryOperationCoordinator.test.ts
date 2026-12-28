@@ -119,6 +119,16 @@ describe("RepositoryOperationCoordinator", () => {
     }
   });
 
+  it("blocks other operations without counting as a write when it only reads the repository", async () => {
+    const coordinator = new RepositoryOperationCoordinator();
+    await coordinator.run({ ...operationOptions("generate", "Repo"), writesRepository: false }, async () => {
+      expect(coordinator.wroteWithin(1_000)).toBe(false);
+      await expect(coordinator.run(operationOptions("commit", "Repo"), async () => "bad")).resolves.toEqual({ started: false });
+      await expect(coordinator.run({ ...operationOptions("stage", "Repo"), access: "index" }, async () => "bad")).resolves.toEqual({ started: false });
+    });
+    expect(coordinator.wroteWithin(1_000)).toBe(false);
+  });
+
   it("applies access conflicts after resolving linked worktree scopes", async () => {
     const coordinator = new RepositoryOperationCoordinator();
     const commonDir = path.resolve("Shared", ".git");

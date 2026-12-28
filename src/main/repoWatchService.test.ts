@@ -216,6 +216,101 @@ describe("RepoWatchService", () => {
       expect(reasons(fixture)).toEqual(["filesystem-metadata", "filesystem"]);
     });
 
+    describe("while the app is writing", () => {
+      let appWriting: boolean;
+      let index: string;
+      let fixture: WatchFixture;
+      const writeIndex = (content: string): void => {
+        index = content;
+        fixture.metadata(ownGitDir).listener("rename", "index");
+      };
+
+      beforeEach(async () => {
+        appWriting = true;
+        index = "initial";
+        fixture = await watchGit({ isAppWriting: () => appWriting, readIndexSignature: () => index });
+      });
+
+      it("reports an index change once, after the app has finished", async () => {
+        writeIndex("external");
+        writeIndex("external again");
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fixture.send).not.toHaveBeenCalled();
+
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(reasons(fixture)).toEqual(["filesystem"]);
+      });
+
+      it("does not report an index that a status read has already shown", async () => {
+        writeIndex("staged by the app");
+        await fixture.service.trackStatusRead(root, async () => "status");
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fixture.send).not.toHaveBeenCalled();
+
+        // The same holds when the event arrives after the read.
+        appWriting = true;
+        fixture.metadata(ownGitDir).listener("rename", "index");
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fixture.send).not.toHaveBeenCalled();
+      });
+
+      it("reports an index that changed after the status read started", async () => {
+        writeIndex("staged by the app");
+        await fixture.service.trackStatusRead(root, async () => writeIndex("staged in a terminal"));
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(reasons(fixture)).toEqual(["filesystem"]);
+      });
+
+      it("waits for a status read that is still running before it reports", async () => {
+        let finishRead!: () => void;
+        writeIndex("staged by the app");
+        const read = fixture.service.trackStatusRead(root, () => new Promise<void>((resolve) => { finishRead = resolve; }));
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fixture.send).not.toHaveBeenCalled();
+        finishRead();
+        await read;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fixture.send).not.toHaveBeenCalled();
+      });
+
+      it("reports the index when the status read failed", async () => {
+        writeIndex("staged by the app");
+        await expect(fixture.service.trackStatusRead(root, async () => { throw new Error("cancelled"); })).rejects.toThrow("cancelled");
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(reasons(fixture)).toEqual(["filesystem"]);
+      });
+
+      it("does not count a status read of another repository", async () => {
+        writeIndex("external");
+        await fixture.service.trackStatusRead(path.resolve("other"), async () => "status");
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(reasons(fixture)).toEqual(["filesystem"]);
+      });
+
+      it("reports a commit by the app once", async () => {
+        writeIndex("committed");
+        fixture.metadata(refsDir).listener("rename", path.join("heads", "main"));
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+      });
+
+      it("forgets the change when the repository is closed", async () => {
+        writeIndex("external");
+        fixture.service.stopWatching();
+        appWriting = false;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fixture.send).not.toHaveBeenCalled();
+      });
+    });
+
     it("ignores the main worktree's index while a linked worktree is open", async () => {
       const fixture = await watchGit();
       fixture.metadata(commonDir).listener("rename", "index");
@@ -419,6 +514,11 @@ describe("RepoWatchService", () => {
     expect(content.isIgnored("src/node_modules/x.js")).toBe(false);
     expect(content.isIgnored("node_modules_extra/x.js")).toBe(false);
 
+    // The report for writes that landed while the ignore list was read.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+    fixture.send.mockClear();
+
     fixture.emitChange("node_modules/react/index.js");
     await vi.advanceTimersByTimeAsync(5_000);
     expect(fixture.send).not.toHaveBeenCalled();
@@ -502,6 +602,46 @@ describe("RepoWatchService", () => {
     // .gitignore change.
     expect(fixture.send).toHaveBeenCalledTimes(1);
     expect(fixture.send).toHaveBeenLastCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem" }));
+  });
+
+  it.each(["the walk finishes", "the repository is closed"])("reports one change for writes missed while it started, until %s", async (end) => {
+    let finishWalk!: () => void;
+    const fixture = createWatchFixture();
+    fixture.watchFactory.mockImplementation((watchedPath, options, listener) => {
+      const watcher = new FakeWatcher(path.resolve(watchedPath), options, listener);
+      watcher.ready = new Promise((resolve) => { finishWalk = resolve; });
+      fixture.watchers.push(watcher);
+      return watcher;
+    });
+    fixture.service.watchRepo(repoPath);
+    await settle();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fixture.send).not.toHaveBeenCalled();
+
+    if (end === "the repository is closed") fixture.service.stopWatching();
+    finishWalk();
+    // The renderer asks again after a refresh; the running watch must not start over.
+    if (end === "the walk finishes") fixture.service.watchRepo(repoPath);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fixture.send).toHaveBeenCalledTimes(end === "the walk finishes" ? 1 : 0);
+    if (end === "the walk finishes") {
+      expect(fixture.send).toHaveBeenCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem" }));
+    }
+  });
+
+  it("reports one change for writes missed while the ignore list was read", async () => {
+    let finishResolving!: (directories: string[]) => void;
+    const fixture = createWatchFixture();
+    fixture.service.watchRepo(repoPath, undefined, {
+      resolveIgnoredDirectories: () => new Promise((resolve) => { finishResolving = resolve; })
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fixture.send).not.toHaveBeenCalled();
+
+    finishResolving(["dist"]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+    expect(fixture.send).toHaveBeenCalledWith(IPC_CHANNELS.repoChanged, expect.objectContaining({ reason: "filesystem" }));
   });
 
   it("refreshes once a restarted background watcher finishes walking the tree", async () => {

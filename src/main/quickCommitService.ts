@@ -84,9 +84,10 @@ export class QuickCommitService {
                 return failure("The current branch changed. No commit was created.");
               }
               const result = await commit(generatedMessage, changes);
-              if (result.exitCode === 0) {
+              // After an interrupted commit nothing is pushed, and the result repeats the commit's message.
+              if (result.exitCode === 0 && !result.interruptedCommit) {
                 commitWarning = result.stderr;
-                onPhase?.("pushing");
+                if (!signal.aborted) onPhase?.("pushing");
               }
               return result;
             }

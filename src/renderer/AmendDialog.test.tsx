@@ -92,20 +92,71 @@ describe("AmendDialog", () => {
     expect(confirm).toHaveProperty("disabled", true);
   });
 
+  it("keeps an expired preview unusable while typing and leaves it through Refresh preview", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getAmendPreview).mockResolvedValue({ outcome: "ready", message: "", preview: preview({ snapshotId: "expired" }) });
+    const message = "The repository changed. Reopen the amend dialog.";
+    const onRun = vi.fn().mockResolvedValueOnce({ ...completed(), outcome: "stale", exitCode: -1, message, amendErrorKind: "stale" }).mockResolvedValue(completed());
+    renderDialog({ onRun });
+    const field = await screen.findByLabelText<HTMLTextAreaElement>("Commit message");
+    const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "Amend last commit" });
+    fireEvent.change(field, { target: { value: "first try" } });
+    await user.click(confirm);
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+
+    fireEvent.change(field, { target: { value: "second try" } });
+    expect(confirm.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toBe(message);
+
+    vi.mocked(githead.getAmendPreview).mockResolvedValue({ outcome: "ready", message: "", preview: preview({ snapshotId: "fresh" }) });
+    await user.click(screen.getByRole("button", { name: "Refresh preview" }));
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(field.value).toBe("second try");
+    await user.click(confirm);
+    expect(onRun).toHaveBeenLastCalledWith(expect.objectContaining({ message: "second try", expectedSnapshotId: "fresh" }));
+  });
+
+  it("shows no blocking error after a staged amend used up the index", async () => {
+    const user = userEvent.setup();
+    const blocked = "Stage at least one change before using this amend mode.";
+    let stagedFiles: GitAmendPreview["stagedFiles"] = [{ path: "src/amend.ts", status: "M" }];
+    vi.mocked(githead.getAmendPreview).mockImplementation(async ({ mode = stagedFiles.length > 0 ? "staged-edit" : "message-only" }) => {
+      const blockingReasons = mode !== "message-only" && stagedFiles.length === 0 ? [blocked] : [];
+      const recoveryPoints = stagedFiles.length > 0 ? [] : [recoveryPoint(completed().recoveryRef!)];
+      return { outcome: blockingReasons.length > 0 ? "blocked" : "ready", message: blockingReasons.join(" "), preview: preview({ mode, stagedFiles, blockingReasons, recoveryPoints }) };
+    });
+    renderDialog({ onRun: vi.fn(async () => { stagedFiles = []; return completed(); }) });
+    await waitFor(() => expect(screen.getByRole<HTMLInputElement>("radio", { name: /edit message/ }).checked).toBe(true));
+    await user.click(screen.getByRole("button", { name: "Amend last commit" }));
+
+    expect(await screen.findByRole("button", { name: "Restore…" })).toBeTruthy();
+    expect(screen.getByText("The last commit was amended. No push was started.")).toBeTruthy();
+    expect(screen.queryByText(blocked)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("does not report a failed recovery lookup as a failed amend", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getAmendPreview).mockResolvedValue({ outcome: "ready", message: "", preview: preview() });
+    renderDialog({ onRun: vi.fn(async () => {
+      vi.mocked(githead.getAmendPreview).mockRejectedValue(new Error("Unable to load the amend preview."));
+      return completed();
+    }) });
+    fireEvent.change(await screen.findByLabelText("Commit message"), { target: { value: "changed" } });
+    await user.click(screen.getByRole("button", { name: "Amend last commit" }));
+
+    expect(await screen.findByText(/could not load the recovery point/)).toBeTruthy();
+    expect(screen.getByText("The last commit was amended. No push was started.")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("requires explicit confirmation before a soft recovery restore", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getAmendPreview).mockResolvedValue({
       outcome: "ready",
       message: "Review and confirm the amend.",
       preview: preview({
-        recoveryPoints: [{
-          ref: "refs/githead/amend-recovery/1234567890123-11111111-1111-4111-8111-111111111111",
-          oid: "c".repeat(40),
-          shortOid: "ccccccc",
-          subject: "Old commit",
-          commitDate: "2026-08-08T00:00:00Z",
-          restoreToken: "restore-token"
-        }]
+        recoveryPoints: [recoveryPoint("refs/githead/amend-recovery/1234567890123-11111111-1111-4111-8111-111111111111")]
       })
     });
     const onRestore = vi.fn().mockResolvedValue({
@@ -139,6 +190,7 @@ function renderDialog(overrides: Partial<Parameters<typeof AmendDialog>[0]> = {}
     repoPath={repoPath}
     source="history"
     busy={false}
+    blocked={false}
     returnFocusRef={createRef<HTMLElement>()}
     onOpenChange={vi.fn()}
     onRun={vi.fn().mockResolvedValue(null)}
@@ -172,6 +224,10 @@ function preview(overrides: Partial<GitAmendPreview> = {}): GitAmendPreview {
     recoveryPoints: [],
     ...overrides
   };
+}
+
+function recoveryPoint(ref: string): GitAmendPreview["recoveryPoints"][number] {
+  return { ref, oid: "c".repeat(40), shortOid: "ccccccc", subject: "Old commit", commitDate: "2026-08-08T00:00:00Z", restoreToken: "restore-token" };
 }
 
 function completed(): GitAmendResult {

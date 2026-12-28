@@ -51,12 +51,12 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
       const service = new GitOperationRecoveryService(new NodeProcessRunner());
       const conflicted = await service.detect(repoPath);
       const blocked = await service.runAction({ repoPath, expectedKind: "merge", expectedStateId: conflicted!.stateId, action: "continue" });
-      expect(blocked).toMatchObject({ outcome: "failed", state: { kind: "merge", hasConflicts: true } });
+      expect(blocked).toMatchObject({ outcome: "failed", state: { kind: "merge", phase: "conflicts" } });
 
       await fs.writeFile(path.join(repoPath, "conflict.txt"), "resolved\n");
       await run(["-C", repoPath, "add", "conflict.txt"]);
       const resolved = await service.detect(repoPath);
-      expect(resolved).toMatchObject({ phase: "ready-to-continue", hasConflicts: false });
+      expect(resolved).toMatchObject({ phase: "ready-to-continue" });
       const continued = await service.runAction({ repoPath, expectedKind: "merge", expectedStateId: resolved!.stateId, action: "continue" });
       expect(continued).toMatchObject({ exitCode: 0, outcome: "completed", state: null });
     });
@@ -88,7 +88,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         expectedWorkingHash: conflict.workingHash!,
         resolvedText: conflict.workingText!
       });
-      expect(unresolved).toMatchObject({ outcome: "failed", state: { hasConflicts: true } });
+      expect(unresolved).toMatchObject({ outcome: "failed", state: { phase: "conflicts" } });
       expect(unresolved.stderr).toContain("conflict marker");
 
       const saved = await service.saveConflict({
@@ -100,7 +100,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         resolvedText: "main and topic\n"
       });
 
-      expect(saved).toMatchObject({ exitCode: 0, outcome: "staged", state: { phase: "ready-to-continue", hasConflicts: false } });
+      expect(saved).toMatchObject({ exitCode: 0, outcome: "staged", state: { phase: "ready-to-continue" } });
       await expect(fs.readFile(path.join(repoPath, "conflict.txt"), "utf8")).resolves.toBe("main and topic\n");
       expect((await run(["-C", repoPath, "diff", "--name-only", "--diff-filter=U"])).stdout).toBe("");
     });
@@ -127,7 +127,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         resolvedText: "stale editor result\n"
       });
 
-      expect(saved).toMatchObject({ outcome: "stale", state: { kind: "merge", hasConflicts: true } });
+      expect(saved).toMatchObject({ outcome: "stale", state: { kind: "merge", phase: "conflicts" } });
       expect(saved.stderr).toContain("working file changed");
       await expect(fs.readFile(path.join(repoPath, "conflict.txt"), "utf8")).resolves.toBe("newer external edit\n");
     });
@@ -167,6 +167,126 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
     })
   );
 
+  it("saves a resolution that keeps a long heading underline, but not one with a leftover marker", async () => {
+    await withConflict("merge", async ({ repoPath }) => {
+      const service = new GitOperationRecoveryService(new NodeProcessRunner());
+      const state = await service.detect(repoPath);
+      const request = { repoPath, path: "conflict.txt", expectedKind: "merge" as const, expectedStateId: state!.stateId };
+      const { workingHash } = await service.readConflict(request);
+      const save = (resolvedText: string) => service.saveConflict({ ...request, expectedWorkingHash: workingHash!, resolvedText });
+
+      expect(await save("Installation\n============\nmain\n>>>>>>> topic\n")).toMatchObject({ outcome: "failed" });
+      const saved = await save("Installation\n============\nmain and topic\n");
+      expect(saved.outcome, saved.stderr).toBe("staged");
+    });
+  });
+
+  it.each([
+    ["an untracked file", async (repoPath: string) => fs.writeFile(path.join(repoPath, "notes.txt"), "notes\n")],
+    ["an unstaged edit", async (repoPath: string) => fs.writeFile(path.join(repoPath, "conflict.txt"), "unstaged\n")]
+  ])("offers to keep an empty cherry-pick when the only change is %s", async (_name, change) => {
+    await withConflict("merge", async ({ repoPath, run }) => {
+      await run(["-C", repoPath, "merge", "--abort"]);
+      expect((await run(["-C", repoPath, "cherry-pick", "HEAD"], true)).exitCode).not.toBe(0);
+      await change(repoPath);
+
+      const service = new GitOperationRecoveryService(new NodeProcessRunner());
+      const state = await service.detect(repoPath);
+      expect(state).toMatchObject({
+        kind: "cherry-pick",
+        phase: "empty-commit",
+        actions: { continue: { enabled: false }, "keep-empty": { enabled: true } }
+      });
+      const kept = await service.runAction({ repoPath, expectedKind: "cherry-pick", expectedStateId: state!.stateId, action: "keep-empty" });
+      expect(kept).toMatchObject({ exitCode: 0, outcome: "completed", state: null });
+    });
+  });
+
+  describe("git am", () => {
+    /** Starts a series of two patches. The first one does not apply to `conflict.txt`. */
+    const withPatchSeries = (threeWay: boolean, callback: (fixture: ConflictFixture & { service: GitOperationRecoveryService }) => Promise<void>) =>
+      withConflict("merge", async ({ repoPath, run }) => {
+        await run(["-C", repoPath, "merge", "--abort"]);
+        await run(["-C", repoPath, "switch", "topic"]);
+        await fs.writeFile(path.join(repoPath, "second.txt"), "second\n");
+        await run(["-C", repoPath, "add", "second.txt"]);
+        await run(["-C", repoPath, "commit", "-m", "second"]);
+        const patches = path.join(repoPath, ".git", "patches");
+        await run(["-C", repoPath, "format-patch", "-2", "-o", patches]);
+        await run(["-C", repoPath, "switch", "main"]);
+        const files = (await fs.readdir(patches)).sort().map((name) => path.join(patches, name));
+        expect((await run(["-C", repoPath, "am", ...(threeWay ? ["-3"] : []), ...files], true)).exitCode).not.toBe(0);
+        await callback({ repoPath, run, service: new GitOperationRecoveryService(new NodeProcessRunner()) });
+      });
+    const act = async (service: GitOperationRecoveryService, repoPath: string, action: "continue" | "skip" | "abort") => {
+      const state = await service.detect(repoPath);
+      return service.runAction({ repoPath, expectedKind: "am", expectedStateId: state!.stateId, action });
+    };
+
+    it("is not reported as a rebase, and continues after the conflict is resolved", async () => {
+      await withPatchSeries(true, async ({ repoPath, run, service }) => {
+        const state = await service.detect(repoPath);
+        expect(state).toMatchObject({
+          kind: "am",
+          backend: null,
+          phase: "conflicts",
+          originalBranch: "main",
+          conflictedPaths: ["conflict.txt"],
+          sequence: { current: 1, total: 2 },
+          actions: { "keep-empty": { supported: false } }
+        });
+        expect(state!.summary).toBe("Patch series (git am) paused with 1 unresolved conflict. Patch 1 of 2. Resolve and stage the files before continuing.");
+
+        await fs.writeFile(path.join(repoPath, "conflict.txt"), "resolved\n");
+        await run(["-C", repoPath, "add", "conflict.txt"]);
+        expect(await service.detect(repoPath)).toMatchObject({ kind: "am", phase: "ready-to-continue" });
+        expect(await act(service, repoPath, "continue")).toMatchObject({ exitCode: 0, outcome: "completed", state: null });
+        expect((await run(["-C", repoPath, "log", "-2", "--format=%s"])).stdout).toBe("second\ntopic\n");
+      });
+    });
+
+    it("does not offer Continue when the patch did not apply, but can skip it", async () => {
+      await withPatchSeries(false, async ({ repoPath, run, service }) => {
+        await fs.writeFile(path.join(repoPath, "notes.txt"), "untracked\n");
+        expect(await service.detect(repoPath)).toMatchObject({
+          kind: "am",
+          phase: "nothing-staged",
+          actions: { continue: { enabled: false, disabledReason: expect.stringContaining("Nothing is staged") }, skip: { enabled: true } }
+        });
+        expect(await act(service, repoPath, "skip")).toMatchObject({ exitCode: 0, outcome: "completed", state: null });
+        expect((await run(["-C", repoPath, "log", "-1", "--format=%s"])).stdout).toBe("second\n");
+      });
+    });
+
+    it("aborts and restores the branch", async () => {
+      await withPatchSeries(true, async ({ repoPath, run, service }) => {
+        expect(await act(service, repoPath, "abort")).toMatchObject({ exitCode: 0, outcome: "completed", state: null });
+        expect((await run(["-C", repoPath, "log", "-1", "--format=%s"])).stdout).toBe("main\n");
+        expect((await run(["-C", repoPath, "status", "--porcelain"])).stdout).toBe("");
+      });
+    });
+  });
+
+  it("does not report an operation as finished when the repository cannot be read afterwards", async () => {
+    await withConflict("merge", async ({ repoPath }) => {
+      const delegate = new NodeProcessRunner();
+      let aborted = false;
+      const service = new GitOperationRecoveryService({
+        run: async (command, args, options) => {
+          if (aborted && args.includes("--git-path")) return { exitCode: 128, stdout: "", stderr: "fatal: unreadable" };
+          const result = await delegate.run(command, args, options);
+          aborted ||= args.at(-1) === "--abort";
+          return result;
+        }
+      });
+      const state = await service.detect(repoPath);
+      const result = await service.runAction({ repoPath, expectedKind: "merge", expectedStateId: state!.stateId, action: "abort" });
+
+      expect(result).toMatchObject({ outcome: "failed", state: null, stderr: expect.stringContaining("may still be active") });
+      expect(result.exitCode).not.toBe(0);
+    });
+  });
+
   it("rejects a stale action after conflict-resolution state changes", async () => {
     await withConflict("merge", async ({ repoPath, run }) => {
       const service = new GitOperationRecoveryService(new NodeProcessRunner());
@@ -203,7 +323,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         exitCode: 1,
         outcome: "active",
         stderr: "simulated abort failure",
-        state: { kind: "merge", hasConflicts: true }
+        state: { kind: "merge", phase: "conflicts" }
       });
     });
   });
@@ -244,7 +364,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
       expect(result.outcome).not.toBe("completed");
       await expect(new GitOperationRecoveryService(delegate).detect(repoPath)).resolves.toMatchObject({
         kind: "merge",
-        hasConflicts: true
+        phase: "conflicts"
       });
     });
   });

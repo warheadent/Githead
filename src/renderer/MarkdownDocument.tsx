@@ -9,6 +9,21 @@ import { useMarkdownFind } from "./useMarkdownFind";
 import { scrollToMarkdownHeading, type MarkdownHeading } from "./markdownTransforms";
 import { MotionCollapse } from "./motion";
 
+/** One opened document. Everything that describes only this document lives here, so that Back restores it. */
+interface DocumentEntry {
+  id: number;
+  path: string;
+  fragment: string;
+  scroll: number;
+  sourceMode: boolean;
+  sourceLine: number;
+  notice: string;
+}
+
+function createEntry(id: number, path: string, fragment = "", scroll = 0): DocumentEntry {
+  return { id, path, fragment, scroll, sourceMode: false, sourceLine: 1, notice: "" };
+}
+
 export function MarkdownDocument({ text, repoPath, path, source, diff, refreshing = false, error = "", readingPosition, revision = 0 }: {
   text: string;
   repoPath: string;
@@ -30,25 +45,27 @@ export function MarkdownDocument({ text, repoPath, path, source, diff, refreshin
   const [findOpen, setFindOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [split, setSplit] = useState(false);
-  const [sourceMode, setSourceMode] = useState(false);
-  const [sourceLine, setSourceLine] = useState(1);
-  const [notice, setNotice] = useState("");
-  const [history, setHistory] = useState([{ path, fragment: "", scroll: readingPosition?.scrollTop ?? 0 }]);
+  const [history, setHistory] = useState(() => [createEntry(0, path, "", readingPosition?.scrollTop ?? 0)]);
   const current = history[history.length - 1]!;
+  const { sourceMode, sourceLine, notice } = current;
+  const updateCurrent = useCallback((patch: Partial<Pick<DocumentEntry, "sourceMode" | "sourceLine" | "notice">>) => {
+    setHistory((entries) => [...entries.slice(0, -1), { ...entries[entries.length - 1]!, ...patch }]);
+  }, []);
   const [loaded, setLoaded] = useState<{ path: string; text?: string; error?: string } | null>(null);
   const sourceKind = source.kind;
   const hash = source.kind === "commit" ? source.hash : "";
   const navigate = useCallback((nextPath: string, fragment: string) => {
     if (!isMarkdownPath(nextPath)) {
-      setNotice("Only Markdown documents can be opened in this preview.");
+      updateCurrent({ notice: "Only Markdown documents can be opened in this preview." });
       return;
     }
-    setNotice("");
     setHeadings([]);
-    setSourceLine(1);
     const position = scroll.current?.scrollTop ?? 0;
-    setHistory((entries) => [...entries.slice(0, -1), { ...entries[entries.length - 1]!, fragment: "", scroll: position }, { path: nextPath, fragment, scroll: 0 }]);
-  }, [current.path]);
+    setHistory((entries) => {
+      const leaving = entries[entries.length - 1]!;
+      return [...entries.slice(0, -1), { ...leaving, fragment: "", scroll: position, notice: "" }, createEntry(leaving.id + 1, nextPath, fragment)];
+    });
+  }, [current.path, updateCurrent]);
   useEffect(() => {
     if (current.path === path) { setLoaded(null); return; }
     let active = true;
@@ -60,10 +77,10 @@ export function MarkdownDocument({ text, repoPath, path, source, diff, refreshin
     return () => { active = false; void window.githead.cancelRepositoryRead({ requestId }).catch(() => undefined); };
   }, [current.path, path, repoPath, sourceKind, hash, instanceId, text, revision]);
   const content = current.path === path ? text : loaded?.path === current.path ? loaded.text : undefined;
-  const restoredEntry = useRef<typeof current | null>(null);
+  const restoredEntry = useRef<number | null>(null);
   useEffect(() => {
-    if (content === undefined || restoredEntry.current === current) return;
-    restoredEntry.current = current;
+    if (content === undefined || restoredEntry.current === current.id) return;
+    restoredEntry.current = current.id;
     if (scroll.current && !current.fragment) scroll.current.scrollTop = current.scroll;
   }, [current, content]);
   const find = useMarkdownFind(root, findOpen ? query : "", content);
@@ -98,17 +115,17 @@ export function MarkdownDocument({ text, repoPath, path, source, diff, refreshin
     <div className={`markdown-document-body${split ? " is-split" : ""}`}>
       {split && content !== undefined ? <section className="markdown-source-pane" aria-label="Document comparison">
         <div className="markdown-source-toolbar">
-          {diff && current.path === path ? <Button size="sm" variant={!sourceMode ? "secondary" : "ghost"} aria-pressed={!sourceMode} onClick={() => setSourceMode(false)}>Diff</Button> : null}
-          <Button size="sm" variant={sourceMode || !diff || current.path !== path ? "secondary" : "ghost"} aria-pressed={sourceMode || !diff || current.path !== path} onClick={() => setSourceMode(true)}>Source</Button>
+          {diff && current.path === path ? <Button size="sm" variant={!sourceMode ? "secondary" : "ghost"} aria-pressed={!sourceMode} onClick={() => updateCurrent({ sourceMode: false })}>Diff</Button> : null}
+          <Button size="sm" variant={sourceMode || !diff || current.path !== path ? "secondary" : "ghost"} aria-pressed={sourceMode || !diff || current.path !== path} onClick={() => updateCurrent({ sourceMode: true })}>Source</Button>
           <span>Click preview text to show its source.</span>
         </div>
         {!sourceMode && diff && current.path === path ? <div className="diff-output text">{diff}</div>
-          : <MarkdownSource text={content} line={sourceLine} onLine={setSourceLine} />}
+          : <MarkdownSource text={content} line={sourceLine} onLine={(line) => updateCurrent({ sourceLine: line })} />}
       </section> : null}
       <div ref={scroll} className="markdown-document-scroll" tabIndex={0} aria-label="Rendered Markdown" onScroll={(event) => { if (readingPosition && current.path === path) readingPosition.scrollTop = event.currentTarget.scrollTop; }} onClick={(event) => {
         if (!split || !(event.target instanceof Element) || event.target.closest("a,button,input")) return;
         const line = Number(event.target.closest<HTMLElement>("[data-source-line]")?.dataset.sourceLine);
-        if (line > 0) { setSourceMode(true); setSourceLine(line); }
+        if (line > 0) updateCurrent({ sourceMode: true, sourceLine: line });
       }}>
         {loaded?.path === current.path && loaded.error ? <p role="alert" className="markdown-preview-status bad">{loaded.error}</p> : null}
         {content !== undefined ? <MarkdownPreview key={current.path} text={content} repository={repository} fragment={current.fragment} onHeadings={setHeadings} />

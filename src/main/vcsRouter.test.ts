@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { RepoSyncStatus } from "../shared/types";
 import { REPO_SYNC_STATUS_CONCURRENCY } from "./repoSyncStatus";
@@ -63,6 +66,27 @@ describe("VcsRouter", () => {
 
     await expect(result).resolves.toEqual(repoPaths.map(createStatus));
     expect(maximumActive).toBe(REPO_SYNC_STATUS_CONCURRENCY);
+  });
+
+  it("checks a folder without a repository again, and remembers a detected kind", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "githead-router-"));
+    try {
+      const git = { name: "git" } as unknown as VcsService;
+      const lore = { name: "lore" } as unknown as VcsService;
+      const router = new VcsRouter(git, lore);
+      // A repository on a drive that is not mounted yet.
+      const repoPath = path.join(root, "drive", "repo");
+      await expect(router.serviceForRepo(repoPath)).resolves.toBe(git);
+
+      await fs.mkdir(path.join(repoPath, ".lore"), { recursive: true });
+      await expect(router.serviceForRepo(repoPath)).resolves.toBe(lore);
+
+      // The drive goes away again. The repository is still a Lore repository.
+      await fs.rm(path.join(root, "drive"), { recursive: true });
+      await expect(router.serviceForRepo(repoPath)).resolves.toBe(lore);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("groups recent linked worktrees by their shared Git directory", async () => {

@@ -1262,20 +1262,25 @@ export interface RepoTrustResult {
 export interface GitCommitRequest {
   repoPath: string;
   message: string;
+  /** Repeats an earlier request. The commit is refused if it would no longer use what `commitTargetId` identified. */
+  expectedTargetId?: string;
 }
 
-export type GitCommitAndPushOutcome =
-  | "pushed"
+export type GitCommitBlockedOutcome =
   | "remote-ahead"
   | "diverged"
   | "fetch-failed"
   | "preflight-failed"
   | "commit-failed"
-  | "push-failed";
+  /** Git stopped, and Githead could not tell whether it created the commit. */
+  | "commit-unknown";
 
-export interface GitCommitAndPushResult extends GitOperationResult {
-  outcome: GitCommitAndPushOutcome;
-  commitCreated: boolean;
+export type GitCommitAndPushResult = GitCommitAndPushDetails & (
+  | { outcome: "pushed" | "push-failed"; commitCreated: true }
+  | { outcome: GitCommitBlockedOutcome; commitCreated: false }
+);
+
+interface GitCommitAndPushDetails extends GitOperationResult {
   branchName: string | null;
   ahead: number | null;
   behind: number | null;
@@ -1285,17 +1290,12 @@ export interface GitCommitAndPushResult extends GitOperationResult {
   push?: GitPushResultDetails;
 }
 
-export type GitCommitWithRemoteCheckOutcome =
-  | "committed"
-  | "remote-ahead"
-  | "diverged"
-  | "fetch-failed"
-  | "preflight-failed"
-  | "commit-failed";
+export type GitCommitWithRemoteCheckResult = GitCommitWithRemoteCheckDetails & (
+  | { outcome: "committed"; commitCreated: true }
+  | { outcome: GitCommitBlockedOutcome; commitCreated: false }
+);
 
-export interface GitCommitWithRemoteCheckResult extends GitOperationResult {
-  outcome: GitCommitWithRemoteCheckOutcome;
-  commitCreated: boolean;
+interface GitCommitWithRemoteCheckDetails extends GitOperationResult {
   branchName: string | null;
   ahead: number | null;
   behind: number | null;
@@ -1529,7 +1529,8 @@ export type GitIntegrationExecuteRequest =
 
 export interface GitIntegrationResult extends GitOperationResult {
   kind: GitIntegrationKind;
-  outcome: "completed" | "no-op" | "staged" | "active" | "stale" | "failed";
+  /** "conflicts" means that Git left conflicts in the working tree but no operation to continue or abort. */
+  outcome: "completed" | "no-op" | "staged" | "active" | "conflicts" | "stale" | "failed";
   message: string;
   previousHeadOid: string | null;
   headOid: string | null;
@@ -1684,7 +1685,8 @@ export interface GitPullRecovery {
   newUpstreamOid: string;
   originalHeadOid: string;
   localCommitCount: number;
-  hasWorkingChanges: boolean;
+  /** "unknown" means that Git could not read them, so nothing may be discarded. */
+  workingFiles: "clean" | "changed" | "unknown";
   canReapply: boolean;
   phase: GitPullRecoveryPhase;
 }
@@ -1695,6 +1697,8 @@ export interface GitPullRecoveryRequest {
   repoPath: string;
   branchName: string;
   action: GitPullRecoveryAction;
+  /** The commits on screen when the user chose the action. Without them, the recovery returned last counts as reviewed. */
+  reviewed?: Pick<GitPullRecovery, "newUpstreamOid" | "originalHeadOid">;
 }
 
 export interface GitPullRecoveryResult extends GitOperationResult {
@@ -1703,8 +1707,10 @@ export interface GitPullRecoveryResult extends GitOperationResult {
   recoveryRef: string | null;
 }
 
-export type GitRepositoryOperationKind = "merge" | "rebase" | "cherry-pick" | "revert";
-export type GitRepositoryOperationPhase = "conflicts" | "empty-commit" | "ready-to-continue";
+/** "am" applies a series of patches with `git am`. */
+export type GitRepositoryOperationKind = "merge" | "rebase" | "cherry-pick" | "revert" | "am";
+/** "nothing-staged" is an "am" patch without staged changes, for example because the patch did not apply. */
+export type GitRepositoryOperationPhase = "conflicts" | "empty-commit" | "nothing-staged" | "ready-to-continue";
 export type GitRepositoryOperationAction = "continue" | "skip" | "keep-empty" | "abort";
 
 export interface GitRepositoryOperationActionAvailability {
@@ -1719,7 +1725,6 @@ export interface GitRepositoryOperationState {
   kind: GitRepositoryOperationKind;
   phase: GitRepositoryOperationPhase;
   backend: "merge" | "apply" | null;
-  hasConflicts: boolean;
   conflictedPaths: string[];
   sequence: {
     current: number;
@@ -2665,6 +2670,16 @@ export interface GitOperationResult {
   stdout: string;
   stderr: string;
   errorKind?: GitOperationErrorKind;
+  /**
+   * Set when `git commit` was stopped or failed late. "created" means that HEAD holds the new commit, and `exitCode`
+   * is 0. "unknown" means that Githead could not tell whether the commit exists.
+   */
+  interruptedCommit?: "created" | "unknown";
+  /**
+   * Identifies the branch, HEAD and staged files of a commit that failed because the author is unknown, so that the
+   * request can be repeated safely with `expectedTargetId`.
+   */
+  commitTargetId?: string;
   /** Set when a commit went ahead although its remote could not be checked. */
   remoteCheckWarning?: string;
 }

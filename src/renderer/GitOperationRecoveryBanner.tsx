@@ -7,7 +7,10 @@ import { MotionCollapse } from "./motion";
 
 export interface GitOperationRecoveryBannerProps {
   state: GitRepositoryOperationState;
+  /** A recovery action itself is running. */
   busy: boolean;
+  /** Any operation is running, so a recovery action cannot start. */
+  blocked: boolean;
   cancellable: boolean;
   error: string;
   onAction(action: GitRepositoryOperationAction): void;
@@ -23,6 +26,7 @@ export interface GitOperationRecoveryBannerProps {
 export function GitOperationRecoveryBanner({
   state,
   busy,
+  blocked,
   cancellable,
   error,
   onAction,
@@ -39,7 +43,7 @@ export function GitOperationRecoveryBanner({
   const kindLabel = operationKindName.toLowerCase();
   const emptyCommit = state.phase === "empty-commit";
   const nextConflict = emptyCommit ? undefined : state.conflictedPaths[0];
-  const readyToContinue = !state.hasConflicts && state.actions.continue.enabled;
+  const readyToContinue = state.phase !== "conflicts" && state.actions.continue.enabled;
 
   useEffect(() => {
     setConfirmationAction(null);
@@ -80,7 +84,7 @@ export function GitOperationRecoveryBanner({
 
   // An empty commit makes Skip one of the two answers, so it moves next to Keep.
   const skipButton = state.actions.skip.supported ? (
-    <Button type="button" size="sm" variant={emptyCommit ? "outline" : "ghost"} disabled={busy || !state.actions.skip.enabled} onClick={() => requestAction("skip")}>
+    <Button type="button" size="sm" variant={emptyCommit ? "outline" : "ghost"} disabled={blocked || !state.actions.skip.enabled} onClick={() => requestAction("skip")}>
       Skip commit…
     </Button>
   ) : null;
@@ -100,7 +104,7 @@ export function GitOperationRecoveryBanner({
             <div className="operation-popout-header">
               {icon}
               <h3 className="operation-popout-title">{title}</h3>
-              {state.sequence ? <span className="operation-popout-sequence">Commit {state.sequence.current} of {state.sequence.total}</span> : null}
+              {state.sequence ? <span className="operation-popout-sequence">{state.kind === "am" ? "Patch" : "Commit"} {state.sequence.current} of {state.sequence.total}</span> : null}
               <TooltipButton ref={toggleRef} type="button" size="icon-xs" variant="ghost" tooltip="Collapse" aria-label="Collapse" aria-expanded onClick={() => toggleCollapsed(true)}>
                 <ChevronDown />
               </TooltipButton>
@@ -114,7 +118,7 @@ export function GitOperationRecoveryBanner({
               </MotionCollapse>
             </div>
             <div className="operation-popout-actions" role="group" aria-label={`${operationName} recovery options`}>
-              <Button type="button" size="sm" variant="ghost" disabled={busy || !state.actions.abort.enabled} onClick={() => requestAction("abort")}>
+              <Button type="button" size="sm" variant="ghost" disabled={blocked || !state.actions.abort.enabled} onClick={() => requestAction("abort")}>
                 Abort {kindLabel}…
               </Button>
               {emptyCommit ? null : skipButton}
@@ -124,14 +128,14 @@ export function GitOperationRecoveryBanner({
               ) : null}
               {emptyCommit ? skipButton : null}
               {emptyCommit && state.actions["keep-empty"].supported ? (
-                <Button type="button" size="sm" variant="outline" disabled={busy || !state.actions["keep-empty"].enabled} onClick={() => requestAction("keep-empty")}>
+                <Button type="button" size="sm" variant="outline" disabled={blocked || !state.actions["keep-empty"].enabled} onClick={() => requestAction("keep-empty")}>
                   Keep empty commit…
                 </Button>
               ) : null}
               {/* The last button is always the next step: resolve a conflict, then continue. */}
               {nextConflict !== undefined ? (
                 <>
-                  <Button type="button" size="sm" variant="outline" title={nextConflict} disabled={busy} onClick={() => onOpenConflictFile(nextConflict)}>
+                  <Button type="button" size="sm" variant="outline" title={nextConflict} disabled={blocked} onClick={() => onOpenConflictFile(nextConflict)}>
                     Open file
                   </Button>
                   <Button type="button" size="sm" title={nextConflict} disabled={busy} onClick={() => onOpenConflict(nextConflict)}>
@@ -139,7 +143,7 @@ export function GitOperationRecoveryBanner({
                   </Button>
                 </>
               ) : emptyCommit ? null : (
-                <Button type="button" size="sm" disabled={busy || !state.actions.continue.enabled} onClick={() => requestAction("continue")}>
+                <Button type="button" size="sm" disabled={blocked || !state.actions.continue.enabled} onClick={() => requestAction("continue")}>
                   Continue {kindLabel}
                 </Button>
               )}
@@ -148,7 +152,7 @@ export function GitOperationRecoveryBanner({
         )}
       </section>
 
-      <Dialog open={confirmationAction !== null} onOpenChange={(open) => { if (!open && !busy) setConfirmationAction(null); }}>
+      <Dialog open={confirmationAction !== null} onOpenChange={(open) => { if (!open) setConfirmationAction(null); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{confirmationAction === "abort"
@@ -165,11 +169,11 @@ export function GitOperationRecoveryBanner({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => setConfirmationAction(null)}>Go back</Button>
+            <Button type="button" variant="outline" onClick={() => setConfirmationAction(null)}>Go back</Button>
             <Button
               type="button"
               variant={confirmationAction === "keep-empty" ? "default" : "destructive"}
-              disabled={busy || confirmationAction === null}
+              disabled={blocked || confirmationAction === null}
               onClick={() => {
                 if (!confirmationAction) return;
                 const action = confirmationAction;
@@ -206,6 +210,7 @@ function NextStep({ state, nextConflict, readyToContinue }: {
 
 function formatPillStatus(state: GitRepositoryOperationState, readyToContinue: boolean): string {
   if (state.phase === "empty-commit") return "Empty commit";
+  if (state.phase === "nothing-staged") return "Nothing staged";
   if (readyToContinue) return "Ready";
   const count = state.conflictedPaths.length;
   return `${count} ${count === 1 ? "conflict" : "conflicts"}`;
@@ -222,11 +227,13 @@ function formatOperationTitle(state: GitRepositoryOperationState): string {
     case "rebase": return branch ? `Rebasing ${branch}` : "Rebasing";
     case "cherry-pick": return branch ? `Cherry-picking onto ${branch}` : "Cherry-picking";
     case "revert": return branch ? `Reverting on ${branch}` : "Reverting";
+    case "am": return branch ? `Applying patches to ${branch}` : "Applying patches";
   }
 }
 
 function formatOperationKindName(kind: GitRepositoryOperationState["kind"]): string {
   if (kind === "cherry-pick") return "Cherry-pick";
+  if (kind === "am") return "Patch series";
   return `${kind[0]?.toUpperCase() ?? ""}${kind.slice(1)}`;
 }
 

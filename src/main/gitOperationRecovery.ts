@@ -17,6 +17,7 @@ import type { ProcessResult, ProcessRunOptions, ProcessRunner } from "./processR
 import { completeStatusRecords, GIT_STATUS_OUTPUT_OPTIONS } from "./gitStatusOutput";
 import { LOCAL_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 import { containsGitConflictMarkers } from "../shared/conflictMarkers";
+import { gitOperationName } from "../shared/gitOperationName";
 
 const METADATA_FILE_LIMIT = 1024 * 1024;
 const CONFLICT_TEXT_LIMIT = 1024 * 1024;
@@ -41,8 +42,17 @@ interface MetadataFile {
 interface ParsedStatus {
   currentBranch: string | null;
   conflictedPaths: string[];
+  /** Whether a tracked file differs from HEAD or the index. Continuing or aborting leaves untracked files alone. */
   hasChanges: boolean;
+  /** Whether the index differs from HEAD, so that a commit would not be empty. */
+  hasStagedChanges: boolean;
 }
+
+/** "unreadable" is not proof that no operation is active. */
+type OperationInspection =
+  | { status: "none" }
+  | { status: "unreadable" }
+  | { status: "active"; state: GitRepositoryOperationState };
 
 interface DetectedOperation {
   kind: GitRepositoryOperationKind;
@@ -64,15 +74,20 @@ export class GitOperationRecoveryService {
   }
 
   async detect(repoPath: string, porcelainStatus?: string): Promise<GitRepositoryOperationState | null> {
+    const inspection = await this.inspect(repoPath, porcelainStatus);
+    return inspection.status === "active" ? inspection.state : null;
+  }
+
+  private async inspect(repoPath: string, porcelainStatus?: string): Promise<OperationInspection> {
     const layout = await this.readLayout(repoPath);
-    if (!layout) return null;
+    if (!layout) return { status: "unreadable" };
 
     // Check the operation files first: status runs clean filters (such as
     // Git LFS) on every modified file, so skip it when nothing is in progress.
     const operation = await detectOperation(layout);
-    if (!operation) return null;
+    if (!operation) return { status: "none" };
     const status = porcelainStatus ?? await this.readStatus(repoPath);
-    if (status === null) return null;
+    if (status === null) return { status: "unreadable" };
     const parsedStatus = parseOperationStatus(status);
     if (operation.sequencerHeadOid && operation.sequencerRemaining) {
       const completed = await this.runGit(repoPath, ["rev-list", "--count", `${operation.sequencerHeadOid}..HEAD`]);
@@ -85,12 +100,14 @@ export class GitOperationRecoveryService {
       }
     }
 
-    const hasConflicts = parsedStatus.conflictedPaths.length > 0;
-    const phase: GitRepositoryOperationState["phase"] = hasConflicts
+    // Git continues with what is staged, so unstaged and untracked files do not make a commit ready.
+    const phase: GitRepositoryOperationState["phase"] = parsedStatus.conflictedPaths.length > 0
       ? "conflicts"
-      : operation.kind === "cherry-pick" && operation.headMarkerExists && !parsedStatus.hasChanges
+      : operation.kind === "cherry-pick" && operation.headMarkerExists && !parsedStatus.hasStagedChanges
         ? "empty-commit"
-        : "ready-to-continue";
+        : operation.kind === "am" && !parsedStatus.hasStagedChanges
+          ? "nothing-staged"
+          : "ready-to-continue";
     const actions = getOperationActions(operation.kind, phase, parsedStatus.hasChanges);
     const stateId = createHash("sha256")
       .update(operation.kind)
@@ -104,17 +121,19 @@ export class GitOperationRecoveryService {
       .slice(0, 24);
 
     return {
-      stateId,
-      kind: operation.kind,
-      phase,
-      backend: operation.backend,
-      hasConflicts,
-      conflictedPaths: parsedStatus.conflictedPaths,
-      sequence: operation.sequence,
-      originalBranch: operation.originalBranch ?? (operation.kind === "rebase" ? null : parsedStatus.currentBranch),
-      currentBranch: parsedStatus.currentBranch,
-      actions,
-      summary: formatOperationSummary(operation.kind, phase, parsedStatus.conflictedPaths.length, operation.sequence)
+      status: "active",
+      state: {
+        stateId,
+        kind: operation.kind,
+        phase,
+        backend: operation.backend,
+        conflictedPaths: parsedStatus.conflictedPaths,
+        sequence: operation.sequence,
+        originalBranch: operation.originalBranch ?? (operation.kind === "rebase" ? null : parsedStatus.currentBranch),
+        currentBranch: parsedStatus.currentBranch,
+        actions,
+        summary: formatOperationSummary(operation.kind, phase, parsedStatus.conflictedPaths.length, operation.sequence)
+      }
     };
   }
 
@@ -158,8 +177,13 @@ export class GitOperationRecoveryService {
     const result = request.action === "keep-empty"
       ? await this.keepEmptyCherryPick(request.repoPath)
       : await this.runGit(request.repoPath, command!, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
-    const next = await this.detect(request.repoPath);
+    const inspection = await this.inspect(request.repoPath);
+    const next = inspection.status === "active" ? inspection.state : null;
     const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
+    if (inspection.status === "unreadable") {
+      const unreadable = "Githead could not read the repository afterwards, so the operation may still be active. Refresh before you try again.";
+      return operationResult(request.repoPath, result.exitCode || -1, result.stdout, [stderr.trim(), unreadable].filter(Boolean).join("\n"), "failed", null);
+    }
     if (result.exitCode === 0 && next === null) {
       return operationResult(request.repoPath, result.exitCode, result.stdout, stderr, "completed", null);
     }
@@ -518,6 +542,8 @@ export function getOperationActions(
     ? "Resolve every conflict and stage each resolved file before continuing."
     : phase === "empty-commit"
       ? "Choose whether to skip this commit or keep it as an empty commit."
+    : phase === "nothing-staged"
+      ? "Nothing is staged for this patch. Stage its changes before continuing, or skip the patch."
     : null;
   return {
     continue: actionAvailability(true, phase === "ready-to-continue", continueDisabledReason, false),
@@ -536,13 +562,19 @@ export function parseOperationStatus(status: string): ParsedStatus {
   const conflictedPaths: string[] = [];
   let currentBranch: string | null = null;
   let hasChanges = false;
-  for (const record of records) {
+  let hasStagedChanges = false;
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index]!;
     if (record.startsWith("# branch.head ")) {
       const branch = record.slice("# branch.head ".length).trim();
       currentBranch = branch && branch !== "(detached)" ? branch : null;
       continue;
     }
-    if (!record.startsWith("# ")) hasChanges = true;
+    if (!/^[12u] /.test(record)) continue;
+    // The original path of a rename is a record of its own.
+    if (record.startsWith("2 ")) index += 1;
+    hasChanges = true;
+    if (record[2] !== ".") hasStagedChanges = true;
     if (!record.startsWith("u ")) continue;
     const pathValue = record.split(" ").slice(10).join(" ");
     if (pathValue) conflictedPaths.push(pathValue);
@@ -550,13 +582,18 @@ export function parseOperationStatus(status: string): ParsedStatus {
   return {
     currentBranch,
     conflictedPaths: [...new Set(conflictedPaths)],
-    hasChanges
+    hasChanges,
+    hasStagedChanges
   };
 }
 
 async function detectOperation(layout: GitOperationLayout): Promise<DetectedOperation | null> {
   if (await isDirectory(layout.rebaseMerge)) return detectRebase(layout.rebaseMerge, "merge");
-  if (await isDirectory(layout.rebaseApply)) return detectRebase(layout.rebaseApply, "apply");
+  if (await isDirectory(layout.rebaseApply)) {
+    // `git am` and the apply backend of `git rebase` share this folder. Only `git am` writes the "applying" file.
+    const applying = await readMetadataFile(path.join(layout.rebaseApply, "applying"));
+    return applying.exists ? detectAm(layout.rebaseApply) : detectRebase(layout.rebaseApply, "apply");
+  }
 
   const [cherryPickHead, revertHead, sequencerTodo] = await Promise.all([
     readMetadataFile(layout.cherryPickHead),
@@ -601,6 +638,19 @@ async function detectRebase(directory: string, backend: "merge" | "apply"): Prom
     originalBranch: parseBranchRef(headName.text),
     sequence: parseSequence(current.text, total.text),
     metadataSignatures: [headName, current, total, origHead, stoppedSha, todo, done].map((file) => file.signature)
+  };
+}
+
+async function detectAm(directory: string): Promise<DetectedOperation> {
+  const [current, total, abortSafety] = await Promise.all(
+    ["next", "last", "abort-safety"].map((name) => readMetadataFile(path.join(directory, name)))
+  ) as [MetadataFile, MetadataFile, MetadataFile];
+  return {
+    kind: "am",
+    backend: null,
+    originalBranch: null,
+    sequence: parseSequence(current.text, total.text),
+    metadataSignatures: [current, total, abortSafety].map((file) => file.signature)
   };
 }
 
@@ -669,19 +719,22 @@ function formatOperationSummary(
   sequence: GitRepositoryOperationState["sequence"]
 ): string {
   const name = formatOperationName(kind);
-  const progress = sequence ? ` Commit ${sequence.current} of ${sequence.total}.` : "";
+  const progress = sequence ? ` ${kind === "am" ? "Patch" : "Commit"} ${sequence.current} of ${sequence.total}.` : "";
   if (phase === "conflicts") {
     return `${name} paused with ${conflictCount} unresolved ${conflictCount === 1 ? "conflict" : "conflicts"}.${progress} Resolve and stage the files before continuing.`;
   }
   if (phase === "empty-commit") {
     return `${name} paused because the selected changes already exist.${progress} Skip the commit, keep an empty commit, or abort.`;
   }
+  if (phase === "nothing-staged") {
+    return `${name} paused with nothing staged for the current patch.${progress} Stage its changes, skip the patch, or abort.`;
+  }
   return `${name} is paused and ready to continue.${progress}`;
 }
 
 export function formatOperationName(kind: GitRepositoryOperationKind): string {
-  if (kind === "cherry-pick") return "Cherry-pick";
-  return `${kind[0]?.toUpperCase() ?? ""}${kind.slice(1)}`;
+  const name = gitOperationName(kind);
+  return `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`;
 }
 
 async function isDirectory(filePath: string): Promise<boolean> {

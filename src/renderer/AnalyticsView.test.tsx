@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { DEFAULT_ANALYTICS_EXCLUDED_PATHS } from "../shared/analyticsPathFilter";
 import type { AnalyticsRange, GitHubWorkflowAnalytics, RepositoryAnalytics } from "../shared/types";
 import { emitRepoChanged, githead, repoPath } from "./AppTestHarness";
 import { AnalyticsView, daysInWindow, findDurationDrop, mailmapEntries, type AnalyticsViewProps } from "./AnalyticsView";
@@ -361,6 +362,37 @@ describe("AnalyticsView", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(githead.saveRepositoryAnalyticsSettings).toHaveBeenCalledWith({ repoPath, excludedPaths: ["Plugins/", "!Plugins/Game/"] });
     await waitFor(() => expect(githead.getRepositoryAnalytics).toHaveBeenCalledTimes(2));
+  });
+
+  it("cannot save excluded paths that were not read until the defaults replace them", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepositoryAnalytics).mockResolvedValue(analytics());
+    vi.mocked(githead.getRepositoryAnalyticsSettings).mockRejectedValue(new Error("The settings are locked."));
+    renderView();
+    await screen.findByRole("heading", { name: "Commit activity" });
+    await user.click(screen.getByRole("button", { name: "Edit excluded paths" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("The settings are locked.");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Restore defaults" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(githead.saveRepositoryAnalyticsSettings).toHaveBeenCalledWith({ repoPath, excludedPaths: [...DEFAULT_ANALYTICS_EXCLUDED_PATHS] });
+  });
+
+  it("loads the other vendored paths choice after a refresh failed", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepositoryAnalytics).mockImplementation(async (request) => analytics({ excludePaths: request.excludePaths }));
+    renderView();
+    await screen.findByRole("heading", { name: "Commit activity" });
+    vi.mocked(githead.getRepositoryAnalytics).mockRejectedValueOnce(new Error("Repository is busy"));
+    await user.click(screen.getByRole("button", { name: "Refresh analytics" }));
+    expect(await screen.findByText("Repository is busy")).toBeTruthy();
+    expect(githead.getRepositoryAnalytics).toHaveBeenCalledTimes(2);
+
+    await user.click(screen.getByRole("checkbox", { name: "Exclude vendored paths" }));
+    await waitFor(() => expect(githead.getRepositoryAnalytics).toHaveBeenLastCalledWith(expect.objectContaining({ excludePaths: false })));
+    await waitFor(() => expect(screen.queryByText("Repository is busy")).toBeNull());
+    expect(githead.getRepositoryAnalytics).toHaveBeenCalledTimes(3);
   });
 
   it("offers a retry when analysis fails", async () => {

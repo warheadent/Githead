@@ -181,6 +181,8 @@ export function PersistentWorkspaceTabsContent({
     return () => {
       cancelAnimationFrame(frameId);
       window.clearTimeout(fallbackTimer);
+      // Leaving before the restore ran would replace the saved positions with the unrestored ones.
+      if (!restored) return;
       const candidates = [root, ...root.querySelectorAll<HTMLElement>("[data-workspace-scroll-key], [role][aria-label]")];
       for (const candidate of candidates) {
         const scrollKey = getScrollKey(candidate);

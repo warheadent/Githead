@@ -271,6 +271,8 @@ describe("workingTreeRewriteRepoPath", () => {
     [["-C", "/repo", "merge", "--no-edit", "abc"], "/repo"],
     [["-C", "/repo", "rebase", "abc"], "/repo"],
     [["-C", "/repo", "reset", "--hard", "abc"], "/repo"],
+    [["-C", "/repo", "read-tree", "-m", "-u", "abc", "def"], "/repo"],
+    [["-C", "/repo", "read-tree", "HEAD"], null],
     [["-C", "/repo", "restore", "--worktree", "--pathspec-from-file=-"], "/repo"],
     [["-C", "/repo", "stash", "pop", "stash@{0}"], "/repo"],
     [["-C", "/repo", "stash", "push", "-m", "x"], "/repo"],

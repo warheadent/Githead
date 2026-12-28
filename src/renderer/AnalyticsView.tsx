@@ -1036,44 +1036,49 @@ function CiSection({ data, failure, renderFailure, onOpenWorkflowRuns }: {
 
 // ---------- Excluded paths ----------
 
+type ExcludedPathsState =
+  | { kind: "loading" }
+  | { kind: "loadFailed"; message: string }
+  | { kind: "editing"; text: string; error: string }
+  | { kind: "saving"; text: string };
+
 function ExcludedPathsDialog({ open, repoPath, onOpenChange, onSaved }: {
   open: boolean;
   repoPath: string;
   onOpenChange: (open: boolean) => void;
   onSaved: () => void;
 }): ReactNode {
-  const [text, setText] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [state, setState] = useState<ExcludedPathsState>({ kind: "loading" });
+  const text = state.kind === "editing" || state.kind === "saving" ? state.text : "";
+  const saving = state.kind === "saving";
+  const error = state.kind === "loadFailed" ? state.message : state.kind === "editing" ? state.error : "";
   const textareaId = "analytics-excluded-paths";
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    setLoading(true);
-    setError("");
+    setState({ kind: "loading" });
     void window.githead.getRepositoryAnalyticsSettings({ repoPath }).then((settings) => {
-      if (!cancelled) setText(settings.excludedPaths.join("\n"));
+      if (!cancelled) setState({ kind: "editing", text: settings.excludedPaths.join("\n"), error: "" });
     }).catch((reason: unknown) => {
-      if (!cancelled) setError(reason instanceof Error ? reason.message : "Unable to read excluded paths.");
-    }).finally(() => {
-      if (!cancelled) setLoading(false);
+      if (!cancelled) setState({ kind: "loadFailed", message: reason instanceof Error ? reason.message : "Unable to read excluded paths." });
     });
     return () => { cancelled = true; };
   }, [open, repoPath]);
 
   const save = async (): Promise<void> => {
-    setSaving(true);
-    setError("");
+    if (state.kind !== "editing") return;
+    const saving: ExcludedPathsState = { kind: "saving", text };
+    // Another repository can start loading before this save ends.
+    const finish = (error: string): void => setState((current) => current === saving ? { kind: "editing", text, error } : current);
+    setState(saving);
     try {
       await window.githead.saveRepositoryAnalyticsSettings({ repoPath, excludedPaths: text.split(/\r?\n/) });
+      finish("");
       onOpenChange(false);
       onSaved();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Unable to save excluded paths.");
-    } finally {
-      setSaving(false);
+      finish(reason instanceof Error ? reason.message : "Unable to save excluded paths.");
     }
   };
 
@@ -1088,7 +1093,7 @@ function ExcludedPathsDialog({ open, repoPath, onOpenChange, onSaved }: {
         </DialogHeader>
         <div className="grid gap-2">
           <Label htmlFor={textareaId}>Patterns, one per line</Label>
-          <Textarea id={textareaId} value={text} disabled={loading || saving} rows={8} spellCheck={false} className="font-mono text-xs" onChange={(event) => setText(event.target.value)} />
+          <Textarea id={textareaId} value={text} disabled={state.kind !== "editing"} rows={8} spellCheck={false} className="font-mono text-xs" onChange={(event) => setState({ kind: "editing", text: event.target.value, error })} />
           <p className="text-xs text-muted-foreground">
             Uses <code>.gitignore</code> style: <code>Plugins/</code> matches that folder at any depth, <code>Content/*/</code> matches each folder inside Content, and <code>!Content/Game/</code> includes a folder again. Later lines win.
           </p>
@@ -1097,10 +1102,10 @@ function ExcludedPathsDialog({ open, repoPath, onOpenChange, onSaved }: {
           </MotionCollapse>
         </div>
         <DialogFooter className="sm:justify-between">
-          <Button type="button" variant="ghost" disabled={loading || saving} onClick={() => setText(DEFAULT_ANALYTICS_EXCLUDED_PATHS.join("\n"))}>Restore defaults</Button>
+          <Button type="button" variant="ghost" disabled={state.kind === "loading" || saving} onClick={() => setState({ kind: "editing", text: DEFAULT_ANALYTICS_EXCLUDED_PATHS.join("\n"), error: state.kind === "editing" ? state.error : "" })}>Restore defaults</Button>
           <div className="flex gap-2">
             <Button type="button" variant="outline" disabled={saving} onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="button" disabled={loading || saving} onClick={() => { void save(); }}>{saving ? "Saving" : "Save"}</Button>
+            <Button type="button" disabled={state.kind !== "editing"} onClick={() => { void save(); }}>{saving ? "Saving" : "Save"}</Button>
           </div>
         </DialogFooter>
       </DialogContent>

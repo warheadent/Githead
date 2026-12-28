@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { GitWorktree, RepositoryGroup, RepositoryRecent } from "../shared/types";
+import { writeJsonFile } from "./jsonSettingsFile";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRecentsV2 {
@@ -151,8 +152,7 @@ export class RepoRecentsService {
 
   private async writeRecents(recents: RepositoryRecent[]): Promise<void> {
     const stored: StoredRecentsV2 = { version: 2, repositories: recents };
-    await fs.mkdir(path.dirname(this.recentsPath), { recursive: true });
-    await fs.writeFile(this.recentsPath, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
+    await writeJsonFile(this.recentsPath, stored);
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {

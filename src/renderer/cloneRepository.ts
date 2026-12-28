@@ -1,5 +1,6 @@
 import type { FormEvent } from "react";
-import type { GitHubCloneRepository, OperationCancelStatus } from "../shared/types";
+import type { GitHubCloneRepository } from "../shared/types";
+import { NO_CANCELLATION, type ActiveRendererOperation, type OperationCancellation } from "./rendererOperation";
 
 export interface CloneDraft {
   source: string;
@@ -16,16 +17,49 @@ export const emptyCloneDraft: CloneDraft = {
   source: "", parentPath: "", directoryName: "", branchName: "", depth: "0", recurseSubmodules: true
 };
 
+export type CloneAccessCheck =
+  | { status: "idle" }
+  | { status: "success"; branches: string[] }
+  | { status: "error"; message: string };
+
+export const UNCHECKED_CLONE: CloneAccessCheck = { status: "idle" };
+
+/** What the clone panel is doing. It checks or clones, never both, and only a running request can be cancelled. */
+export type ClonePanelActivity =
+  | { status: "editing"; check: CloneAccessCheck; error: string }
+  | { status: "checking"; cancellation: OperationCancellation }
+  | { status: "cloning"; check: CloneAccessCheck; cancellation: OperationCancellation };
+
+export function getClonePanelActivity(
+  operation: ActiveRendererOperation | null,
+  check: CloneAccessCheck,
+  error: string
+): ClonePanelActivity {
+  if (operation?.kind === "clone-check") return { status: "checking", cancellation: operation };
+  if (operation?.kind === "clone") return { status: "cloning", check, cancellation: operation };
+  return { status: "editing", check, error };
+}
+
+export function getCloneCheck(clone: ClonePanelActivity): CloneAccessCheck {
+  return clone.status === "checking" ? UNCHECKED_CLONE : clone.check;
+}
+
+export function getCloneBranches(clone: ClonePanelActivity): string[] {
+  const check = getCloneCheck(clone);
+  return check.status === "success" ? check.branches : [];
+}
+
+export function getCloneError(clone: ClonePanelActivity): string {
+  return clone.status === "editing" ? clone.error : "";
+}
+
+export function getCloneCancellation(clone: ClonePanelActivity): OperationCancellation {
+  return clone.status === "editing" ? NO_CANCELLATION : clone.cancellation;
+}
+
 export interface CloneRepositoryControls {
   cloneDraft: CloneDraft;
-  cloneError: string;
-  cloneRunning: boolean;
-  cloneCheckRunning: boolean;
-  cloneCheckStatus: "idle" | "success" | "error";
-  cloneCheckMessage: string;
-  cloneBranches: string[];
-  cancelStatus: OperationCancelStatus;
-  cancelError: string;
+  clone: ClonePanelActivity;
   onCloneDraftChange(draft: CloneDraft): void;
   onCloneSourceChange(draft: CloneDraft): void;
   onChooseCloneParent(): void;

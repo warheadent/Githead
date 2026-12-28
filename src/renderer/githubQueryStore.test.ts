@@ -75,6 +75,25 @@ describe("githubQueryStore", () => {
     expect(store.getSnapshot<string[]>(detail(2)).data).toEqual(["new"]);
   });
 
+  it("leaves the entry alone when no loader is registered", async () => {
+    const store = createGitHubQueryStore({ loaders: {} });
+    await expect(store.ensure(query())).rejects.toThrow("No GitHub loader is registered for issues.");
+    expect(store.getSnapshot(query()).status).toBe("idle");
+  });
+
+  it("returns to the known error when a refresh of failed data is cancelled", async () => {
+    const loader = vi.fn().mockResolvedValueOnce(["old"]).mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(new Promise(() => undefined));
+    const store = createGitHubQueryStore({ loaders: { issues: loader } });
+    await store.ensure(query());
+    await expect(store.refresh(query())).rejects.toThrow("offline");
+    const refresh = expect(store.refresh(query())).rejects.toMatchObject({ name: "AbortError" });
+    expect(store.getSnapshot(query())).toMatchObject({ status: "refreshing", data: ["old"], error: "" });
+
+    store.cancel(query());
+    await refresh;
+    expect(store.getSnapshot(query())).toMatchObject({ status: "error", data: ["old"], error: "offline", isStale: true });
+  });
+
   it("keys repository, resource, and canonical params independently", () => {
     expect(getGitHubQueryKey(query("issues", { page: 1, filter: "open" }))).toBe(getGitHubQueryKey(query("issues", { filter: "open", page: 1 })));
     expect(getGitHubQueryKey(query("issues", { page: 1 }))).not.toBe(getGitHubQueryKey(query("issues", { page: 2 })));

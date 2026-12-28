@@ -1,5 +1,5 @@
 import { AlertTriangle, ArrowDown, CheckCircle2, ChevronDown, CircleAlert, GitMerge, Loader2, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useReducer, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -9,6 +9,7 @@ import type {
   GitIntegrationExecuteRequest,
   GitIntegrationPreview,
   GitIntegrationPreviewRequest,
+  GitIntegrationPreviewResult,
   GitIntegrationRef,
   GitIntegrationResult,
   GitMergeMode,
@@ -26,22 +27,85 @@ export interface GitIntegrationDialogProps {
   remoteBranches: GitRemoteBranch[];
   commit: GitCommitGraphRow | null;
   allowAlreadyContainedCherryPick: boolean;
+  /** The integration itself is running. */
   busy: boolean;
+  /** Any operation is running, so this one cannot start. */
+  blocked: boolean;
   onOpenChange(open: boolean): void;
   onRun(request: GitIntegrationExecuteRequest): Promise<GitIntegrationResult | null>;
 }
 
+type PreviewPhase =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ready"; preview: GitIntegrationPreview }
+  | { kind: "failed"; message: string };
+
+interface ReviewState {
+  phase: PreviewPhase;
+  /** Why the last confirmed operation did not run. It stays while the preview reloads. */
+  rejection: string;
+  /** The preview whose published rewrite the user allowed. Another snapshot needs a new answer. */
+  acknowledgedSnapshotId: string | null;
+  /** Changes to load the preview again for the same selection. */
+  reload: number;
+}
+
+type ReviewEvent =
+  | { type: "closed" }
+  | { type: "previewRequested" }
+  | { type: "previewLoaded"; response: GitIntegrationPreviewResult }
+  | { type: "previewFailed"; message: string }
+  | { type: "previewAbandoned" }
+  | { type: "selectionChanged" }
+  | { type: "refreshSelected" }
+  | { type: "rewriteAcknowledged"; acknowledged: boolean }
+  | { type: "operationStarted" }
+  | { type: "operationRejected"; message: string };
+
+const initialReviewState: ReviewState = { phase: { kind: "idle" }, rejection: "", acknowledgedSnapshotId: null, reload: 0 };
+
+function reduceReview(state: ReviewState, event: ReviewEvent): ReviewState {
+  switch (event.type) {
+    case "closed":
+      return initialReviewState;
+    case "previewRequested":
+      return { ...state, phase: { kind: "loading" } };
+    case "previewLoaded":
+      return {
+        ...state,
+        phase: event.response.preview
+          ? { kind: "ready", preview: event.response.preview }
+          : { kind: "failed", message: event.response.message }
+      };
+    case "previewFailed":
+      return { ...state, phase: { kind: "failed", message: event.message } };
+    case "previewAbandoned":
+      return state.phase.kind === "loading" ? { ...state, phase: { kind: "idle" } } : state;
+    case "selectionChanged":
+      return { ...state, rejection: "", acknowledgedSnapshotId: null };
+    case "refreshSelected":
+      return { ...state, rejection: "", reload: state.reload + 1 };
+    case "rewriteAcknowledged":
+      return {
+        ...state,
+        acknowledgedSnapshotId: event.acknowledged && state.phase.kind === "ready" ? state.phase.preview.snapshotId : null
+      };
+    case "operationStarted":
+      return { ...state, rejection: "" };
+    case "operationRejected":
+      return { ...state, phase: { kind: "loading" }, rejection: event.message, reload: state.reload + 1 };
+  }
+}
+
 export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNode {
-  const { open, kind, repoPath, currentBranch, branches, remoteBranches, commit, allowAlreadyContainedCherryPick, busy, onOpenChange, onRun } = props;
+  const { open, kind, repoPath, currentBranch, branches, remoteBranches, commit, allowAlreadyContainedCherryPick, busy, blocked, onOpenChange, onRun } = props;
   const options = useMemo(() => createRefOptions(branches, remoteBranches, currentBranch), [branches, remoteBranches, currentBranch]);
   const [selectedValue, setSelectedValue] = useState("");
-  const [preview, setPreview] = useState<GitIntegrationPreview | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [review, dispatch] = useReducer(reduceReview, initialReviewState);
   const [mergeMode, setMergeMode] = useState<GitMergeMode>("normal");
   const [noCommit, setNoCommit] = useState(false);
   const [preserveMerges, setPreserveMerges] = useState(false);
-  const [rewriteAcknowledged, setRewriteAcknowledged] = useState(false);
 
   const selectedRef = parseRefValue(selectedValue);
   const previewRequest: GitIntegrationPreviewRequest | null = kind === "cherry-pick"
@@ -53,60 +117,47 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
       } : null
     : selectedRef ? kind === "merge" ? { kind, repoPath, source: selectedRef } : { kind, repoPath, newBase: selectedRef } : null;
 
-  const loadPreview = async (request: GitIntegrationPreviewRequest): Promise<void> => {
-    setLoading(true);
-    setPreview(null);
-    setError("");
-    try {
-      const result = await window.githead.getIntegrationPreview(request);
-      setPreview(result.preview);
-      if (result.outcome === "failed") setError(result.message);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Unable to load the integration preview.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
     if (!open) {
+      dispatch({ type: "closed" });
       setSelectedValue("");
-      setPreview(null);
-      setError("");
       setMergeMode("normal");
       setNoCommit(false);
       setPreserveMerges(false);
-      setRewriteAcknowledged(false);
       return;
     }
     if (kind !== "cherry-pick" && !selectedValue && options[0]) setSelectedValue(options[0].value);
   }, [kind, open, options, selectedValue]);
 
   useEffect(() => {
-    if (!open || !previewRequest) return;
+    if (!open) return;
+    if (!previewRequest) {
+      dispatch({ type: "previewAbandoned" });
+      return;
+    }
     let cancelled = false;
-    setLoading(true);
-    setPreview(null);
-    setError("");
-    void window.githead.getIntegrationPreview(previewRequest).then((result) => {
-      if (cancelled) return;
-      setPreview(result.preview);
-      if (result.outcome === "failed") setError(result.message);
+    dispatch({ type: "previewRequested" });
+    void window.githead.getIntegrationPreview(previewRequest).then((response) => {
+      if (!cancelled) dispatch({ type: "previewLoaded", response });
     }).catch((loadError: unknown) => {
-      if (!cancelled) setError(loadError instanceof Error ? loadError.message : "Unable to load the integration preview.");
-    }).finally(() => {
-      if (!cancelled) setLoading(false);
+      if (cancelled) return;
+      dispatch({ type: "previewFailed", message: loadError instanceof Error ? loadError.message : "Unable to load the integration preview." });
     });
     return () => { cancelled = true; };
-  }, [open, repoPath, kind, selectedValue, commit?.hash, allowAlreadyContainedCherryPick]);
+  }, [open, repoPath, kind, selectedValue, commit?.hash, allowAlreadyContainedCherryPick, review.reload]);
 
-  const blocked = !preview || preview.blockingReasons.length > 0;
+  const { phase, rejection } = review;
+  const loading = phase.kind === "loading";
+  const preview = phase.kind === "ready" ? phase.preview : null;
+  const previewError = phase.kind === "failed" ? phase.message : "";
+  const rewriteAcknowledged = preview !== null && review.acknowledgedSnapshotId === preview.snapshotId;
+  const canIntegrate = preview !== null && preview.blockingReasons.length === 0;
   const publishedRewrite = preview?.kind === "rebase" && preview.published && preview.expectedRewrittenCommitCount > 0 && !preview.alreadyUpToDate;
-  const canConfirm = !busy && !loading && !blocked && (!publishedRewrite || rewriteAcknowledged);
+  const canConfirm = !blocked && canIntegrate && (!publishedRewrite || rewriteAcknowledged);
 
   const submit = async (): Promise<void> => {
     if (!preview || !canConfirm) return;
-    setError("");
+    dispatch({ type: "operationStarted" });
     const request: GitIntegrationExecuteRequest = preview.kind === "merge"
       ? { kind: "merge", repoPath, source: preview.source, mode: mergeMode, expectedSnapshotId: preview.snapshotId }
       : preview.kind === "rebase"
@@ -121,14 +172,8 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
           };
     const result = await onRun(request);
     if (!result) return;
-    if (result.outcome === "stale") {
-      setError(result.message);
-      await loadPreview(previewRequest!);
-      return;
-    }
-    if (result.outcome === "failed") {
-      setError(result.message || result.stderr);
-      await loadPreview(previewRequest!);
+    if (result.outcome === "stale" || result.outcome === "failed") {
+      dispatch({ type: "operationRejected", message: result.message || result.stderr });
       return;
     }
     onOpenChange(false);
@@ -152,7 +197,7 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
                 className="form-select"
                 value={selectedValue}
                 disabled={busy || loading}
-                onChange={(event) => { setSelectedValue(event.target.value); setRewriteAcknowledged(false); }}
+                onChange={(event) => { setSelectedValue(event.target.value); dispatch({ type: "selectionChanged" }); }}
                 autoFocus
               >
                 {options.length === 0 ? <option value="">No other branches available</option> : null}
@@ -171,7 +216,7 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
 
           {loading ? <div className="flex min-h-32 items-center justify-center gap-2 text-sm text-muted-foreground" role="status"><Loader2 className="size-4 animate-spin" />Loading a fresh Git preview…</div> : null}
 
-          {!loading && preview ? (
+          {preview ? (
             <>
               {preview.kind === "cherry-pick" ? <PreviewFacts preview={preview} /> : null}
               {preview.blockingReasons.map((reason) => <p key={reason} className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><span>{reason} {reason.includes("stash") ? "Open Changes to use the stash action." : ""}</span></p>)}
@@ -185,7 +230,7 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
                   preserveMerges={preserveMerges}
                   rewriteAcknowledged={rewriteAcknowledged}
                   onPreserveMergesChange={setPreserveMerges}
-                  onRewriteAcknowledgedChange={setRewriteAcknowledged}
+                  onRewriteAcknowledgedChange={(acknowledged) => dispatch({ type: "rewriteAcknowledged", acknowledged })}
                 />
               ) : (
                 <>
@@ -196,15 +241,18 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
             </>
           ) : null}
 
-          <MotionCollapse present={Boolean(error)}>
-            <p className="dialog-error" role="alert">{error}</p>
+          <MotionCollapse present={Boolean(rejection)}>
+            <p className="dialog-error" role="alert">{rejection}</p>
           </MotionCollapse>
-          <p className="sr-only" aria-live="polite">{loading ? "Integration preview loading" : preview ? `${preview.commits.length} commits in preview` : error}</p>
+          <MotionCollapse present={Boolean(previewError)}>
+            <p className="dialog-error" role="alert">{previewError}</p>
+          </MotionCollapse>
+          <p className="sr-only" aria-live="polite">{loading ? "Integration preview loading" : preview ? `${preview.commits.length} commits in preview` : previewError}</p>
         </div>
 
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-          {kind === "cherry-pick" ? <Button type="button" variant="outline" disabled={busy || loading || !previewRequest} onClick={() => { if (previewRequest) void loadPreview(previewRequest); }}><RefreshCw />Refresh preview</Button> : null}
+          {kind === "cherry-pick" ? <Button type="button" variant="outline" disabled={busy || loading || !previewRequest} onClick={() => dispatch({ type: "refreshSelected" })}><RefreshCw />Refresh preview</Button> : null}
           <Button type="button" disabled={!canConfirm} onClick={() => { void submit(); }}>{busy ? <Loader2 className="animate-spin" /> : <GitMerge />}{confirmLabel(kind, mergeMode, noCommit)}</Button>
         </DialogFooter>
       </DialogContent>

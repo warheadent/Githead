@@ -1,5 +1,5 @@
 import { ArrowDownUp, ListFilter, Loader2, RefreshCw, Search } from "lucide-react";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useId, useState, type ReactNode } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -37,11 +37,21 @@ export function GitHubQueryToolbar({ view, search, preset, presets, sort, sortOp
   const id = useId();
   const [draft, setDraft] = useState(search);
   useEffect(() => setDraft(search), [search]);
+  // A preset replaces the whole query, also from a Clear button outside this toolbar. A search that is still
+  // waiting to be sent belongs to the old query, and `search` does not change when it was never sent.
+  const dropWaitingSearch = useEffectEvent(() => { if (preset !== "custom") setDraft(search); });
+  useEffect(() => dropWaitingSearch(), [preset]);
+  // The parent passes a new callback on each render, and that must not restart the wait.
+  const sendSearch = useEffectEvent((value: string) => onSearchChange(value));
   useEffect(() => {
     if (view === "workflows" || draft === search) return;
-    const timer = setTimeout(() => onSearchChange(draft), 300);
+    const timer = setTimeout(() => sendSearch(draft), 300);
     return () => clearTimeout(timer);
-  }, [draft, onSearchChange, search, view]);
+  }, [draft, search, view]);
+  const clear = (): void => {
+    setDraft("");
+    onClear();
+  };
   const placeholder = view === "workflows" ? "Search loaded runs" : view === "pullRequests" ? "Search open pull requests" : "Search open issues";
   const itemLabel = view === "pullRequests" ? "pull requests" : view === "issues" ? "issues" : "workflow runs";
   const displayedPlaceholder = compact ? `Search ${itemLabel}` : placeholder;
@@ -74,7 +84,7 @@ export function GitHubQueryToolbar({ view, search, preset, presets, sort, sortOp
           <label className="github-query-field" htmlFor={`${id}-preset`}><span>Preset</span><select id={`${id}-preset`} value={preset} onChange={(event) => onPresetChange(event.target.value)}>{presets.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}</select></label>
           {children}
           {!viewerAvailable && view !== "workflows" ? <span className="github-query-help">Sign in to GitHub to use Mine presets.</span> : null}
-          <Button type="button" variant="outline" className="github-clear-filters" onClick={onClear}>Clear filters</Button>
+          <Button type="button" variant="outline" className="github-clear-filters" onClick={clear}>Clear filters</Button>
         </PopoverContent>
       </Popover>
       <CompactSortMenu value={sort} options={sortOptions} onValueChange={onSortChange} />
@@ -90,7 +100,7 @@ export function GitHubQueryToolbar({ view, search, preset, presets, sort, sortOp
     <label className="github-query-field"><span>Preset</span><select value={preset} onChange={(event) => onPresetChange(event.target.value)}>{presets.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}</select></label>
     {children}
     <label className="github-query-field"><span>Sort</span><select value={sort} onChange={(event) => onSortChange(event.target.value)}>{sortOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
-    <Button type="button" variant="outline" className="github-clear-filters" onClick={onClear}>Clear filters</Button>
+    <Button type="button" variant="outline" className="github-clear-filters" onClick={clear}>Clear filters</Button>
     {!viewerAvailable && view !== "workflows" ? <span className="github-query-help">Sign in to GitHub to use Mine presets.</span> : null}
     <span className="sr-only" role="status" aria-live="polite">{status}</span>
   </div>;

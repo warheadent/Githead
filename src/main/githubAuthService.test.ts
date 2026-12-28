@@ -192,6 +192,82 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     await expect(fs.stat(path.join(directory, "github-auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("does not restore a credential removed while its refresh was being saved", async () => {
+    const { service, fetchImpl, directory } = await expiredCredential();
+    fetchImpl.mockResolvedValue(jsonResponse(rotated));
+    const disconnected = disconnectDuringNextWrite(service);
+
+    expect(await service.getToken()).toBeNull();
+    await disconnected();
+    await expectSignedOut(service, directory);
+  });
+
+  it("does not connect an account when the user disconnects while its token is being saved", async () => {
+    const directory = await temporaryDirectory();
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ device_code: "device", user_code: "CODE", verification_uri: "https://github.com/login/device", expires_in: 900 }))
+      .mockResolvedValueOnce(jsonResponse({ access_token: "access", expires_in: 28_800 }));
+    const service = new GitHubAuthService(directory, fakeSecretStorage, fetchImpl);
+    const flow = await service.beginDeviceFlow(1);
+    const disconnected = disconnectDuringNextWrite(service);
+
+    await expect(service.pollDeviceFlow(1, flow.flowId)).resolves.toMatchObject({ state: "error", retryable: true });
+    await disconnected();
+    await expectSignedOut(service, directory);
+  });
+
+  it("does not restore a credential removed while it was being read for the first time", async () => {
+    const { service, directory } = await expiredCredential();
+    const readFile = fs.readFile;
+    let disconnected: Promise<void> | undefined;
+    const read = vi.spyOn(fs, "readFile").mockImplementationOnce((async (...args: Parameters<typeof fs.readFile>) => {
+      const text = await readFile(...args);
+      disconnected = service.disconnect();
+      return text;
+    }) as typeof fs.readFile);
+    try {
+      expect(await service.getToken()).toBeNull();
+      await disconnected;
+    } finally {
+      read.mockRestore();
+    }
+    await expectSignedOut(service, directory);
+  });
+
+  it("keeps an account connected while the previous account's refresh was being saved", async () => {
+    const { service, fetchImpl, stored } = await expiredCredential();
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ device_code: "device", user_code: "CODE", verification_uri: "https://github.com/login/device", expires_in: 900 }))
+      .mockResolvedValueOnce(jsonResponse(rotated))
+      .mockResolvedValueOnce(jsonResponse({ access_token: "other-account", expires_in: 28_800 }));
+    const flow = await service.beginDeviceFlow(1);
+    const writeFile = fs.writeFile;
+    let connected: Promise<unknown> | undefined;
+    const write = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (...args) => {
+      connected = service.pollDeviceFlow(1, flow.flowId);
+      await until(() => fetchImpl.mock.calls.length === 3);
+      return writeFile(...args);
+    });
+    try {
+      await service.getToken();
+      expect(await connected).toMatchObject({ state: "connected" });
+    } finally {
+      write.mockRestore();
+    }
+    expect(await service.getToken()).toBe("other-account");
+    expect(await stored()).toContain(encoded("other-account"));
+  });
+
+  it("keeps the stored credential private to the user", async () => {
+    const { service, fetchImpl, directory } = await expiredCredential();
+    await fs.chmod(path.join(directory, "github-auth.json"), 0o600);
+    fetchImpl.mockResolvedValue(jsonResponse(rotated));
+    await service.getToken();
+    expect(await fs.readdir(directory)).toEqual(["github-auth.json"]);
+    if (process.platform !== "win32") {
+      expect((await fs.stat(path.join(directory, "github-auth.json"))).mode & 0o777).toBe(0o600);
+    }
+  });
+
   it("keeps a newly connected account when the previous account's refresh answers late", async () => {
     const { service, fetchImpl, stored } = await expiredCredential();
     const answer = deferred<Response>();
@@ -265,6 +341,29 @@ describe("GitHubAuthService when GitHub is slow or silent", () => {
     expect(api).not.toHaveBeenCalled();
   });
 });
+
+/** Signs out in the middle of the next file write. Returns a wait for that sign-out. */
+function disconnectDuringNextWrite(service: GitHubAuthService): () => Promise<void> {
+  const writeFile = fs.writeFile;
+  let disconnected: Promise<void> | undefined;
+  const write = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (...args) => {
+    disconnected = service.disconnect();
+    // Long enough for a delete that does not wait for this write.
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    return writeFile(...args);
+  });
+  return async () => {
+    write.mockRestore();
+    expect(disconnected).toBeDefined();
+    await disconnected;
+  };
+}
+
+async function expectSignedOut(service: GitHubAuthService, directory: string): Promise<void> {
+  expect(await service.getToken()).toBeNull();
+  expect(await fs.readdir(directory)).toEqual([]);
+  expect(await new GitHubAuthService(directory, fakeSecretStorage).getToken()).toBeNull();
+}
 
 async function expiredCredential() {
   const directory = await temporaryDirectory();

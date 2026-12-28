@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { GitBranch, GitOutputEvent, GitRemoteBranch, GitWorktree, GitWorktreeRemovalCheck, RepositoryGroup } from "../shared/types";
+import { NO_CANCELLATION } from "./rendererOperation";
 import { WorktreeCreateDialog, WorktreeRemoveDialog } from "./WorktreeDialogs";
 
 const target: GitWorktree = {
@@ -38,13 +39,15 @@ const group: RepositoryGroup = {
   error: ""
 };
 
+const idle = { creating: false, blocked: false, cancellation: NO_CANCELLATION };
+
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("WorktreeRemoveDialog", () => {
   it("enables force removal three seconds after a dirty-worktree dialog opens", () => {
     vi.useFakeTimers();
     const onRemove = vi.fn();
-    render(<WorktreeRemoveDialog target={target} check={dirtyCheck} checking={false} busy={false} onClose={vi.fn()} onRemove={onRemove} />);
+    render(<WorktreeRemoveDialog removal={{ status: "decided", target, check: dirtyCheck }} removing={false} blocked={false} onClose={vi.fn()} onRemove={onRemove} />);
 
     const removeButton = screen.getByRole("button", { name: "Remove worktree (3)" }) as HTMLButtonElement;
     expect(removeButton.disabled).toBe(true);
@@ -65,7 +68,7 @@ describe("WorktreeRemoveDialog", () => {
 
   it("does not unlock non-forceable removal failures", () => {
     vi.useFakeTimers();
-    render(<WorktreeRemoveDialog target={target} check={{ ...dirtyCheck, canForceRemove: false, reason: "Worktree is locked." }} checking={false} busy={false} onClose={vi.fn()} onRemove={vi.fn()} />);
+    render(<WorktreeRemoveDialog removal={{ status: "decided", target, check: { ...dirtyCheck, canForceRemove: false, reason: "Worktree is locked." } }} removing={false} blocked={false} onClose={vi.fn()} onRemove={vi.fn()} />);
     const removeButton = screen.getByRole("button", { name: "Remove worktree" }) as HTMLButtonElement;
 
     act(() => vi.advanceTimersByTime(3_000));
@@ -75,7 +78,7 @@ describe("WorktreeRemoveDialog", () => {
   it("keeps cancellation available while removal remains disabled", () => {
     const onClose = vi.fn();
     const onRemove = vi.fn();
-    render(<WorktreeRemoveDialog target={target} check={{ ...dirtyCheck, canRemove: true }} checking={false} busy onClose={onClose} onRemove={onRemove} />);
+    render(<WorktreeRemoveDialog removal={{ status: "decided", target, check: { ...dirtyCheck, canRemove: true } }} removing blocked onClose={onClose} onRemove={onRemove} />);
 
     const cancel = screen.getByRole("button", { name: "Cancel operation" }) as HTMLButtonElement;
     const remove = screen.getByRole("button", { name: "Remove worktree (3)" }) as HTMLButtonElement;
@@ -87,16 +90,25 @@ describe("WorktreeRemoveDialog", () => {
     expect(onRemove).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("closes instead of cancelling while an unrelated operation runs", () => {
+    const onRemove = vi.fn();
+    render(<WorktreeRemoveDialog removal={{ status: "decided", target, check: { ...dirtyCheck, canRemove: true, reason: "" } }} removing={false} blocked onClose={vi.fn()} onRemove={onRemove} />);
+
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Cancel operation" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Remove worktree/ }));
+    expect(onRemove).not.toHaveBeenCalled();
+  });
 });
 
 describe("WorktreeCreateDialog", () => {
-  it("shows the latest progress and keeps cancellation separate from closing", () => {
+  it("shows the latest progress and offers cancellation while it creates the worktree", () => {
     let emit!: (event: GitOutputEvent) => void;
     const unsubscribe = vi.fn();
     vi.stubGlobal("githead", { onGitOutput: (listener: typeof emit) => { emit = listener; return unsubscribe; } });
-    const onCancel = vi.fn();
     const onOpenChange = vi.fn();
-    const props = { open: true, group, branches: [], remoteBranches: [], busy: true, onCancel, onOpenChange, onChooseParent: vi.fn(), onCreate: vi.fn() };
+    const props = { ...idle, open: true, group, branches: [], remoteBranches: [], creating: true, blocked: true, onOpenChange, onChooseParent: vi.fn(), onCreate: vi.fn() };
     const { rerender, unmount } = render(<WorktreeCreateDialog {...props} />);
     const output = { runId: "run", action: "worktree-add", stream: "stderr" as const, repoPath: group.anchorPath, timestamp: "now" };
     act(() => emit({ ...output, text: "Updating files: 1% (1/100)\rUpdating files: 6" }));
@@ -106,18 +118,35 @@ describe("WorktreeCreateDialog", () => {
     act(() => emit({ ...output, repoPath: "C:\\other", text: "unrelated" }));
     expect(screen.getByRole("status").textContent).not.toContain("unrelated");
     fireEvent.click(screen.getByRole("button", { name: "Cancel operation" }));
-    expect(onCancel).toHaveBeenCalledOnce();
-    expect(onOpenChange).not.toHaveBeenCalled();
-    rerender(<WorktreeCreateDialog {...props} cancelling />);
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    rerender(<WorktreeCreateDialog {...props} cancellation={{ cancelStatus: "canceling", cancelError: "" }} />);
     expect(screen.getByRole("status").textContent).toContain("Waiting for Git to stop");
     expect((screen.getByRole("button", { name: "Cancelling..." }) as HTMLButtonElement).disabled).toBe(true);
     unmount();
     expect(unsubscribe).toHaveBeenCalled();
   });
 
+  it("stays editable while an unrelated operation runs", () => {
+    render(<WorktreeCreateDialog {...idle} open blocked group={group} branches={[]} remoteBranches={[]} onOpenChange={vi.fn()} onChooseParent={vi.fn()} onCreate={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "feature/test" } });
+
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect((screen.getByLabelText("Branch") as HTMLInputElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: "Create worktree" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("names a cancelled creation by its result", async () => {
+    const onCreate = vi.fn().mockResolvedValue({ status: "cancelled", message: "Check the destination before retrying." });
+    render(<WorktreeCreateDialog {...idle} open group={group} branches={[]} remoteBranches={[]} onOpenChange={vi.fn()} onChooseParent={vi.fn()} onCreate={onCreate} />);
+    fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "feature/test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create worktree" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Worktree creation cancelled");
+  });
+
   it("preserves the selected branch label when a refresh marks it in use", () => {
     const branch = { name: "feature", current: false, upstream: null };
-    const props = { open: true, group, branches: [branch], remoteBranches: [], busy: false, onCancel: vi.fn(), onOpenChange: vi.fn(), onChooseParent: vi.fn(), onCreate: vi.fn() };
+    const props = { ...idle, open: true, group, branches: [branch], remoteBranches: [], onOpenChange: vi.fn(), onChooseParent: vi.fn(), onCreate: vi.fn() };
     const { rerender } = render(<WorktreeCreateDialog {...props} />);
     fireEvent.click(screen.getByRole("button", { name: "Existing branch" }));
     expect(screen.getByRole("button", { name: "Select worktree branch" }).textContent).toContain("feature");
@@ -127,8 +156,8 @@ describe("WorktreeCreateDialog", () => {
 
   it("keeps a long checkout failure in collapsed details and permits retry", async () => {
     const failure = "Preparing worktree\n" + "Updating files: 65% (650/1000)\r".repeat(1000) + "fatal: disk full";
-    const onCreate = vi.fn().mockResolvedValue(failure);
-    render(<WorktreeCreateDialog open group={group} branches={[]} remoteBranches={[]} busy={false} onCancel={vi.fn()} onOpenChange={vi.fn()} onChooseParent={vi.fn()} onCreate={onCreate} />);
+    const onCreate = vi.fn().mockResolvedValue({ status: "failed", message: failure });
+    render(<WorktreeCreateDialog {...idle} open group={group} branches={[]} remoteBranches={[]} onOpenChange={vi.fn()} onChooseParent={vi.fn()} onCreate={onCreate} />);
     fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "feature/test" } });
     fireEvent.click(screen.getByRole("button", { name: "Create worktree" }));
     const alert = await screen.findByRole("alert");
@@ -140,7 +169,7 @@ describe("WorktreeCreateDialog", () => {
   });
 
   it("restores the form after a rejected request", async () => {
-    render(<WorktreeCreateDialog open group={group} branches={[]} remoteBranches={[]} busy={false} onCancel={vi.fn()} onOpenChange={vi.fn()} onChooseParent={vi.fn()} onCreate={vi.fn().mockRejectedValue(new Error("Connection lost"))} />);
+    render(<WorktreeCreateDialog {...idle} open group={group} branches={[]} remoteBranches={[]} onOpenChange={vi.fn()} onChooseParent={vi.fn()} onCreate={vi.fn().mockRejectedValue(new Error("Connection lost"))} />);
     fireEvent.change(screen.getByLabelText("Branch"), { target: { value: "feature/test" } });
     fireEvent.click(screen.getByRole("button", { name: "Create worktree" }));
     expect((await screen.findByRole("alert")).textContent).toContain("Connection lost");
@@ -170,8 +199,8 @@ describe("WorktreeCreateDialog references", () => {
   const local = (name: string): GitBranch => ({ name, current: false, upstream: null });
   const remote = (name: string): GitRemoteBranch => ({ name, remote: "origin", branch: name.replace(/^origin\//, "") });
   const baseProps = (): ComponentProps<typeof WorktreeCreateDialog> => ({
-    open: true, group, branches: [], remoteBranches: [], busy: false,
-    onCancel: vi.fn(), onOpenChange: vi.fn(), onChooseParent: vi.fn(), onCreate: vi.fn()
+    ...idle, open: true, group, branches: [], remoteBranches: [],
+    onOpenChange: vi.fn(), onChooseParent: vi.fn(), onCreate: vi.fn()
   });
 
   /** Makes branches that count how often any of their names is read. */
@@ -264,7 +293,7 @@ describe("WorktreeCreateDialog references", () => {
   });
 
   it("tracks a remote start point when creating the worktree", async () => {
-    const onCreate = vi.fn().mockResolvedValue(null);
+    const onCreate = vi.fn().mockResolvedValue({ status: "created" });
     render(<WorktreeCreateDialog {...baseProps()} branches={[local("main")]} remoteBranches={[remote("origin/main")]} onCreate={onCreate} />);
     fireEvent.click(startPoint());
     fireEvent.click(screen.getByRole("option", { name: "origin/main" }));

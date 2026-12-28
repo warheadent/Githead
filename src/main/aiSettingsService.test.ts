@@ -302,6 +302,38 @@ describe("AiSettingsService", () => {
     });
   });
 
+  it("keeps both changes when two saves overlap", async () => {
+    await withTempDir(async (dir) => {
+      const service = createService(dir);
+      const request = {
+        selectedProvider: "codex-cli" as const,
+        providerModels: DEFAULT_AI_PROVIDER_MODELS,
+        commitMessagePrompt: DEFAULT_COMMIT_MESSAGE_PROMPT
+      };
+      await Promise.all([
+        service.saveSettings({ ...request, apiKeys: { openrouter: "sk-or" } }),
+        service.saveSettings({ ...request, apiKeys: { anthropic: "sk-ant" } })
+      ]);
+
+      await expect(service.getApiKey("openrouter")).resolves.toBe("sk-or");
+      await expect(service.getApiKey("anthropic")).resolves.toBe("sk-ant");
+    });
+  });
+
+  it("saves again after a save that failed", async () => {
+    await withTempDir(async (dir) => {
+      const service = createService(dir);
+      const request = { providerModels: DEFAULT_AI_PROVIDER_MODELS, commitMessagePrompt: DEFAULT_COMMIT_MESSAGE_PROMPT };
+      const [failed, saved] = await Promise.allSettled([
+        service.saveSettings({ ...request, selectedProvider: "openai" }),
+        service.saveSettings({ ...request, selectedProvider: "codex-cli" })
+      ]);
+
+      expect(failed.status).toBe("rejected");
+      expect(saved).toMatchObject({ status: "fulfilled", value: { selectedProvider: "codex-cli" } });
+    });
+  });
+
   it("preserves existing keys on blank saves and clears only requested providers", async () => {
     await withTempDir(async (dir) => {
       const service = createService(dir);

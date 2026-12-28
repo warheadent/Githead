@@ -109,3 +109,41 @@ it("keeps a stash detail error until the user retries", async () => {
   expect(result.current.state.details?.stash.hash).toBe("first");
   expect(result.current.state.detailsError).toBe("");
 });
+
+it("ignores a refresh kept from the previous repository", async () => {
+  const getStashes = vi.fn(async () => entries);
+  const getStashDetails = vi.fn(async (): Promise<GitStashDetails> => ({ stash: entries[0]!, files: [] }));
+  vi.stubGlobal("githead", { getStashes, getStashDetails });
+  const { result, rerender } = renderHook(({ repoPath }) => useGitStashes(repoPath, true, true), { initialProps: { repoPath: "/a" } });
+  await waitFor(() => expect(result.current.state.details?.stash.hash).toBe("first"));
+  const refreshA = result.current.refresh;
+  rerender({ repoPath: "/b" });
+  await waitFor(() => expect(result.current.state.details?.stash.hash).toBe("first"));
+
+  await act(() => refreshA());
+
+  expect(result.current.state).toMatchObject({ loadedRepoPath: "/b", loading: false, selectedRef: "stash@{0}" });
+  expect(result.current.state.details?.stash.hash).toBe("first");
+  expect(getStashes).toHaveBeenCalledTimes(2);
+});
+
+it("reports a diff error and drops the diff when another stash is selected", async () => {
+  const getStashFileDiff = vi.fn().mockRejectedValueOnce(new Error("Unable to read the blob"));
+  vi.stubGlobal("githead", {
+    getStashes: vi.fn(async () => entries),
+    getStashDetails: vi.fn(async ({ stashRef }: { stashRef: string }): Promise<GitStashDetails> => ({
+      stash: entries.find((entry) => entry.ref === stashRef)!, files: stashRef === "stash@{0}" ? [{ path: "a.ts", status: "M" }] : []
+    })),
+    getStashFileDiff
+  });
+  const { result } = renderHook(() => useGitStashes("/repo", true, true));
+  await waitFor(() => expect(result.current.state).toMatchObject({ selectedFilePath: "a.ts", diffError: "Unable to read the blob", diffLoading: false }));
+
+  const diff = { kind: "text", path: "a.ts", text: "+line" };
+  getStashFileDiff.mockResolvedValueOnce(diff);
+  await act(async () => result.current.selectFile("a.ts"));
+  expect(result.current.state).toMatchObject({ diff, diffError: "", diffLoading: false });
+
+  await act(() => result.current.select("stash@{1}"));
+  expect(result.current.state).toMatchObject({ selectedRef: "stash@{1}", selectedFilePath: null, diff: null, diffError: "" });
+});

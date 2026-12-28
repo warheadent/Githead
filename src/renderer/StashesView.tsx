@@ -2,7 +2,7 @@ import { Archive, ArchiveRestore, ArrowDownToLine, ChevronDown, ChevronRight, Gi
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogPresence, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -17,6 +17,13 @@ import { formatLocaleDateTime, formatRelativeDate } from "./relativeTime";
 import { fileName } from "./statusFileTree";
 import { usePersistentWorkspacePanelState } from "./workspacePanelState";
 import { MotionCollapse } from "./motion";
+
+type StashDialog = {
+  entry: GitStashEntry;
+  /** The list the entry was chosen from, to find it again after a refresh. */
+  entries: GitStashEntry[];
+  status: { kind: "editing"; error: string } | { kind: "submitting" };
+} & ({ kind: "drop" } | { kind: "branch"; name: string });
 
 export function StashesView({
   entries,
@@ -56,19 +63,17 @@ export function StashesView({
   onCreateBranch: (stashRef: string, branchName: string) => Promise<string | null>;
 }): ReactNode {
   const [contextTarget, setContextTarget] = useState<GitStashEntry | null>(null);
-  const [dropTarget, setDropTarget] = useState<{ entry: GitStashEntry; entries: GitStashEntry[] } | null>(null);
-  const [branchTarget, setBranchTarget] = useState<{ entry: GitStashEntry; entries: GitStashEntry[] } | null>(null);
-  const [branchName, setBranchName] = useState("");
-  const [dialogError, setDialogError] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [dialog, setDialog] = useState<StashDialog | null>(null);
   const [searchQuery, setSearchQuery] = usePersistentWorkspacePanelState("stashes-search-query", "");
   const [filesCollapsed, setFilesCollapsed] = usePersistentWorkspacePanelState("stashes-files-collapsed", false);
   /** In a narrow window, Back shows the list until the user selects a stash again. */
   const [listShownNarrow, setListShownNarrow] = useState(false);
   const selected = entries.find((entry) => entry.ref === selectedRef) ?? null;
   const actionsDisabled = disabled || loading;
-  const currentDropTarget = findStashEntry(entries, dropTarget?.entry, dropTarget?.entries ?? []);
-  const currentBranchTarget = findStashEntry(entries, branchTarget?.entry, branchTarget?.entries ?? []);
+  const dialogTarget = findStashEntry(entries, dialog?.entry, dialog?.entries ?? []);
+  const targetLost = !loading && dialog !== null && !dialogTarget;
+  const submitting = dialog?.status.kind === "submitting";
+  const dialogError = dialog?.status.kind === "editing" ? dialog.status.error : "";
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const visibleEntries = normalizedQuery
     ? entries.filter((entry) => `${entry.message} ${entry.ref} ${entry.sourceBranch ?? ""}`.toLocaleLowerCase().includes(normalizedQuery))
@@ -83,37 +88,22 @@ export function StashesView({
   };
 
   const openDropDialog = (entry: GitStashEntry): void => {
-    setDialogError("");
-    setDropTarget({ entry, entries });
+    setDialog({ kind: "drop", entry, entries, status: { kind: "editing", error: "" } });
   };
 
   const openBranchDialog = (entry: GitStashEntry): void => {
-    setDialogError("");
-    setBranchName("");
-    setBranchTarget({ entry, entries });
+    setDialog({ kind: "branch", name: "", entry, entries, status: { kind: "editing", error: "" } });
   };
 
-  const dropSelected = async (): Promise<void> => {
-    if (!currentDropTarget || submitting || actionsDisabled) return;
-    setSubmitting(true);
-    setDialogError("");
-    const nextError = await onDrop(currentDropTarget.ref);
-    setSubmitting(false);
-    if (nextError) setDialogError(nextError);
-    else setDropTarget(null);
-  };
+  const closeDialog = (): void => { if (!submitting) setDialog(null); };
 
-  const createBranch = async (): Promise<void> => {
-    if (!currentBranchTarget || submitting || actionsDisabled) return;
-    setSubmitting(true);
-    setDialogError("");
-    const nextError = await onCreateBranch(currentBranchTarget.ref, branchName);
-    setSubmitting(false);
-    if (nextError) setDialogError(nextError);
-    else {
-      setBranchTarget(null);
-      setBranchName("");
-    }
+  const submitDialog = async (): Promise<void> => {
+    if (!dialog || !dialogTarget || submitting || actionsDisabled) return;
+    setDialog({ ...dialog, status: { kind: "submitting" } });
+    const error = dialog.kind === "drop"
+      ? await onDrop(dialogTarget.ref)
+      : await onCreateBranch(dialogTarget.ref, dialog.name);
+    setDialog(error ? { ...dialog, status: { kind: "editing", error } } : null);
   };
 
   return (
@@ -215,32 +205,40 @@ export function StashesView({
             </section>}
       />
 
-      <Dialog open={Boolean(dropTarget)} onOpenChange={(open) => { if (!open && !submitting) setDropTarget(null); }}>
-        <DialogContent showCloseButton={!submitting} className="sm:max-w-md">
-          <DialogHeader><DialogTitle>Delete this stash?</DialogTitle><DialogDescription>The saved changes in {currentDropTarget?.ref ?? dropTarget?.entry.ref} will be deleted. This action cannot be undone.</DialogDescription></DialogHeader>
-          {!loading && dropTarget && !currentDropTarget ? <p role="alert">The stash list changed. Close this dialog and select the stash again.</p> : null}
-          <div className="min-w-0">
-            <MotionCollapse present={Boolean(dialogError)} className="pb-4">
-              <p className="text-sm text-destructive" role="alert">{dialogError}</p>
-            </MotionCollapse>
-            <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={() => setDropTarget(null)}>Cancel</Button><Button type="button" variant="destructive" disabled={submitting || actionsDisabled || !currentDropTarget} onClick={() => { void dropSelected(); }}>{submitting ? "Deleting" : "Delete stash"}</Button></DialogFooter>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <DialogPresence>
+        {dialog?.kind === "drop" ? (
+          <Dialog open onOpenChange={(open) => { if (!open) closeDialog(); }}>
+            <DialogContent showCloseButton={!submitting} className="sm:max-w-md">
+              <DialogHeader><DialogTitle>Delete this stash?</DialogTitle><DialogDescription>The saved changes in {dialogTarget?.ref ?? dialog.entry.ref} will be deleted. This action cannot be undone.</DialogDescription></DialogHeader>
+              {targetLost ? <p role="alert">The stash list changed. Close this dialog and select the stash again.</p> : null}
+              <div className="min-w-0">
+                <MotionCollapse present={Boolean(dialogError)} className="pb-4">
+                  <p className="text-sm text-destructive" role="alert">{dialogError}</p>
+                </MotionCollapse>
+                <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={closeDialog}>Cancel</Button><Button type="button" variant="destructive" disabled={submitting || actionsDisabled || !dialogTarget} onClick={() => { void submitDialog(); }}>{submitting ? "Deleting" : "Delete stash"}</Button></DialogFooter>
+              </div>
+            </DialogContent>
+          </Dialog>
+        ) : null}
+      </DialogPresence>
 
-      <Dialog open={Boolean(branchTarget)} onOpenChange={(open) => { if (!open && !submitting) setBranchTarget(null); }}>
-        <DialogContent className="sm:max-w-md">
-          <form onSubmit={(event) => { event.preventDefault(); void createBranch(); }}>
-            <DialogHeader><DialogTitle>Create branch from stash</DialogTitle><DialogDescription>Git creates the branch at the stash base, applies the stash, and deletes it after success.</DialogDescription></DialogHeader>
-            <div className="grid gap-2 py-5"><Label htmlFor="stash-branch-name">Branch name</Label><Input id="stash-branch-name" value={branchName} autoFocus onChange={(event) => setBranchName(event.target.value)} disabled={submitting} /></div>
-            {!loading && branchTarget && !currentBranchTarget ? <p role="alert">The stash list changed. Close this dialog and select the stash again.</p> : null}
-            <MotionCollapse present={Boolean(dialogError)} className="pb-4">
-              <p className="text-sm text-destructive" role="alert">{dialogError}</p>
-            </MotionCollapse>
-            <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={() => setBranchTarget(null)}>Cancel</Button><Button type="submit" disabled={submitting || actionsDisabled || !currentBranchTarget || !branchName.trim()}>{submitting ? "Creating branch" : "Create branch"}</Button></DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <DialogPresence>
+        {dialog?.kind === "branch" ? (
+          <Dialog open onOpenChange={(open) => { if (!open) closeDialog(); }}>
+            <DialogContent className="sm:max-w-md">
+              <form onSubmit={(event) => { event.preventDefault(); void submitDialog(); }}>
+                <DialogHeader><DialogTitle>Create branch from stash</DialogTitle><DialogDescription>Git creates the branch at the stash base, applies the stash, and deletes it after success.</DialogDescription></DialogHeader>
+                <div className="grid gap-2 py-5"><Label htmlFor="stash-branch-name">Branch name</Label><Input id="stash-branch-name" value={dialog.name} autoFocus onChange={(event) => setDialog({ ...dialog, name: event.target.value })} disabled={submitting} /></div>
+                {targetLost ? <p role="alert">The stash list changed. Close this dialog and select the stash again.</p> : null}
+                <MotionCollapse present={Boolean(dialogError)} className="pb-4">
+                  <p className="text-sm text-destructive" role="alert">{dialogError}</p>
+                </MotionCollapse>
+                <DialogFooter><Button type="button" variant="outline" disabled={submitting} onClick={closeDialog}>Cancel</Button><Button type="submit" disabled={submitting || actionsDisabled || !dialogTarget || !dialog.name.trim()}>{submitting ? "Creating branch" : "Create branch"}</Button></DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+        ) : null}
+      </DialogPresence>
     </>
   );
 }

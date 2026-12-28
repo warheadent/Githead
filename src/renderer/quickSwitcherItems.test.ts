@@ -94,7 +94,6 @@ function createOperationState(kind: GitRepositoryOperationKind): GitRepositoryOp
     kind,
     phase: "conflicts",
     backend: null,
-    hasConflicts: true,
     conflictedPaths: ["src/App.tsx"],
     sequence: null,
     originalBranch: "main",

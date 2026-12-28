@@ -33,7 +33,7 @@ const pullRecovery: GitPullRecovery = {
   newUpstreamOid: "b".repeat(40),
   originalHeadOid: "c".repeat(40),
   localCommitCount: 2,
-  hasWorkingChanges: false,
+  workingFiles: "clean",
   canReapply: true,
   phase: "ready"
 };
@@ -155,14 +155,7 @@ function AnchoredHeader(): ReactNode {
               onConnectGitHub={vi.fn()}
               onAbandonCheck={vi.fn()}
               cloneDraft={emptyCloneDraft}
-              cloneError=""
-              cloneRunning={false}
-              cloneCheckRunning={false}
-              cloneCheckStatus="idle"
-              cloneCheckMessage=""
-              cloneBranches={[]}
-              cancelStatus="idle"
-              cancelError=""
+              clone={{ status: "editing", check: { status: "idle" }, error: "" }}
               onCloneDraftChange={vi.fn()}
               onCloneSourceChange={vi.fn()}
               onChooseCloneParent={vi.fn()}

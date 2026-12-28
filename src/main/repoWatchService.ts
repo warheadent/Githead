@@ -1,4 +1,4 @@
-import { existsSync, watch, type WatchOptions } from "node:fs";
+import { existsSync, statSync, watch, type WatchOptions } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -58,10 +58,13 @@ export interface RepoWatchServiceOptions {
   pathExists?: (absolutePath: string) => boolean;
   /**
    * Whether this app is writing to a repository or just finished. The app
-   * refreshes after its own writes, so their index events are dropped and
-   * their metadata events keep the full debounce.
+   * refreshes after its own writes, so index events wait until it is done and
+   * are reported only if no status read has shown that index. Metadata events
+   * keep the full debounce.
    */
   isAppWriting?: () => boolean;
+  /** Identifies the current version of an index file; Git replaces the file on every write. */
+  readIndexSignature?: (indexPath: string) => string;
   debounceMs?: number;
   /** Debounce for the start of a burst of changes; see scheduleChange. */
   quickDebounceMs?: number;
@@ -96,6 +99,7 @@ export class RepoWatchService {
   private readonly isDirectory: (absolutePath: string) => Promise<boolean>;
   private readonly pathExists: (absolutePath: string) => boolean;
   private readonly isAppWriting: () => boolean;
+  private readonly readIndexSignature: (indexPath: string) => string;
   private readonly debounceMs: number;
   private readonly quickDebounceMs: number;
   private readonly maxWaitMs: number;
@@ -126,6 +130,11 @@ export class RepoWatchService {
   private pendingReason: RepoChangedReason | null = null;
   private pendingGitUpdate = false;
   private ownGitDir: string | null = null;
+  /** Set while an index event that arrived during an app write waits to be reported or found covered. */
+  private indexCheckTimer: NodeJS.Timeout | null = null;
+  /** The index as it was when the last successful status read started. */
+  private shownIndexSignature: string | null = null;
+  private statusReadsRunning = 0;
   private watcherGeneration = 0;
 
   constructor(options: RepoWatchServiceOptions) {
@@ -134,6 +143,7 @@ export class RepoWatchService {
     this.isDirectory = options.isDirectory ?? defaultIsDirectory;
     this.pathExists = options.pathExists ?? existsSync;
     this.isAppWriting = options.isAppWriting ?? (() => false);
+    this.readIndexSignature = options.readIndexSignature ?? defaultReadIndexSignature;
     this.debounceMs = options.debounceMs ?? REPO_CHANGE_DEBOUNCE_MS;
     this.quickDebounceMs = options.quickDebounceMs ?? REPO_CHANGE_QUICK_DEBOUNCE_MS;
     this.maxWaitMs = options.maxWaitMs ?? REPO_CHANGE_MAX_WAIT_MS;
@@ -206,6 +216,9 @@ export class RepoWatchService {
       clearTimeout(this.ignoreCheckTimer);
       this.ignoreCheckTimer = null;
     }
+    this.cancelIndexCheck();
+    this.shownIndexSignature = null;
+    this.statusReadsRunning = 0;
     this.pendingReason = null;
     this.pendingGitUpdate = false;
     this.ownGitDir = null;
@@ -234,6 +247,22 @@ export class RepoWatchService {
     for (const watcher of watchers) closeWatcher(watcher);
   }
 
+  /** Runs a status read for the renderer and remembers which version of the index it shows. */
+  async trackStatusRead<T>(repoPath: string, read: () => Promise<T>): Promise<T> {
+    const generation = this.watcherGeneration;
+    if (!this.ownGitDir || !this.watchedRepoPath || !isSameRepoPath(this.watchedRepoPath, repoPath)) return read();
+    // Taken before the read: a later write may or may not be in the result.
+    const signature = this.readOwnIndexSignature(this.ownGitDir);
+    this.statusReadsRunning += 1;
+    try {
+      const result = await read();
+      if (generation === this.watcherGeneration) this.shownIndexSignature = signature;
+      return result;
+    } finally {
+      if (generation === this.watcherGeneration) this.statusReadsRunning -= 1;
+    }
+  }
+
   private startMetadataWatcher(target: RepoWatchTarget, generation: number): void {
     if (target.ownGitDir) this.ownGitDir = target.path;
     const isRefsDirectory = path.basename(target.path) === "refs";
@@ -244,7 +273,8 @@ export class RepoWatchService {
         if (target.ownGitDir && filename?.toString() === "index") {
           // `git add` and `git reset` can change nothing but the index. Status
           // reads never write it, so this cannot loop.
-          if (!this.isAppWriting()) this.scheduleChange("filesystem", generation, true);
+          if (this.isAppWriting()) this.scheduleIndexCheck(generation);
+          else this.scheduleChange("filesystem", generation, true);
           return;
         }
         if (isNoisyGitMetadataEvent(filename)) return;
@@ -282,7 +312,21 @@ export class RepoWatchService {
 
     this.contentStartPending = false;
     this.ignoredDirectories = createIgnoredDirectorySet(directories);
-    if (!this.createContentWatcher(generation)) this.emitChange("watcher-error");
+    const created = this.createContentWatcher(generation);
+    if (!created) this.emitChange("watcher-error");
+    // Nothing was watched while the ignore list was read, or is until a background walk ends.
+    else if (resolver || created.ready) this.reportWritesDuringStart(created, generation);
+  }
+
+  /** A write that landed before the new watcher covered the whole tree has no event, so report one change. */
+  private reportWritesDuringStart(created: RepoWatcherLike, generation: number): void {
+    if (created.ready) {
+      void created.ready.then(() => {
+        if (this.contentWatcher === created) this.scheduleChange("filesystem", generation);
+      });
+    } else {
+      this.scheduleChange("filesystem", generation);
+    }
   }
 
   private createContentWatcher(generation: number): RepoWatcherLike | null {
@@ -530,14 +574,31 @@ export class RepoWatchService {
       this.emitChange("watcher-error");
       return;
     }
-    // A write that landed while the new watcher walked the tree has no event.
-    if (created.ready) {
-      void created.ready.then(() => {
-        if (this.contentWatcher === created) this.scheduleChange("filesystem", generation);
-      });
-    } else {
-      this.scheduleChange("filesystem", generation);
-    }
+    this.reportWritesDuringStart(created, generation);
+  }
+
+  private scheduleIndexCheck(generation: number): void {
+    this.indexCheckTimer ??= setTimeout(() => {
+      this.indexCheckTimer = null;
+      if (generation !== this.watcherGeneration || !this.ownGitDir) return;
+      // A status read that is still running may be the refresh that shows this index.
+      if (this.isAppWriting() || this.statusReadsRunning > 0) {
+        this.scheduleIndexCheck(generation);
+        return;
+      }
+      if (this.readOwnIndexSignature(this.ownGitDir) !== this.shownIndexSignature) {
+        this.scheduleChange("filesystem", generation, true);
+      }
+    }, this.debounceMs);
+  }
+
+  private cancelIndexCheck(): void {
+    if (this.indexCheckTimer) clearTimeout(this.indexCheckTimer);
+    this.indexCheckTimer = null;
+  }
+
+  private readOwnIndexSignature(ownGitDir: string): string {
+    return this.readIndexSignature(path.join(ownGitDir, "index"));
   }
 
   /** `gitUpdate` marks the last step of a Git command: a moved ref or HEAD, or a new index. */
@@ -592,7 +653,11 @@ export class RepoWatchService {
     this.pendingReason = null;
     this.pendingGitUpdate = false;
     this.burstFlushed = true;
-    if (reason) this.emitChange(reason);
+    if (reason) {
+      // The refresh that follows this report shows the index too.
+      this.cancelIndexCheck();
+      this.emitChange(reason);
+    }
   }
 
   private emitChange(reason: RepoChangedReason): void {
@@ -649,6 +714,15 @@ function defaultWatchFactory(
     }, listener);
   }
   return watch(repoPath, options, listener);
+}
+
+function defaultReadIndexSignature(indexPath: string): string {
+  try {
+    const { ino, size, mtimeMs, ctimeMs } = statSync(indexPath);
+    return `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
+  } catch {
+    return "missing";
+  }
 }
 
 async function defaultIsDirectory(absolutePath: string): Promise<boolean> {
