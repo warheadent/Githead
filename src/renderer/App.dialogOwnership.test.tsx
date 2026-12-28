@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
-  chooseSwitcherOption, createCommit, createCommitDetails, createGitHubSummary, createRunResult, createStatusFile, createSummary, defer,
+  chooseSwitcherOption, createCommit, createCommitDetails, createGitHubSummary, createRepositoryOperationState, createRunResult, createStatusFile,
+  createSummary, defer,
   emitRepoChanged, flushRendererAsync, githead, openWorkspaceView, repoPath, repositoryRecents, waitForRepositoryWorkspace
 } from "./AppTestHarness";
 import { App } from "./App";
@@ -74,6 +75,61 @@ describe("dialogs beside an operation they did not start", { timeout: 20_000 }, 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /tag/i })).toBeNull());
     expect(githead.cancelGitOperation).not.toHaveBeenCalled();
     await fetch.finish();
+  });
+
+  it.each([
+    ["Amend", /Amend last commit/, "Amend last commit", "Amend last commit"],
+    ["Cherry-pick", /Cherry-pick/, /cherry-pick/i, /cherry-pick/i]
+  ])("keeps the %s dialog usable while a fetch runs", async (_name, item, title, action) => {
+    const user = userEvent.setup();
+    mockHistory();
+    const settings = await githead.getAppSettings();
+    vi.mocked(githead.getAppSettings).mockResolvedValue({ ...settings, gitBehaviors: { ...settings.gitBehaviors, allowCherryPickingContainedCommits: true } });
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await openCommitDialog(user, item);
+    const dialog = await screen.findByRole("dialog", { name: title });
+    await waitFor(() => expect(dialog.getAttribute("aria-busy")).toBe("false"));
+    const fetch = await startBackgroundFetch();
+
+    expect(dialog.getAttribute("aria-busy")).toBe("false");
+    for (const button of within(dialog).queryAllByRole("button", { name: action })) expect(button).toHaveProperty("disabled", true);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: title })).toBeNull());
+    expect(githead.cancelGitOperation).not.toHaveBeenCalled();
+    await fetch.finish();
+  });
+
+  it("does not present an automatic fetch as a recovery action, and keeps the conflict editor usable", async () => {
+    const user = userEvent.setup();
+    const settings = await githead.getAppSettings();
+    vi.mocked(githead.getAppSettings).mockResolvedValue({ ...settings, autoFetchIntervalMinutes: 1 / 300 });
+    vi.mocked(githead.getRepoTrust).mockResolvedValue({ trusted: true });
+    const pendingFetch = defer<Awaited<ReturnType<typeof githead.runGitAction>>>();
+    vi.mocked(githead.runGitAction).mockReturnValue(pendingFetch.promise);
+    const operationState = createRepositoryOperationState("merge");
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [createStatusFile("conflict.txt", { indexStatus: "U", worktreeStatus: "U", isStaged: true, isUnstaged: true, isConflicted: true })],
+      operationState
+    }));
+    vi.mocked(githead.getConflictResolution).mockResolvedValue({
+      outcome: "ready", path: "conflict.txt", state: operationState, baseText: "base\n", currentText: "current\n", incomingText: "incoming\n",
+      workingText: "<<<<<<< HEAD\ncurrent\n=======\nincoming\n>>>>>>> topic\n", workingHash: "working-hash", message: "Choose a result."
+    });
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    const banner = await screen.findByRole("region", { name: /recovery guide/ });
+    await waitFor(() => expect(githead.runGitAction).toHaveBeenCalledOnce());
+    expect(banner.getAttribute("aria-busy")).toBe("false");
+    expect(within(banner).queryByRole("button", { name: "Cancel command" })).toBeNull();
+    expect(within(banner).getByRole("button", { name: /^Abort/ })).toHaveProperty("disabled", true);
+
+    await user.click(within(banner).getByRole("button", { name: "Resolve conflict" }));
+    const dialog = await screen.findByRole("dialog", { name: "Resolve conflict.txt" });
+    await user.click(await within(dialog).findByRole("button", { name: "Use current" }));
+    expect(within(dialog).getByRole("button", { name: "Save and stage" })).toHaveProperty("disabled", true);
+    await act(async () => { pendingFetch.resolve(createRunResult("fetch")); });
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Save and stage" })).toHaveProperty("disabled", false));
   });
 
   it("does not present a background fetch as the creation or removal of a worktree", async () => {

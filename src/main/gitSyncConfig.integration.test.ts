@@ -66,7 +66,7 @@ describe("Githead uses Git sync configuration", { timeout: 20_000 }, () => {
     expect((await new GitService(runner).runGitAction({ repoPath: local, action: "pull" })).exitCode).not.toBe(0);
     const restarted = new GitService(runner);
     const operation = await restarted.getRepositoryOperationState(local);
-    expect(operation).toMatchObject({ kind: mode, hasConflicts: true });
+    expect(operation).toMatchObject({ kind: mode, phase: "conflicts" });
     expect(await restarted.resolveRepositoryOperation({ repoPath: local, action: "abort", expectedKind: mode, expectedStateId: operation!.stateId })).toMatchObject({ exitCode: 0 });
     expect(await git(local, "rev-parse", "HEAD")).toBe(before);
   });

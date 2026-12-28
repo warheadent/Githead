@@ -29,7 +29,10 @@ interface AmendDialogProps {
   open: boolean;
   repoPath: string;
   source: GitAmendEntryPoint;
+  /** The amend or restore itself is running. */
   busy: boolean;
+  /** Any operation is running, so another one cannot start. */
+  blocked: boolean;
   returnFocusRef: RefObject<HTMLElement | null>;
   onOpenChange: (open: boolean) => void;
   onRun: (request: GitAmendExecuteRequest) => Promise<GitAmendResult | null>;
@@ -41,6 +44,7 @@ export function AmendDialog({
   repoPath,
   source,
   busy,
+  blocked,
   returnFocusRef,
   onOpenChange,
   onRun,
@@ -85,7 +89,7 @@ export function AmendDialog({
     && normalizeMessage(selectedMessage) === normalizeMessage(preview?.message ?? "");
   const canConfirm = phase.kind === "editing"
     && phase.status.kind === "ready"
-    && !busy
+    && !blocked
     && !messageInvalid
     && !unchangedMessage;
   const latestRecovery = preview?.recoveryPoints[0] ?? null;
@@ -115,7 +119,7 @@ export function AmendDialog({
   };
 
   const restore = async (): Promise<void> => {
-    if (!restoreTarget || busy) return;
+    if (!restoreTarget || blocked) return;
     dispatch({ type: "operationStarted" });
     const next = await onRestore({
       repoPath,
@@ -269,7 +273,7 @@ export function AmendDialog({
                 </div>
                 <div className="flex justify-end gap-2">
                   <Button type="button" variant="outline" disabled={busy} onClick={() => dispatch({ type: "restoreSelected", target: null })}>Keep current commit</Button>
-                  <Button type="button" variant="destructive" disabled={busy} onClick={() => { void restore(); }}>
+                  <Button type="button" variant="destructive" disabled={blocked} onClick={() => { void restore(); }}>
                     {busy ? <Loader2 className="animate-spin" /> : <RotateCcw />}Restore old commit
                   </Button>
                 </div>

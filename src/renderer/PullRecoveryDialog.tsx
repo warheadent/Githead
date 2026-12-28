@@ -20,6 +20,12 @@ export interface PullRecoveryDialogProps {
   onCancel: () => void;
 }
 
+const WORKING_FILES_LABELS: Record<GitPullRecovery["workingFiles"], string> = {
+  clean: "Clean",
+  changed: "Changes present",
+  unknown: "Could not be checked"
+};
+
 export function PullRecoveryDialog({
   recovery,
   open,
@@ -35,8 +41,8 @@ export function PullRecoveryDialog({
 }: PullRecoveryDialogProps): ReactNode {
   const localCommitLabel = `${recovery?.localCommitCount ?? 0} local ${recovery?.localCommitCount === 1 ? "commit" : "commits"}`;
   const isConflict = recovery?.phase === "rebase-conflicts";
-  const canReapply = Boolean(recovery?.canReapply && recovery.localCommitCount > 0 && !recovery.hasWorkingChanges);
-  const canMatch = Boolean(recovery && !recovery.hasWorkingChanges);
+  const canReapply = Boolean(recovery?.canReapply && recovery.localCommitCount > 0 && recovery.workingFiles === "clean");
+  const canMatch = recovery?.workingFiles === "clean";
 
   return (
     <Dialog open={open && Boolean(recovery)} onOpenChange={(nextOpen) => { if (!busy) onOpenChange(nextOpen); }}>
@@ -64,7 +70,7 @@ export function PullRecoveryDialog({
                 <dt className="text-muted-foreground">Local work</dt>
                 <dd>{localCommitLabel}</dd>
                 <dt className="text-muted-foreground">Working files</dt>
-                <dd>{recovery.hasWorkingChanges ? "Changes present" : "Clean"}</dd>
+                <dd>{WORKING_FILES_LABELS[recovery.workingFiles]}</dd>
               </dl>
             </div>
 
@@ -87,10 +93,12 @@ export function PullRecoveryDialog({
               </div>
             ) : (
               <div className="grid gap-2">
-                {recovery.hasWorkingChanges ? (
+                {recovery.workingFiles !== "clean" ? (
                   <p className="dialog-notice" data-tone="warning" role="status">
                     <AlertTriangle aria-hidden="true" />
-                    <span>Commit or stash working-file changes before recovery. Githead will not discard them.</span>
+                    <span>{recovery.workingFiles === "changed"
+                      ? "Commit or stash working-file changes before recovery. Githead will not discard them."
+                      : "Git could not check the working files for changes, so recovery is not available. Fix the problem that \"git status\" reports, then reopen this dialog."}</span>
                   </p>
                 ) : null}
                 <Button type="button" onClick={() => onAction(recovery.localCommitCount > 0 ? "reapply" : "match")} disabled={blocked || (recovery.localCommitCount > 0 ? !canReapply : !canMatch)} className="justify-start">

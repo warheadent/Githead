@@ -101,21 +101,38 @@ describe("retry after the Git identity prompt", { timeout: 20_000 }, () => {
   it("repeats Commit & Push with its push, and shows no failure from the first attempt", async () => {
     const user = userEvent.setup();
     const failed: GitCommitAndPushResult = {
-      repoPath, exitCode: 1, stdout: "", stderr: "Author identity unknown", errorKind: "missing-author-identity", outcome: "commit-failed",
-      commitCreated: false, canUndoCommit: false, branchName: "main", upstreamName: "origin/main", ahead: 0, behind: 0, previousHeadOid: null, headOid: null
-    } as GitCommitAndPushResult;
-    vi.mocked(githead.commitAndPush)
-      .mockResolvedValueOnce(failed)
-      .mockResolvedValueOnce({ ...failed, exitCode: 0, stderr: "", outcome: "completed", commitCreated: true } as unknown as GitCommitAndPushResult);
+      repoPath, exitCode: 1, stdout: "", stderr: "Author identity unknown", errorKind: "missing-author-identity", commitTargetId: "reviewed-target",
+      outcome: "commit-failed",
+      commitCreated: false, canUndoCommit: false, branchName: "main", ahead: 0, behind: 0, previousHeadOid: "a".repeat(40), headOid: null
+    };
+    const pushed: GitCommitAndPushResult = {
+      repoPath, exitCode: 0, stdout: "", stderr: "", outcome: "pushed",
+      commitCreated: true, canUndoCommit: false, branchName: "main", ahead: 0, behind: 0, previousHeadOid: "a".repeat(40), headOid: "b".repeat(40),
+      push: { branchSucceeded: true, partialSuccess: false, remoteName: "origin", tagPushBehavior: "none", tagOutcome: "not-started" }
+    };
+    vi.mocked(githead.commitAndPush).mockResolvedValueOnce(failed).mockResolvedValueOnce(pushed);
     const composer = await renderComposer(user, "feat: publish");
     fireEvent.contextMenu(screen.getByRole("button", { name: "Commit 1 file" }));
     await user.click(await screen.findByRole("menuitem", { name: /push/i }));
-    await saveIdentity(user, "Save and retry commit");
+    await saveIdentity(user, "Save and retry commit and push");
 
     await waitFor(() => expect(githead.commitAndPush).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(githead.commitAndPush).mock.calls.map(([request]) => request.expectedTargetId)).toEqual([undefined, "reviewed-target"]);
     await waitFor(() => expect(composer.value).toBe(""));
     expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
     expect(screen.queryByText(/Author identity unknown/)).toBeNull();
+  });
+
+  it("does not repeat a commit that Githead cannot identify", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({ exitCode: 1, stderr: "Author identity unknown", errorKind: "missing-author-identity" }));
+    const composer = await renderComposer(user, "fix: first");
+    await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
+    await saveIdentity(user, "Save identity");
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Set Git author identity" })).toBeNull());
+    expect(githead.commitWithRemoteCheck).toHaveBeenCalledOnce();
+    expect(composer.value).toBe("fix: first");
   });
 });
 

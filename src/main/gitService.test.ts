@@ -868,7 +868,7 @@ describe("GitService", () => {
       newUpstreamOid: newUpstream,
       originalHeadOid: head,
       localCommitCount: 2,
-      hasWorkingChanges: false,
+      workingFiles: "clean",
       canReapply: true,
       phase: "ready"
     });
@@ -908,9 +908,10 @@ describe("GitService", () => {
       recovery: null,
       recoveryRef: "refs/githead/recovery/feature/recovery"
     });
-    expect(runner.calls.map((call) => call.args)).toContainEqual([
-      "-C", "D:\\Repo", "update-ref", "refs/githead/recovery/feature/recovery", head
-    ]);
+    expect(runner.calls).toContainEqual(expect.objectContaining({
+      args: ["-C", "D:\\Repo", "update-ref", "--stdin"],
+      options: expect.objectContaining({ stdin: `verify HEAD ${head}\nupdate refs/githead/recovery/feature/recovery ${head}\n` })
+    }));
     expect(runner.calls.map((call) => call.args)).toContainEqual([
       "-C", "D:\\Repo", "rebase", "--onto", newUpstream, oldUpstream, "feature/recovery"
     ]);
@@ -3862,7 +3863,10 @@ describe("GitService", () => {
         "*** Please tell me who you are.",
         "fatal: unable to auto-detect email address"
       ].join("\n")),
-      ok(`${oid}\n`)
+      ok(`${oid}\n`),
+      ok("refs/heads/main\n"),
+      ok(`${oid}\n`),
+      ok("tree\n")
     ]);
     const service = new GitService(runner);
 
@@ -3873,7 +3877,8 @@ describe("GitService", () => {
 
     expect(result).toMatchObject({
       exitCode: 1,
-      errorKind: "missing-author-identity"
+      errorKind: "missing-author-identity",
+      commitTargetId: expect.any(String)
     });
   });
 

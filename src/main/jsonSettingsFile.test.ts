@@ -76,6 +76,27 @@ describe("writeJsonFile", () => {
   });
 });
 
+describe.skipIf(process.platform === "win32")("writeJsonFile through a link", () => {
+  it("creates the file that a link leads to", async () => {
+    const target = path.join(directory, "dotfiles", "settings.json");
+    const middle = path.join(directory, "middle.json");
+    await fs.mkdir(path.dirname(target));
+    await fs.symlink(path.join("dotfiles", "settings.json"), middle);
+    await fs.symlink("middle.json", filePath);
+
+    await writeJsonFile(filePath, { value: 1 });
+    expect((await fs.lstat(filePath)).isSymbolicLink()).toBe(true);
+    expect((await fs.lstat(middle)).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({ value: 1 });
+  });
+
+  it("fails instead of replacing a link that leads nowhere", async () => {
+    await fs.symlink("settings.json", filePath);
+    await expect(writeJsonFile(filePath, { value: 1 })).rejects.toThrow("ELOOP");
+    expect((await fs.lstat(filePath)).isSymbolicLink()).toBe(true);
+  });
+});
+
 describe("FileOperationQueue", () => {
   it("runs operations in order and continues after a failure", async () => {
     const queue = new FileOperationQueue();

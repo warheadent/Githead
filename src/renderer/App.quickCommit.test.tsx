@@ -206,7 +206,7 @@ describe("File Status Quick Commit", () => {
         commitAndPush: {
           ...failure, outcome: "push-failed", commitCreated: true, branchName: "main", ahead: 0, behind: 0,
           previousHeadOid: "a".repeat(40), headOid: "b".repeat(40), canUndoCommit: true, ...details
-        }
+        } as GitCommitAndPushResult
       };
     }
 

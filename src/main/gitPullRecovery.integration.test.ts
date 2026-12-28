@@ -108,6 +108,42 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
     expect(await git("rev-parse", "refs/githead/recovery/main")).toBe(laterOid);
   });
 
+  it.each(["for-each-ref", "update-ref"])("keeps a local commit that appears during the check (%s)", async (command) => {
+    await rewriteUpstream("new.txt");
+    const { newUpstreamOid, originalHeadOid } = (await pull())!;
+    let laterOid = "";
+    const racing = new GitService({
+      run: async (name, args, options) => {
+        const commitNow = async (): Promise<void> => {
+          if (args[2] === command && !laterOid) laterOid = await commit(work, "later.txt", "later\n");
+        };
+        if (command === "update-ref") await commitNow();
+        const result = await node.run(name, args, options);
+        await commitNow();
+        return result;
+      }
+    });
+
+    const refused = await racing.resolvePullRecovery({ repoPath: work, branchName: "main", action: "match", reviewed: { newUpstreamOid, originalHeadOid } });
+    expect(refused).toMatchObject({ outcome: "failed", recovery: { originalHeadOid: laterOid, localCommitCount: 2 } });
+    expect(refused.stderr).toContain("changed since you reviewed this");
+    expect(await git("rev-parse", "HEAD")).toBe(laterOid);
+    expect(await git("for-each-ref", "refs/githead/recovery")).toBe("");
+  });
+
+  it.each(["match", "reapply"] as const)("does not %s when Git cannot check the working files", async (action) => {
+    await rewriteUpstream("new.txt");
+    expect(await pull()).toMatchObject({ workingFiles: "clean" });
+    await fs.writeFile(path.join(work, "local.txt"), "unsaved edit\n");
+    await git("config", "status.showUntrackedFiles", "invalid");
+
+    const refused = await resolve(action);
+    expect(refused).toMatchObject({ outcome: "failed", recovery: { workingFiles: "unknown" } });
+    expect(refused.stderr).toContain("could not check the working files");
+    expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+    expect(await fs.readFile(path.join(work, "local.txt"), "utf8")).toBe("unsaved edit\n");
+  });
+
   it("ends when the user resets the branch to the new upstream", async () => {
     const newUpstreamOid = await rewriteUpstream("new.txt");
     expect(await pull()).toBeDefined();
@@ -200,7 +236,7 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
 
     const result = await service.runGitAction({ repoPath: work, action: "pull" });
     expect(result.exitCode).not.toBe(0);
-    expect(await service.getRepositoryOperationState(work)).toMatchObject({ kind: "rebase", hasConflicts: true });
+    expect(await service.getRepositoryOperationState(work)).toMatchObject({ kind: "rebase", phase: "conflicts" });
     expect(result.pullRecovery).toBeUndefined();
     expect(await pendingRefs()).toBe("");
   });

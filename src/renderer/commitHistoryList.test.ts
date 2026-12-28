@@ -34,6 +34,20 @@ describe("commit history list", () => {
     expect(isHistoryPreloaded(finished)).toBe(false);
   });
 
+  it("keeps rows outdated when reading them again fails", () => {
+    const outdated = invalidateHistoryList(readyHistory(listing("a")));
+    expect(isHistoryCurrent(failHistoryLoad(startHistoryLoad(outdated, 2, false), 2, "offline"))).toBe(false);
+    const changedDuringRead = invalidateHistoryList(startHistoryLoad(readyHistory(listing("a")), 2, false));
+    expect(isHistoryCurrent(failHistoryLoad(changedDuringRead, 2, "offline"))).toBe(false);
+    expect(isHistoryCurrent(failHistoryLoad(startHistoryLoad(readyHistory(listing("a")), 2, false), 2, "offline"))).toBe(true);
+  });
+
+  it("never offers more rows after an empty listing", () => {
+    const empty = { ...listing(), hasMore: true };
+    expect(readyHistory(empty)).toMatchObject({ listing: { hasMore: false } });
+    expect(finishHistoryLoad(startHistoryLoad(EMPTY_HISTORY_LIST, 1, false), 1, empty, false)).toMatchObject({ listing: { hasMore: false } });
+  });
+
   it("uses a preload once", () => {
     const preloaded = finishHistoryLoad(startHistoryLoad(EMPTY_HISTORY_LIST, 1, false), 1, listing("a"), true);
     expect(isHistoryPreloaded(preloaded)).toBe(true);

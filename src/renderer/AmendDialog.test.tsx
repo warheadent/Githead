@@ -190,6 +190,7 @@ function renderDialog(overrides: Partial<Parameters<typeof AmendDialog>[0]> = {}
     repoPath={repoPath}
     source="history"
     busy={false}
+    blocked={false}
     returnFocusRef={createRef<HTMLElement>()}
     onOpenChange={vi.fn()}
     onRun={vi.fn().mockResolvedValue(null)}

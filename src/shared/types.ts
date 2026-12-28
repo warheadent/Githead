@@ -1262,22 +1262,25 @@ export interface RepoTrustResult {
 export interface GitCommitRequest {
   repoPath: string;
   message: string;
+  /** Repeats an earlier request. The commit is refused if it would no longer use what `commitTargetId` identified. */
+  expectedTargetId?: string;
 }
 
-export type GitCommitAndPushOutcome =
-  | "pushed"
+export type GitCommitBlockedOutcome =
   | "remote-ahead"
   | "diverged"
   | "fetch-failed"
   | "preflight-failed"
   | "commit-failed"
-  /** Git stopped, and Githead could not tell whether it created the commit. `commitCreated` is false. */
-  | "commit-unknown"
-  | "push-failed";
+  /** Git stopped, and Githead could not tell whether it created the commit. */
+  | "commit-unknown";
 
-export interface GitCommitAndPushResult extends GitOperationResult {
-  outcome: GitCommitAndPushOutcome;
-  commitCreated: boolean;
+export type GitCommitAndPushResult = GitCommitAndPushDetails & (
+  | { outcome: "pushed" | "push-failed"; commitCreated: true }
+  | { outcome: GitCommitBlockedOutcome; commitCreated: false }
+);
+
+interface GitCommitAndPushDetails extends GitOperationResult {
   branchName: string | null;
   ahead: number | null;
   behind: number | null;
@@ -1287,19 +1290,12 @@ export interface GitCommitAndPushResult extends GitOperationResult {
   push?: GitPushResultDetails;
 }
 
-export type GitCommitWithRemoteCheckOutcome =
-  | "committed"
-  | "remote-ahead"
-  | "diverged"
-  | "fetch-failed"
-  | "preflight-failed"
-  | "commit-failed"
-  /** Git stopped, and Githead could not tell whether it created the commit. `commitCreated` is false. */
-  | "commit-unknown";
+export type GitCommitWithRemoteCheckResult = GitCommitWithRemoteCheckDetails & (
+  | { outcome: "committed"; commitCreated: true }
+  | { outcome: GitCommitBlockedOutcome; commitCreated: false }
+);
 
-export interface GitCommitWithRemoteCheckResult extends GitOperationResult {
-  outcome: GitCommitWithRemoteCheckOutcome;
-  commitCreated: boolean;
+interface GitCommitWithRemoteCheckDetails extends GitOperationResult {
   branchName: string | null;
   ahead: number | null;
   behind: number | null;
@@ -1689,7 +1685,8 @@ export interface GitPullRecovery {
   newUpstreamOid: string;
   originalHeadOid: string;
   localCommitCount: number;
-  hasWorkingChanges: boolean;
+  /** "unknown" means that Git could not read them, so nothing may be discarded. */
+  workingFiles: "clean" | "changed" | "unknown";
   canReapply: boolean;
   phase: GitPullRecoveryPhase;
 }
@@ -1728,7 +1725,6 @@ export interface GitRepositoryOperationState {
   kind: GitRepositoryOperationKind;
   phase: GitRepositoryOperationPhase;
   backend: "merge" | "apply" | null;
-  hasConflicts: boolean;
   conflictedPaths: string[];
   sequence: {
     current: number;
@@ -2679,6 +2675,11 @@ export interface GitOperationResult {
    * is 0. "unknown" means that Githead could not tell whether the commit exists.
    */
   interruptedCommit?: "created" | "unknown";
+  /**
+   * Identifies the branch, HEAD and staged files of a commit that failed because the author is unknown, so that the
+   * request can be repeated safely with `expectedTargetId`.
+   */
+  commitTargetId?: string;
   /** Set when a commit went ahead although its remote could not be checked. */
   remoteCheckWarning?: string;
 }

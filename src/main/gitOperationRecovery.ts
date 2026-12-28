@@ -100,9 +100,8 @@ export class GitOperationRecoveryService {
       }
     }
 
-    const hasConflicts = parsedStatus.conflictedPaths.length > 0;
     // Git continues with what is staged, so unstaged and untracked files do not make a commit ready.
-    const phase: GitRepositoryOperationState["phase"] = hasConflicts
+    const phase: GitRepositoryOperationState["phase"] = parsedStatus.conflictedPaths.length > 0
       ? "conflicts"
       : operation.kind === "cherry-pick" && operation.headMarkerExists && !parsedStatus.hasStagedChanges
         ? "empty-commit"
@@ -128,7 +127,6 @@ export class GitOperationRecoveryService {
         kind: operation.kind,
         phase,
         backend: operation.backend,
-        hasConflicts,
         conflictedPaths: parsedStatus.conflictedPaths,
         sequence: operation.sequence,
         originalBranch: operation.originalBranch ?? (operation.kind === "rebase" ? null : parsedStatus.currentBranch),

@@ -182,10 +182,10 @@ describe("GitIntegrationService with real Git repositories", { timeout: 30_000 }
             ? { ...request, preserveMerges: false, expectedSnapshotId: preview.snapshotId }
             : { ...request, noCommit: false, expectedSnapshotId: preview.snapshotId };
         const result = await repo.service.execute(execution);
-        expect(result).toMatchObject({ outcome: "active", operationState: { kind, hasConflicts: true } });
+        expect(result).toMatchObject({ outcome: "active", operationState: { kind, phase: "conflicts" } });
         const restarted = new GitOperationRecoveryService(new NodeProcessRunner());
         const state = await restarted.detect(repo.path);
-        expect(state).toMatchObject({ kind, hasConflicts: true });
+        expect(state).toMatchObject({ kind, phase: "conflicts" });
         await expect(restarted.runAction({ repoPath: repo.path, expectedKind: kind, expectedStateId: state!.stateId, action: "abort" })).resolves.toMatchObject({ outcome: "completed" });
       });
     }

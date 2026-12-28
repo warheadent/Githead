@@ -14,7 +14,7 @@ describe("pull recovery after the repository changed", { timeout: 20_000 }, () =
     const user = userEvent.setup();
     const dirty = createSummary({ branch: "feature/recovery", files: [createStatusFile("a.txt", { worktreeStatus: "M", isUnstaged: true })] });
     vi.mocked(githead.getRepoSummary).mockResolvedValue(dirty);
-    vi.mocked(githead.getPullRecovery).mockResolvedValue(createPullRecovery({ hasWorkingChanges: true }));
+    vi.mocked(githead.getPullRecovery).mockResolvedValue(createPullRecovery({ workingFiles: "changed" }));
     render(<App />);
     expect(await screen.findByRole("button", { name: "Reapply my 2 local commits" })).toHaveProperty("disabled", true);
     await user.click(screen.getByRole("button", { name: "Keep current branch" }));
@@ -27,6 +27,18 @@ describe("pull recovery after the repository changed", { timeout: 20_000 }, () =
 
     await user.click(screen.getByRole("button", { name: "Resolve remote history change" }));
     expect(await screen.findByRole("button", { name: "Reapply my 2 local commits" })).toHaveProperty("disabled", false);
+  });
+
+  it("does not call the working files clean when Git could not check them", async () => {
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: "feature/recovery" }));
+    vi.mocked(githead.getPullRecovery).mockResolvedValue(createPullRecovery({ workingFiles: "unknown" }));
+    render(<App />);
+    const dialog = await screen.findByRole("dialog", { name: "Remote branch history changed" });
+    expect(within(dialog).queryByText("Clean")).toBeNull();
+    expect(within(dialog).getByRole("status").textContent).toContain("Git could not check the working files");
+    for (const name of ["Reapply my 2 local commits", "Match the remote branch"]) {
+      expect(within(dialog).getByRole("button", { name })).toHaveProperty("disabled", true);
+    }
   });
 
   it("pulls on another branch instead of reopening the recovery of the first one", async () => {

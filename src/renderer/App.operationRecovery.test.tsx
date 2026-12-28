@@ -30,12 +30,11 @@ describe("App repository operation recovery", () => {
 
   it("sends a state-bound Continue request and hides recovery only after a confirmed fresh read", async () => {
     const operationState = createRepositoryOperationState("merge", {
-      hasConflicts: false,
       conflictedPaths: [],
       phase: "ready-to-continue",
       stateId: "merge-ready",
       actions: {
-        ...createRepositoryOperationState("merge", { hasConflicts: false }).actions,
+        ...createRepositoryOperationState("merge", { phase: "ready-to-continue" }).actions,
         abort: {
           supported: true,
           enabled: true,
@@ -68,7 +67,6 @@ describe("App repository operation recovery", () => {
 
   it("keeps recovery visible and adopts fresh state after stale-action rejection", async () => {
     const initial = createRepositoryOperationState("revert", {
-      hasConflicts: false,
       conflictedPaths: [],
       phase: "ready-to-continue",
       stateId: "revert-before"
@@ -102,7 +100,6 @@ describe("App repository operation recovery", () => {
     });
     const conflicted = createRepositoryOperationState("merge");
     const ready = createRepositoryOperationState("merge", {
-      hasConflicts: false,
       conflictedPaths: [],
       phase: "ready-to-continue",
       stateId: "merge-staged"

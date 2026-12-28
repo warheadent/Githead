@@ -16,22 +16,40 @@ export async function readHeadOid(runner: ProcessRunner, repoPath: string): Prom
   return result.exitCode === 1 ? null : undefined;
 }
 
+/** What `git commit` was asked to do, to recognize its commit afterwards. */
+export interface RequestedCommit {
+  previousHeadOid: string | null;
+  message: string;
+  /** Set when the commit used a private index. */
+  env?: NodeJS.ProcessEnv;
+}
+
 /**
- * Compares HEAD with the commit it held before `git commit`. The commit counts as created only when HEAD moved to a
- * direct child of `previousHeadOid`. The check also runs after the operation was cancelled or timed out.
+ * Compares HEAD with the commit it held before `git commit`. A hook can also move HEAD and then reject the commit, so
+ * the commit counts as created only when HEAD is a direct child of `previousHeadOid` and holds the files of the index
+ * and the requested message. The check also runs after the operation was cancelled or timed out.
  */
-export function readCommitOutcome(
-  runner: ProcessRunner,
-  repoPath: string,
-  previousHeadOid: string | null
-): Promise<CommitOutcome> {
+export function readCommitOutcome(runner: ProcessRunner, repoPath: string, requested: RequestedCommit): Promise<CommitOutcome> {
   return runAfterInterruption(async () => {
     const headOid = await readHeadOid(runner, repoPath);
-    if (headOid === previousHeadOid) return { state: "unchanged" };
+    if (headOid === requested.previousHeadOid) return { state: "unchanged" };
     if (!headOid) return { state: "unknown" };
-    const parents = await runner.run("git", ["-C", repoPath, "rev-list", "--parents", "--max-count=1", headOid]);
-    if (parents.exitCode !== 0) return { state: "unknown" };
-    const [, parentOid = null] = parents.stdout.trim().split(/\s+/);
-    return parentOid === previousHeadOid ? { state: "created", headOid } : { state: "unknown" };
+    // Hooks that format files stage them, so the index holds the committed files even when they differ from the request.
+    const [commit, indexTree] = await Promise.all([
+      runner.run("git", ["-C", repoPath, "show", "--no-patch", "--no-show-signature", "--encoding=UTF-8", "--format=%P%x00%T%x00%B", headOid]),
+      runner.run("git", ["-C", repoPath, "write-tree"], requested.env ? { env: requested.env } : {})
+    ]);
+    if (commit.exitCode !== 0 || indexTree.exitCode !== 0) return { state: "unknown" };
+    const [parents = "", tree = "", message = ""] = commit.stdout.split("\0");
+    const [parentOid = ""] = parents.split(" ");
+    const isRequested = parentOid === (requested.previousHeadOid ?? "")
+      && tree === indexTree.stdout.trim()
+      // Hooks can add a prefix or trailers to the message.
+      && message.includes(getSubject(requested.message));
+    return isRequested ? { state: "created", headOid } : { state: "unknown" };
   });
+}
+
+function getSubject(message: string): string {
+  return message.trim().split("\n", 1)[0]!.trim();
 }

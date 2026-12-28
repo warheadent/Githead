@@ -22,7 +22,7 @@ export interface WriteJsonFileOptions {
  */
 export async function writeJsonFile(filePath: string, value: unknown, options: WriteJsonFileOptions = {}): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const target = options.followSymlink === false ? filePath : await fs.realpath(filePath).catch(() => filePath);
+  const target = options.followSymlink === false ? filePath : await resolveLinkTarget(filePath);
   const existingMode = await fs.lstat(target).then((stats) => stats.isFile() ? stats.mode & 0o777 : undefined, () => undefined);
   const mode = existingMode ?? options.mode;
   const temporaryPath = `${target}.${process.pid}.${randomUUID()}.tmp`;
@@ -35,6 +35,19 @@ export async function writeJsonFile(filePath: string, value: unknown, options: W
   } catch (error) {
     await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
     throw error;
+  }
+}
+
+/** Follows links at `filePath`, also when the file they lead to does not exist yet. */
+async function resolveLinkTarget(filePath: string): Promise<string> {
+  try {
+    return await fs.realpath(filePath);
+  } catch (error) {
+    const link = await fs.readlink(filePath).catch(() => null);
+    if (link === null) return filePath;
+    // Replacing a link that cannot be followed would silently detach the settings from it.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return resolveLinkTarget(path.resolve(await fs.realpath(path.dirname(filePath)), link));
   }
 }
 

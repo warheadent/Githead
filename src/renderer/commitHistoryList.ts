@@ -40,8 +40,13 @@ export function isHistoryCurrent(list: CommitHistoryList): boolean {
   return getHistoryListing(list)?.stale === false;
 }
 
+function keepListing(listing: CommitHistoryListing, stale: boolean): KeptListing {
+  // Without rows there is nothing a next page could extend.
+  return { ...listing, hasMore: listing.hasMore && listing.rows.length > 0, stale };
+}
+
 export function readyHistory(listing: CommitHistoryListing): CommitHistoryList {
-  return { status: "ready", listing: { ...listing, stale: false }, preloaded: false };
+  return { status: "ready", listing: keepListing(listing, false), preloaded: false };
 }
 
 export function startHistoryLoad(list: CommitHistoryList, requestId: number, more: boolean): CommitHistoryList {
@@ -56,15 +61,15 @@ function isPending(list: CommitHistoryList, requestId: number): list is LoadingH
 
 export function finishHistoryLoad(list: CommitHistoryList, requestId: number, listing: CommitHistoryListing, preloaded: boolean): CommitHistoryList {
   return isPending(list, requestId)
-    ? { status: "ready", listing: { ...listing, stale: list.invalidated }, preloaded: preloaded && !list.invalidated }
+    ? { status: "ready", listing: keepListing(listing, list.invalidated), preloaded: preloaded && !list.invalidated }
     : list;
 }
 
-/** Rows that are already on screen stay there beside the error. */
+/** Rows that are already on screen stay there beside the error. Outdated rows stay outdated. */
 export function failHistoryLoad(list: CommitHistoryList, requestId: number, error: string): CommitHistoryList {
   if (!isPending(list, requestId)) return list;
   const { listing } = list;
-  return { status: "failed", error, listing: listing?.rows.length ? { ...listing, stale: false } : null };
+  return { status: "failed", error, listing: listing?.rows.length ? listing : null };
 }
 
 /** Ends a read whose result cannot be used and returns to the rows from before it. */

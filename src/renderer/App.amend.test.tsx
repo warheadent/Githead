@@ -240,7 +240,6 @@ function createOperationState(): GitRepositoryOperationState {
     kind: "rebase",
     phase: "ready-to-continue",
     backend: "merge",
-    hasConflicts: false,
     conflictedPaths: [],
     sequence: null,
     originalBranch: "main",

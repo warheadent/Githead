@@ -64,7 +64,6 @@ describe("Git operation state parsing", () => {
       kind: expectedKind,
       backend: expectedBackend,
       phase: "conflicts",
-      hasConflicts: true,
       conflictedPaths: ["conflict.txt"],
       originalBranch: expectedKind === "rebase" ? "feature/topic" : "main"
     });

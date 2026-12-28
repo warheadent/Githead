@@ -2062,7 +2062,8 @@ describe("App", () => {
       .mockResolvedValueOnce(createCommitResult({
         exitCode: 1,
         stderr: "Author identity unknown",
-        errorKind: "missing-author-identity"
+        errorKind: "missing-author-identity",
+        commitTargetId: "reviewed-target"
       }))
       .mockResolvedValueOnce(createCommitResult({
         stdout: "[main abc123] feat: identify author\n"
@@ -2091,6 +2092,7 @@ describe("App", () => {
       expect(githead.commitWithRemoteCheck).toHaveBeenLastCalledWith({
         repoPath,
         message: "feat: identify author",
+        expectedTargetId: "reviewed-target",
         operationId: expect.any(String)
       });
     });
@@ -2122,7 +2124,8 @@ describe("App", () => {
     vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({
       exitCode: 1,
       stderr: "Author identity unknown",
-      errorKind: "missing-author-identity"
+      errorKind: "missing-author-identity",
+      commitTargetId: "reviewed-target"
     }));
 
     render(<App />);
@@ -2170,7 +2173,8 @@ describe("App", () => {
       .mockResolvedValueOnce(createCommitResult({
         exitCode: 1,
         stderr: "fatal: unable to auto-detect email address",
-        errorKind: "missing-author-identity"
+        errorKind: "missing-author-identity",
+        commitTargetId: "reviewed-target"
       }))
       .mockResolvedValueOnce(createCommitResult());
 
@@ -2206,7 +2210,8 @@ describe("App", () => {
     vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({
       exitCode: 1,
       stderr: "Author identity unknown",
-      errorKind: "missing-author-identity"
+      errorKind: "missing-author-identity",
+      commitTargetId: "reviewed-target"
     }));
     vi.mocked(githead.saveGitIdentity).mockRejectedValue(new Error("error: could not lock config file"));
 
@@ -2237,7 +2242,8 @@ describe("App", () => {
     vi.mocked(githead.commitWithRemoteCheck).mockResolvedValue(createCommitResult({
       exitCode: 1,
       stderr: "Author identity unknown",
-      errorKind: "missing-author-identity"
+      errorKind: "missing-author-identity",
+      commitTargetId: "reviewed-target"
     }));
 
     render(<App />);
@@ -2370,6 +2376,7 @@ describe("App", () => {
         stdout: "",
         stderr: "Author identity unknown",
         errorKind: "missing-author-identity",
+        commitTargetId: "reviewed-target",
         outcome: "commit-failed",
         commitCreated: false,
         branchName: "main",
@@ -2401,6 +2408,7 @@ describe("App", () => {
     expect(githead.commitWithRemoteCheck).toHaveBeenLastCalledWith({
       repoPath,
       message: "fix: safe identity retry",
+      expectedTargetId: "reviewed-target",
       operationId: expect.any(String)
     });
     expect(githead.commitChanges).not.toHaveBeenCalled();

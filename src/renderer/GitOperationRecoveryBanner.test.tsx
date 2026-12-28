@@ -41,7 +41,6 @@ describe("GitOperationRecoveryBanner", () => {
     const onAction = vi.fn();
     const state = createOperationState("merge");
     state.phase = "ready-to-continue";
-    state.hasConflicts = false;
     state.conflictedPaths = [];
     state.actions.continue = { supported: true, enabled: true, disabledReason: null, requiresConfirmation: false };
     renderBanner(state, { onAction });
@@ -67,7 +66,7 @@ describe("GitOperationRecoveryBanner", () => {
   });
 
   it("reopens a collapsed popout when an action fails", () => {
-    const props = { busy: false, cancellable: false, onAction: vi.fn(), onOpenConflict: vi.fn(), onOpenConflictFile: vi.fn(), onCancel: vi.fn() };
+    const props = { busy: false, blocked: false, cancellable: false, onAction: vi.fn(), onOpenConflict: vi.fn(), onOpenConflictFile: vi.fn(), onCancel: vi.fn() };
     const state = createOperationState("merge");
     const { rerender } = render(<GitOperationRecoveryBanner {...props} state={state} error="" />, { wrapper: TooltipProvider });
     fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
@@ -112,6 +111,7 @@ describe("GitOperationRecoveryBanner", () => {
       <GitOperationRecoveryBanner
         state={createOperationState("rebase")}
         busy
+        blocked
         cancellable
         error=""
         onAction={onAction}
@@ -136,7 +136,6 @@ describe("GitOperationRecoveryBanner", () => {
     const onAction = vi.fn();
     const state = createOperationState("cherry-pick");
     state.phase = "empty-commit";
-    state.hasConflicts = false;
     state.conflictedPaths = [];
     state.actions.continue.enabled = false;
     state.actions.continue.disabledReason = "Choose an empty result.";
@@ -167,6 +166,7 @@ function renderBanner(
     <GitOperationRecoveryBanner
       state={state}
       busy={false}
+      blocked={false}
       cancellable={false}
       error=""
       onAction={vi.fn()}
@@ -186,7 +186,6 @@ function createOperationState(kind: GitRepositoryOperationKind): GitRepositoryOp
     kind,
     phase: "conflicts",
     backend: kind === "rebase" ? "merge" : null,
-    hasConflicts: true,
     conflictedPaths: ["src/conflicted file.ts"],
     sequence: kind === "rebase" ? { current: 2, total: 4 } : null,
     originalBranch: "feature/recovery",

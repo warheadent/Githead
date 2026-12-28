@@ -51,12 +51,12 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
       const service = new GitOperationRecoveryService(new NodeProcessRunner());
       const conflicted = await service.detect(repoPath);
       const blocked = await service.runAction({ repoPath, expectedKind: "merge", expectedStateId: conflicted!.stateId, action: "continue" });
-      expect(blocked).toMatchObject({ outcome: "failed", state: { kind: "merge", hasConflicts: true } });
+      expect(blocked).toMatchObject({ outcome: "failed", state: { kind: "merge", phase: "conflicts" } });
 
       await fs.writeFile(path.join(repoPath, "conflict.txt"), "resolved\n");
       await run(["-C", repoPath, "add", "conflict.txt"]);
       const resolved = await service.detect(repoPath);
-      expect(resolved).toMatchObject({ phase: "ready-to-continue", hasConflicts: false });
+      expect(resolved).toMatchObject({ phase: "ready-to-continue" });
       const continued = await service.runAction({ repoPath, expectedKind: "merge", expectedStateId: resolved!.stateId, action: "continue" });
       expect(continued).toMatchObject({ exitCode: 0, outcome: "completed", state: null });
     });
@@ -88,7 +88,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         expectedWorkingHash: conflict.workingHash!,
         resolvedText: conflict.workingText!
       });
-      expect(unresolved).toMatchObject({ outcome: "failed", state: { hasConflicts: true } });
+      expect(unresolved).toMatchObject({ outcome: "failed", state: { phase: "conflicts" } });
       expect(unresolved.stderr).toContain("conflict marker");
 
       const saved = await service.saveConflict({
@@ -100,7 +100,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         resolvedText: "main and topic\n"
       });
 
-      expect(saved).toMatchObject({ exitCode: 0, outcome: "staged", state: { phase: "ready-to-continue", hasConflicts: false } });
+      expect(saved).toMatchObject({ exitCode: 0, outcome: "staged", state: { phase: "ready-to-continue" } });
       await expect(fs.readFile(path.join(repoPath, "conflict.txt"), "utf8")).resolves.toBe("main and topic\n");
       expect((await run(["-C", repoPath, "diff", "--name-only", "--diff-filter=U"])).stdout).toBe("");
     });
@@ -127,7 +127,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         resolvedText: "stale editor result\n"
       });
 
-      expect(saved).toMatchObject({ outcome: "stale", state: { kind: "merge", hasConflicts: true } });
+      expect(saved).toMatchObject({ outcome: "stale", state: { kind: "merge", phase: "conflicts" } });
       expect(saved.stderr).toContain("working file changed");
       await expect(fs.readFile(path.join(repoPath, "conflict.txt"), "utf8")).resolves.toBe("newer external edit\n");
     });
@@ -323,7 +323,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
         exitCode: 1,
         outcome: "active",
         stderr: "simulated abort failure",
-        state: { kind: "merge", hasConflicts: true }
+        state: { kind: "merge", phase: "conflicts" }
       });
     });
   });
@@ -364,7 +364,7 @@ describe("GitOperationRecoveryService with real Git repositories", { timeout: 20
       expect(result.outcome).not.toBe("completed");
       await expect(new GitOperationRecoveryService(delegate).detect(repoPath)).resolves.toMatchObject({
         kind: "merge",
-        hasConflicts: true
+        phase: "conflicts"
       });
     });
   });

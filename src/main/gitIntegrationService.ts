@@ -139,7 +139,7 @@ export class GitIntegrationService {
         stdout: result.stdout,
         stderr,
         outcome: "active",
-        message: operation.hasConflicts
+        message: operation.phase === "conflicts"
           ? `${operation.summary} The operation was preserved for recovery.`
           : `${operation.summary} Use the recovery controls to continue or abort.`,
         previousHeadOid: context.headOid,

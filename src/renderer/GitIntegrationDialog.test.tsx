@@ -53,6 +53,7 @@ describe("GitIntegrationDialog", () => {
         commit={null}
         allowAlreadyContainedCherryPick={false}
         busy={false}
+        blocked={false}
         onOpenChange={vi.fn()}
         onRun={vi.fn()}
       />
@@ -131,6 +132,7 @@ describe("GitIntegrationDialog", () => {
         commit={null}
         allowAlreadyContainedCherryPick={false}
         busy={false}
+        blocked={false}
         onOpenChange={vi.fn()}
         onRun={onRun}
       />
@@ -179,7 +181,7 @@ describe("GitIntegrationDialog", () => {
     const onRun = vi.fn().mockResolvedValue(result);
     render(<GitIntegrationDialog open kind="rebase" repoPath={repoPath} currentBranch="feature"
       branches={[{ name: "feature", current: true, upstream: "origin/feature" }, { name: "main", current: false, upstream: null }]}
-      remoteBranches={[]} commit={null} allowAlreadyContainedCherryPick={false} busy={false} onOpenChange={vi.fn()} onRun={onRun} />);
+      remoteBranches={[]} commit={null} allowAlreadyContainedCherryPick={false} busy={false} blocked={false} onOpenChange={vi.fn()} onRun={onRun} />);
 
     fireEvent.click(await screen.findByRole("checkbox", { name: /Allow rewriting/ }));
     fireEvent.click(screen.getByRole("button", { name: "Rebase" }));

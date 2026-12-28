@@ -504,7 +504,7 @@ interface GitIdentityPromptState {
   scope: GitIdentityScope;
   error: string;
   /** What runs again after the identity is saved. The operation that opened the prompt repeats its own request. */
-  retry: "commit" | "amend" | null;
+  retry: "commit" | "commit and push" | "amend" | null;
 }
 
 /** A recovery stays available after its dialog closes. */
@@ -4429,7 +4429,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         expectedStateId: operationState.stateId,
         action,
         operationId
-      })
+      }),
+      { purpose: "repository-operation" }
     ) as GitRepositoryOperationActionResult | null;
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
@@ -5690,6 +5691,22 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     return saved && isInvocationCurrent(repoPath);
   }, [isInvocationCurrent, loadGitIdentity, settleGitIdentityPrompt, updateState]);
 
+  /**
+   * Repeats a commit that failed because Git does not know the author. The branch or the staged files can change
+   * elsewhere while the prompt is open, so the repeated commit names the ones that the user reviewed.
+   */
+  const retryWithGitIdentity = useCallback(async <T extends GitOperationResult>(
+    repoPath: string,
+    result: T | null,
+    retry: "commit" | "commit and push",
+    repeat: (expectedTargetId: string) => Promise<T | null>
+  ): Promise<T | null> => {
+    if (result?.errorKind !== "missing-author-identity") return result;
+    const { commitTargetId } = result;
+    const saved = await requestGitIdentity(repoPath, commitTargetId ? retry : null);
+    return saved && commitTargetId ? repeat(commitTargetId) : result;
+  }, [requestGitIdentity]);
+
   // A repository switch drops the prompt without an answer.
   useEffect(() => {
     if (!state.gitIdentityPrompt) settleGitIdentityPrompt(false);
@@ -5702,15 +5719,17 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const commitStagedChanges = useCallback((
     repoPath: string,
     message: string,
-    operationId: string
+    operationId: string,
+    expectedTargetId?: string
   ): Promise<GitOperationResult | GitCommitWithRemoteCheckResult> => {
     const current = stateRef.current;
     const requireRemoteCheck = isSameRepoPath(repoPath, current.repoPath)
       && current.summary?.kind === "git"
       && requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors);
+    const request = { repoPath, message, operationId, ...(expectedTargetId ? { expectedTargetId } : {}) };
     return requireRemoteCheck
-      ? window.githead.commitWithRemoteCheck({ repoPath, message, operationId })
-      : window.githead.commitChanges({ repoPath, message, operationId });
+      ? window.githead.commitWithRemoteCheck(request)
+      : window.githead.commitChanges(request);
   }, []);
 
   /** Starts the remote check while the user writes the message, so Commit does not have to wait for the network. */
@@ -5758,16 +5777,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       && requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors);
     updateState({ commitPushSafetyNotice: null });
 
-    const commit = (): Promise<GitOperationResult | GitCommitWithRemoteCheckResult | null> => runRepoOperation(
+    const commit = (expectedTargetId?: string): Promise<GitOperationResult | GitCommitWithRemoteCheckResult | null> => runRepoOperation(
       requireRemoteCheck ? "Checking remote and committing changes" : "Committing changes",
       null,
-      (operationId) => commitStagedChanges(repoPath, message, operationId),
+      (operationId) => commitStagedChanges(repoPath, message, operationId, expectedTargetId),
       { createsCommit: true, successFeedback: { action: "commit", surface: "commit-panel" } }
     );
-    let result = await commit();
-    if (result?.errorKind === "missing-author-identity" && await requestGitIdentity(repoPath, "commit")) {
-      result = await commit();
-    }
+    const result = await retryWithGitIdentity(repoPath, await commit(), "commit", commit);
 
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) {
       return null;
@@ -5790,7 +5806,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       });
     }
     return result;
-  }, [commitMessageStore, commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, requestGitIdentity, runRepoOperation, settleSubmittedMessage, updateState]);
+  }, [commitMessageStore, commitStagedChanges, ensureTrustedRepo, isInvocationCurrent, retryWithGitIdentity, runRepoOperation, settleSubmittedMessage, updateState]);
 
   const openAmendDialog = useCallback((commitHash: string): void => {
     const current = stateRef.current;
@@ -5950,21 +5966,24 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     const operationLabel = requiresUpToDateUpstreamBeforeCommit(current.appSettings?.gitBehaviors)
       ? "Checking remote and creating quick commit"
       : "Creating quick commit";
-    let result = await runRepoOperation(operationLabel, null, (operationId) => window.githead.quickCommitFiles({
+    const planned = await runRepoOperation(operationLabel, null, (operationId) => window.githead.quickCommitFiles({
       repoPath,
       changes,
       message,
       operationId
     }), { createsCommit: true });
     // This failure leaves the planned files staged, so an ordinary commit completes the group.
-    if (result?.errorKind === "missing-author-identity" && await requestGitIdentity(repoPath, "commit")) {
-      result = await runRepoOperation("Committing changes", null, (operationId) => commitStagedChanges(repoPath, message, operationId), { createsCommit: true });
-    }
+    const result = await retryWithGitIdentity(repoPath, planned, "commit", (expectedTargetId) => runRepoOperation(
+      "Committing changes",
+      null,
+      (operationId) => commitStagedChanges(repoPath, message, operationId, expectedTargetId),
+      { createsCommit: true }
+    ));
     if (result?.exitCode === 0 && isSameRepoPath(repoPath, stateRef.current.repoPath)) {
       updateState({ commitPushSafetyNotice: createCommitNotice(result) });
     }
     return result;
-  }, [commitStagedChanges, ensureTrustedRepo, requestGitIdentity, runRepoOperation, updateState]);
+  }, [commitStagedChanges, ensureTrustedRepo, retryWithGitIdentity, runRepoOperation, updateState]);
 
   const quickCommitSelectedFiles = useCallback(async (side: GitDiffSide, paths: string[], push: boolean): Promise<void> => {
     const current = stateRef.current;
@@ -6052,16 +6071,13 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return;
     }
     updateState({ commitPushSafetyNotice: null });
-    const commitThenPush = (): Promise<GitCommitAndPushResult | null> => runRepoOperation(
+    const commitThenPush = (expectedTargetId?: string): Promise<GitCommitAndPushResult | null> => runRepoOperation(
       "Checking remote, committing, and pushing",
       null,
-      (operationId) => window.githead.commitAndPush({ repoPath, message, operationId }),
+      (operationId) => window.githead.commitAndPush({ repoPath, message, operationId, ...(expectedTargetId ? { expectedTargetId } : {}) }),
       { cancellable: true, createsCommit: true, successFeedback: { action: "push", surface: "commit-panel" } }
     ) as Promise<GitCommitAndPushResult | null>;
-    let result = await commitThenPush();
-    if (result?.errorKind === "missing-author-identity" && await requestGitIdentity(repoPath, "commit")) {
-      result = await commitThenPush();
-    }
+    const result = await retryWithGitIdentity(repoPath, await commitThenPush(), "commit and push", commitThenPush);
     if (!result || !isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
 
     // The commit has the message now. Left in the box, it would read as the message for the next commit.
@@ -6073,7 +6089,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (result.commitCreated) void loadCommitHistory(true);
     const notice = createCommitPushFailureNotice(repoPath, result, "Commit & Push did not complete.");
     updateState({ commitPushSafetyNotice: notice?.undoRequest ? { ...notice, undoMessage: message } : notice });
-  }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, requestGitIdentity, runAction, runRepoOperation, settleSubmittedMessage, updateState]);
+  }, [commitChanges, commitMessageStore, ensureTrustedRepo, isInvocationCurrent, loadCommitHistory, retryWithGitIdentity, runAction, runRepoOperation, settleSubmittedMessage, updateState]);
 
   const undoFailedCommitPush = useCallback(async (): Promise<void> => {
     const notice = stateRef.current.commitPushSafetyNotice;
@@ -6799,7 +6815,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       return "Repository trust is required before saving and staging a conflict resolution.";
     }
     const result = await runRepoOperation(`Resolving ${request.path}`, undefined, (operationId) =>
-      window.githead.saveConflictResolution({ ...request, operationId }));
+      window.githead.saveConflictResolution({ ...request, operationId }), { purpose: "conflict-resolution" });
     if (!result || result.exitCode !== 0) {
       return getOperationFailureMessage(result, "Unable to save and stage the conflict resolution.");
     }
@@ -8471,7 +8487,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             {state.summary?.operationState ? (
               <GitOperationRecoveryBanner
                 state={state.summary.operationState}
-                busy={running}
+                busy={isOperationFor(activeOperation, "repository-operation")}
+                blocked={running}
                 cancellable={Boolean(cancellationRequestTarget)}
                 error={state.repositoryOperationError}
                 onAction={(action) => { void resolveRepositoryOperation(action); }}
@@ -8983,7 +9000,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             open
             repoPath={state.repoPath}
             source="history"
-            busy={running}
+            busy={isOperationFor(activeOperation, "amend")}
+            blocked={running}
             returnFocusRef={amendReturnFocusRef}
             onOpenChange={(open) => {
               if (!open) requestModalClose("amend", () => updateRepositoryDialogs({ amendOpen: false }));
@@ -9120,7 +9138,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
             remoteBranches={state.summary?.remoteBranches ?? []}
             commit={state.repositoryDialogs.integration.commitHash ? getCommitByHash(history, state.repositoryDialogs.integration.commitHash) : null}
             allowAlreadyContainedCherryPick={state.appSettings?.gitBehaviors?.allowCherryPickingContainedCommits ?? false}
-            busy={running}
+            busy={isOperationFor(activeOperation, "integration")}
+            blocked={running}
             onOpenChange={(open) => {
               if (!open && !isOperationFor(stateRef.current.activeOperation, "integration")) updateRepositoryDialogs({ integration: null });
             }}
@@ -9151,7 +9170,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         repoPath={state.repoPath}
         initialPath={conflictPath}
         operation={state.summary?.operationState ?? null}
-        busy={running}
+        busy={isOperationFor(activeOperation, "conflict-resolution")}
+        blocked={running}
         onOpenChange={(open) => { if (!open) updateRepositoryDialogs({ conflictPath: null }); }}
         onOpenFile={openRepositoryOperationConflictFile}
         onSave={saveRepositoryOperationConflict}

@@ -105,6 +105,47 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
     expect(await stagedPaths(repo.local)).toEqual(["local.txt"]);
   });
 
+  describe("a commit that is repeated after the author was missing", () => {
+    const attempt = async () => {
+      const repo = await createRepositories();
+      await stageLocalChange(repo.local);
+      await runGit(repo.local, ["config", "user.name", ""]);
+      await runGit(repo.local, ["config", "user.email", ""]);
+      const service = new GitService(runner);
+      const request = { repoPath: repo.local, message: "Local staged change" };
+      const failed = await service.commitAndPush(request);
+      expect(failed).toMatchObject({ outcome: "commit-failed", errorKind: "missing-author-identity", commitTargetId: expect.any(String) });
+      expect((await service.commitWithRemoteCheck(request)).commitTargetId).toBe(failed.commitTargetId);
+      expect((await service.commitChanges(request)).commitTargetId).toBe(failed.commitTargetId);
+      await runGit(repo.local, ["config", "user.name", "Ada"]);
+      await runGit(repo.local, ["config", "user.email", "ada@example.test"]);
+      return { ...repo, service, request: { ...request, expectedTargetId: failed.commitTargetId! } };
+    };
+
+    it("commits and pushes what was staged", async () => {
+      const { local, remote, service, request } = await attempt();
+      expect(await service.commitAndPush(request)).toMatchObject({ exitCode: 0, outcome: "pushed" });
+      expect(await readHead(remote)).toBe(await readHead(local));
+    });
+
+    it.each([
+      ["another branch is checked out", ["switch", "-c", "other"]],
+      ["HEAD moved", ["-c", "user.name=B", "-c", "user.email=b@example.test", "commit", "--allow-empty", "--only", "-m", "Elsewhere"]],
+      ["other files are staged", ["rm", "--cached", "--quiet", "local.txt"]]
+    ])("refuses when %s", async (_name, change) => {
+      const { local, remote, service, request } = await attempt();
+      await runGit(local, change);
+      const localHead = await readHead(local);
+      const remoteHead = await readHead(remote);
+
+      expect(await service.commitAndPush(request)).toMatchObject({ outcome: "preflight-failed", commitCreated: false, stderr: expect.stringContaining("changed since you started") });
+      expect(await service.commitWithRemoteCheck(request)).toMatchObject({ outcome: "preflight-failed", commitCreated: false });
+      expect((await service.commitChanges(request)).exitCode).not.toBe(0);
+      expect(await readHead(local)).toBe(localHead);
+      expect(await readHead(remote)).toBe(remoteHead);
+    });
+  });
+
   it("allows an ordinary local commit when the branch has no remote upstream", async () => {
     const repo = await createRepositories();
     await runGit(repo.local, ["branch", "--unset-upstream"]);

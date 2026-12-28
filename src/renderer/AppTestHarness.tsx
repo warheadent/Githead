@@ -1015,17 +1015,11 @@ export function createOperationResult(overrides: Partial<GitOperationResult> = {
   };
 }
 
-export function createCommitResult(overrides: Partial<GitCommitWithRemoteCheckResult> = {}): GitCommitWithRemoteCheckResult {
-  const committed = (overrides.exitCode ?? 0) === 0;
-  return {
-    ...createOperationResult(),
-    outcome: committed ? "committed" : "commit-failed",
-    commitCreated: committed,
-    branchName: "main",
-    ahead: 0,
-    behind: 0,
-    ...overrides
-  };
+export function createCommitResult(overrides: Partial<GitOperationResult> = {}): GitCommitWithRemoteCheckResult {
+  const result = { ...createOperationResult(overrides), branchName: "main", ahead: 0, behind: 0 };
+  return result.exitCode === 0
+    ? { ...result, outcome: "committed", commitCreated: true }
+    : { ...result, outcome: "commit-failed", commitCreated: false };
 }
 
 export function createRunResult(action: string, overrides: Partial<GitRunResult> = {}): GitRunResult {
@@ -1050,7 +1044,7 @@ export function createPullRecovery(overrides: Partial<GitPullRecovery> = {}): Gi
     newUpstreamOid: "3".repeat(40),
     originalHeadOid: "2".repeat(40),
     localCommitCount: 2,
-    hasWorkingChanges: false,
+    workingFiles: "clean",
     canReapply: true,
     phase: "ready",
     ...overrides
@@ -1061,14 +1055,13 @@ export function createRepositoryOperationState(
   kind: GitRepositoryOperationKind = "merge",
   overrides: Partial<GitRepositoryOperationState> = {}
 ): GitRepositoryOperationState {
-  const hasConflicts = overrides.hasConflicts ?? true;
+  const hasConflicts = (overrides.phase ?? "conflicts") === "conflicts";
   const skipSupported = kind !== "merge";
   return {
     stateId: `${kind}-${hasConflicts ? "conflicts" : "ready"}`,
     kind,
     phase: hasConflicts ? "conflicts" : "ready-to-continue",
     backend: kind === "rebase" ? "merge" : null,
-    hasConflicts,
     conflictedPaths: hasConflicts ? ["conflict.txt"] : [],
     sequence: kind === "rebase" ? { current: 1, total: 2 } : null,
     originalBranch: "feature/recovery",

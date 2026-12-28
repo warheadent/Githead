@@ -25,7 +25,10 @@ export interface ConflictResolutionDialogProps {
   repoPath: string;
   initialPath: string | null;
   operation: GitRepositoryOperationState | null;
+  /** Saving a resolution itself is running. */
   busy: boolean;
+  /** Any operation is running, so a resolution cannot be saved. */
+  blocked: boolean;
   onOpenChange(open: boolean): void;
   onOpenFile(path: string): void;
   onSave(request: GitConflictResolutionSaveRequest): Promise<string | null>;
@@ -37,6 +40,7 @@ export function ConflictResolutionDialog({
   initialPath,
   operation,
   busy,
+  blocked,
   onOpenChange,
   onOpenFile,
   onSave
@@ -219,7 +223,7 @@ export function ConflictResolutionDialog({
                 <Button type="button" size="sm" variant="ghost" disabled={busy || loading} onClick={reload}>
                   <RefreshCw />Reload
                 </Button>
-                <Button type="button" size="sm" variant="outline" disabled={busy || !selectedPath} onClick={() => onOpenFile(selectedPath)}>
+                <Button type="button" size="sm" variant="outline" disabled={blocked || !selectedPath} onClick={() => onOpenFile(selectedPath)}>
                   <ExternalLink />Open in editor
                 </Button>
               </div>
@@ -280,7 +284,7 @@ export function ConflictResolutionDialog({
                   <h3 className="text-sm font-semibold">This conflict cannot be edited here</h3>
                   <p className="mt-1 max-w-lg text-xs text-muted-foreground">{error || resolution?.message || "Reload the conflict or open it in your configured editor."}</p>
                 </div>
-                <Button type="button" variant="outline" disabled={busy || !selectedPath} onClick={() => onOpenFile(selectedPath)}>
+                <Button type="button" variant="outline" disabled={blocked || !selectedPath} onClick={() => onOpenFile(selectedPath)}>
                   <ExternalLink />Open in editor
                 </Button>
               </div>
@@ -302,7 +306,7 @@ export function ConflictResolutionDialog({
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="button" disabled={busy || loading || !ready || hasMarkers} onClick={() => { void save(); }}>
+            <Button type="button" disabled={blocked || loading || !ready || hasMarkers} onClick={() => { void save(); }}>
               {busy ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
               Save and stage
             </Button>

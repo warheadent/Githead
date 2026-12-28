@@ -33,7 +33,7 @@ const pullRecovery: GitPullRecovery = {
   newUpstreamOid: "b".repeat(40),
   originalHeadOid: "c".repeat(40),
   localCommitCount: 2,
-  hasWorkingChanges: false,
+  workingFiles: "clean",
   canReapply: true,
   phase: "ready"
 };

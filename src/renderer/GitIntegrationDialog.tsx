@@ -27,7 +27,10 @@ export interface GitIntegrationDialogProps {
   remoteBranches: GitRemoteBranch[];
   commit: GitCommitGraphRow | null;
   allowAlreadyContainedCherryPick: boolean;
+  /** The integration itself is running. */
   busy: boolean;
+  /** Any operation is running, so this one cannot start. */
+  blocked: boolean;
   onOpenChange(open: boolean): void;
   onRun(request: GitIntegrationExecuteRequest): Promise<GitIntegrationResult | null>;
 }
@@ -96,7 +99,7 @@ function reduceReview(state: ReviewState, event: ReviewEvent): ReviewState {
 }
 
 export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNode {
-  const { open, kind, repoPath, currentBranch, branches, remoteBranches, commit, allowAlreadyContainedCherryPick, busy, onOpenChange, onRun } = props;
+  const { open, kind, repoPath, currentBranch, branches, remoteBranches, commit, allowAlreadyContainedCherryPick, busy, blocked, onOpenChange, onRun } = props;
   const options = useMemo(() => createRefOptions(branches, remoteBranches, currentBranch), [branches, remoteBranches, currentBranch]);
   const [selectedValue, setSelectedValue] = useState("");
   const [review, dispatch] = useReducer(reduceReview, initialReviewState);
@@ -148,9 +151,9 @@ export function GitIntegrationDialog(props: GitIntegrationDialogProps): ReactNod
   const preview = phase.kind === "ready" ? phase.preview : null;
   const previewError = phase.kind === "failed" ? phase.message : "";
   const rewriteAcknowledged = preview !== null && review.acknowledgedSnapshotId === preview.snapshotId;
-  const blocked = !preview || preview.blockingReasons.length > 0;
+  const canIntegrate = preview !== null && preview.blockingReasons.length === 0;
   const publishedRewrite = preview?.kind === "rebase" && preview.published && preview.expectedRewrittenCommitCount > 0 && !preview.alreadyUpToDate;
-  const canConfirm = !busy && !blocked && (!publishedRewrite || rewriteAcknowledged);
+  const canConfirm = !blocked && canIntegrate && (!publishedRewrite || rewriteAcknowledged);
 
   const submit = async (): Promise<void> => {
     if (!preview || !canConfirm) return;

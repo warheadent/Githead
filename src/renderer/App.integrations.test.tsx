@@ -1108,7 +1108,7 @@ describe("App", () => {
       stdout: "",
       stderr: "Resolve all conflicts manually.",
       outcome: "conflicts",
-      recovery: { ...recovery, phase: "rebase-conflicts", hasWorkingChanges: true },
+      recovery: { ...recovery, phase: "rebase-conflicts", workingFiles: "changed" },
       recoveryRef: "refs/githead/recovery/feature/recovery"
     });
 
