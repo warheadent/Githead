@@ -27,14 +27,25 @@ describe("Git operation state parsing", () => {
     expect(parsed).toEqual({
       currentBranch: "feature/recovery",
       conflictedPaths: ["src/a conflicted file.ts"],
-      hasChanges: true
+      hasChanges: true,
+      hasStagedChanges: true
     });
+  });
+
+  it.each([
+    ["untracked files", ["? notes.txt"], { hasChanges: false, hasStagedChanges: false }],
+    ["unstaged edits", ["1 .M N... 100644 100644 100644 aaaaaaa aaaaaaa src/a.ts"], { hasChanges: true, hasStagedChanges: false }],
+    ["staged edits", ["1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb src/a.ts"], { hasChanges: true, hasStagedChanges: true }],
+    ["the old path of a rename", ["2 .R N... 100644 100644 100644 aaaaaaa aaaaaaa R100 new.txt", "1 M. old.txt"], { hasChanges: true, hasStagedChanges: false }]
+  ])("tells %s apart from staged changes", (_name, records, expected) => {
+    expect(parseOperationStatus(["# branch.head main", ...records].join("\0"))).toMatchObject(expected);
   });
 
   it.each([
     ["merge", "merge", null],
     ["rebase merge backend", "rebase", "merge"],
     ["rebase apply backend", "rebase", "apply"],
+    ["patch series", "am", null],
     ["cherry-pick sequence", "cherry-pick", null],
     ["revert sequence", "revert", null]
   ] as const)("detects %s metadata", async (fixture, expectedKind, expectedBackend) => {
@@ -57,7 +68,7 @@ describe("Git operation state parsing", () => {
       conflictedPaths: ["conflict.txt"],
       originalBranch: expectedKind === "rebase" ? "feature/topic" : "main"
     });
-    if (expectedKind === "rebase") expect(state?.sequence).toEqual({ current: 2, total: 4 });
+    if (expectedKind === "rebase" || expectedKind === "am") expect(state?.sequence).toEqual({ current: 2, total: 4 });
   });
 });
 
@@ -73,6 +84,18 @@ describe("Git operation action selection", () => {
 
   it("uses a non-interactive editor for Continue", () => {
     expect(getGitOperationCommand("rebase", "continue")).toEqual(["-c", "core.editor=true", "rebase", "--continue"]);
+  });
+
+  it("gives a patch series only git am commands", () => {
+    expect(getGitOperationCommand("am", "continue")).toEqual(["-c", "core.editor=true", "am", "--continue"]);
+    expect(getGitOperationCommand("am", "skip")).toEqual(["am", "--skip"]);
+    expect(getGitOperationCommand("am", "abort")).toEqual(["am", "--abort"]);
+    expect(getOperationActions("am", "nothing-staged", false)).toMatchObject({
+      continue: { enabled: false, disabledReason: expect.stringContaining("Nothing is staged") },
+      skip: { supported: true, enabled: true },
+      "keep-empty": { supported: false },
+      abort: { enabled: true }
+    });
   });
 
   it("offers Keep empty only for an empty cherry-pick", () => {
@@ -121,7 +144,7 @@ function layoutRunner(gitDir: string): ProcessRunner {
 
 async function writeOperationFixture(
   gitDir: string,
-  fixture: "merge" | "rebase merge backend" | "rebase apply backend" | "cherry-pick sequence" | "revert sequence"
+  fixture: "merge" | "rebase merge backend" | "rebase apply backend" | "patch series" | "cherry-pick sequence" | "revert sequence"
 ): Promise<void> {
   if (fixture === "merge") {
     await fs.writeFile(path.join(gitDir, "MERGE_HEAD"), "a".repeat(40));
@@ -133,6 +156,14 @@ async function writeOperationFixture(
     await fs.writeFile(path.join(directory, "head-name"), "refs/heads/feature/topic\n");
     await fs.writeFile(path.join(directory, fixture.endsWith("merge backend") ? "msgnum" : "next"), "2\n");
     await fs.writeFile(path.join(directory, fixture.endsWith("merge backend") ? "end" : "last"), "4\n");
+    return;
+  }
+  if (fixture === "patch series") {
+    const directory = path.join(gitDir, "rebase-apply");
+    await fs.mkdir(directory);
+    await fs.writeFile(path.join(directory, "applying"), "");
+    await fs.writeFile(path.join(directory, "next"), "2\n");
+    await fs.writeFile(path.join(directory, "last"), "4\n");
     return;
   }
   const sequencer = path.join(gitDir, "sequencer");

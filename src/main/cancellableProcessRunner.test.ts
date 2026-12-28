@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { CancellableProcessRunner } from "./cancellableProcessRunner";
+import { CancellableProcessRunner, isOperationInterrupted, runAfterInterruption } from "./cancellableProcessRunner";
 import type { ProcessRunner } from "./processRunner";
 
 describe("CancellableProcessRunner", () => {
@@ -41,5 +41,29 @@ describe("CancellableProcessRunner", () => {
     context.abort(reason);
     expect(signal?.aborted).toBe(true);
     expect(signal?.reason).toBe(reason);
+  });
+
+  it("gives follow-up commands of an interrupted operation their own signal", async () => {
+    const delegate: ProcessRunner = {
+      run: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" })
+    };
+    const runner = new CancellableProcessRunner(delegate);
+    const controller = new AbortController();
+
+    await runner.runWithSignal(controller.signal, async () => {
+      expect(isOperationInterrupted()).toBe(false);
+      controller.abort();
+      expect(isOperationInterrupted()).toBe(true);
+      await runAfterInterruption(async () => {
+        expect(isOperationInterrupted()).toBe(false);
+        await runner.run("git", ["rev-parse", "HEAD"]);
+      });
+      await runner.run("git", ["push"]);
+    });
+
+    const signals = vi.mocked(delegate.run).mock.calls.map(([, , options]) => options?.signal);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(signals[1]).toBe(controller.signal);
   });
 });

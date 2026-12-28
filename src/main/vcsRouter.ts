@@ -6,10 +6,10 @@ import { detectVcsKinds, findVcsRoot } from "./vcsDetect";
 import type { VcsService } from "./vcsService";
 
 /**
- * Routes each repository to the version-control backend that owns it. The
- * resolved kind is cached per normalized path key because a folder's VCS does
- * not change during a session; {@link invalidate} clears entries if a repo is
- * re-initialized (e.g. on a filesystem-change notification).
+ * Routes each repository to the version-control backend that owns it. A
+ * detected kind is cached per normalized path key because a repository's VCS
+ * does not change during a session. A folder without a repository is not
+ * cached: its drive may be mounted, or a repository created there, later.
  */
 export class VcsRouter {
   private readonly kindCache = new Map<string, VcsKind>();
@@ -36,6 +36,7 @@ export class VcsRouter {
     }
 
     const kinds = await detectVcsKinds(repoPath);
+    if (kinds.length === 0) return "git";
     // When a folder hosts both a `.git` and a `.lore`, default to Git (the
     // mature path) until the renderer's both-detected disambiguation prompt
     // (Stage 4) lets the user choose and persists that choice.
@@ -97,15 +98,6 @@ export class VcsRouter {
       groups.push(group);
     }
     return groups;
-  }
-
-  invalidate(repoPath?: string): void {
-    if (!repoPath) {
-      this.kindCache.clear();
-      return;
-    }
-
-    this.kindCache.delete(this.cacheKey(repoPath));
   }
 
   private cacheKey(repoPath: string): string {

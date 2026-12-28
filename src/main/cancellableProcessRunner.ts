@@ -1,13 +1,30 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BinaryProcessResult, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 
-export class CancellableProcessRunner implements ProcessRunner {
-  private readonly signals = new AsyncLocalStorage<AbortSignal>();
+/** Time for checks and rollbacks after an interrupted operation. They usually take milliseconds. */
+const FOLLOW_UP_TIMEOUT_MS = 2 * 60_000;
 
+/** The signal of the operation that the current async call chain belongs to. */
+const operationSignal = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Runs commands that must finish even when the surrounding operation was cancelled or timed out, such as checking
+ * whether a commit exists or putting the index back. A new time limit replaces the operation's signal for them.
+ */
+export function runAfterInterruption<T>(followUp: () => Promise<T>): Promise<T> {
+  return operationSignal.run(AbortSignal.timeout(FOLLOW_UP_TIMEOUT_MS), followUp);
+}
+
+/** Whether the surrounding operation was cancelled or timed out. Commands it still starts are refused. */
+export function isOperationInterrupted(): boolean {
+  return operationSignal.getStore()?.aborted === true;
+}
+
+export class CancellableProcessRunner implements ProcessRunner {
   constructor(private readonly delegate: ProcessRunner) {}
 
   runWithSignal<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
-    return this.signals.run(signal, operation);
+    return operationSignal.run(signal, operation);
   }
 
   run(command: string, args: string[], options: ProcessRunOptions = {}): Promise<ProcessResult> {
@@ -22,7 +39,7 @@ export class CancellableProcessRunner implements ProcessRunner {
   }
 
   private withContextSignal<T extends ProcessRunOptions>(options: T): T {
-    const signal = combineAbortSignals(options.signal, this.signals.getStore());
+    const signal = combineAbortSignals(options.signal, operationSignal.getStore());
     return signal ? { ...options, signal } : options;
   }
 }

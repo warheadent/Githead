@@ -15,6 +15,8 @@ import type {
   GitAmendStagedFile,
   GitRepositoryOperationState
 } from "../shared/types";
+import { gitOperationName } from "../shared/gitOperationName";
+import { runAfterInterruption } from "./cancellableProcessRunner";
 import { createGitAmendCommandPlan, normalizeCommitMessage } from "./gitAmendPlan";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
 import { LOCAL_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
@@ -53,11 +55,10 @@ interface AmendSnapshot {
   operation: GitRepositoryOperationState | null;
 }
 
-interface CompletionVerification {
-  ok: boolean;
-  message: string;
-  head: HeadMetadata | null;
-}
+/** "moved" means that HEAD changed but the new commit is not the confirmed amend. */
+type CompletionVerification =
+  | { state: "verified" | "moved" | "unchanged"; message: string; head: HeadMetadata }
+  | { state: "unknown"; message: string };
 
 export class GitAmendService {
   constructor(
@@ -80,7 +81,7 @@ export class GitAmendService {
 
       const blockingReasons: string[] = [];
       if (snapshot.operation) {
-        blockingReasons.push(`Finish or abort the active ${formatOperationName(snapshot.operation.kind)} before amending.`);
+        blockingReasons.push(`Finish or abort the active ${gitOperationName(snapshot.operation.kind)} before amending.`);
       }
       if (mode !== "message-only" && !snapshot.hasStagedChanges) {
         blockingReasons.push("Stage at least one change before using this amend mode.");
@@ -207,10 +208,22 @@ export class GitAmendService {
       timeoutMs: LOCAL_OPERATION_TIMEOUT_MS,
       ...(onOutput ? { onOutput } : {})
     });
-    const verification = await this.verifyAmend(before, request.mode, plan.expectedMessage, workingFingerprint);
+    return runAfterInterruption(() => this.finishAmend(request, before, plan.expectedMessage, workingFingerprint, recoveryRef, result));
+  }
+
+  /** Reports what the amend did to HEAD. Git can move HEAD and still fail or be stopped, for example in a slow hook. */
+  private async finishAmend(
+    request: GitAmendExecuteRequest,
+    before: AmendSnapshot,
+    expectedMessage: string,
+    workingFingerprint: string,
+    recoveryRef: string,
+    result: ProcessResult
+  ): Promise<GitAmendResult> {
+    const verification = await this.verifyAmend(before, request.mode, expectedMessage, workingFingerprint);
     const stderr = processErrorText(result);
 
-    if (verification.ok && verification.head) {
+    if (verification.state === "verified") {
       await this.cleanupRecoveryPoints(request.repoPath, recoveryRef);
       return {
         repoPath: request.repoPath,
@@ -218,14 +231,32 @@ export class GitAmendService {
         stdout: result.stdout,
         stderr,
         outcome: "completed",
-        message: "The last commit was amended. No push was started.",
+        message: result.exitCode === 0
+          ? "The last commit was amended. No push was started."
+          : "The last commit was amended, but Git did not finish normally. A hook that runs after the commit may be incomplete. No push was started.",
         previousHeadOid: before.head.oid,
         headOid: verification.head.oid,
         recoveryRef
       };
     }
 
-    if (verification.head && verification.head.oid !== before.head.oid) {
+    if (verification.state === "unknown") {
+      return amendFailure(
+        request.repoPath,
+        [
+          stderr,
+          `Githead could not check whether the commit was amended. ${verification.message} Check History before you try again. The recovery point was kept.`
+        ].filter(Boolean).join("\n"),
+        "verification-failed",
+        "failed",
+        null,
+        before.head.oid,
+        recoveryRef,
+        result
+      );
+    }
+
+    if (verification.state === "moved") {
       return amendFailure(
         request.repoPath,
         `Git changed HEAD, but Githead could not verify the amend. ${verification.message} The recovery point was kept.`,
@@ -244,7 +275,7 @@ export class GitAmendService {
       classified.message || stderr || verification.message || "Git could not amend the commit.",
       classified.kind,
       classified.outcome,
-      verification.head?.oid ?? before.head.oid,
+      before.head.oid,
       before.head.oid,
       recoveryRef,
       result
@@ -266,7 +297,7 @@ export class GitAmendService {
       return restoreFailure(request.repoPath, error instanceof Error ? error.message : "Unable to inspect the repository.");
     }
     if (before.operation) {
-      return restoreFailure(request.repoPath, `Finish or abort the active ${formatOperationName(before.operation.kind)} before restoring.`);
+      return restoreFailure(request.repoPath, `Finish or abort the active ${gitOperationName(before.operation.kind)} before restoring.`);
     }
     const points = await this.readRecoveryPoints(before);
     const selected = points.find((point) => point.ref === request.recoveryRef);
@@ -294,12 +325,12 @@ export class GitAmendService {
       timeoutMs: LOCAL_OPERATION_TIMEOUT_MS,
       ...(onOutput ? { onOutput } : {})
     });
-    const [head, indexFingerprint, afterWorking, operation] = await Promise.all([
+    const [head, indexFingerprint, afterWorking, operation] = await runAfterInterruption(() => Promise.all([
       this.readHeadMetadata(request.repoPath).catch(() => null),
       this.readIndexFingerprint(request.repoPath).catch(() => ""),
       this.readWorkingFingerprint(request.repoPath).catch(() => ""),
       this.recovery.detect(request.repoPath).catch(() => null)
-    ]);
+    ]));
     const verified = result.exitCode === 0
       && head?.oid === selected.oid
       && indexFingerprint === before.indexFingerprint
@@ -480,20 +511,21 @@ export class GitAmendService {
       this.recovery.detect(before.repoPath).catch(() => null),
       this.runGit(before.repoPath, ["diff", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--"])
     ]);
-    if (!head) return { ok: false, message: "HEAD could not be read after Git returned.", head: null };
-    if (head.oid === before.head.oid) return { ok: false, message: "HEAD did not change.", head };
+    if (!head) return { state: "unknown", message: "HEAD could not be read after Git returned." };
+    if (head.oid === before.head.oid) return { state: "unchanged", message: "HEAD did not change.", head };
+    const moved = (message: string): CompletionVerification => ({ state: "moved", message, head });
     if (normalizeCommitMessage(head.message) !== normalizeCommitMessage(expectedMessage)) {
-      return { ok: false, message: "The replacement commit message is not the confirmed message.", head };
+      return moved("The replacement commit message is not the confirmed message.");
     }
     const expectedTree = mode === "message-only" ? before.head.treeOid : before.indexTreeOid;
-    if (head.treeOid !== expectedTree) return { ok: false, message: "The replacement commit tree is not the confirmed tree.", head };
-    if (indexFingerprint !== before.indexFingerprint) return { ok: false, message: "The index changed during amend.", head };
-    if (afterWorking !== workingFingerprint) return { ok: false, message: "Unstaged or untracked working state changed during amend.", head };
+    if (head.treeOid !== expectedTree) return moved("The replacement commit tree is not the confirmed tree.");
+    if (indexFingerprint !== before.indexFingerprint) return moved("The index changed during amend.");
+    if (afterWorking !== workingFingerprint) return moved("Unstaged or untracked working state changed during amend.");
     if (mode !== "message-only" && stagedCheck.exitCode !== 0) {
-      return { ok: false, message: "The confirmed staged changes are still staged after amend.", head };
+      return moved("The confirmed staged changes are still staged after amend.");
     }
-    if (operation) return { ok: false, message: "A Git operation remains active after amend.", head };
-    return { ok: true, message: "The amended commit was verified.", head };
+    if (operation) return moved("A Git operation remains active after amend.");
+    return { state: "verified", message: "The amended commit was verified.", head };
   }
 
   private async createRecoveryPoint(repoPath: string, oid: string): Promise<string> {
@@ -547,13 +579,14 @@ export class GitAmendService {
     ));
   }
 
+  /** Explains a failed amend. Call it only after a check showed that HEAD did not change. */
   private async classifyCommitFailure(
     repoPath: string,
     result: ProcessResult
   ): Promise<{ kind?: GitAmendErrorKind; outcome: GitAmendResult["outcome"]; message: string }> {
     const text = processErrorText(result);
     if (result.terminationReason === "aborted") {
-      return { kind: "cancelled", outcome: "cancelled", message: "The amend was cancelled before a verified commit was created. The recovery point was kept." };
+      return { kind: "cancelled", outcome: "cancelled", message: "The amend was cancelled. Githead verified that HEAD did not change. The recovery point was kept." };
     }
     if (result.terminationReason === "timedOut") {
       return { kind: "timed-out", outcome: "timed-out", message: "The amend timed out. Githead verified that HEAD did not change. The recovery point was kept." };
@@ -660,10 +693,6 @@ function processErrorText(result: ProcessResult): string {
 
 function processMessage(result: ProcessResult, fallback: string): string {
   return processErrorText(result) || fallback;
-}
-
-function formatOperationName(kind: GitRepositoryOperationState["kind"]): string {
-  return kind === "cherry-pick" ? "cherry-pick" : kind;
 }
 
 function previewFailure(message: string): GitAmendPreviewResult {

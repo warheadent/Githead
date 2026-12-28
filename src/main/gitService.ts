@@ -161,13 +161,15 @@ import { isInBackgroundProcessLane } from "./laneProcessRunner";
 import { readLargeUntrackedFileDiff } from "./gitLargeNewFileDiff";
 import { selectPatchSectionsForPath, splitPatchSectionsByPath } from "./gitPatchSections";
 import { preferredCommitFile } from "../shared/commitFileSelection";
-import { runEffect, tryPromise } from "../shared/effectRuntime";
+import { runEffect } from "../shared/effectRuntime";
 import { runProcessEffect } from "./processEffect";
 import { GIT_STASH_LIST_FORMAT, isGitStashRef, parseGitStashFiles, parseGitStashList } from "./gitStash";
 import { formatRevertCommitMessage } from "../shared/revertCommitMessage";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
 import { GitAmendService } from "./gitAmendService";
 import { GitIntegrationService } from "./gitIntegrationService";
+import { isOperationInterrupted, runAfterInterruption } from "./cancellableProcessRunner";
+import { readCommitOutcome, readHeadOid } from "./commitOutcome";
 import { planGitPush, validateGitPushRemoteName, type GitPushCommandPlan, type ValidatedGitPushTarget } from "./gitPushPlan";
 
 const PULL_BASE_REF_PREFIX = "refs/githead/pull-base";
@@ -258,9 +260,16 @@ export interface GitIndexSnapshot {
 
 interface PullRecoverySnapshot {
   branchName: string;
-  oldUpstreamOid: string;
-  originalHeadOid: string;
 }
+
+/**
+ * The state of one branch's pull recovery refs. "obsolete" means that they no longer describe the branch, for example
+ * because the user reset it to the rewritten upstream. "none" also covers refs that could not be read.
+ */
+type PullRecoveryRecord =
+  | { status: "none" }
+  | { status: "obsolete" }
+  | { status: "pending"; recovery: GitPullRecovery };
 
 const emptySummary = (
   repoPath: string,
@@ -365,6 +374,11 @@ function isGitAttributesPath(filePath: string): boolean {
 export class GitService {
   private readonly remoteCheckLeases = new Map<string, RemoteCheckLease>();
   private readonly earlyRemoteCheck: EarlyRemoteCheck;
+  /**
+   * The upstream and local commits of the pull recovery last returned for each branch, for requests that do not say
+   * what the user reviewed. A fetch or a new commit can change both after the review.
+   */
+  private readonly reviewedPullRecoveries = new Map<string, string>();
   private readonly submoduleCheckoutSnapshots = new Map<string, { configText: string; statuses: SubmoduleCheckoutStatuses }>();
   private readonly operationRecovery: GitOperationRecoveryService;
   private readonly integration: GitIntegrationService;
@@ -461,8 +475,7 @@ export class GitService {
     }
     const result = await this.operationRecovery.runAction(request);
     if (request.expectedKind === "rebase" && request.action !== "abort" && result.outcome === "completed") {
-      const recovery = await this.readPullRecovery(request.repoPath);
-      if (recovery) await this.clearPendingPullRecovery(request.repoPath, recovery.branchName);
+      await this.settlePullRecovery(request.repoPath);
     }
     return result;
   }
@@ -2078,11 +2091,46 @@ export class GitService {
     return this.commitIndex(request);
   }
 
-  private async commitIndex(request: GitCommitRequest, env?: NodeJS.ProcessEnv): Promise<GitOperationResult> {
+  /**
+   * Commits the real index, or a private one. Git can create the commit and still fail or be stopped, for example in
+   * a slow post-commit hook, so HEAD decides whether a commit exists. See `GitOperationResult.interruptedCommit`.
+   */
+  private async commitIndex(
+    request: GitCommitRequest,
+    privateIndex?: { env: NodeJS.ProcessEnv; previousHeadOid: string | null }
+  ): Promise<GitOperationResult> {
+    const previousHeadOid = privateIndex ? privateIndex.previousHeadOid : await readHeadOid(this.runner, request.repoPath);
+    if (previousHeadOid === undefined) {
+      return this.createOperationFailure(request.repoPath, isOperationInterrupted()
+        ? "The operation was stopped before the commit. No commit was created."
+        : "Unable to read the current commit. No commit was created.");
+    }
     const result = await this.runGitOperation(request.repoPath, [
       "commit",
       "--file=-"
-    ], undefined, `${request.message.trimEnd()}\n`, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS, ...(env ? { env } : {}) });
+    ], undefined, `${request.message.trimEnd()}\n`, {
+      timeoutMs: LOCAL_OPERATION_TIMEOUT_MS,
+      ...(privateIndex ? { env: privateIndex.env } : {})
+    });
+    if (result.exitCode === 0) return result;
+
+    const outcome = await readCommitOutcome(this.runner, request.repoPath, previousHeadOid);
+    if (outcome.state === "created") {
+      const { errorKind: _errorKind, ...created } = result;
+      return {
+        ...created,
+        exitCode: 0,
+        stderr: joinMessages(result.stderr, "The commit was created, but Git did not finish normally. A hook that runs after the commit may be incomplete."),
+        interruptedCommit: "created"
+      };
+    }
+    if (outcome.state === "unknown") {
+      return {
+        ...result,
+        stderr: joinMessages(result.stderr, "Githead could not tell whether the commit was created. Check History before you commit again."),
+        interruptedCommit: "unknown"
+      };
+    }
 
     if (isMissingAuthorIdentityError(result)) {
       return {
@@ -2299,9 +2347,11 @@ export class GitService {
     onOutput?.(this.createOutputEvent(preflight.runId, "commit-remote-check", "system", "Remote safety check passed. Creating the commit.\n"));
     const commitResult = await this.commitChanges(request);
     if (commitResult.exitCode !== 0) {
+      const unknown = commitResult.interruptedCommit === "unknown";
       return {
-        ...createCommitWithRemoteCheckFailure(request.repoPath, "commit-failed", commitResult.stderr, preflight),
+        ...createCommitWithRemoteCheckFailure(request.repoPath, unknown ? "commit-unknown" : "commit-failed", commitResult.stderr, preflight),
         stdout: `${preflight.stdout}${commitResult.stdout}`,
+        ...(unknown ? { interruptedCommit: "unknown" } : {}),
         ...(commitResult.errorKind ? { errorKind: commitResult.errorKind } : {})
       };
     }
@@ -2392,20 +2442,41 @@ export class GitService {
     onOutput?.(this.createOutputEvent(runId, "commit-and-push", "system", "Remote safety check passed. Creating the commit.\n"));
     const commitResult = await createCommit();
     if (commitResult.exitCode !== 0) {
+      const unknown = commitResult.interruptedCommit === "unknown";
       return {
-        ...createCommitAndPushFailure(request.repoPath, "commit-failed", commitResult.stderr, {
+        ...createCommitAndPushFailure(request.repoPath, unknown ? "commit-unknown" : "commit-failed", commitResult.stderr, {
           branchName,
           ahead: counts.ahead,
           behind: counts.behind,
           previousHeadOid,
           stdout: `${fetchStdout}${dryRunResult.stdout}${commitResult.stdout}`
         }),
+        ...(unknown ? { interruptedCommit: "unknown" } : {}),
         ...(commitResult.errorKind ? { errorKind: commitResult.errorKind } : {})
       };
     }
 
-    const headResult = await this.runGit(request.repoPath, ["rev-parse", "--verify", "HEAD"]);
-    const headOid = headResult.exitCode === 0 ? headResult.stdout.trim() : "";
+    const headOid = await runAfterInterruption(() => readHeadOid(this.runner, request.repoPath)) ?? "";
+    if (commitResult.interruptedCommit || isOperationInterrupted() || pushOptions.signal?.aborted) {
+      return {
+        repoPath: request.repoPath,
+        exitCode: -1,
+        stdout: `${fetchStdout}${dryRunResult.stdout}${commitResult.stdout}`,
+        stderr: commitResult.interruptedCommit
+          ? joinMessages(commitResult.stderr, "The branch was not pushed.")
+          : "The commit was created, but the operation was stopped before the push. The branch was not pushed.",
+        outcome: "push-failed",
+        commitCreated: true,
+        branchName,
+        ahead: counts.ahead,
+        behind: counts.behind,
+        previousHeadOid,
+        headOid: headOid || null,
+        canUndoCommit: false,
+        push: this.createPushDetails(pushOptions.tagPushBehavior, pushRemote.remoteName, false, "not-started"),
+        ...(commitResult.interruptedCommit ? { interruptedCommit: commitResult.interruptedCommit } : {})
+      };
+    }
     onOutput?.(this.createOutputEvent(runId, "commit-and-push", "system", "Commit created. Pushing the branch.\n"));
     const pushStartedAt = Date.now();
     const pushResult = await this.runPush(
@@ -2605,7 +2676,7 @@ export class GitService {
 
     const selection = requestedChanges.length > 0
       ? await this.resolveQuickCommitChanges(request.repoPath, requestedChanges, index?.side)
-      : { filePaths: legacyPaths, hunkPatch: "" };
+      : { filePaths: legacyPaths, hunkPaths: [], hunkPatch: "" };
     if ("error" in selection) {
       return this.createOperationFailure(request.repoPath, selection.error);
     }
@@ -2631,9 +2702,16 @@ export class GitService {
       }
     }
 
+    // Git can write the index and still be stopped before it reports success. No selected path was staged before, so
+    // unstaging all of them restores the index.
+    const undoStaging = async (failure: GitOperationResult): Promise<GitOperationResult> => {
+      const indexChanged = await runAfterInterruption(() => this.checkQuickCommitIndex(request.repoPath, index?.tree)) !== null;
+      return indexChanged ? this.rollBackQuickCommitStaging(failure, [...selection.filePaths, ...selection.hunkPaths]) : failure;
+    };
+
     if (selection.filePaths.length > 0) {
       const stageResult = await this.stageFiles({ repoPath: request.repoPath, paths: selection.filePaths });
-      if (stageResult.exitCode !== 0) return stageResult;
+      if (stageResult.exitCode !== 0) return undoStaging(stageResult);
     }
 
     if (selection.hunkPatch) {
@@ -2643,20 +2721,7 @@ export class GitService {
         "--whitespace=nowarn",
         "-"
       ], undefined, selection.hunkPatch);
-      if (hunkStageResult.exitCode !== 0) {
-        const rollbackResult = selection.filePaths.length > 0
-          ? await this.unstageFiles({ repoPath: request.repoPath, paths: selection.filePaths })
-          : null;
-        if (!rollbackResult || rollbackResult.exitCode === 0) return hunkStageResult;
-        return {
-          ...hunkStageResult,
-          stderr: [
-            hunkStageResult.stderr,
-            "Githead could not restore the staged files.",
-            rollbackResult.stderr
-          ].filter(Boolean).join("\n")
-        };
-      }
+      if (hunkStageResult.exitCode !== 0) return undoStaging(hunkStageResult);
     }
 
     const commitResult = index?.tree
@@ -2666,38 +2731,47 @@ export class GitService {
     if (commitResult.exitCode === 0 || (!index && commitResult.errorKind === "missing-author-identity")) {
       return combinedCommitResult;
     }
+    if (commitResult.interruptedCommit === "unknown") {
+      // If the commit does exist, undoing the staging would stage its reversal.
+      return { ...combinedCommitResult, stderr: joinMessages(commitResult.stderr, "The selected changes were left staged.") };
+    }
+    return this.rollBackQuickCommitStaging(combinedCommitResult, selection.filePaths, selection.hunkPatch);
+  }
 
-    const rollbackErrors: string[] = [];
-    if (selection.hunkPatch) {
-      const hunkRollback = await this.runGitOperation(request.repoPath, [
-        "apply",
-        "--cached",
-        "--reverse",
-        "--whitespace=nowarn",
-        "-"
-      ], undefined, selection.hunkPatch);
-      if (hunkRollback.exitCode !== 0) rollbackErrors.push(hunkRollback.stderr);
-    }
-    if (selection.filePaths.length > 0) {
-      const fileRollback = await this.unstageFiles({ repoPath: request.repoPath, paths: selection.filePaths });
-      if (fileRollback.exitCode !== 0) rollbackErrors.push(fileRollback.stderr);
-    }
-    if (rollbackErrors.length === 0) return combinedCommitResult;
-    return {
-      ...combinedCommitResult,
-      stderr: [
-        commitResult.stderr,
-        "Githead could not restore the staged state.",
-        ...rollbackErrors
-      ].filter(Boolean).join("\n")
-    };
+  /** Unstages what Quick Commit staged and returns `failure`. It also runs after the operation was cancelled. */
+  private async rollBackQuickCommitStaging(
+    failure: GitOperationResult,
+    filePaths: string[],
+    hunkPatch = ""
+  ): Promise<GitOperationResult> {
+    const { repoPath } = failure;
+    const rollbackErrors = await runAfterInterruption(async () => {
+      const errors: string[] = [];
+      if (hunkPatch) {
+        const hunkRollback = await this.runGitOperation(repoPath, [
+          "apply",
+          "--cached",
+          "--reverse",
+          "--whitespace=nowarn",
+          "-"
+        ], undefined, hunkPatch);
+        if (hunkRollback.exitCode !== 0) errors.push(hunkRollback.stderr);
+      }
+      if (filePaths.length > 0) {
+        const fileRollback = await this.unstageFiles({ repoPath, paths: filePaths });
+        if (fileRollback.exitCode !== 0) errors.push(fileRollback.stderr);
+      }
+      return errors;
+    });
+    if (rollbackErrors.length === 0) return failure;
+    return { ...failure, stderr: joinMessages(failure.stderr, "Githead could not restore the staged state.", ...rollbackErrors) };
   }
 
   private async resolveQuickCommitChanges(
     repoPath: string,
     requestedChanges: GitQuickCommitChange[],
     side: GitDiffSide = "unstaged"
-  ): Promise<{ filePaths: string[]; hunkPatch: string } | { error: string }> {
+  ): Promise<{ filePaths: string[]; hunkPaths: string[]; hunkPatch: string } | { error: string }> {
     const changes = dedupeQuickCommitChanges(requestedChanges);
     if (changes.length === 0 || changes.length !== requestedChanges.length) {
       return { error: "The selected changes are invalid. Refresh the selection and try again." };
@@ -2736,6 +2810,7 @@ export class GitService {
 
     return {
       filePaths: [...new Set(filePaths)],
+      hunkPaths: [...new Set(resolvedHunks.map((hunk) => hunk.path))],
       hunkPatch: combineHunkPatches(resolvedHunks)
     };
   }
@@ -2879,11 +2954,11 @@ export class GitService {
     let directory: string | undefined;
     try {
       const source = tree ?? await this.getIndexTree(repoPath);
-      const head = await this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", "HEAD"]);
-      if (head.exitCode !== 0 && head.exitCode !== 1) return this.createOperationFailure(repoPath, head.stderr || "Unable to read HEAD.");
+      const previousHeadOid = await readHeadOid(this.runner, repoPath);
+      if (previousHeadOid === undefined) return this.createOperationFailure(repoPath, "Unable to read HEAD. No commit was created.");
       directory = await fs.mkdtemp(path.join(tmpdir(), "githead-quick-commit-"));
       const targetEnv = { ...process.env, GIT_INDEX_FILE: path.join(directory, "target") };
-      const base = await this.runGitOperation(repoPath, ["read-tree", head.exitCode === 0 ? head.stdout.trim() : "--empty"], undefined, undefined, { env: targetEnv });
+      const base = await this.runGitOperation(repoPath, ["read-tree", previousHeadOid ?? "--empty"], undefined, undefined, { env: targetEnv });
       if (base.exitCode !== 0) return base;
       const restore = await this.runGitOperation(repoPath, [
         "--literal-pathspecs", "restore", "--staged", `--source=${source}`, "--pathspec-from-file=-", "--pathspec-file-nul"
@@ -2902,14 +2977,18 @@ export class GitService {
       const env = { ...process.env, GIT_INDEX_FILE: indexFile };
       const merged = await this.runGitOperation(repoPath, ["read-tree", "--reset", target], undefined, undefined, { env });
       if (merged.exitCode !== 0) return merged;
-      const result = await this.commitIndex(request, env);
+      const result = await this.commitIndex(request, { env, previousHeadOid });
       if (result.exitCode !== 0) return result;
       // A hook can re-stage formatted files in the temporary index. Once Git
       // commits, a sync failure must never trigger rollback or a second commit.
+      // The sync must also run after a cancellation: with the old index, Git
+      // would show the new commit's reversal as staged.
       try {
-        // Without adoption the real index still holds the snapshot's base.
-        const staged = snapshot ? (await this.adoptIndexSnapshot(snapshot) ? snapshot.tree : snapshot.baseTree) : source;
-        await this.reconcileCommittedFiles(repoPath, paths, staged);
+        await runAfterInterruption(async () => {
+          // Without adoption the real index still holds the snapshot's base.
+          const staged = snapshot ? (await this.adoptIndexSnapshot(snapshot) ? snapshot.tree : snapshot.baseTree) : source;
+          await this.reconcileCommittedFiles(repoPath, paths, staged);
+        });
       } catch (error) {
         const detail = error instanceof Error ? error.message : "";
         return { ...result, stderr: [result.stderr, "Commit created. Review the staging area before committing again.", detail].filter(Boolean).join("\n") };
@@ -3064,11 +3143,14 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "Reset mode is invalid.");
     }
 
-    return this.runGitOperation(request.repoPath, [
+    const result = await this.runGitOperation(request.repoPath, [
       "reset",
       `--${request.mode}`,
       hashResult.hash
     ], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
+    // A record that cannot be checked now is checked again when it is next read.
+    if (result.exitCode === 0) await this.settlePullRecovery(request.repoPath).catch(() => null);
+    return result;
   }
 
   async revertCommit(request: GitCommitHashRequest): Promise<GitOperationResult> {
@@ -3149,7 +3231,7 @@ export class GitService {
     const runId = randomUUID();
     const action = request.kind;
     const startedAt = new Date().toISOString();
-    if (request.kind === "rebase" && await this.readPullRecovery(request.repoPath)) {
+    if (request.kind === "rebase" && await this.settlePullRecovery(request.repoPath)) {
       const message = "Resolve the pending pull recovery before starting a user-initiated branch rebase.";
       return {
         repoPath: request.repoPath,
@@ -3313,7 +3395,7 @@ export class GitService {
     const tag = await this.validateTagName(request.repoPath, request.tagName);
     if ("error" in tag) return fail(tag.error);
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(request.expectedObjectId)) return fail("Refresh the tag list and select a tag.");
-    if (await this.getRepositoryOperationState(request.repoPath) || await this.readPullRecovery(request.repoPath)) {
+    if (await this.getRepositoryOperationState(request.repoPath) || await this.settlePullRecovery(request.repoPath)) {
       return fail("Resolve the current Git operation before checking out a tag.");
     }
     let branchName: string | undefined;
@@ -4230,7 +4312,7 @@ export class GitService {
       ? await this.runPush(request, runId, onOutput, pushSnapshot)
       : await this.runActionCommand(request, runId, await gitSyncArgs(this.runner, request.repoPath, request.action, pullSnapshot?.branchName), onOutput);
     const pullRecovery = pullSnapshot
-      ? await this.finishPullRecoveryAttempt(request.repoPath, pullSnapshot, result.exitCode)
+      ? await runAfterInterruption(() => this.finishPullRecoveryAttempt(request.repoPath, pullSnapshot, result.exitCode))
       : null;
 
     const endedAt = new Date().toISOString();
@@ -4260,7 +4342,7 @@ export class GitService {
   async getPullRecovery(repoPath: string): Promise<GitPullRecovery | null> {
     const validation = await this.validateRepo(repoPath);
     if (!validation.isValid) return null;
-    return this.readPullRecovery(repoPath);
+    return this.presentPullRecovery(repoPath, await this.readPullRecovery(repoPath));
   }
 
   async resolvePullRecovery(request: GitPullRecoveryRequest): Promise<GitPullRecoveryResult> {
@@ -4271,9 +4353,12 @@ export class GitService {
 
     const branchResult = await this.validateBranchName(request.repoPath, request.branchName);
     if ("error" in branchResult) return this.createPullRecoveryFailure(request.repoPath, branchResult.error);
-    const recovery = await this.readPullRecovery(request.repoPath, branchResult.branchName);
+    const reviewed = request.reviewed
+      ? pullRecoveryReviewState(request.reviewed)
+      : this.reviewedPullRecoveries.get(pullRecoveryReviewKey(request.repoPath, branchResult.branchName));
+    const recovery = this.presentPullRecovery(request.repoPath, await this.settlePullRecovery(request.repoPath, branchResult.branchName));
     if (!recovery) {
-      return this.createPullRecoveryFailure(request.repoPath, "The pull recovery is no longer available. Refresh and try again.");
+      return this.createPullRecoveryFailure(request.repoPath, `There is no pull recovery left to resolve for ${branchResult.branchName}. Nothing was changed. Pull again to check the remote branch.`);
     }
 
     if (request.action === "continue" || request.action === "abort") {
@@ -4289,7 +4374,7 @@ export class GitService {
         undefined,
         { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS }
       );
-      const nextRecovery = await this.readPullRecovery(request.repoPath, recovery.branchName);
+      const nextRecovery = await this.readRecoveryAfterAction(request.repoPath, recovery.branchName);
       if (request.action === "abort") {
         return {
           ...operation,
@@ -4321,12 +4406,15 @@ export class GitService {
     }
 
     const currentBranch = await this.runGit(request.repoPath, ["branch", "--show-current"]);
-    const currentHead = await this.runGit(request.repoPath, ["rev-parse", "--verify", "HEAD"]);
-    if (
-      currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== recovery.branchName ||
-      currentHead.exitCode !== 0 || currentHead.stdout.trim() !== recovery.originalHeadOid
-    ) {
-      return this.createPullRecoveryFailure(request.repoPath, "The local branch changed after Pull failed. Review the branch before retrying.", recovery);
+    if (currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== recovery.branchName) {
+      return this.createPullRecoveryFailure(request.repoPath, `Switch to ${recovery.branchName} before resolving its remote history change.`, recovery);
+    }
+    if (reviewed !== pullRecoveryReviewState(recovery)) {
+      return this.createPullRecoveryFailure(
+        request.repoPath,
+        "The remote branch or your local branch changed since you reviewed this. Nothing was changed. Review the updated details, then try again.",
+        recovery
+      );
     }
     if (request.action === "reapply" && (!recovery.canReapply || recovery.localCommitCount === 0)) {
       return this.createPullRecoveryFailure(request.repoPath, "These commits cannot be reapplied automatically. Match the remote or review the branch manually.", recovery);
@@ -4355,7 +4443,7 @@ export class GitService {
       return this.completePullRecovery(request.repoPath, recovery, operation);
     }
 
-    const nextRecovery = await this.readPullRecovery(request.repoPath, recovery.branchName);
+    const nextRecovery = await this.readRecoveryAfterAction(request.repoPath, recovery.branchName);
     return {
       ...operation,
       outcome: nextRecovery?.phase === "rebase-conflicts" ? "conflicts" : "failed",
@@ -4533,16 +4621,20 @@ export class GitService {
     if (headResult.exitCode !== 0 || upstreamResult.exitCode !== 0 || !originalHeadOid || !oldUpstreamOid) return null;
 
     const baseRef = pullBaseRef(branchName);
-    const headRef = pullHeadRef(branchName);
-    const baseUpdate = await this.runGit(repoPath, ["update-ref", baseRef, oldUpstreamOid]);
-    if (baseUpdate.exitCode !== 0) return null;
-    const headUpdate = await this.runGit(repoPath, ["update-ref", headRef, originalHeadOid]);
+    // The all-zero old value makes Git refuse to replace an earlier record.
+    const created = await this.runGit(repoPath, ["update-ref", baseRef, oldUpstreamOid, "0".repeat(oldUpstreamOid.length)]);
+    if (created.exitCode !== 0 && !await this.settlePullRecovery(repoPath, branchName)) {
+      // An unresolved record keeps its base: the upstream is already rewritten, so it cannot show the change again.
+      const baseUpdate = await this.runGit(repoPath, ["update-ref", baseRef, oldUpstreamOid]);
+      if (baseUpdate.exitCode !== 0) return null;
+    }
+    const headUpdate = await this.runGit(repoPath, ["update-ref", pullHeadRef(branchName), originalHeadOid]);
     if (headUpdate.exitCode !== 0) {
-      await this.runGit(repoPath, ["update-ref", "-d", baseRef]);
+      if (created.exitCode === 0) await this.runGit(repoPath, ["update-ref", "-d", baseRef]);
       return null;
     }
 
-    return { branchName, oldUpstreamOid, originalHeadOid };
+    return { branchName };
   }
 
   private async finishPullRecoveryAttempt(
@@ -4551,80 +4643,111 @@ export class GitService {
     exitCode: number
   ): Promise<GitPullRecovery | null> {
     if (exitCode !== 0) {
-      const recovery = await this.readPullRecovery(repoPath, snapshot.branchName);
-      if (recovery) return recovery;
+      return this.presentPullRecovery(repoPath, await this.settlePullRecovery(repoPath, snapshot.branchName));
     }
     await this.clearPendingPullRecovery(repoPath, snapshot.branchName);
     return null;
   }
 
-  private async readPullRecovery(repoPath: string, requestedBranch?: string): Promise<GitPullRecovery | null> {
-    let branchName = requestedBranch?.trim() ?? "";
-    let oldUpstreamOid = "";
-    if (branchName) {
-      const baseResult = await this.runGit(repoPath, ["show-ref", "--hash", "--verify", pullBaseRef(branchName)]);
-      if (baseResult.exitCode !== 0) return null;
-      oldUpstreamOid = baseResult.stdout.trim();
-    } else {
-      const currentBranch = await this.runGit(repoPath, ["branch", "--show-current"]);
-      branchName = currentBranch.stdout.trim();
-      if (currentBranch.exitCode === 0 && branchName) {
-        const baseResult = await this.runGit(repoPath, ["show-ref", "--hash", "--verify", pullBaseRef(branchName)]);
-        if (baseResult.exitCode === 0) oldUpstreamOid = baseResult.stdout.trim();
-      }
-      if (!oldUpstreamOid) {
-        const pendingResult = await this.runGit(repoPath, [
-          "for-each-ref",
-          PULL_BASE_REF_PREFIX,
-          "--format=%(refname:strip=3)%00%(objectname)"
-        ]);
-        const pending = pendingResult.stdout.split(/\r?\n/).map((line) => line.split("\0")).filter((fields) => fields.length === 2);
-        if (pending.length !== 1) return null;
-        [branchName = "", oldUpstreamOid = ""] = pending[0] ?? [];
-      }
-    }
-    if (!branchName || !oldUpstreamOid) return null;
+  /** Reads the pending recovery of `branchName`, or of the branch that is checked out or being rebased. */
+  private async readPullRecovery(repoPath: string, branchName?: string): Promise<GitPullRecovery | null> {
+    const branch = branchName ?? await this.getPullRecoveryBranch(repoPath);
+    const record = branch ? await this.inspectPullRecovery(repoPath, branch) : null;
+    return record?.status === "pending" ? record.recovery : null;
+  }
 
-    const upstreamResult = await this.runGit(repoPath, [
+  /**
+   * Like `readPullRecovery`, but also deletes a record that no longer applies. Only for callers that hold the
+   * repository's operation lock: a running pull starts with a record that is not needed yet.
+   */
+  private async settlePullRecovery(repoPath: string, branchName?: string): Promise<GitPullRecovery | null> {
+    const branch = branchName ?? await this.getPullRecoveryBranch(repoPath);
+    if (!branch) return null;
+    const record = await this.inspectPullRecovery(repoPath, branch);
+    if (record.status === "obsolete") await this.clearPendingPullRecovery(repoPath, branch);
+    return record.status === "pending" ? record.recovery : null;
+  }
+
+  private async getPullRecoveryBranch(repoPath: string): Promise<string | null> {
+    const currentBranch = await this.runGit(repoPath, ["branch", "--show-current"]);
+    if (currentBranch.exitCode !== 0) return null;
+    if (currentBranch.stdout.trim()) return currentBranch.stdout.trim();
+    // HEAD is detached during a rebase.
+    const operation = await this.operationRecovery.detect(repoPath);
+    return operation?.kind === "rebase" ? operation.originalBranch : null;
+  }
+
+  private async inspectPullRecovery(repoPath: string, branchName: string): Promise<PullRecoveryRecord> {
+    const baseResult = await this.runGit(repoPath, ["show-ref", "--hash", "--verify", pullBaseRef(branchName)]);
+    const oldUpstreamOid = baseResult.stdout.trim();
+    if (baseResult.exitCode !== 0 || !oldUpstreamOid) return { status: "none" };
+
+    const branchResult = await this.runGit(repoPath, [
       "for-each-ref",
       `refs/heads/${branchName}`,
-      "--format=%(upstream:short)%00%(upstream)"
+      "--format=%(upstream:short)%00%(upstream)%00%(objectname)"
     ]);
-    const [upstreamName = "", newUpstreamOid = ""] = upstreamResult.stdout.trim().split("\0");
-    if (upstreamResult.exitCode !== 0 || !upstreamName || !newUpstreamOid || oldUpstreamOid === newUpstreamOid) return null;
+    if (branchResult.exitCode !== 0) return { status: "none" };
+    // During a rebase, the branch still points to its original commit.
+    const [upstreamName = "", upstreamRef = "", headOid = ""] = branchResult.stdout.trim().split("\0");
+    if (!upstreamName || !upstreamRef || !headOid) return { status: "obsolete" };
 
-    const oldIsAncestorOfNew = await this.runGit(repoPath, ["merge-base", "--is-ancestor", oldUpstreamOid, newUpstreamOid]);
-    if (oldIsAncestorOfNew.exitCode === 0) return null;
-    if (oldIsAncestorOfNew.exitCode !== 1) return null;
+    const [upstreamResult, pulledHeadResult, operationState, statusResult, currentBranchResult] = await Promise.all([
+      this.runGit(repoPath, ["rev-parse", "--verify", "--quiet", `${upstreamRef}^{commit}`]),
+      this.runGit(repoPath, ["show-ref", "--hash", "--verify", pullHeadRef(branchName)]),
+      this.operationRecovery.detect(repoPath),
+      this.runGit(repoPath, ["status", "--porcelain", "--untracked-files=all"]),
+      this.runGit(repoPath, ["branch", "--show-current"])
+    ]);
+    const newUpstreamOid = upstreamResult.stdout.trim();
+    if (upstreamResult.exitCode !== 0 || !newUpstreamOid) return { status: "none" };
 
-    const [originalHeadResult, localAncestorResult, localCountResult, operationState, statusResult, currentBranchResult, currentHeadResult] = await runEffect(Effect.all([
-      this.runGitEffect(repoPath, ["show-ref", "--hash", "--verify", pullHeadRef(branchName)]),
-      this.runGitEffect(repoPath, ["merge-base", "--is-ancestor", oldUpstreamOid, pullHeadRef(branchName)]),
-      this.runGitEffect(repoPath, ["rev-list", "--count", `${oldUpstreamOid}..${pullHeadRef(branchName)}`]),
-      tryPromise(() => this.operationRecovery.detect(repoPath)),
-      this.runGitEffect(repoPath, ["status", "--porcelain", "--untracked-files=all"]),
-      this.runGitEffect(repoPath, ["branch", "--show-current"]),
-      this.runGitEffect(repoPath, ["rev-parse", "--verify", "HEAD"])
-    ], { concurrency: "unbounded" }));
-    const originalHeadOid = originalHeadResult.stdout.trim();
-    if (originalHeadResult.exitCode !== 0 || !originalHeadOid) return null;
-    const phase = operationState?.kind === "rebase" && operationState.originalBranch === branchName
-      ? "rebase-conflicts"
-      : "ready";
-    const branchUnchanged = currentBranchResult.exitCode === 0 && currentBranchResult.stdout.trim() === branchName
-      && currentHeadResult.exitCode === 0 && currentHeadResult.stdout.trim() === originalHeadOid;
+    const isRebasing = operationState?.kind === "rebase" && operationState.originalBranch === branchName;
+    const [rewritten, headHasOld, headHasNew, localCountResult] = await Promise.all([
+      this.isAncestor(repoPath, oldUpstreamOid, newUpstreamOid).then((contained) => contained === null ? null : !contained),
+      this.isAncestor(repoPath, oldUpstreamOid, headOid),
+      this.isAncestor(repoPath, newUpstreamOid, headOid),
+      this.runGit(repoPath, ["rev-list", "--count", `${oldUpstreamOid}..${headOid}`])
+    ]);
+    if (rewritten === null || headHasOld === null || headHasNew === null) return { status: "none" };
+    const movedOffOldUpstream = !headHasOld && headOid !== pulledHeadResult.stdout.trim();
+    if (!rewritten || (!isRebasing && (headHasNew || movedOffOldUpstream))) return { status: "obsolete" };
 
     return {
-      branchName,
-      upstreamName,
-      oldUpstreamOid,
-      newUpstreamOid,
-      originalHeadOid,
-      localCommitCount: parseNonNegativeInteger(localCountResult.stdout),
-      hasWorkingChanges: statusResult.exitCode === 0 && statusResult.stdout.length > 0,
-      canReapply: phase === "rebase-conflicts" || (localAncestorResult.exitCode === 0 && branchUnchanged),
-      phase
+      status: "pending",
+      recovery: {
+        branchName,
+        upstreamName,
+        oldUpstreamOid,
+        newUpstreamOid,
+        originalHeadOid: headOid,
+        localCommitCount: parseNonNegativeInteger(localCountResult.stdout),
+        hasWorkingChanges: statusResult.exitCode === 0 && statusResult.stdout.length > 0,
+        canReapply: isRebasing || (headHasOld && currentBranchResult.stdout.trim() === branchName),
+        phase: isRebasing ? "rebase-conflicts" : "ready"
+      }
     };
+  }
+
+  /** Returns null when Git could not tell. */
+  private async isAncestor(repoPath: string, ancestorOid: string, oid: string): Promise<boolean | null> {
+    const result = await this.runGit(repoPath, ["merge-base", "--is-ancestor", ancestorOid, oid]);
+    // A stopped command can report any exit code.
+    if ((result.terminationReason ?? "exited") !== "exited") return null;
+    return result.exitCode === 0 ? true : result.exitCode === 1 ? false : null;
+  }
+
+  /** Remembers what the user is about to review. Every recovery returned to the renderer must pass through here. */
+  private presentPullRecovery(repoPath: string, recovery: GitPullRecovery | null): GitPullRecovery | null {
+    if (recovery) {
+      this.reviewedPullRecoveries.set(pullRecoveryReviewKey(repoPath, recovery.branchName), pullRecoveryReviewState(recovery));
+    }
+    return recovery;
+  }
+
+  private readRecoveryAfterAction(repoPath: string, branchName: string): Promise<GitPullRecovery | null> {
+    return runAfterInterruption(async () =>
+      this.presentPullRecovery(repoPath, await this.settlePullRecovery(repoPath, branchName)));
   }
 
   private async completePullRecovery(
@@ -4632,7 +4755,9 @@ export class GitService {
     recovery: GitPullRecovery,
     operation: GitOperationResult
   ): Promise<GitPullRecoveryResult> {
-    await this.clearPendingPullRecovery(repoPath, recovery.branchName);
+    // A rebase that was started elsewhere can end without the new upstream in the branch.
+    const remaining = await this.readRecoveryAfterAction(repoPath, recovery.branchName);
+    if (remaining) return { ...operation, outcome: "ready", recovery: remaining, recoveryRef: null };
     return {
       ...operation,
       stdout: `${operation.stdout}${operation.stdout.endsWith("\n") || !operation.stdout ? "" : "\n"}Recovery point: ${pullRecoveryRef(recovery.branchName)}\n`,
@@ -6446,6 +6571,10 @@ function sanitizeRepoPaths(paths: string[]): { paths: string[] } | { error: stri
   };
 }
 
+function joinMessages(...messages: string[]): string {
+  return messages.map((message) => message.trimEnd()).filter(Boolean).join("\n");
+}
+
 function isMissingAuthorIdentityError(result: GitOperationResult): boolean {
   if (result.exitCode === 0) {
     return false;
@@ -6561,6 +6690,14 @@ function pullHeadRef(branchName: string): string {
 
 function pullRecoveryRef(branchName: string): string {
   return `${PULL_RECOVERY_REF_PREFIX}/${branchName}`;
+}
+
+function pullRecoveryReviewKey(repoPath: string, branchName: string): string {
+  return `${getRepoPathKey(normalizeRepoPath(repoPath) ?? path.resolve(repoPath))}\0${branchName}`;
+}
+
+function pullRecoveryReviewState(reviewed: NonNullable<GitPullRecoveryRequest["reviewed"]>): string {
+  return `${reviewed.newUpstreamOid} ${reviewed.originalHeadOid}`;
 }
 
 function parseNonNegativeInteger(value: string): number {

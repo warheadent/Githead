@@ -1271,6 +1271,8 @@ export type GitCommitAndPushOutcome =
   | "fetch-failed"
   | "preflight-failed"
   | "commit-failed"
+  /** Git stopped, and Githead could not tell whether it created the commit. `commitCreated` is false. */
+  | "commit-unknown"
   | "push-failed";
 
 export interface GitCommitAndPushResult extends GitOperationResult {
@@ -1291,7 +1293,9 @@ export type GitCommitWithRemoteCheckOutcome =
   | "diverged"
   | "fetch-failed"
   | "preflight-failed"
-  | "commit-failed";
+  | "commit-failed"
+  /** Git stopped, and Githead could not tell whether it created the commit. `commitCreated` is false. */
+  | "commit-unknown";
 
 export interface GitCommitWithRemoteCheckResult extends GitOperationResult {
   outcome: GitCommitWithRemoteCheckOutcome;
@@ -1529,7 +1533,8 @@ export type GitIntegrationExecuteRequest =
 
 export interface GitIntegrationResult extends GitOperationResult {
   kind: GitIntegrationKind;
-  outcome: "completed" | "no-op" | "staged" | "active" | "stale" | "failed";
+  /** "conflicts" means that Git left conflicts in the working tree but no operation to continue or abort. */
+  outcome: "completed" | "no-op" | "staged" | "active" | "conflicts" | "stale" | "failed";
   message: string;
   previousHeadOid: string | null;
   headOid: string | null;
@@ -1695,6 +1700,8 @@ export interface GitPullRecoveryRequest {
   repoPath: string;
   branchName: string;
   action: GitPullRecoveryAction;
+  /** The commits on screen when the user chose the action. Without them, the recovery returned last counts as reviewed. */
+  reviewed?: Pick<GitPullRecovery, "newUpstreamOid" | "originalHeadOid">;
 }
 
 export interface GitPullRecoveryResult extends GitOperationResult {
@@ -1703,8 +1710,10 @@ export interface GitPullRecoveryResult extends GitOperationResult {
   recoveryRef: string | null;
 }
 
-export type GitRepositoryOperationKind = "merge" | "rebase" | "cherry-pick" | "revert";
-export type GitRepositoryOperationPhase = "conflicts" | "empty-commit" | "ready-to-continue";
+/** "am" applies a series of patches with `git am`. */
+export type GitRepositoryOperationKind = "merge" | "rebase" | "cherry-pick" | "revert" | "am";
+/** "nothing-staged" is an "am" patch without staged changes, for example because the patch did not apply. */
+export type GitRepositoryOperationPhase = "conflicts" | "empty-commit" | "nothing-staged" | "ready-to-continue";
 export type GitRepositoryOperationAction = "continue" | "skip" | "keep-empty" | "abort";
 
 export interface GitRepositoryOperationActionAvailability {
@@ -2665,6 +2674,11 @@ export interface GitOperationResult {
   stdout: string;
   stderr: string;
   errorKind?: GitOperationErrorKind;
+  /**
+   * Set when `git commit` was stopped or failed late. "created" means that HEAD holds the new commit, and `exitCode`
+   * is 0. "unknown" means that Githead could not tell whether the commit exists.
+   */
+  interruptedCommit?: "created" | "unknown";
   /** Set when a commit went ahead although its remote could not be checked. */
   remoteCheckWarning?: string;
 }

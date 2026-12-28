@@ -55,6 +55,13 @@ describe("createConflictCodeLines", () => {
     expect(lines.map(({ marker }) => marker)).toEqual(["!", "-", "!", "+", "!", ""]);
   });
 
+  it("does not style text after a heading underline as an incoming change", () => {
+    const text = "Installation guide\n==================\nFirst step\nSecond step\n";
+    const lines = createConflictCodeLines({ filePath: "docs/guide.md", baseText: text, text, tone: "result" });
+
+    expect(lines.map(({ kind }) => kind)).toEqual(["context", "context", "context", "context", "context"]);
+  });
+
   it("reuses precomputed changedLines and highlightedLines when provided", () => {
     const lines = createConflictCodeLines({
       filePath: "src/policy.ts",
