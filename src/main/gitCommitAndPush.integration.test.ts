@@ -105,6 +105,20 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
     expect(await stagedPaths(repo.local)).toEqual(["local.txt"]);
   });
 
+  it.each(["pre-commit", "post-commit"])("pushes nothing when a %s hook switches to another branch", async (hook) => {
+    const repo = await createRepositories();
+    await runGit(repo.local, ["branch", "private"]);
+    await runGit(repo.local, ["push", "--set-upstream", "origin", "private"]);
+    await stageLocalChange(repo.local);
+    await fs.writeFile(path.join(repo.local, ".git", "hooks", hook), "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/private\n", { mode: 0o755 });
+    const remoteRefs = await runGit(repo.remote, ["for-each-ref"]);
+
+    const result = await new GitService(runner).commitAndPush({ repoPath: repo.local, message: "Local staged change" });
+    expect(result).toMatchObject({ outcome: "push-failed", commitCreated: true, canUndoCommit: false, headOid: null, push: { branchSucceeded: false } });
+    expect(result.stderr).toContain("master is no longer checked out, so nothing was pushed");
+    expect(await runGit(repo.remote, ["for-each-ref"])).toEqual(remoteRefs);
+  });
+
   describe("a commit that is repeated after the author was missing", () => {
     const attempt = async () => {
       const repo = await createRepositories();

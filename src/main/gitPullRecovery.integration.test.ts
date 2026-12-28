@@ -142,24 +142,39 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
       expect(await git("for-each-ref", "refs/githead/recovery")).toBe("");
     });
 
-    it.each(["symbolic-ref", "read-tree"])("keeps a commit made before %s", async (command) => {
+    it.each([["before", "symbolic-ref"], ["after", "symbolic-ref"]] as const)("keeps a commit made %s %s", async (when, command) => {
       let laterOid = "";
-      await matchDuring("before", command, async () => { laterOid = await commit(work, "later.txt", "later\n"); });
+      await matchDuring(when, command, async () => { laterOid = await commit(work, "later.txt", "later\n"); });
       expect(await git("rev-parse", "main")).toBe(laterOid);
       expect(await fs.readFile(path.join(work, "later.txt"), "utf8")).toBe("later\n");
     });
 
-    it.each([["before", "update-ref"], ["after", "update-ref"], ["before", "read-tree"]] as const)("keeps an edit made %s %s", async (when, command) => {
+    it.each([["before", "update-index"], ["before", "read-tree"], ["before", "update-ref"], ["after", "update-ref"], ["after", "symbolic-ref"]] as const)("keeps an edit made %s %s", async (when, command) => {
       const { result } = await matchDuring(when, command, () => fs.writeFile(path.join(work, "local.txt"), "unsaved edit\n"));
       expect(result).toMatchObject({ outcome: "failed", recovery: { workingFiles: "changed", originalHeadOid: localHeadOid } });
-      expect(result.stderr).toContain("main was not moved");
       expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
       expect(await git("status", "--porcelain")).toBe("M local.txt");
       expect(await fs.readFile(path.join(work, "local.txt"), "utf8")).toBe("unsaved edit\n");
     });
 
+    it("notices a deleted file", async () => {
+      const { result } = await matchDuring("before", "update-index", () => fs.rm(path.join(work, "local.txt")));
+      expect(result).toMatchObject({ outcome: "failed", recovery: { workingFiles: "changed" } });
+      expect(result.stderr).toContain("Your working files changed since you reviewed this. Nothing was changed.");
+      expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+      expect(await git("status", "--porcelain")).toBe("D local.txt");
+    });
+
+    it("leaves a branch alone that another program reset to the remote", async () => {
+      const { result, newUpstreamOid } = await matchDuring("before", "update-ref", () => git("reset", "--hard", "origin/main"));
+      expect(result).toMatchObject({ outcome: "failed", recovery: null });
+      expect(result.stderr).toContain("Githead changed nothing");
+      expect(await git("rev-parse", "main")).toBe(newUpstreamOid);
+      expect(await git("status", "--porcelain")).toBe("");
+    });
+
     it("keeps an edit of a file that the remote did not change", async () => {
-      const { result, newUpstreamOid } = await matchDuring("before", "read-tree", () => fs.writeFile(path.join(work, "base.txt"), "unsaved edit\n"));
+      const { result, newUpstreamOid } = await matchDuring("after", "symbolic-ref", () => fs.writeFile(path.join(work, "base.txt"), "unsaved edit\n"));
       expect(result).toMatchObject({ exitCode: 0, outcome: "complete" });
       expect(await git("rev-parse", "main")).toBe(newUpstreamOid);
       expect(await git("status", "--porcelain")).toBe("M base.txt");
@@ -173,6 +188,73 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
       expect(await git("rev-parse", "topic")).toBe(topicOid);
       expect(await git("rev-parse", "main")).toBe(localHeadOid);
       expect(await fs.readFile(path.join(work, "local.txt"), "utf8")).toBe("local\n");
+    });
+  });
+
+  it.each(["match", "reapply"] as const)("does not %s over files that Git ignores", async (action) => {
+    await fs.appendFile(path.join(work, ".git", "info", "exclude"), "ignored.txt\ncache\n");
+    await fs.writeFile(path.join(work, "ignored.txt"), "only copy\n");
+    await fs.writeFile(path.join(work, "cache"), "only copy\n");
+    await gitIn(writer, "reset", "--hard", baseOid);
+    await fs.mkdir(path.join(writer, "cache"));
+    await commit(writer, "cache/entry.txt", "remote\n");
+    await commit(writer, "ignored.txt", "remote\n");
+    await gitIn(writer, "push", "--force", "origin", "main");
+    expect(await pull()).toMatchObject({ workingFiles: "clean" });
+
+    const refused = await resolve(action);
+    expect(refused).toMatchObject({ outcome: "failed", recovery: { phase: "ready" } });
+    expect(refused.stderr).toContain("your copies would be lost: cache, ignored.txt.");
+    expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+    expect(await fs.readFile(path.join(work, "ignored.txt"), "utf8")).toBe("only copy\n");
+
+    await fs.rm(path.join(work, "cache"));
+    await fs.rm(path.join(work, "ignored.txt"));
+    expect(await resolve(action)).toMatchObject({ exitCode: 0, outcome: "complete" });
+    expect(await fs.readFile(path.join(work, "ignored.txt"), "utf8")).toBe("remote\n");
+  });
+
+  describe("Match that ends early", () => {
+    it.each(["update-index", "update-ref", "symbolic-ref"])("restores everything when it is cancelled after %s", async (command) => {
+      await rewriteUpstream("shared.txt", "new remote\n");
+      expect(await pull()).toBeDefined();
+      const controller = new AbortController();
+      const runner = new CancellableProcessRunner({
+        run: async (name, args, options) => {
+          const result = await node.run(name, args, options);
+          if (args[2] === command) controller.abort();
+          return result;
+        }
+      });
+      const cancelled = new GitService(runner);
+      const { newUpstreamOid, originalHeadOid } = (await service.getPullRecovery(work))!;
+      const result = await runner.runWithSignal(controller.signal, () =>
+        cancelled.resolvePullRecovery({ repoPath: work, branchName: "main", action: "match", reviewed: { newUpstreamOid, originalHeadOid } }));
+
+      expect(controller.signal.aborted).toBe(true);
+      expect(result).toMatchObject({ outcome: "failed", recovery: { phase: "ready", workingFiles: "clean", originalHeadOid: localHeadOid } });
+      expect(result.stderr).not.toContain("Switch to");
+      expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+      expect(await git("status", "--porcelain")).toBe("");
+    });
+
+    it("says that files can be missing when Git failed between two files", async () => {
+      await rewriteUpstream("shared.txt", "new remote\n");
+      expect(await pull()).toBeDefined();
+      await fs.writeFile(path.join(work, ".git", "info", "attributes"), "shared.txt filter=broken\n");
+      await git("config", "filter.broken.smudge", "exit 1");
+      await git("config", "filter.broken.clean", "cat");
+      await git("config", "filter.broken.required", "true");
+
+      const result = await resolve("match");
+      expect(result).toMatchObject({ outcome: "failed", recovery: { workingFiles: "changed", originalHeadOid: localHeadOid } });
+      expect(result.stderr).toContain("some files can be missing");
+      expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+
+      await git("config", "--remove-section", "filter.broken");
+      await git("restore", ".");
+      expect(await git("status", "--porcelain")).toBe("");
+      expect(await resolve("match")).toMatchObject({ exitCode: 0, outcome: "complete" });
     });
   });
 

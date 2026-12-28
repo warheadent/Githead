@@ -2474,15 +2474,23 @@ export class GitService {
       };
     }
 
-    const headOid = await runAfterInterruption(() => readHeadOid(this.runner, request.repoPath)) ?? "";
-    if (commitResult.interruptedCommit || isOperationInterrupted() || pushOptions.signal?.aborted) {
+    const [createdHeadOid, currentBranch] = await runAfterInterruption(() => Promise.all([
+      readHeadOid(this.runner, request.repoPath),
+      this.runGit(request.repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    ]));
+    // The push takes the branch that is checked out. A hook or another program can have switched it since the checks.
+    const branchSwitched = currentBranch.exitCode !== 0 || currentBranch.stdout.trim() !== branchName;
+    const headOid = branchSwitched ? "" : createdHeadOid ?? "";
+    if (branchSwitched || commitResult.interruptedCommit || isOperationInterrupted() || pushOptions.signal?.aborted) {
       return {
         repoPath: request.repoPath,
         exitCode: -1,
         stdout: `${fetchStdout}${dryRunResult.stdout}${commitResult.stdout}`,
         stderr: commitResult.interruptedCommit
           ? joinMessages(commitResult.stderr, "The branch was not pushed.")
-          : "The commit was created, but the operation was stopped before the push. The branch was not pushed.",
+          : branchSwitched
+            ? `The commit was created, but ${branchName} is no longer checked out, so nothing was pushed. Check History, then push the branch that has the commit.`
+            : "The commit was created, but the operation was stopped before the push. The branch was not pushed.",
         outcome: "push-failed",
         commitCreated: true,
         branchName,
@@ -4440,6 +4448,12 @@ export class GitService {
       return this.createPullRecoveryFailure(request.repoPath, "These commits cannot be reapplied automatically. Match the remote or review the branch manually.", recovery);
     }
 
+    const replaced = await this.listReplacedUntrackedFiles(request.repoPath, recovery.originalHeadOid, recovery.newUpstreamOid);
+    if (replaced === null || replaced.length > 0) {
+      return this.createPullRecoveryFailure(request.repoPath, replaced === null
+        ? "Git could not compare your files with the remote branch. Nothing was changed. Try again."
+        : `The remote branch contains files that Git ignores here, and your copies would be lost: ${formatPathList(replaced)}. Nothing was changed. Move your copies out of the repository, then try again.`, recovery);
+    }
     if (request.action === "match") return this.matchRemoteBranch(request.repoPath, recovery);
 
     const recoveryRef = pullRecoveryRef(recovery.branchName);
@@ -4471,49 +4485,99 @@ export class GitService {
   }
 
   /**
+   * Lists files that Git does not track but would replace when it changes the files of one commit to those of another.
+   * Git asks before it replaces an untracked file, but not before it replaces an ignored one. Returns null on failure.
+   */
+  private async listReplacedUntrackedFiles(repoPath: string, fromOid: string, toOid: string): Promise<string[] | null> {
+    const rootResult = await this.runGit(repoPath, ["rev-parse", "--show-toplevel"]);
+    const root = rootResult.stdout.trim();
+    if (rootResult.exitCode !== 0 || !root) return null;
+    // These lists have no size limit, so the output is read as a stream.
+    const listPaths = (args: string[]): Promise<string[] | null> => {
+      const paths: string[] = [];
+      return this.streamGitRecords(root, args, createRecordParser(1, (listed) => { paths.push(listed); }, () => paths));
+    };
+    const added = await listPaths(["diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=A", fromOid, toOid]);
+    if (!added) return null;
+
+    const addedFiles = new Set(added);
+    const candidates = new Set(addedFiles);
+    for (const file of addedFiles) {
+      // A file can also be in the way of a new folder.
+      for (let folder = path.posix.dirname(file); folder !== "." && !candidates.has(folder); folder = path.posix.dirname(folder)) candidates.add(folder);
+    }
+    const existing = (await Promise.all([...candidates].map(async (candidate) => {
+      const stats = await fs.lstat(path.join(root, candidate)).catch(() => null);
+      return stats && (addedFiles.has(candidate) || !stats.isDirectory()) ? candidate : null;
+    }))).filter((candidate) => candidate !== null);
+
+    const replaced: string[] = [];
+    for (const batch of chunkGitStatusPaths(existing)) {
+      const untracked = await listPaths(["--literal-pathspecs", "ls-files", "--others", "-z", "--", ...batch]);
+      if (!untracked) return null;
+      replaced.push(...untracked);
+    }
+    return replaced;
+  }
+
+  /**
    * Makes the branch and its files match the reviewed upstream. `git reset --hard` would also discard a commit or an edit
    * that appears after the last check. Here Git itself refuses: it moves the branch only from the reviewed commit, and
-   * `read-tree` without `--reset` never replaces a file that differs from that commit.
+   * `read-tree` without `--reset` never replaces a tracked file that was edited.
    */
   private async matchRemoteBranch(repoPath: string, recovery: GitPullRecovery): Promise<GitPullRecoveryResult> {
     const { originalHeadOid, newUpstreamOid, branchName } = recovery;
     const branchRef = `refs/heads/${branchName}`;
-    const moveBranch = (toOid: string, fromOid: string, updates = ""): Promise<GitOperationResult> => this.runGitOperation(
+    const updateFiles = ["read-tree", "-m", "-u", originalHeadOid, newUpstreamOid];
+    const options = { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS };
+    // Always runs to its end, so that a cancellation cannot leave it unknown whether the branch moved.
+    const moveBranch = (toOid: string, fromOid: string, updates = ""): Promise<GitOperationResult> => runAfterInterruption(() => this.runGitOperation(
       repoPath, ["update-ref", "-m", `reset: moving to ${toOid}`, "--stdin"], undefined, `${updates}update ${branchRef} ${toOid} ${fromOid}\n`
-    );
+    ));
 
-    // `read-tree` also refuses files that only have a new timestamp. This exits with 1 when it finds real changes.
-    await this.runGit(repoPath, ["update-index", "-q", "--refresh"]);
-    const moved = await moveBranch(newUpstreamOid, originalHeadOid, `update ${pullRecoveryRef(branchName)} ${originalHeadOid}\n`);
-    let failure = moved.stderr || "Git could not match the remote branch.";
-    if (moved.exitCode === 0) {
-      const head = await this.runGit(repoPath, ["symbolic-ref", "--quiet", "HEAD"]);
-      if (head.exitCode === 0 && head.stdout.trim() === branchRef) {
-        const files = await this.runGitOperation(
-          repoPath, ["read-tree", "-m", "-u", originalHeadOid, newUpstreamOid], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS }
-        );
-        if (files.exitCode === 0) return this.completePullRecovery(repoPath, recovery, files);
-        failure = joinMessages(`Git could not update the working files, so ${branchName} was not moved. Check your working files, then try again.`, files.stderr);
-      } else {
-        failure = `Switch to ${branchName} before resolving its remote history change.`;
+    // The refresh finds edits and deletions, and updates timestamps that would make `read-tree` refuse an unchanged file.
+    for (const check of [["update-index", "--refresh"], [...updateFiles, "-n"]]) {
+      const result = await this.runGitOperation(repoPath, check, undefined, undefined, options);
+      if (result.exitCode !== 0) {
+        return this.createRefusedRecoveryFailure(repoPath, recovery, isOperationInterrupted()
+          ? "The operation was stopped. Nothing was changed."
+          : joinMessages("Your working files changed since you reviewed this. Nothing was changed. Review them, then try again.", result.stderr));
       }
     }
 
-    // A stopped command can have moved the branch. If it did not, Git changes nothing, because it compares the old value.
-    const restored = await runAfterInterruption(() => moveBranch(originalHeadOid, newUpstreamOid));
-    if (moved.exitCode === 0 && restored.exitCode !== 0) {
-      failure = `${branchName} changed while Githead matched the remote branch. Its earlier commit is saved as ${pullRecoveryRef(branchName)}. Review the branch before you try again.`;
+    const moved = await moveBranch(newUpstreamOid, originalHeadOid, `update ${pullRecoveryRef(branchName)} ${originalHeadOid}\n`);
+    if (moved.exitCode !== 0) return this.createRefusedRecoveryFailure(repoPath, recovery, moved.stderr || "Git could not match the remote branch.");
+
+    const head = await runAfterInterruption(() => this.runGit(repoPath, ["symbolic-ref", "--quiet", "HEAD"]));
+    const isCheckedOut = head.exitCode === 0 && head.stdout.trim() === branchRef;
+    const files = isCheckedOut ? await this.runGitOperation(repoPath, updateFiles, undefined, undefined, options) : null;
+    if (files?.exitCode === 0) return this.completePullRecovery(repoPath, recovery, files);
+
+    const restored = await moveBranch(originalHeadOid, newUpstreamOid);
+    const latest = await this.readRecoveryAfterAction(repoPath, branchName);
+    const fail = (message: string): GitPullRecoveryResult => this.createPullRecoveryFailure(repoPath, message, latest);
+    if (restored.exitCode !== 0) {
+      return fail(`${branchName} changed while Githead matched the remote branch. Its earlier commit is saved as ${pullRecoveryRef(branchName)}. Review the branch before you try again.`);
     }
-    return this.createRefusedRecoveryFailure(repoPath, recovery, failure);
+    if (!files) return fail(`Switch to ${branchName} before resolving its remote history change.`);
+    // Git had accepted the update, so it was stopped or failed between two files.
+    return fail(latest?.workingFiles === "clean"
+      ? joinMessages(`${branchName} and your files were left as they were.`, files.stderr)
+      : joinMessages(
+        `Git stopped before it had updated all files. ${branchName} is on its earlier commit again, but some files can be missing or already match the remote branch. Review the files in Changes, keep your own edits and discard the rest, then try again.`,
+        files.stderr
+      ));
   }
 
-  /** Reports an action that did not run, with what the user has to review now. */
+  /** Reports an action that changed nothing, with what the user has to review now. */
   private async createRefusedRecoveryFailure(repoPath: string, recovery: GitPullRecovery, message: string): Promise<GitPullRecoveryResult> {
     const latest = await this.readRecoveryAfterAction(repoPath, recovery.branchName);
-    const branchChanged = latest !== null && latest.originalHeadOid !== recovery.originalHeadOid;
+    if (!latest) return this.createPullRecoveryFailure(repoPath, `The branches changed, so this pull recovery no longer applies to ${recovery.branchName}. Githead changed nothing. Pull again to check the remote branch.`);
     return this.createPullRecoveryFailure(
       repoPath,
-      branchChanged ? "Your local branch changed since you reviewed this. Nothing was changed. Review the updated details, then try again." : message,
+      latest.originalHeadOid === recovery.originalHeadOid
+        ? message
+        : "Your local branch changed since you reviewed this. Nothing was changed. Review the updated details, then try again.",
       latest
     );
   }
@@ -6763,6 +6827,11 @@ function createCommitAndPushFailure(
 
 function isResetMode(mode: string): mode is GitResetCommitRequest["mode"] {
   return mode === "soft" || mode === "mixed" || mode === "hard";
+}
+
+function formatPathList(paths: string[], limit = 3): string {
+  const shown = paths.slice(0, limit).join(", ");
+  return paths.length > limit ? `${shown} and ${paths.length - limit} more` : shown;
 }
 
 function pullBaseRef(branchName: string): string {

@@ -892,6 +892,8 @@ describe("GitService", () => {
       ok("feature/recovery\n"),
       ...pullRecoveryReads({ oldUpstream, newUpstream, head }),
       ok("feature/recovery\n"),
+      ok("D:\\Repo\n"),
+      ok(),
       ok(),
       ok("Successfully rebased.\n"),
       ...pullRecoveryReads({ oldUpstream, newUpstream, head: "4".repeat(40), headHasNewUpstream: true }),
