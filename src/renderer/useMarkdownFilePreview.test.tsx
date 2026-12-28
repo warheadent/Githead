@@ -34,3 +34,17 @@ it("keeps cached text during refresh, ignores cancelled replies, and retries aft
   rerender({ version: 4, enabled: true });
   await waitFor(() => expect(result.current.text).toBe("# Recovered"));
 });
+
+it("reports loading only while a read runs", () => {
+  window.githead = createGitheadMock();
+  vi.mocked(window.githead.getFilePreview).mockReturnValue(new Promise(() => undefined));
+  const readme = { repoPath: "/repo", path: "README.md", source: { kind: "working" } as const };
+  const { result, rerender } = renderHook(({ request, enabled }: { request: typeof readme | null; enabled: boolean }) => useMarkdownFilePreview(request, 1, enabled), {
+    initialProps: { request: readme as typeof readme | null, enabled: true }
+  });
+  expect(result.current.loading).toBe(true);
+  rerender({ request: readme, enabled: false });
+  expect(result.current.loading).toBe(false);
+  rerender({ request: null, enabled: true });
+  expect(result.current).toMatchObject({ loading: false, text: null, error: "" });
+});

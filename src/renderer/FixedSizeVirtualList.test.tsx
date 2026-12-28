@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import type { KeyboardEvent } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
 
@@ -203,6 +203,20 @@ describe("FixedSizeVirtualList", () => {
     // The row's bottom (9,001 × 20) meets the bottom of the 100px viewport exactly.
     expect(list.scrollTop).toBe(179_920);
     expect(screen.getByText("file-9000")).toBeTruthy();
+  });
+
+  it("focuses the chosen item when the items move before its row mounts", () => {
+    function GrowingList() {
+      const [items, setItems] = useState(files);
+      return <FixedSizeVirtualList items={items} itemKey={(item) => item} rowHeight={20} overscan={2} ariaLabel="Files"
+        onNavigate={() => setItems(["added", ...files])}
+        renderItem={(item, index, props) => <button key={item} role="option" data-virtual-index={index} {...props}>{item}</button>} />;
+    }
+    render(<GrowingList />);
+    const first = screen.getByRole("option", { name: "file-0" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "End" });
+    expect(document.activeElement?.textContent).toBe("file-99");
   });
 
   it("clamps scroll position when the item set shrinks", () => {

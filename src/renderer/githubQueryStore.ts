@@ -21,14 +21,25 @@ export interface GitHubQuerySnapshot<T> {
 }
 export type GitHubQueryMatcher = Partial<Pick<GitHubQueryDescriptor, "resource">> & { repository?: GitHubRepositoryScope; params?: GitHubQueryParams };
 
-interface Entry {
+interface ActiveRequest {
+  promise: Promise<unknown>;
+  interrupt: () => void;
+  /** False for a background poll over good data, which shows nothing until it ends. */
+  visible: boolean;
+}
+/** What the entry knows. The snapshot status is derived from it, so the two cannot disagree. */
+interface EntryState {
+  answer: { data: unknown; updatedAt: number; isStale: boolean } | null;
+  /** Why the last finished request failed. It is hidden while a visible request runs, and a success clears it. */
+  failure: { error: string; failure: GitHubFailure | null } | null;
+  /** The only request whose reply counts. Replacing or clearing it makes an older reply irrelevant. */
+  request: ActiveRequest | null;
+}
+interface Entry extends EntryState {
   descriptor: GitHubQueryDescriptor;
   snapshot: GitHubQuerySnapshot<unknown>;
   listeners: Set<() => void>;
-  generation: number;
   invalidations: number;
-  inFlight: Promise<unknown> | undefined;
-  interrupt: (() => void) | undefined;
   lastAccess: number;
 }
 export interface GitHubQueryStoreOptions {
@@ -40,6 +51,19 @@ export interface GitHubQueryStoreOptions {
 }
 
 const IDLE: GitHubQuerySnapshot<never> = Object.freeze({ status: "idle", data: undefined, error: "", failure: null, updatedAt: null, isStale: true });
+
+function toSnapshot({ answer, failure, request }: EntryState): GitHubQuerySnapshot<unknown> {
+  const visible = request?.visible ?? false;
+  if (!answer && !failure && !visible) return IDLE;
+  return {
+    status: visible ? (answer ? "refreshing" : "loading") : failure ? "error" : "success",
+    data: answer?.data,
+    error: visible ? "" : failure?.error ?? "",
+    failure: visible ? null : failure?.failure ?? null,
+    updatedAt: answer?.updatedAt ?? null,
+    isStale: answer?.isStale ?? true
+  };
+}
 
 export function normalizeRepositoryPath(path: string): string {
   const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -69,9 +93,18 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
 
   const notify = (entry: Entry): void => entry.listeners.forEach((listener) => listener());
   const touch = (entry: Entry): void => { entry.lastAccess = now(); };
+  const change = (entry: Entry, next: Partial<EntryState>): void => {
+    Object.assign(entry, next);
+    entry.snapshot = toSnapshot(entry);
+  };
+  const stop = (entry: Entry): void => {
+    const { request } = entry;
+    entry.request = null;
+    request?.interrupt();
+  };
   const cleanup = (): void => {
     if (entries.size <= maxEntries) return;
-    const removable = [...entries.entries()].filter(([, entry]) => entry.listeners.size === 0 && !entry.inFlight)
+    const removable = [...entries.entries()].filter(([, entry]) => entry.listeners.size === 0 && !entry.request)
       .sort((a, b) => a[1].lastAccess - b[1].lastAccess);
     for (const [key] of removable.slice(0, entries.size - maxEntries)) entries.delete(key);
   };
@@ -79,7 +112,7 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
     const key = getGitHubQueryKey(descriptor);
     let entry = entries.get(key);
     if (!entry) {
-      entry = { descriptor, snapshot: IDLE, listeners: new Set(), generation: 0, invalidations: 0, inFlight: undefined, interrupt: undefined, lastAccess: now() };
+      entry = { descriptor, snapshot: IDLE, answer: null, failure: null, request: null, listeners: new Set(), invalidations: 0, lastAccess: now() };
       entries.set(key, entry);
       cleanup();
     }
@@ -94,24 +127,15 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
 
   const run = <T>(descriptor: GitHubQueryDescriptor, force: boolean, background = false): Promise<T> => {
     const entry = entryFor(descriptor);
-    if (!force && entry.inFlight) return entry.inFlight as Promise<T>;
+    if (!force && entry.request) return entry.request.promise as Promise<T>;
     const staleTime = options.staleTimes?.[descriptor.resource] ?? Infinity;
-    if (!force && entry.snapshot.data !== undefined && !entry.snapshot.isStale && now() - (entry.snapshot.updatedAt ?? 0) <= staleTime) return Promise.resolve(entry.snapshot.data as T);
-    if (force && entry.inFlight) {
-      entry.generation += 1;
-      entry.interrupt?.();
-      entry.inFlight = undefined;
-      entry.interrupt = undefined;
-    }
-    const generation = ++entry.generation;
-    const invalidations = entry.invalidations;
-    // A background poll over good data says nothing until it has a different result or a failure.
-    if (!background || entry.snapshot.status !== "success") {
-      entry.snapshot = { ...entry.snapshot, status: entry.snapshot.data === undefined ? "loading" : "refreshing", error: "", failure: null };
-      notify(entry);
-    }
+    if (!force && entry.answer && !entry.answer.isStale && now() - entry.answer.updatedAt <= staleTime) return Promise.resolve(entry.answer.data as T);
     const loader = options.loaders[descriptor.resource];
     if (!loader) return Promise.reject(new Error(`No GitHub loader is registered for ${descriptor.resource}.`));
+    // A background poll over good data says nothing until it has a different result or a failure.
+    const visible = !background || entry.snapshot.status !== "success";
+    stop(entry);
+    const invalidations = entry.invalidations;
     const requestId = `${descriptor.resource}-${++requestSequence}`;
     const program = tryPromise(() => loader(descriptor, requestId) as Promise<T>).pipe(
       Effect.onInterrupt(() => options.cancel
@@ -120,28 +144,33 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
     );
     const running = forkEffect(program);
     const promise = running.promise;
-    entry.inFlight = promise;
-    entry.interrupt = running.interrupt;
+    const request: ActiveRequest = { promise, interrupt: running.interrupt, visible };
+    if (visible) {
+      change(entry, { request });
+      notify(entry);
+    } else entry.request = request;
     void promise.then((data) => {
-      if (!disposed && entries.get(getGitHubQueryKey(descriptor)) === entry && entry.generation === generation && entry.inFlight === promise) {
-        const previous = entry.snapshot;
-        const same = isSameData(previous.data, data);
-        entry.snapshot = { status: "success", data: same ? previous.data : data, error: "", failure: null, updatedAt: now(), isStale: entry.invalidations !== invalidations };
-        entry.inFlight = undefined; entry.interrupt = undefined; touch(entry);
-        if (!same || previous.status !== "success" || previous.isStale !== entry.snapshot.isStale) notify(entry);
-        cleanup();
-      }
+      if (disposed || entry.request !== request) return;
+      const previous = entry.snapshot;
+      const same = isSameData(previous.data, data);
+      change(entry, {
+        answer: { data: same ? previous.data : data, updatedAt: now(), isStale: entry.invalidations !== invalidations },
+        failure: null,
+        request: null
+      });
+      touch(entry);
+      if (!same || previous.status !== "success" || previous.isStale !== entry.snapshot.isStale) notify(entry);
+      cleanup();
     }, (error) => {
-      if (!disposed && entries.get(getGitHubQueryKey(descriptor)) === entry && entry.generation === generation && entry.inFlight === promise) {
-        entry.snapshot = {
-          ...entry.snapshot,
-          status: "error",
-          error: error instanceof Error ? error.message : String(error),
-          failure: getGitHubFailure(error),
-          isStale: true
-        };
-        entry.inFlight = undefined; entry.interrupt = undefined; touch(entry); notify(entry); cleanup();
-      }
+      if (disposed || entry.request !== request) return;
+      change(entry, {
+        answer: entry.answer && { ...entry.answer, isStale: true },
+        failure: { error: error instanceof Error ? error.message : String(error), failure: getGitHubFailure(error) },
+        request: null
+      });
+      touch(entry);
+      notify(entry);
+      cleanup();
     });
     return promise;
   };
@@ -154,14 +183,9 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
     refresh<T>(descriptor: GitHubQueryDescriptor, background = false): Promise<T> { return run<T>(descriptor, true, background); },
     cancel(descriptor: GitHubQueryDescriptor): void {
       const entry = entries.get(getGitHubQueryKey(descriptor));
-      if (!entry?.inFlight) return;
-      entry.generation += 1;
-      entry.interrupt?.();
-      entry.inFlight = undefined;
-      entry.interrupt = undefined;
-      entry.snapshot = entry.snapshot.data === undefined
-        ? IDLE
-        : { ...entry.snapshot, status: "success", error: "", failure: null };
+      if (!entry?.request) return;
+      stop(entry);
+      change(entry, {});
       touch(entry);
       notify(entry);
     },
@@ -170,15 +194,15 @@ export function createGitHubQueryStore(options: GitHubQueryStoreOptions) {
         if (!matches(entry, matcher)) continue;
         // An answer already on its way can predate the change.
         entry.invalidations += 1;
-        if (!entry.snapshot.isStale) { entry.snapshot = { ...entry.snapshot, isStale: true }; notify(entry); }
+        if (entry.answer && !entry.answer.isStale) { change(entry, { answer: { ...entry.answer, isStale: true } }); notify(entry); }
       }
     },
-    clearRepository(repository: GitHubRepositoryScope): void { for (const [key, entry] of entries) if (matches(entry, { repository })) { entry.generation++; entry.interrupt?.(); entries.delete(key); } },
+    clearRepository(repository: GitHubRepositoryScope): void { for (const [key, entry] of entries) if (matches(entry, { repository })) { stop(entry); entries.delete(key); } },
     /** Changes when everything is cleared, as after a GitHub account change. Data loaded before that must not be shown. */
     getClearCount(): number { return clearCount; },
-    clear(): void { clearCount++; for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); } entries.clear(); clearListeners.forEach((listener) => listener()); },
+    clear(): void { clearCount++; for (const entry of entries.values()) stop(entry); entries.clear(); clearListeners.forEach((listener) => listener()); },
     onClear(listener: () => void): () => void { clearListeners.add(listener); return () => { clearListeners.delete(listener); }; },
-    dispose(): void { disposed = true; for (const entry of entries.values()) { entry.generation++; entry.interrupt?.(); entry.listeners.clear(); } entries.clear(); }
+    dispose(): void { disposed = true; for (const entry of entries.values()) { stop(entry); entry.listeners.clear(); } entries.clear(); }
   };
 }
 

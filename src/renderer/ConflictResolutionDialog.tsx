@@ -507,10 +507,12 @@ function conflictSideLabels(kind: GitRepositoryOperationState["kind"] | undefine
   if (kind === "rebase") return { current: "Target branch", incoming: "Replayed commit" };
   if (kind === "cherry-pick") return { current: "Current branch", incoming: "Picked commit" };
   if (kind === "revert") return { current: "Current branch", incoming: "Reverted result" };
+  if (kind === "am") return { current: "Current branch", incoming: "Patch" };
   return { current: "Current branch", incoming: "Incoming branch" };
 }
 
 function formatOperation(kind: GitRepositoryOperationState["kind"]): string {
   if (kind === "cherry-pick") return "Cherry-pick";
+  if (kind === "am") return "Patch series";
   return `${kind[0]?.toUpperCase() ?? ""}${kind.slice(1)}`;
 }

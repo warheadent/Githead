@@ -1,5 +1,5 @@
-import { AlertTriangle, CheckCircle2, CircleAlert, GitCommitHorizontal, Info, Loader2, RotateCcw } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { AlertTriangle, CheckCircle2, CircleAlert, GitCommitHorizontal, Info, Loader2, RefreshCw, RotateCcw } from "lucide-react";
+import { useEffect, useReducer, type ReactNode, type RefObject } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,6 +22,7 @@ import type {
   GitAmendRestoreResult,
   GitAmendResult
 } from "../shared/types";
+import { getAmendError, getRestoreTarget, initialAmendDialogState, reduceAmendDialog } from "./amendDialogState";
 import { MotionCollapse } from "./motion";
 
 interface AmendDialogProps {
@@ -45,121 +46,89 @@ export function AmendDialog({
   onRun,
   onRestore
 }: AmendDialogProps): ReactNode {
-  const [mode, setMode] = useState<GitAmendMode | null>(null);
-  const [preview, setPreview] = useState<GitAmendPreview | null>(null);
-  const [message, setMessage] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [stale, setStale] = useState(false);
-  const [result, setResult] = useState<GitAmendResult | GitAmendRestoreResult | null>(null);
-  const [restoreTarget, setRestoreTarget] = useState<GitAmendRecoveryPoint | null>(null);
-  const [refreshVersion, setRefreshVersion] = useState(0);
-  const loadedHeadRef = useRef("");
+  const [state, dispatch] = useReducer(reduceAmendDialog, initialAmendDialogState);
+  const { phase, mode, message, previewRequest } = state;
 
   useEffect(() => {
     if (!open) {
-      setMode(null);
-      setPreview(null);
-      setMessage("");
-      setLoading(false);
-      setError("");
-      setStale(false);
-      setResult(null);
-      setRestoreTarget(null);
-      loadedHeadRef.current = "";
+      dispatch({ type: "closed" });
       return;
     }
 
     let cancelled = false;
-    setLoading(true);
-    setError("");
+    dispatch({ type: "previewRequested" });
     void window.githead.getAmendPreview({
       repoPath,
       source,
-      ...(mode ? { mode } : {})
-    }).then((next) => {
-      if (cancelled) return;
-      setLoading(false);
-      if (!next.preview) {
-        setPreview(null);
-        setError(next.message);
-        return;
-      }
-      setPreview(next.preview);
-      setMode(next.preview.mode);
-      setStale(false);
-      if (loadedHeadRef.current !== next.preview.headOid) {
-        loadedHeadRef.current = next.preview.headOid;
-        setMessage(next.preview.message);
-      }
-      if (next.outcome === "blocked") setError(next.message);
+      ...(previewRequest.mode ? { mode: previewRequest.mode } : {})
+    }).then((response) => {
+      if (!cancelled) dispatch({ type: "previewLoaded", response });
     }).catch((reason: unknown) => {
       if (cancelled) return;
-      setLoading(false);
-      setPreview(null);
-      setError(reason instanceof Error ? reason.message : "Unable to load the amend preview.");
+      dispatch({ type: "previewFailed", message: reason instanceof Error ? reason.message : "Unable to load the amend preview." });
     });
     return () => { cancelled = true; };
-  }, [mode, open, refreshVersion, repoPath, source]);
+  }, [open, previewRequest, repoPath, source]);
 
-  const selectedMode = mode ?? preview?.mode ?? "message-only";
-  const selectedMessage = selectedMode === "staged-keep" ? preview?.message ?? "" : message;
-  const messageInvalid = selectedMode !== "staged-keep" && !selectedMessage.trim();
-  const unchangedMessage = selectedMode === "message-only"
+  const preview = phase.kind === "editing" ? phase.preview : null;
+  const completed = phase.kind === "completed" ? phase : null;
+  const result = completed?.result ?? null;
+  const loading = phase.kind === "loading"
+    || (phase.kind === "editing" && phase.status.kind === "refreshing")
+    || completed?.recovery.kind === "loading";
+  const stale = phase.kind === "editing" && phase.status.kind === "stale";
+  const error = getAmendError(phase);
+  const restoreTarget = getRestoreTarget(phase);
+  const selectedMessage = mode === "staged-keep" ? preview?.message ?? "" : message;
+  const messageInvalid = mode !== "staged-keep" && !selectedMessage.trim();
+  const unchangedMessage = mode === "message-only"
     && normalizeMessage(selectedMessage) === normalizeMessage(preview?.message ?? "");
-  const canConfirm = Boolean(
-    preview
-    && !loading
+  const canConfirm = phase.kind === "editing"
+    && phase.status.kind === "ready"
     && !busy
-    && !stale
-    && preview.blockingReasons.length === 0
     && !messageInvalid
-    && !unchangedMessage
-  );
+    && !unchangedMessage;
   const latestRecovery = preview?.recoveryPoints[0] ?? null;
-  const successRecovery = result?.outcome === "completed" && result.recoveryRef
-    ? preview?.recoveryPoints.find((point) => point.ref === result.recoveryRef) ?? null
+  const successRecovery = completed?.recovery.kind === "loaded" && completed.result.recoveryRef
+    ? completed.recovery.preview.recoveryPoints.find((point) => point.ref === completed.result.recoveryRef) ?? null
     : null;
+
+  const selectMode = (next: GitAmendMode): void => dispatch({ type: "modeSelected", mode: next });
 
   const submit = async (): Promise<void> => {
     if (!preview || !canConfirm) return;
-    setError("");
+    dispatch({ type: "operationStarted" });
     const next = await onRun({
       repoPath,
       source,
-      mode: selectedMode,
+      mode,
       message: selectedMessage,
       expectedSnapshotId: preview.snapshotId
     });
     if (!next) return;
-    setResult(next);
-    if (next.outcome === "completed") {
-      setRefreshVersion((value) => value + 1);
-      return;
-    }
-    setError(next.message || next.stderr || "Git could not amend the commit.");
-    if (next.outcome === "stale" || next.amendErrorKind === "stale") setStale(true);
+    dispatch({
+      type: "operationFinished",
+      result: next,
+      stale: next.outcome === "stale" || next.amendErrorKind === "stale",
+      fallbackError: "Git could not amend the commit."
+    });
   };
 
   const restore = async (): Promise<void> => {
     if (!restoreTarget || busy) return;
-    setError("");
+    dispatch({ type: "operationStarted" });
     const next = await onRestore({
       repoPath,
       recoveryRef: restoreTarget.ref,
       expectedRestoreToken: restoreTarget.restoreToken
     });
     if (!next) return;
-    setResult(next);
-    setRestoreTarget(null);
-    if (next.outcome === "completed") {
-      loadedHeadRef.current = "";
-      setMode(null);
-      setRefreshVersion((value) => value + 1);
-    } else {
-      setError(next.message || next.stderr || "Git could not restore the old commit.");
-      if (next.outcome === "stale") setStale(true);
-    }
+    dispatch({
+      type: "operationFinished",
+      result: next,
+      stale: next.outcome === "stale",
+      fallbackError: "Git could not restore the old commit."
+    });
   };
 
   return (
@@ -181,12 +150,12 @@ export function AmendDialog({
         </DialogHeader>
 
         <div className="-m-1 min-h-0 overflow-y-auto p-1 pr-2">
-          {loading && !preview ? (
+          {phase.kind === "loading" ? (
             <div className="flex min-h-52 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
               <Loader2 className="size-4 animate-spin" />
               Loading amend preview
             </div>
-          ) : result?.outcome === "completed" ? (
+          ) : completed && result ? (
             <div className="grid gap-4" role="status" aria-live="polite">
               <div className="dialog-notice" data-tone="success">
                 <CheckCircle2 aria-hidden="true" />
@@ -199,15 +168,19 @@ export function AmendDialog({
                   </dl>
                 </div>
               </div>
-              {"viewRefreshWarning" in result && result.viewRefreshWarning ? (
+              {result.viewRefreshWarning ? (
                 <p className="dialog-notice" data-tone="warning" role="alert">
                   <AlertTriangle aria-hidden="true" /><span>{result.viewRefreshWarning}</span>
                 </p>
               ) : null}
               {successRecovery ? (
-                <RecoveryCard point={successRecovery} onRestore={() => setRestoreTarget(successRecovery)} />
+                <RecoveryCard point={successRecovery} onRestore={() => dispatch({ type: "restoreSelected", target: successRecovery })} />
               ) : result.recoveryRef ? (
-                <p className="text-sm text-muted-foreground">Loading the recovery point…</p>
+                <p className="text-sm text-muted-foreground">
+                  {completed.recovery.kind === "loading"
+                    ? "Loading the recovery point…"
+                    : "Githead could not load the recovery point. Reopen this dialog to try again."}
+                </p>
               ) : null}
             </div>
           ) : preview ? (
@@ -219,27 +192,27 @@ export function AmendDialog({
                 <legend className="mb-1 text-sm font-medium">Amend mode</legend>
                 <ModeOption
                   mode="message-only"
-                  selected={selectedMode}
+                  selected={mode}
                   disabled={busy}
                   title="Change message only"
                   detail="Change the last commit message. Keep staged and unstaged changes out of the replacement commit."
-                  onChange={setMode}
+                  onChange={selectMode}
                 />
                 <ModeOption
                   mode="staged-edit"
-                  selected={selectedMode}
+                  selected={mode}
                   disabled={busy || preview.stagedFiles.length === 0}
                   title="Add staged changes and edit message"
                   detail="Add the current index and use the message below. Unstaged files stay unchanged."
-                  onChange={setMode}
+                  onChange={selectMode}
                 />
                 <ModeOption
                   mode="staged-keep"
-                  selected={selectedMode}
+                  selected={mode}
                   disabled={busy || preview.stagedFiles.length === 0}
                   title="Add staged changes and keep message"
                   detail="Add the current index and keep the existing full message. Unstaged files stay unchanged."
-                  onChange={setMode}
+                  onChange={selectMode}
                 />
               </fieldset>
 
@@ -248,13 +221,9 @@ export function AmendDialog({
                 <Textarea
                   id="amend-commit-message"
                   rows={6}
-                  value={selectedMode === "staged-keep" ? preview.message : message}
-                  disabled={busy || selectedMode === "staged-keep"}
-                  onChange={(event) => {
-                    setMessage(event.currentTarget.value);
-                    setError("");
-                    setStale(false);
-                  }}
+                  value={selectedMessage}
+                  disabled={busy || mode === "staged-keep"}
+                  onChange={(event) => dispatch({ type: "messageChanged", message: event.currentTarget.value })}
                 />
                 {unchangedMessage ? <p className="text-xs text-muted-foreground">Change the message to use message-only amend.</p> : null}
               </div>
@@ -283,7 +252,7 @@ export function AmendDialog({
               {latestRecovery ? (
                 <div className="grid gap-2">
                   <p className="text-sm font-medium">Latest amend recovery point</p>
-                  <RecoveryCard point={latestRecovery} onRestore={() => setRestoreTarget(latestRecovery)} />
+                  <RecoveryCard point={latestRecovery} onRestore={() => dispatch({ type: "restoreSelected", target: latestRecovery })} />
                   <p className="text-xs text-muted-foreground">Githead keeps the 20 newest amend recovery refs. These refs are hidden from normal history.</p>
                 </div>
               ) : null}
@@ -299,7 +268,7 @@ export function AmendDialog({
                   <p className="mt-1">Githead will use a soft reset. It will keep the index and working files. Changes from newer commits may become staged. Githead will not use a hard reset.</p>
                 </div>
                 <div className="flex justify-end gap-2">
-                  <Button type="button" variant="outline" disabled={busy} onClick={() => setRestoreTarget(null)}>Keep current commit</Button>
+                  <Button type="button" variant="outline" disabled={busy} onClick={() => dispatch({ type: "restoreSelected", target: null })}>Keep current commit</Button>
                   <Button type="button" variant="destructive" disabled={busy} onClick={() => { void restore(); }}>
                     {busy ? <Loader2 className="animate-spin" /> : <RotateCcw />}Restore old commit
                   </Button>
@@ -315,9 +284,14 @@ export function AmendDialog({
 
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>
-            {result?.outcome === "completed" ? "Close" : "Cancel"}
+            {completed ? "Close" : "Cancel"}
           </Button>
-          {!result || result.outcome !== "completed" ? (
+          {stale ? (
+            <Button type="button" variant="outline" disabled={busy} onClick={() => dispatch({ type: "refreshSelected" })}>
+              <RefreshCw />Refresh preview
+            </Button>
+          ) : null}
+          {!completed ? (
             <Button type="button" disabled={!canConfirm} onClick={() => { void submit(); }}>
               {busy ? <Loader2 className="animate-spin" /> : <GitCommitHorizontal />}
               Amend last commit

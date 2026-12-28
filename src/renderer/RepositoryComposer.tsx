@@ -6,7 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { RepositorySource } from "../shared/repositorySource";
 import type { CloneDestinationStatus, GitHubCloneDetails, GitHubCloneRepository } from "../shared/types";
-import { repositoryMeta, type CloneRepositoryControls } from "./cloneRepository";
+import { getCloneBranches, getCloneCancellation, getCloneCheck, getCloneError, repositoryMeta, type CloneRepositoryControls } from "./cloneRepository";
 import { CloneOptions, cloneOptionsSummary } from "./CloneOptions";
 import { ReferencePicker } from "./ReferencePicker";
 import { MotionCollapse } from "./motion";
@@ -18,7 +18,7 @@ interface Props extends CloneRepositoryControls {
 }
 
 export function RepositoryComposer(props: Props) {
-  const { cloneDraft: draft, selection, cloneRunning, cloneCheckRunning, onCloneDraftChange, onCheckRepositoryAccess, onAbandonCheck } = props;
+  const { cloneDraft: draft, clone, selection, onCloneDraftChange, onCheckRepositoryAccess, onAbandonCheck } = props;
   const id = useId();
   const [details, setDetails] = useState<GitHubCloneDetails | null>(null);
   const [metadataError, setMetadataError] = useState("");
@@ -33,10 +33,15 @@ export function RepositoryComposer(props: Props) {
   const destinationKey = `${draft.parentPath}\u0000${draft.directoryName}`;
   const destinationStatus = destination?.key === destinationKey ? destination.status : null;
   const folderError = destinationError?.key === destinationKey ? destinationError.message : destinationStatus?.error;
+  const cloneRunning = clone.status === "cloning";
+  const cloneCheckRunning = clone.status === "checking";
   const busy = cloneRunning || cloneCheckRunning;
+  const check = getCloneCheck(clone);
+  const cloneError = getCloneError(clone);
+  const { cancelStatus, cancelError } = getCloneCancellation(clone);
   const repository = details?.repository ?? selection.repository;
   const cannotPush = repository?.canPush === false;
-  const canClone = !busy && props.cloneCheckStatus === "success" && !!destinationStatus && !destinationStatus.error && !destinationStatus.exists;
+  const canClone = !busy && check.status === "success" && !!destinationStatus && !destinationStatus.error && !destinationStatus.exists;
 
   useEffect(() => {
     formRef.current?.focus();
@@ -131,7 +136,7 @@ export function RepositoryComposer(props: Props) {
           </PopoverContent>
         </Popover>
         <ReferencePicker value={draft.branchName} displayValue={draft.branchName || "Default branch"} ariaLabel="Choose branch"
-          options={[{ value: "", label: "Default branch", icon: <GitBranch /> }, ...props.cloneBranches.map((branch) => ({ value: branch, label: branch, icon: <GitBranch /> }))]}
+          options={[{ value: "", label: "Default branch", icon: <GitBranch /> }, ...getCloneBranches(clone).map((branch) => ({ value: branch, label: branch, icon: <GitBranch /> }))]}
           disabled={busy} triggerIcon={cloneCheckRunning ? <Loader2 className="animate-spin" /> : <GitBranch />}
           searchPlaceholder="Search or enter a branch..." emptyMessage="No branches returned. Enter a branch name."
           customValueLabel={(branch) => `Use branch "${branch}"`} onValueChange={(branchName) => onCloneDraftChange({ ...draft, branchName, sourceRefPath: "" })} />
@@ -146,19 +151,19 @@ export function RepositoryComposer(props: Props) {
         </button>
         {optionsOpen ? <div id={`${id}-options`}><CloneOptions draft={draft} disabled={cloneRunning} idPrefix={id} onChange={onCloneDraftChange} /></div> : null}
       </div>}
-      {cloneCheckRunning ? <p className="repo-omnibox-notice" role="status"><Loader2 className="animate-spin" aria-hidden="true" />Checking repository access and loading branches…</p> : props.cloneCheckStatus === "error" ? <div className="repo-omnibox-notice is-error" role="alert"><span className="min-w-0 flex-1">{props.cloneCheckMessage}</span><Button type="button" variant="secondary" size="sm" onClick={onCheckRepositoryAccess}>Retry</Button></div> : null}
-      <MotionCollapse present={Boolean(props.cloneError)} className="pt-2">
-        <p className="setup-error selectable-text" role="alert">{props.cloneError}</p>
+      {cloneCheckRunning ? <p className="repo-omnibox-notice" role="status"><Loader2 className="animate-spin" aria-hidden="true" />Checking repository access and loading branches…</p> : check.status === "error" ? <div className="repo-omnibox-notice is-error" role="alert"><span className="min-w-0 flex-1">{check.message}</span><Button type="button" variant="secondary" size="sm" onClick={onCheckRepositoryAccess}>Retry</Button></div> : null}
+      <MotionCollapse present={Boolean(cloneError)} className="pt-2">
+        <p className="setup-error selectable-text" role="alert">{cloneError}</p>
       </MotionCollapse>
       {metadataError ? <p className="repo-omnibox-notice" role="status">{metadataError} You can still clone using Git.</p> : null}
-      <MotionCollapse present={Boolean(props.cancelError)} className="pt-2">
-        <p className="setup-error" role="alert">{props.cancelError}</p>
+      <MotionCollapse present={Boolean(cancelError)} className="pt-2">
+        <p className="setup-error" role="alert">{cancelError}</p>
       </MotionCollapse>
       {cannotPush && forkReason ? <p id={`${id}-fork-reason`} className="repo-omnibox-notice">{forkReason}</p> : null}
     </div>
     <div className="repo-omnibox-footer repo-composer-footer">
       <span className="repo-composer-permission">{cannotPush ? <><LockKeyhole />You can't push to this repo</> : lore ? <><kbd>Esc</kbd>Back to search</> : null}</span>
-      {busy ? <Button type="button" variant="secondary" disabled={props.cancelStatus === "canceling"} onClick={props.onCancelOperation}>{props.cancelStatus === "canceling" ? <Loader2 className="animate-spin" /> : <X />}{props.cancelStatus === "canceling" ? "Cancelling" : cloneCheckRunning ? "Cancel check" : "Cancel clone"}</Button> : cannotPush ?
+      {busy ? <Button type="button" variant="secondary" disabled={cancelStatus === "canceling"} onClick={props.onCancelOperation}>{cancelStatus === "canceling" ? <Loader2 className="animate-spin" /> : <X />}{cancelStatus === "canceling" ? "Cancelling" : cloneCheckRunning ? "Cancel check" : "Cancel clone"}</Button> : cannotPush ?
         <Button type="button" variant="secondary" disabled={!canClone || !details || !!forkReason} aria-describedby={forkReason ? `${id}-fork-reason` : undefined} title={forkReason ?? "Fork on GitHub and clone locally"} onClick={() => { forkRef.current = true; formRef.current?.requestSubmit(); }}><GitFork />Fork &amp; clone</Button> : null}
       <Button type="submit" disabled={!canClone} aria-label={cloneRunning ? "Cloning repository" : "Clone repository"} onClick={() => { forkRef.current = false; }}>
         {cloneRunning ? <><Loader2 className="animate-spin" />Cloning…</> : <>Clone<kbd><CornerDownLeft /></kbd></>}

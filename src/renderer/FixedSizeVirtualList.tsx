@@ -206,7 +206,8 @@ export function FixedSizeVirtualList<T>({
   );
   const visibleRangeRef = useRef<VisibleRange>(visibleRange);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
-  const pendingFocusRef = useRef<number | null>(null);
+  /** The item that takes focus when its row mounts. A key, because an index can move to another item first. */
+  const pendingFocusKeyRef = useRef<string | null>(null);
   const hasOnNavigate = Boolean(onNavigate);
 
   const updateVisibleRange = useCallback((nextRange: VisibleRange) => {
@@ -414,6 +415,8 @@ export function FixedSizeVirtualList<T>({
     };
   }, [itemKey, items]);
 
+  // A selection is revealed once, when it is made. One without a row yet, such as a parent commit opened from the
+  // details card, is deliberately not revealed later: the list would jump while the user scrolls to load more rows.
   useLayoutEffect(() => {
     if (!selectedKey || selectedKey === previousSelectedKeyRef.current || !revealSelection) {
       previousSelectedKeyRef.current = selectedKey;
@@ -447,13 +450,12 @@ export function FixedSizeVirtualList<T>({
   const tabStopIndex = focusIndex >= range.start && focusIndex < range.end ? focusIndex : range.start;
 
   useLayoutEffect(() => {
-    const index = pendingFocusRef.current;
-    if (index === null) return;
+    const key = pendingFocusKeyRef.current;
+    if (key === null) return;
+    const index = findIndexByKey(key);
     const row = scrollerRef.current?.querySelector<HTMLElement>(`[data-virtual-index="${index}"]`);
-    if (row) {
-      pendingFocusRef.current = null;
-      row.focus({ preventScroll: true });
-    }
+    if (row || index === -1) pendingFocusKeyRef.current = null;
+    row?.focus({ preventScroll: true });
   });
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
@@ -475,14 +477,15 @@ export function FixedSizeVirtualList<T>({
     const frame = getScrollFrame(true);
     if (!frame) return;
     revealRow(frame, nextIndex, rowHeight, getScrollPadding(frame));
-    pendingFocusRef.current = nextIndex;
+    const nextKey = itemKey(nextItem);
+    pendingFocusKeyRef.current = nextKey;
     syncScrollState(frame);
-    setFocusedKey(itemKey(nextItem));
+    setFocusedKey(nextKey);
     onNavigate(nextItem, event);
     // A boundary key can keep both state values unchanged.
     const mountedRow = scrollerRef.current?.querySelector<HTMLElement>(`[data-virtual-index="${nextIndex}"]`);
     if (mountedRow) {
-      pendingFocusRef.current = null;
+      pendingFocusKeyRef.current = null;
       mountedRow.focus({ preventScroll: true });
     }
   };

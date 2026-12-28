@@ -84,4 +84,52 @@ describe("GitHubQueryToolbar", () => {
     await user.click(screen.getByRole("button", { name: "Refresh pull requests" }));
     expect(onRefresh).toHaveBeenCalledOnce();
   });
+
+  describe("with a search that is still waiting", () => {
+    function setup(preset = "custom") {
+      vi.useFakeTimers();
+      const onSearchChange = vi.fn();
+      const props: React.ComponentProps<typeof GitHubQueryToolbar> = {
+        view: "pullRequests", search: "", preset, presets: [{ value: "all", label: "All open" }, { value: "custom", label: "Custom" }],
+        sort: "updated-desc", sortOptions: [{ value: "updated-desc", label: "Recently updated" }], viewerAvailable: true, status: "",
+        onSearchChange, onPresetChange: vi.fn(), onSortChange: vi.fn(), onClear: vi.fn()
+      };
+      const view = render(<GitHubQueryToolbar {...props} />);
+      fireEvent.change(screen.getByLabelText("Search"), { target: { value: "fix" } });
+      return { props, onSearchChange, rerender: (next: Partial<typeof props>) => view.rerender(<GitHubQueryToolbar {...props} {...next} />) };
+    }
+
+    it("drops the search when the user clears the filters", () => {
+      const { onSearchChange } = setup();
+      fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+      act(() => vi.advanceTimersByTime(300));
+      expect(screen.getByLabelText<HTMLInputElement>("Search").value).toBe("");
+      expect(onSearchChange).not.toHaveBeenCalled();
+    });
+
+    it("drops the search when a button outside the toolbar clears the filters", () => {
+      const { onSearchChange, rerender } = setup();
+      rerender({ preset: "all" });
+      act(() => vi.advanceTimersByTime(300));
+      expect(screen.getByLabelText<HTMLInputElement>("Search").value).toBe("");
+      expect(onSearchChange).not.toHaveBeenCalled();
+    });
+
+    it("keeps waiting for the rest of the delay when the parent renders a new callback", () => {
+      const { onSearchChange, rerender } = setup("all");
+      act(() => vi.advanceTimersByTime(200));
+      const nextSearchChange = vi.fn();
+      rerender({ onSearchChange: nextSearchChange });
+      act(() => vi.advanceTimersByTime(100));
+      expect(nextSearchChange).toHaveBeenCalledExactlyOnceWith("fix");
+      expect(onSearchChange).not.toHaveBeenCalled();
+    });
+
+    it("keeps the search when another filter changes", () => {
+      const { onSearchChange, rerender } = setup("all");
+      rerender({ preset: "custom" });
+      act(() => vi.advanceTimersByTime(300));
+      expect(onSearchChange).toHaveBeenCalledExactlyOnceWith("fix");
+    });
+  });
 });

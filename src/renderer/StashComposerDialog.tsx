@@ -9,6 +9,11 @@ import { MotionCollapse } from "./motion";
 
 export type StashCreateDraft = Omit<GitStashCreateRequest, "repoPath">;
 
+type ComposerStatus =
+  | { kind: "editing"; error: string }
+  | { kind: "generating" }
+  | { kind: "submitting" };
+
 export function StashComposerDialog({
   open,
   branch,
@@ -36,7 +41,6 @@ export function StashComposerDialog({
 }): ReactNode {
   const messageInputRef = useRef<HTMLInputElement>(null);
   const scopeDescriptionId = useId();
-  const contextKey = selectedPaths.join("\0");
   const selectedFiles = useMemo(() => {
     const selected = new Set(selectedPaths);
     return files.filter((file) => selected.has(file.path));
@@ -47,27 +51,26 @@ export function StashComposerDialog({
   const [message, setMessage] = useState("");
   const [includeUntracked, setIncludeUntracked] = useState(hasSelectedUntracked);
   const [keepIndex, setKeepIndex] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [generating, setGenerating] = useState(false);
-  const [error, setError] = useState("");
+  const [status, setStatus] = useState<ComposerStatus>({ kind: "editing", error: "" });
+  const submitting = status.kind === "submitting";
+  const generating = status.kind === "generating";
+  const error = status.kind === "editing" ? status.error : "";
 
+  // Only an opening starts a new draft. `files` is live, so a status refresh must not reset what the user typed.
   useEffect(() => {
     if (!open) return;
     setScope("selected");
     setMessage("");
     setIncludeUntracked(hasSelectedUntracked);
     setKeepIndex(false);
-    setSubmitting(false);
-    setGenerating(false);
-    setError("");
+    setStatus({ kind: "editing", error: "" });
     requestAnimationFrame(() => messageInputRef.current?.focus());
-  }, [contextKey, hasSelectedUntracked, open]);
+  }, [open]);
 
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (submitting || generating || disabled) return;
-    setSubmitting(true);
-    setError("");
+    if (status.kind !== "editing" || disabled) return;
+    setStatus({ kind: "submitting" });
     const nextError = await onCreate({
       message,
       scope,
@@ -75,8 +78,7 @@ export function StashComposerDialog({
       includeUntracked: scope === "staged" ? false : includeUntracked,
       keepIndex: scope === "staged" ? false : keepIndex
     });
-    setSubmitting(false);
-    if (nextError) setError(nextError);
+    setStatus({ kind: "editing", error: nextError ?? "" });
   };
 
   const selection = (): GitStashSelection => ({
@@ -87,13 +89,11 @@ export function StashComposerDialog({
   });
 
   const generateMessage = async (): Promise<void> => {
-    if (generating || submitting || disabled || !canGenerateMessage) return;
-    setGenerating(true);
-    setError("");
+    if (status.kind !== "editing" || disabled || !canGenerateMessage) return;
+    setStatus({ kind: "generating" });
     const result = await onGenerateMessage(selection());
-    setGenerating(false);
     if (result.exitCode === 0) setMessage(result.stdout.trim());
-    else setError(result.stderr.trim() || "Unable to generate a stash message.");
+    setStatus({ kind: "editing", error: result.exitCode === 0 ? "" : result.stderr.trim() || "Unable to generate a stash message." });
   };
 
   return (

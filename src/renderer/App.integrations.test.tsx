@@ -1057,11 +1057,15 @@ describe("App", () => {
   it("opens guided recovery after a forced-update pull failure", async () => {
     const user = userEvent.setup();
     const recovery = createPullRecovery();
-    vi.mocked(githead.runGitAction).mockResolvedValue(createRunResult("pull", {
-      exitCode: 1,
-      stderr: "fatal: Not possible to fast-forward, aborting.",
-      pullRecovery: recovery
-    }));
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: recovery.branchName }));
+    vi.mocked(githead.runGitAction).mockImplementation(async () => {
+      vi.mocked(githead.getPullRecovery).mockResolvedValue(recovery);
+      return createRunResult("pull", {
+        exitCode: 1,
+        stderr: "fatal: Not possible to fast-forward, aborting.",
+        pullRecovery: recovery
+      });
+    });
 
     render(<App />);
     await user.click(await screen.findByRole("button", { name: /^Pull$/ }));
@@ -1075,6 +1079,7 @@ describe("App", () => {
   it("reapplies local commits from the recovery dialog", async () => {
     const user = userEvent.setup();
     const recovery = createPullRecovery();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: recovery.branchName }));
     vi.mocked(githead.getPullRecovery).mockResolvedValue(recovery);
 
     render(<App />);
@@ -1085,6 +1090,7 @@ describe("App", () => {
         repoPath,
         branchName: "feature/recovery",
         action: "reapply",
+        reviewed: { newUpstreamOid: recovery.newUpstreamOid, originalHeadOid: recovery.originalHeadOid },
         operationId: expect.any(String)
       });
     });
@@ -1094,6 +1100,7 @@ describe("App", () => {
   it("shows conflict recovery actions when reapply pauses", async () => {
     const user = userEvent.setup();
     const recovery = createPullRecovery();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: recovery.branchName }));
     vi.mocked(githead.getPullRecovery).mockResolvedValue(recovery);
     vi.mocked(githead.resolvePullRecovery).mockResolvedValue({
       repoPath,
@@ -1117,6 +1124,7 @@ describe("App", () => {
   it("cancels an active pull recovery from the modal", async () => {
     const user = userEvent.setup();
     const recovery = createPullRecovery();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: recovery.branchName }));
     const pending = defer<Awaited<ReturnType<GitheadApi["resolvePullRecovery"]>>>();
     vi.mocked(githead.getPullRecovery).mockResolvedValue(recovery);
     vi.mocked(githead.resolvePullRecovery).mockReturnValue(pending.promise);

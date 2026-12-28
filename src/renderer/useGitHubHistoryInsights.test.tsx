@@ -87,4 +87,33 @@ describe("useGitHubHistoryInsights", () => {
     expect(result.current.data.commits).toHaveLength(1);
     expect(result.current.loaded).toBe(true);
   });
+
+  it.each(["failed", "running"])("reports nothing for a repository without GitHub after a %s request", async (request) => {
+    const bridge = installBridge();
+    const { result, rerender } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA]) });
+    await waitFor(() => expect(bridge.pending).toHaveLength(1));
+    if (request === "failed") {
+      bridge.pending[0]!({ ok: false, error: {
+        kind: "offline", message: "offline", retryable: true, retryAfterAt: null, outcomeUnknown: false, source: "combined", rateLimit: null
+      } });
+      await waitFor(() => expect(result.current.error).toBe("offline"));
+    }
+
+    rerender({ ...scope([shaB], ""), githubFullName: "", enabled: false });
+    expect(result.current).toMatchObject({ error: "", loading: false, loaded: false });
+  });
+
+  it("stops loading when History closes during a request and keeps the badges it had", async () => {
+    const bridge = installBridge();
+    const { result, rerender } = renderHook((props) => useGitHubHistoryInsights(props), { initialProps: scope([shaA]) });
+    await waitFor(() => expect(bridge.pending).toHaveLength(1));
+    bridge.pending[0]!({ ok: true, data: insights([shaA]), rateLimit: null });
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    rerender(scope([shaA, shaB]));
+    expect(result.current.loading).toBe(true);
+
+    rerender({ ...scope([shaA, shaB]), enabled: false });
+    expect(result.current.loading).toBe(false);
+    expect(result.current.data.commits).toHaveLength(1);
+  });
 });

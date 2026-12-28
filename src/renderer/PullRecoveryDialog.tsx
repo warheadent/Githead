@@ -7,7 +7,10 @@ import type { GitPullRecovery, GitPullRecoveryAction } from "../shared/types";
 export interface PullRecoveryDialogProps {
   recovery: GitPullRecovery | null;
   open: boolean;
+  /** The recovery itself is running. */
   busy: boolean;
+  /** Any operation is running, so the recovery cannot start. */
+  blocked: boolean;
   error: string;
   onOpenChange: (open: boolean) => void;
   onAction: (action: GitPullRecoveryAction) => void;
@@ -21,6 +24,7 @@ export function PullRecoveryDialog({
   recovery,
   open,
   busy,
+  blocked,
   error,
   onOpenChange,
   onAction,
@@ -72,10 +76,10 @@ export function PullRecoveryDialog({
                   <GitCompareArrows />Open Changes
                 </Button>
                 <div className="grid grid-cols-2 gap-2">
-                  <Button type="button" variant="outline" onClick={() => onAction("abort")} disabled={busy}>
+                  <Button type="button" variant="outline" onClick={() => onAction("abort")} disabled={blocked}>
                     <RotateCcw />Abort and restore
                   </Button>
-                  <Button type="button" onClick={() => onAction("continue")} disabled={busy}>
+                  <Button type="button" onClick={() => onAction("continue")} disabled={blocked}>
                     {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
                     Continue after resolution
                   </Button>
@@ -89,12 +93,12 @@ export function PullRecoveryDialog({
                     <span>Commit or stash working-file changes before recovery. Githead will not discard them.</span>
                   </p>
                 ) : null}
-                <Button type="button" onClick={() => onAction(recovery.localCommitCount > 0 ? "reapply" : "match")} disabled={busy || (recovery.localCommitCount > 0 ? !canReapply : !canMatch)} className="justify-start">
+                <Button type="button" onClick={() => onAction(recovery.localCommitCount > 0 ? "reapply" : "match")} disabled={blocked || (recovery.localCommitCount > 0 ? !canReapply : !canMatch)} className="justify-start">
                   {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
                   {recovery.localCommitCount > 0 ? `Reapply my ${localCommitLabel}` : "Match the remote branch"}
                 </Button>
                 {recovery.localCommitCount > 0 ? (
-                  <Button type="button" variant="outline" onClick={() => onAction("match")} disabled={busy || !canMatch} className="justify-start">
+                  <Button type="button" variant="outline" onClick={() => onAction("match")} disabled={blocked || !canMatch} className="justify-start">
                     <RotateCcw />Match the remote branch
                   </Button>
                 ) : null}

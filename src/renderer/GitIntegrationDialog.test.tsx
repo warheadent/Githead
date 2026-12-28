@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { githead, repoPath } from "./AppTestHarness";
+import type { GitIntegrationResult, GitRebasePreview } from "../shared/types";
+import { defer, githead, repoPath } from "./AppTestHarness";
 import { GitIntegrationDialog } from "./GitIntegrationDialog";
 
 describe("GitIntegrationDialog", () => {
@@ -159,5 +160,36 @@ describe("GitIntegrationDialog", () => {
       preserveMerges: false,
       expectedSnapshotId: "rebase-preview"
     }));
+  });
+
+  it.each(["stale", "failed"] as const)("keeps the reason of a %s operation and asks again before rewriting changed commits", async (outcome) => {
+    const preview = (snapshotId: string): GitRebasePreview => ({
+      kind: "rebase", repoPath, snapshotId, currentBranch: "feature", headOid: "c".repeat(40), clean: true, blockingReasons: [], warnings: [],
+      newBase: { kind: "local", name: "main" }, newBaseOid: "a".repeat(40), upstream: "origin/feature", upstreamOid: "c".repeat(40),
+      published: true, expectedRewrittenCommitCount: 1, alreadyUpToDate: false, commits: [], files: []
+    });
+    const reload = defer<Awaited<ReturnType<typeof githead.getIntegrationPreview>>>();
+    vi.mocked(githead.getIntegrationPreview)
+      .mockResolvedValueOnce({ outcome: "ready", message: "", preview: preview("first") })
+      .mockReturnValueOnce(reload.promise);
+    const result: GitIntegrationResult = {
+      repoPath, exitCode: 1, stdout: "", stderr: "", kind: "rebase", outcome, message: "The branch moved while you reviewed it.",
+      previousHeadOid: null, headOid: null, completedCommitOids: [], stoppedCommitOid: null, operationState: null, forceWithLease: null
+    };
+    const onRun = vi.fn().mockResolvedValue(result);
+    render(<GitIntegrationDialog open kind="rebase" repoPath={repoPath} currentBranch="feature"
+      branches={[{ name: "feature", current: true, upstream: "origin/feature" }, { name: "main", current: false, upstream: null }]}
+      remoteBranches={[]} commit={null} allowAlreadyContainedCherryPick={false} busy={false} onOpenChange={vi.fn()} onRun={onRun} />);
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Allow rewriting/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Rebase" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(result.message);
+    expect(screen.getByText("Loading a fresh Git preview…")).toBeTruthy();
+
+    reload.resolve({ outcome: "ready", message: "", preview: preview("second") });
+    const acknowledgement = await screen.findByRole<HTMLInputElement>("checkbox", { name: /Allow rewriting/ });
+    expect(acknowledgement.checked).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Rebase" }).disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toBe(result.message);
   });
 });

@@ -68,3 +68,21 @@ it("expands an image, changes zoom, and restores fit width", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
+
+it("returns to a document with its own source line and without the linked document's notice", async () => {
+  vi.mocked(window.githead.getFilePreview).mockResolvedValue({ path: "guide.md", text: "# Guide\n\n## Install\n\n[Archive](files.zip)" });
+  show("# Start\n\n[Guide](../guide.md)\n\nEnd");
+  fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+  fireEvent.click(screen.getByText("End", { selector: "p" }));
+  expect(screen.getByRole("option", { selected: true }).textContent).toContain("End");
+  fireEvent.click(screen.getByRole("link", { name: "Guide" }));
+  fireEvent.click(await screen.findByRole("heading", { name: "Install" }));
+  expect(screen.getByRole("option", { selected: true }).textContent).toContain("## Install");
+  fireEvent.click(screen.getByRole("link", { name: "Archive" }));
+  expect(screen.getByRole("alert").textContent).toBe("Only Markdown documents can be opened in this preview.");
+
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(await screen.findByRole("heading", { name: "Start" })).toBeTruthy();
+  expect(screen.getByRole("option", { selected: true }).textContent).toContain("End");
+  await waitFor(() => expect(screen.queryByText("Only Markdown documents can be opened in this preview.")).toBeNull());
+});

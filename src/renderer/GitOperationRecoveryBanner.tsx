@@ -100,7 +100,7 @@ export function GitOperationRecoveryBanner({
             <div className="operation-popout-header">
               {icon}
               <h3 className="operation-popout-title">{title}</h3>
-              {state.sequence ? <span className="operation-popout-sequence">Commit {state.sequence.current} of {state.sequence.total}</span> : null}
+              {state.sequence ? <span className="operation-popout-sequence">{state.kind === "am" ? "Patch" : "Commit"} {state.sequence.current} of {state.sequence.total}</span> : null}
               <TooltipButton ref={toggleRef} type="button" size="icon-xs" variant="ghost" tooltip="Collapse" aria-label="Collapse" aria-expanded onClick={() => toggleCollapsed(true)}>
                 <ChevronDown />
               </TooltipButton>
@@ -206,6 +206,7 @@ function NextStep({ state, nextConflict, readyToContinue }: {
 
 function formatPillStatus(state: GitRepositoryOperationState, readyToContinue: boolean): string {
   if (state.phase === "empty-commit") return "Empty commit";
+  if (state.phase === "nothing-staged") return "Nothing staged";
   if (readyToContinue) return "Ready";
   const count = state.conflictedPaths.length;
   return `${count} ${count === 1 ? "conflict" : "conflicts"}`;
@@ -222,11 +223,13 @@ function formatOperationTitle(state: GitRepositoryOperationState): string {
     case "rebase": return branch ? `Rebasing ${branch}` : "Rebasing";
     case "cherry-pick": return branch ? `Cherry-picking onto ${branch}` : "Cherry-picking";
     case "revert": return branch ? `Reverting on ${branch}` : "Reverting";
+    case "am": return branch ? `Applying patches to ${branch}` : "Applying patches";
   }
 }
 
 function formatOperationKindName(kind: GitRepositoryOperationState["kind"]): string {
   if (kind === "cherry-pick") return "Cherry-pick";
+  if (kind === "am") return "Patch series";
   return `${kind[0]?.toUpperCase() ?? ""}${kind.slice(1)}`;
 }
 

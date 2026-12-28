@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { GitConfigSettingsFields } from "./GitConfigSettingsFields";
 import { useGitConfigSettings } from "./useGitConfigSettings";
@@ -86,5 +86,23 @@ describe("Git settings editor", () => {
     view.rerender(<Editor />);
     expect((await screen.findByLabelText("Sign commits") as HTMLSelectElement).value).toBe("inherit");
     expect(saveGitConfig).not.toHaveBeenCalled();
+  });
+
+  it("finishes a save when a reload is requested during it", async () => {
+    const { result } = renderHook(() => useGitConfigSettings(true, "/repo", "repository"));
+    await waitFor(() => expect(result.current.settings).not.toBeNull());
+    act(() => result.current.setDraft((draft) => ({ ...draft, "fetch.prune": "false" })));
+    let finish!: () => void;
+    saveGitConfig.mockImplementationOnce((request) => new Promise((resolve) => {
+      finish = () => resolve({ ...saved, values: { ...saved.values, ...request.changes }, revision: "updated" });
+    }));
+    let saving!: Promise<boolean>;
+    act(() => { saving = result.current.save(); });
+    await act(() => result.current.reload());
+    expect(result.current).toMatchObject({ saving: true, loading: false });
+
+    await act(async () => { finish(); expect(await saving).toBe(true); });
+    expect(result.current).toMatchObject({ saving: false, dirty: false, error: "" });
+    expect(result.current.draft["fetch.prune"]).toBe("false");
   });
 });

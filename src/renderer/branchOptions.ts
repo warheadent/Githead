@@ -1,4 +1,5 @@
 import type { GitBranch, GitRemoteBranch, GitRepositoryOperationKind, GitRepositoryOperationState } from "../shared/types";
+import { gitOperationName } from "../shared/gitOperationName";
 import { repositoryName } from "./repositoryOrganization";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 
@@ -175,7 +176,7 @@ export const OPERATION_RUNNING_REASON = "Wait for the current operation to finis
 
 /** Tells the user to end an unfinished merge, rebase, cherry-pick or revert. Waiting does not end it. */
 export function getActiveOperationReason(kind: GitRepositoryOperationKind): string {
-  return `Finish or abort the active ${kind} first.`;
+  return `Finish or abort the active ${gitOperationName(kind)} first.`;
 }
 
 export interface OperationBlockInput {

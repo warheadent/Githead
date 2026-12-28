@@ -12,7 +12,7 @@ import {
   Trash2,
   Workflow
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useReducer, useRef, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button, TooltipButton } from "@/components/ui/button";
 import {
@@ -45,6 +45,7 @@ import { GIT_CONFIGURED_ACTION_SHELLS } from "../shared/types";
 import { Segmented } from "@/components/ui/segmented";
 import { serializeConfiguredInput } from "../shared/scriptActions";
 import { EmptyState } from "./EmptyState";
+import { initialRepositoryActionsDialogState, reduceRepositoryActionsDialog } from "./repositoryActionsDialogState";
 import { ScriptActionEditor } from "./ScriptActionEditor";
 import { MotionCollapse } from "./motion";
 
@@ -60,11 +61,6 @@ export type RepositoryActionDraftPatch = {
 export interface RepositoryActionManagerDraft {
   shared: RepositoryActionDraft[];
   local: RepositoryActionDraft[];
-}
-
-interface DeletedAction {
-  action: RepositoryActionDraft;
-  index: number;
 }
 
 interface FileValidation {
@@ -99,18 +95,8 @@ export function RepositoryActionsDialog({
   onMoveAction: (target: GitConfiguredActionFile, index: number, direction: -1 | 1) => void;
   onSave: (target: GitConfiguredActionFile) => void;
 }): ReactNode {
-  const [activeTarget, setActiveTarget] = useState<GitConfiguredActionFile>("shared");
-  const [selectedIds, setSelectedIds] = useState<Record<GitConfiguredActionFile, string | null>>({
-    shared: null,
-    local: null
-  });
-  const [deletedActions, setDeletedActions] = useState<Record<GitConfiguredActionFile, DeletedAction[]>>({
-    shared: [],
-    local: []
-  });
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const previousLengths = useRef({ shared: 0, local: 0 });
-  const wasOpen = useRef(false);
+  const [state, dispatch] = useReducer(reduceRepositoryActionsDialog, initialRepositoryActionsDialogState);
+  const { activeTarget, awaitedAdd, confirmDiscard, files } = state;
   const nameInputRef = useRef<HTMLInputElement>(null);
   const actionsConfig = summary?.actionsConfig;
   const sharedConfig = actionsConfig?.shared ?? createFallbackActionFileConfig("shared");
@@ -131,54 +117,25 @@ export function RepositoryActionsDialog({
   );
 
   useEffect(() => {
-    if (!open) {
-      setActiveTarget("shared");
-      setSelectedIds({ shared: null, local: null });
-      setDeletedActions({ shared: [], local: [] });
-      setConfirmDiscard(false);
-      previousLengths.current = { shared: 0, local: 0 };
-      wasOpen.current = false;
-      return;
-    }
-
-    if (!wasOpen.current) {
-      previousLengths.current = { shared: draft.shared.length, local: draft.local.length };
-      wasOpen.current = true;
-    }
-
-    setSelectedIds((current) => ({
-      shared: findAvailableSelection(current.shared, draft.shared),
-      local: findAvailableSelection(current.local, draft.local)
-    }));
-  }, [open, draft.shared, draft.local]);
+    if (!open) dispatch({ type: "closed" });
+  }, [open]);
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const previousLength = previousLengths.current[activeTarget];
-    const actions = draft[activeTarget];
-    if (actions.length > previousLength) {
-      const addedAction = actions.at(-1);
-      if (addedAction) {
-        setSelectedIds((current) => ({ ...current, [activeTarget]: addedAction.id }));
-        requestAnimationFrame(() => nameInputRef.current?.focus());
-      }
-    }
-    previousLengths.current = { shared: draft.shared.length, local: draft.local.length };
-  }, [activeTarget, draft, open]);
+    if (!awaitedAdd) return;
+    const added = draft[awaitedAdd.target].find((action) => !awaitedAdd.knownIds.has(action.id));
+    if (!added) return;
+    dispatch({ type: "added", target: awaitedAdd.target, id: added.id });
+    requestAnimationFrame(() => nameInputRef.current?.focus());
+  }, [awaitedAdd, draft]);
 
   useEffect(() => {
-    if (!savingTarget) {
-      return;
-    }
-    setDeletedActions((current) => ({ ...current, [savingTarget]: [] }));
-  }, [savingTarget]);
+    if (open) dispatch({ type: "saveChanged", savingTarget, error });
+  }, [error, open, savingTarget]);
 
   useEffect(() => {
     const validation = getValidation(error, draft[activeTarget]);
     if (validation.actionId) {
-      setSelectedIds((current) => ({ ...current, [activeTarget]: validation.actionId }));
+      dispatch({ type: "actionSelected", target: activeTarget, id: validation.actionId });
     }
   }, [activeTarget, draft, error]);
 
@@ -188,10 +145,15 @@ export function RepositoryActionsDialog({
       return;
     }
     if (hasDirtyFiles) {
-      setConfirmDiscard(true);
+      dispatch({ type: "discardRequested" });
       return;
     }
     onOpenChange(false);
+  };
+
+  const addAction = (target: GitConfiguredActionFile): void => {
+    dispatch({ type: "addRequested", target, knownIds: new Set(draft[target].map((action) => action.id)) });
+    onAddAction(target);
   };
 
   const deleteAction = (target: GitConfiguredActionFile, index: number): void => {
@@ -199,22 +161,17 @@ export function RepositoryActionsDialog({
     if (!action) {
       return;
     }
-    setDeletedActions((current) => ({
-      ...current,
-      [target]: [...current[target], { action, index }]
-    }));
+    dispatch({ type: "deleted", target, action, index });
     onDeleteAction(target, index);
   };
 
   const undoDelete = (target: GitConfiguredActionFile): void => {
-    const history = deletedActions[target];
-    const deleted = history.at(-1);
+    const deleted = files[target].deleted.at(-1);
     if (!deleted) {
       return;
     }
-    setDeletedActions((current) => ({ ...current, [target]: current[target].slice(0, -1) }));
+    dispatch({ type: "restored", target, id: deleted.action.id });
     onRestoreAction(target, deleted.index, deleted.action);
-    setSelectedIds((current) => ({ ...current, [target]: deleted.action.id }));
   };
 
   return (
@@ -249,7 +206,7 @@ export function RepositoryActionsDialog({
 
             <Tabs
               value={activeTarget}
-              onValueChange={(value) => setActiveTarget(value as GitConfiguredActionFile)}
+              onValueChange={(value) => dispatch({ type: "targetSelected", target: value as GitConfiguredActionFile })}
               className="min-h-0 flex-1 gap-0"
             >
               <div className="flex items-center justify-between border-b px-6">
@@ -267,17 +224,17 @@ export function RepositoryActionsDialog({
                 repoPath={summary?.repoPath ?? ""}
                 config={sharedConfig}
                 actions={draft.shared}
-                selectedId={selectedIds.shared}
-                deletedCount={deletedActions.shared.length}
+                selectedId={findAvailableSelection(files.shared.selectedId, draft.shared)}
+                deletedCount={files.shared.deleted.length}
                 dirty={dirty.shared}
                 saving={saving}
                 isSaving={savingTarget === "shared"}
                 overrideNames={new Set()}
                 error={activeTarget === "shared" ? error : ""}
                 nameInputRef={nameInputRef}
-                onSelect={(id) => setSelectedIds((current) => ({ ...current, shared: id }))}
+                onSelect={(id) => dispatch({ type: "actionSelected", target: "shared", id })}
                 onDraftChange={onDraftChange}
-                onAdd={onAddAction}
+                onAdd={addAction}
                 onDelete={deleteAction}
                 onUndo={undoDelete}
                 onMove={onMoveAction}
@@ -288,17 +245,17 @@ export function RepositoryActionsDialog({
                 repoPath={summary?.repoPath ?? ""}
                 config={localConfig}
                 actions={draft.local}
-                selectedId={selectedIds.local}
-                deletedCount={deletedActions.local.length}
+                selectedId={findAvailableSelection(files.local.selectedId, draft.local)}
+                deletedCount={files.local.deleted.length}
                 dirty={dirty.local}
                 saving={saving}
                 isSaving={savingTarget === "local"}
                 overrideNames={sharedActionNames}
                 error={activeTarget === "local" ? error : ""}
                 nameInputRef={nameInputRef}
-                onSelect={(id) => setSelectedIds((current) => ({ ...current, local: id }))}
+                onSelect={(id) => dispatch({ type: "actionSelected", target: "local", id })}
                 onDraftChange={onDraftChange}
-                onAdd={onAddAction}
+                onAdd={addAction}
                 onDelete={deleteAction}
                 onUndo={undoDelete}
                 onMove={onMoveAction}
@@ -316,7 +273,7 @@ export function RepositoryActionsDialog({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+      <Dialog open={confirmDiscard} onOpenChange={(nextOpen) => { if (!nextOpen) dispatch({ type: "discardCancelled" }); }}>
         <DialogContent showCloseButton={false} className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Discard unsaved changes?</DialogTitle>
@@ -325,9 +282,9 @@ export function RepositoryActionsDialog({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setConfirmDiscard(false)}>Keep editing</Button>
+            <Button type="button" variant="outline" onClick={() => dispatch({ type: "discardCancelled" })}>Keep editing</Button>
             <Button type="button" variant="destructive" onClick={() => {
-              setConfirmDiscard(false);
+              dispatch({ type: "discardCancelled" });
               onOpenChange(false);
             }}>Discard changes</Button>
           </DialogFooter>
