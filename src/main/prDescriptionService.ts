@@ -7,7 +7,7 @@ import {
 } from "./aiOperationReporter";
 import type { AiSettingsService } from "./aiSettingsService";
 import { getAiProviderLabel } from "../shared/aiProvider";
-import { normalizeGeneratedMessage } from "./commitMessagePromptBuilder";
+import { MessageDiffReader, normalizeGeneratedMessage } from "./commitMessagePromptBuilder";
 import { generateCompleteText } from "./commitMessageProviders";
 import { resolveAiProvider, resolveReasoningEffort, type AiReasoningCapabilityResolver } from "./commitMessageService";
 import {
@@ -26,6 +26,8 @@ import type { ProcessRunner } from "./processRunner";
  */
 const PR_DESCRIPTION_MAX_TOKENS = 2_000;
 const PR_TITLE_MAX_TOKENS = 120;
+/** Fits the subjects of several hundred commits. */
+const MAX_COMMIT_LOG_CHARS = 60_000;
 
 type Fetch = typeof fetch;
 
@@ -233,11 +235,14 @@ export class PrDescriptionService {
           scope: "all"
         }).then((commits) => commits.map((commit) => commit.subject)).catch(() => [])
       : Promise.resolve([] as string[]);
+    const diffReader = new MessageDiffReader();
+    let log = "";
+    const readLog = (text: string) => { if (log.length <= MAX_COMMIT_LOG_CHARS) log += text; };
     const range = await this.gitService.getBranchRangeContext({
       repoPath: request.repoPath,
       baseRef: request.baseRef,
       headRef: request.headRef
-    });
+    }, { diff: (text) => diffReader.write(text), log: readLog });
     throwIfAborted(signal);
     if (range.diff.exitCode !== 0) {
       return { failure: range.diff };
@@ -246,8 +251,11 @@ export class PrDescriptionService {
       return { failure: range.log };
     }
 
-    const diff = range.diff.stdout.trim();
-    const commitLog = range.log.stdout.trim();
+    // Both are empty when the output was streamed.
+    diffReader.write(range.diff.stdout);
+    readLog(range.log.stdout);
+    const diff = diffReader.finish().text;
+    const commitLog = limitCommitLog(log.trim());
     if (!diff && !commitLog) {
       return {
         failure: createFailure(
@@ -269,6 +277,13 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 
   throw signal.reason ?? new DOMException("Operation was cancelled.", "AbortError");
+}
+
+/** Keeps the newest commits, which Git lists first. */
+function limitCommitLog(log: string): string {
+  if (log.length <= MAX_COMMIT_LOG_CHARS) return log;
+  const end = log.lastIndexOf("\n", MAX_COMMIT_LOG_CHARS);
+  return `${log.slice(0, end > 0 ? end : MAX_COMMIT_LOG_CHARS)}\n[remaining commits omitted]`;
 }
 
 function normalizeGeneratedPrTitle(message: string): string {
