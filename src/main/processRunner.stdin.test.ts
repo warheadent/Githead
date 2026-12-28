@@ -203,4 +203,54 @@ describe("NodeProcessRunner stdin lifecycle", () => {
     expect(write).not.toHaveBeenCalled();
     expect(end).not.toHaveBeenCalled();
   });
+
+  it("gives a slow taskkill time to end the whole tree before killing only the direct child", async () => {
+    const controller = new AbortController();
+    const run = start({ signal: controller.signal });
+    controller.abort();
+    vi.advanceTimersByTime(5_000);
+    expect(child.kill).not.toHaveBeenCalled();
+
+    exitChild();
+    child.stdin.emit("close");
+    killer.emit("close", 0);
+    await expect(run).resolves.toMatchObject({ terminationReason: "aborted" });
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["fails", "cannot start", "takes too long"])("stays pending when taskkill %s and a descendant still holds the output open", async (failure) => {
+    const controller = new AbortController();
+    const run = start({ signal: controller.signal });
+    const completed = vi.fn();
+    void run.then(completed);
+    controller.abort();
+    if (failure === "fails") killer.emit("close", 1);
+    else if (failure === "cannot start") killer.emit("error", new Error("spawn taskkill ENOENT"));
+    else vi.advanceTimersByTime(10_000);
+    expect(child.kill).toHaveBeenCalledTimes(1);
+
+    // The direct child ends, but `close` waits for the descendant.
+    child.exitCode = 1;
+    child.emit("exit", 1);
+    child.stdin.emit("close");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(completed).not.toHaveBeenCalled();
+
+    child.emit("close", 1);
+    await expect(run).resolves.toMatchObject({ terminationReason: "aborted" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("still settles when taskkill succeeds but a detached helper keeps the output open", async () => {
+    const controller = new AbortController();
+    const run = start({ signal: controller.signal });
+    controller.abort();
+    child.exitCode = 1;
+    child.emit("exit", 1);
+    child.stdin.emit("close");
+    killer.emit("close", 0);
+    await vi.advanceTimersByTimeAsync(25);
+    await expect(run).resolves.toMatchObject({ terminationReason: "aborted" });
+  });
 });

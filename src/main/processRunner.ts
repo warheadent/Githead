@@ -61,7 +61,13 @@ const DEFAULT_PROCESS_CLOSE_GRACE_MS = 1_000;
 const DEFAULT_PROCESS_TERMINATION_GRACE_MS = 1_000;
 export const DEFAULT_PROCESS_TIMEOUT_MS = 60_000;
 export const DEFAULT_PROCESS_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
-const WINDOWS_TASKKILL_MINIMUM_WAIT_MS = 250;
+/**
+ * How long taskkill may take before only the direct child is killed. Keep this generous: a busy machine can
+ * need seconds, and killing the direct child first loses the only link to the rest of the tree.
+ */
+const WINDOWS_TASKKILL_MINIMUM_WAIT_MS = 10_000;
+/** taskkill's exit code when the process had already ended. */
+const WINDOWS_TASKKILL_NOT_FOUND = 128;
 const STDOUT_DRAIN_ERROR = "Command exited before stdout reached EOF and the output file finished draining.";
 
 interface TextWriteResult {
@@ -135,12 +141,13 @@ function hasExited(child: ChildProcessWithoutNullStreams): boolean {
 }
 
 interface ProcessTreeTermination {
-  completion: Promise<void>;
+  /** Resolves to false when descendants of the direct child may still be running. */
+  completion: Promise<boolean>;
   cancel: () => void;
 }
 
 function completedTermination(): ProcessTreeTermination {
-  return { completion: Promise.resolve(), cancel: () => {} };
+  return { completion: Promise.resolve(true), cancel: () => {} };
 }
 
 function terminateWindowsProcessTree(
@@ -151,13 +158,13 @@ function terminateWindowsProcessTree(
   let cancelled = false;
   let settled = false;
   let deadline: NodeJS.Timeout | undefined;
-  let resolveCompletion: () => void = () => {};
-  const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
-  const finish = () => {
+  let resolveCompletion: (treeEnded: boolean) => void = () => {};
+  const completion = new Promise<boolean>((resolve) => { resolveCompletion = resolve; });
+  const finish = (treeEnded: boolean) => {
     if (settled) return;
     settled = true;
     if (deadline) clearTimeout(deadline);
-    resolveCompletion();
+    resolveCompletion(treeEnded);
   };
   const killChildDirectly = () => {
     if (cancelled || hasExited(child)) return;
@@ -170,14 +177,13 @@ function terminateWindowsProcessTree(
 
   try {
     const killer = spawn("taskkill", ["/pid", String(processId), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    const fallbackAndFinish = () => {
+    killer.once("error", () => {
       killChildDirectly();
-      finish();
-    };
-    killer.once("error", fallbackAndFinish);
+      finish(false);
+    });
     killer.once("close", (code) => {
       if (code !== 0) killChildDirectly();
-      finish();
+      finish(code === 0 || code === WINDOWS_TASKKILL_NOT_FOUND);
     });
     deadline = setTimeout(() => {
       killChildDirectly();
@@ -186,19 +192,18 @@ function terminateWindowsProcessTree(
       } catch {
         // The taskkill helper may already have exited.
       }
-      finish();
+      finish(false);
     }, Math.max(terminationGraceMs, WINDOWS_TASKKILL_MINIMUM_WAIT_MS));
   } catch {
     killChildDirectly();
-    finish();
+    finish(false);
   }
 
   return {
     completion,
     cancel: () => {
       cancelled = true;
-      if (deadline) clearTimeout(deadline);
-      finish();
+      finish(false);
     }
   };
 }
@@ -234,14 +239,14 @@ function terminatePosixProcessTree(
   let settled = false;
   let escalationTimer: NodeJS.Timeout | undefined;
   let pollTimer: NodeJS.Timeout | undefined;
-  let resolveCompletion: () => void = () => {};
-  const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
+  let resolveCompletion: (treeEnded: boolean) => void = () => {};
+  const completion = new Promise<boolean>((resolve) => { resolveCompletion = resolve; });
   const finish = () => {
     if (settled) return;
     settled = true;
     if (escalationTimer) clearTimeout(escalationTimer);
     if (pollTimer) clearTimeout(pollTimer);
-    resolveCompletion();
+    resolveCompletion(true);
   };
   const killDirectChild = (signal: NodeJS.Signals) => {
     if (cancelled || hasExited(child)) return;
@@ -342,6 +347,7 @@ export class NodeProcessRunner implements ProcessRunner {
       let cancelTermination: (() => void) | undefined;
       let terminationStarted = false;
       let processTreeTerminationDone = true;
+      let processTreeEnded = true;
       let child: ChildProcessWithoutNullStreams;
       let outputSink: WriteStream | undefined;
       let outputSinkFinished = options.stdoutFilePath === undefined;
@@ -434,6 +440,31 @@ export class NodeProcessRunner implements ProcessRunner {
         child.stdout.unpipe(outputSink);
         if (outputSink && !outputSinkClosed) outputSink.destroy();
       };
+      const startCloseGrace = () => {
+        if (settled || processDrainDone || closeTimer || !processTreeTerminationDone) return;
+        if (!processTreeEnded) {
+          // Only the direct child is known to have ended. On Windows that can be
+          // Git's launcher, with the real Git and its hook still changing the
+          // repository. They hold our pipes open, so wait for `close` instead.
+          child.stdout.resume();
+          return;
+        }
+        // Node's `close` event waits for every inherited stdio handle to close. A
+        // detached helper can keep those handles alive after the command itself
+        // has exited, leaving the operation and its Cancel button stuck forever.
+        // Give buffered output a short drain window, then close our pipe handles
+        // and settle from the confirmed process exit. File-backed stdout is only
+        // successful after EOF and the sink's `finish`; expiry is a hard error so
+        // callers never accept a potentially truncated file.
+        closeTimer = setTimeout(() => {
+          failOutputDrain();
+          child.stdout.unpipe(outputSink);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finishProcessDrain();
+        }, this.processCloseGraceMs);
+        closeTimer.unref();
+      };
       const requestProcessTermination = () => {
         if (terminationStarted || frozenOutcome) return;
         if (hasExited(child)) {
@@ -444,8 +475,10 @@ export class NodeProcessRunner implements ProcessRunner {
         processTreeTerminationDone = false;
         const termination = terminateProcessTree(child, this.processTerminationGraceMs);
         cancelTermination = termination.cancel;
-        void termination.completion.then(() => {
+        void termination.completion.then((treeEnded) => {
           processTreeTerminationDone = true;
+          processTreeEnded = treeEnded;
+          if (frozenOutcome) startCloseGrace();
           maybeFinish();
         });
       };
@@ -587,21 +620,7 @@ export class NodeProcessRunner implements ProcessRunner {
       child.on("exit", (code) => {
         if (settled) return;
         freezeOutcome(code);
-        // Node's `close` event waits for every inherited stdio handle to close. A
-        // detached helper can keep those handles alive after the command itself
-        // has exited, leaving the operation and its Cancel button stuck forever.
-        // Give buffered output a short drain window, then close our pipe handles
-        // and settle from the confirmed process exit. File-backed stdout is only
-        // successful after EOF and the sink's `finish`; expiry is a hard error so
-        // callers never accept a potentially truncated file.
-        closeTimer = setTimeout(() => {
-          failOutputDrain();
-          child.stdout.unpipe(outputSink);
-          child.stdout.destroy();
-          child.stderr.destroy();
-          finishProcessDrain();
-        }, this.processCloseGraceMs);
-        closeTimer.unref();
+        startCloseGrace();
       });
       child.on("close", (code) => {
         freezeOutcome(code);
