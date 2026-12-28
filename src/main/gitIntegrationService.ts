@@ -17,6 +17,7 @@ import type {
 } from "../shared/types";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
+import { LOCAL_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 
 const OID_PATTERN = /^[0-9a-fA-F]{7,64}$/;
 const BATCHED_COMMIT_LOG_RECORD_MARKER = "\x1e";
@@ -65,7 +66,7 @@ interface CherryPickExecutionContext extends ExecutionContextBase {
 
 type ExecutionContext = MergeExecutionContext | RebaseExecutionContext | CherryPickExecutionContext;
 
-type GitRunOptions = Pick<ProcessRunOptions, "onOutput" | "stdin" | "streamStdout">;
+type GitRunOptions = Pick<ProcessRunOptions, "onOutput" | "stdin" | "streamStdout" | "timeoutMs">;
 
 export class GitIntegrationService {
   constructor(
@@ -118,7 +119,10 @@ export class GitIntegrationService {
 
     const command = commandFor(request, context);
     onOutput?.({ stream: "stdout", text: `> git ${displayCommand(command)}\n` });
-    const result = await this.runGit(request.repoPath, command, onOutput ? { onOutput } : undefined);
+    const result = await this.runGit(request.repoPath, command, {
+      timeoutMs: LOCAL_OPERATION_TIMEOUT_MS,
+      ...(onOutput ? { onOutput } : {})
+    });
     const [fresh, operation] = await Promise.all([
       this.readSnapshot(request.repoPath),
       this.recovery.detect(request.repoPath)
@@ -668,6 +672,7 @@ export class GitIntegrationService {
       ...(options?.onOutput ? { onOutput: options.onOutput } : {}),
       ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(options?.streamStdout ? { streamStdout: true } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       env: {
         ...process.env,
         GIT_EDITOR: "true",

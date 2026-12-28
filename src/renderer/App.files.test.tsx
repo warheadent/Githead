@@ -29,7 +29,7 @@ import {
   type GitCommitAndPushResult
 } from "./AppTestHarness";
 import { App } from "./App";
-import type { RepoStatusSection } from "../shared/types";
+import type { GitCommitWithRemoteCheckResult, RepoStatusSection } from "../shared/types";
 
 const createStatus = (overrides: Partial<RepoStatusSection>): RepoStatusSection => ({
   repoPath, generation: 1, ahead: null, behind: null, files: [], operationState: null, ...overrides
@@ -2289,6 +2289,37 @@ describe("App", () => {
       operationId: expect.any(String)
     }));
     expect(githead.commitWithRemoteCheck).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("cancels a running commit from the header when the upstream check is %s", async (requireUpToDateUpstreamBeforeCommit) => {
+    const user = userEvent.setup();
+    const settings = await githead.getAppSettings();
+    vi.mocked(githead.getAppSettings).mockResolvedValue({
+      ...settings,
+      gitBehaviors: { tagPushBehavior: "all", requireUpToDateUpstreamBeforeCommit }
+    });
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      files: [createStatusFile("src/slow-hook.ts", { indexStatus: "M", isStaged: true })]
+    }));
+    const pendingCommit = defer<GitCommitWithRemoteCheckResult>();
+    const commit = requireUpToDateUpstreamBeforeCommit ? githead.commitWithRemoteCheck : githead.commitChanges;
+    vi.mocked(commit).mockReturnValue(pendingCommit.promise);
+
+    render(<App />);
+
+    await screen.findByRole("option", { name: /src\/slow-hook\.ts/ });
+    const message = screen.getByRole("textbox", { name: "Commit message" });
+    await user.type(message, "fix: slow hook");
+    await user.click(screen.getByRole("button", { name: "Commit 1 file" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+
+    const operationId = vi.mocked(commit).mock.calls[0]?.[0].operationId;
+    expect(operationId).toEqual(expect.any(String));
+    await waitFor(() => expect(githead.cancelGitOperation).toHaveBeenCalledWith({ operationId }));
+
+    pendingCommit.reject(new Error("Operation was cancelled."));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancelling" })).toBeNull());
+    expect((message as HTMLTextAreaElement).value).toBe("fix: slow hook");
   });
 
   it("says when a commit went ahead without reaching the remote", async () => {
