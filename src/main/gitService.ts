@@ -140,7 +140,7 @@ import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanCha
 import { mapWithConcurrency } from "./asyncMap";
 import { createUnstageParser } from "./gitUnstagePlan";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
-import { createWrittenPathsParser, findReplacedUntrackedFiles, type WrittenPaths } from "./replacedUntrackedFiles";
+import { createRawChangesParser, findReplacedUntrackedFiles, type RawChanges } from "./replacedUntrackedFiles";
 import { canMatchListedPaths, createRecordParser, DISCARD_LISTING_MIN_PATHS, type GitRecordParser } from "./gitDiscardListing";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
@@ -4490,14 +4490,21 @@ export class GitService {
     const rootResult = await this.runGit(repoPath, ["rev-parse", "--show-toplevel"]);
     const root = rootResult.stdout.trim();
     if (rootResult.exitCode !== 0 || !root) return null;
-    const written: WrittenPaths = new Map();
-    const raw = ["--raw", "-z", "--no-renames"];
     const { originalHeadOid, newUpstreamOid, oldUpstreamOid } = recovery;
-    const readings = [["diff-tree", "-r", ...raw, "--diff-filter=A", originalHeadOid, newUpstreamOid]];
-    // A rebase writes the files of every commit on the way. Those that are not tracked now were deleted by a later commit.
-    if (action === "reapply") readings.push(["log", ...raw, "--diff-filter=D", "--no-merges", "--no-show-signature", "--format=", `${oldUpstreamOid}..${originalHeadOid}`]);
-    for (const args of readings) {
-      if (!await this.streamGitRecords(root, args, createWrittenPathsParser(written))) return null;
+    const readChanges = (args: string[]): Promise<RawChanges | null> =>
+      this.streamGitRecords(root, [...args, "--raw", "-z", "--no-renames"], createRawChangesParser());
+    // "T" includes a submodule that becomes a file, which removes everything in its folder.
+    const target = await readChanges(["diff-tree", "-r", "--diff-filter=AT", originalHeadOid, newUpstreamOid]);
+    if (!target) return null;
+    const { written } = target;
+    if (action === "reapply") {
+      const replayed = await readChanges(["log", "--no-merges", "--no-show-signature", "--format=", `${oldUpstreamOid}..${originalHeadOid}`]);
+      if (!replayed) return null;
+      // A rebase writes the files of every commit on the way. Those that are not tracked as files now were also deleted
+      // or a submodule in one of them.
+      for (const [file, { onlySubmodule }] of replayed.written) {
+        if (replayed.deleted.has(file) || replayed.submodules.has(file)) written.set(file, { onlySubmodule: onlySubmodule && written.get(file)?.onlySubmodule !== false });
+      }
     }
     return findReplacedUntrackedFiles(root, written, async (paths) => {
       const tracked: string[] = [];

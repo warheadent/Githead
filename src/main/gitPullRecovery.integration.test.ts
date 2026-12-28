@@ -300,6 +300,76 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
       expect(await fs.readFile(path.join(work, "folder"), "utf8")).toBe("now a file\n");
     });
 
+    it.skipIf(process.platform !== "linux").each(["match", "reapply"] as const)("does not %s over an ignored folder that cannot be read by name", async (action) => {
+      await ignore("cache");
+      const folder = Buffer.concat([Buffer.from(`${work}/cache/`), Buffer.from([0xff])]);
+      const file = Buffer.concat([folder, Buffer.from("/file")]);
+      await fs.mkdir(folder, { recursive: true });
+      await fs.writeFile(file, "only copy\n");
+      await rewriteUpstream("cache", "remote\n");
+      expect(await pull()).toMatchObject({ workingFiles: "clean" });
+
+      expect((await resolve(action)).stderr).toContain("your copies would be lost: cache/");
+      expect(await fs.readFile(file, "utf8")).toBe("only copy\n");
+    });
+
+    it("does not reapply over an ignored folder where a commit had a file before a submodule", async () => {
+      await commit(work, "cache", "a file\n");
+      await git("update-index", "--cacheinfo", `160000,${baseOid},cache`);
+      await git("commit", "-m", "Turn it into a submodule");
+      await git("rm", "--quiet", "--cached", "cache");
+      await git("commit", "-m", "Remove the submodule");
+      await ignore("cache");
+      await fs.rm(path.join(work, "cache"));
+      await fs.mkdir(path.join(work, "cache"));
+      await fs.writeFile(path.join(work, "cache", "only"), "only copy\n");
+      await rewriteUpstream("new.txt");
+      expect(await pull()).toMatchObject({ workingFiles: "clean", canReapply: true });
+
+      expect((await resolve("reapply")).stderr).toContain("your copies would be lost: cache/only.");
+      expect(await fs.readFile(path.join(work, "cache", "only"), "utf8")).toBe("only copy\n");
+    });
+
+    it.each(["match", "reapply"] as const)("does not %s over files in the folder of a submodule that becomes a file", async (action) => {
+      await git("update-index", "--add", "--cacheinfo", `160000,${baseOid},module`);
+      await git("commit", "-m", "Add module");
+      await fs.mkdir(path.join(work, "module"), { recursive: true });
+      await fs.writeFile(path.join(work, "module", "notes.txt"), "only copy\n");
+      await rewriteUpstream("module", "now a file\n");
+      expect(await pull()).toMatchObject({ workingFiles: "clean" });
+
+      expect((await resolve(action)).stderr).toContain("your copies would be lost: module/notes.txt.");
+      expect(await fs.readFile(path.join(work, "module", "notes.txt"), "utf8")).toBe("only copy\n");
+      expect(await git("rev-parse", "HEAD")).not.toBe(await git("rev-parse", "origin/main"));
+    });
+
+    it.skipIf(process.platform === "win32")("matches a remote that replaces a tracked link with a folder", async () => {
+      await fs.symlink(".", path.join(work, "dir"));
+      await git("add", "dir");
+      await git("commit", "-m", "Add a link");
+      await gitIn(writer, "reset", "--hard", baseOid);
+      await fs.mkdir(path.join(writer, "dir"));
+      await commit(writer, "dir/base.txt", "remote\n");
+      await gitIn(writer, "push", "--force", "origin", "main");
+      expect(await pull()).toBeDefined();
+
+      expect(await resolve("match")).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(path.join(work, "base.txt"), "utf8")).toBe("base\n");
+      expect(await fs.readFile(path.join(work, "dir", "base.txt"), "utf8")).toBe("remote\n");
+    });
+
+    it("reapplies the deletion of a file that the remote deleted too, and keeps an ignored copy", async () => {
+      await git("rm", "--quiet", "shared.txt");
+      await git("commit", "-m", "Remove shared.txt");
+      await ignore("shared.txt");
+      await fs.writeFile(path.join(work, "shared.txt"), "only copy\n");
+      await rewriteUpstream("new.txt");
+      expect(await pull()).toMatchObject({ workingFiles: "clean", canReapply: true });
+
+      expect(await resolve("reapply")).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(path.join(work, "shared.txt"), "utf8")).toBe("only copy\n");
+    });
+
     it("finds them when a subfolder or a linked worktree is open", async () => {
       const linked = path.join(root, "linked");
       await git("switch", "--quiet", "topic");
