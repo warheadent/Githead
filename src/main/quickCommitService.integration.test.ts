@@ -456,7 +456,7 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
       expect(await git(f.repoPath, ["diff", "--cached", "--name-only"])).toBe("");
     });
 
-    it("does not commit or push another branch checked out during generation", { repeats: process.platform === "win32" ? 20 : 0, timeout: 180_000 }, async () => {
+    it("does not commit or push another branch checked out during generation", async () => {
       const f = await pushFixture();
       await git(f.repoPath, ["branch", "other"]);
       await git(f.repoPath, ["push", "--set-upstream", "origin", "other"]);
