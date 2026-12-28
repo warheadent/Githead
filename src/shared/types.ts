@@ -341,7 +341,11 @@ export interface GitHubPullRequestDetail {
   branchRelationship: string;
   aheadBy: number;
   behindBy: number;
+  /** Lists that were cut off, with their full length on GitHub, or null when GitHub does not report it. */
+  incompleteLists?: Partial<Record<GitHubPullRequestList, number | null>>;
 }
+
+export type GitHubPullRequestList = "comments" | "reviews" | "files" | "checks" | "commits";
 
 export interface GitHubLabelDetail {
   name: string;

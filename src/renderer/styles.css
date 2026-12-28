@@ -8617,6 +8617,14 @@ a.branch-pr-state:hover,
   font-weight: 400;
 }
 
+.review-console-incomplete {
+  margin: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 8px 16px;
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+}
+
 .review-console-tab-content {
   min-height: 0;
   flex: 1 1 auto;

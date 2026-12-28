@@ -25,6 +25,7 @@ import type {
   GitHubPullRequestTemplate,
   GitHubPullRequestDetail,
   GitHubPullRequestDetailRequest,
+  GitHubPullRequestList,
   GitHubPullRequestPreview,
   GitHubPullRequestMergeRequest,
   GitHubPullRequestReviewRequest,
@@ -45,7 +46,7 @@ import type {
   GitHubViewer,
   GitImageVersion
 } from "../shared/types";
-import { GitHubAuthTimeoutError, GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient } from "./githubClient";
+import { GitHubAuthTimeoutError, GitHubHttpError, GitHubResponseBodyError, normalizeRepository, type GitHubApiClient, type GitHubClientResponse } from "./githubClient";
 import { reportGitHubFailure } from "./githubOperationReporter";
 import { emptyGitHubIssueTemplates, parseGitHubIssueTemplate, parseGitHubIssueTemplateConfig } from "./githubIssueTemplates";
 import { buildIssueSearchPath, buildPullRequestSearchPath, buildWorkflowRunsPath, hasIssueSearchFilters, hasPullRequestSearchFilters } from "./githubQuery";
@@ -63,6 +64,10 @@ const WORKFLOW_ANALYTICS_PAGE_SIZE = 100;
 const WORKFLOW_ANALYTICS_MAX_PAGES = 10;
 const ISSUE_LIMIT = 50;
 const PULL_REQUEST_LIMIT = 50;
+const DETAIL_PAGE_SIZE = 100;
+/** Merge readiness needs every check and review. Caps each list at 1,000 entries; a longer list is not ready. */
+const DETAIL_MAX_PAGES = 10;
+const DETAIL_MAX_CONCURRENT_PAGES = 3;
 const OBSERVED_COUNT_MAX_AGE_MS = 30_000;
 const HISTORY_INSIGHTS_BATCH_SIZE = 20;
 /**
@@ -185,6 +190,7 @@ interface GitHubApiPullRequest {
   mergeable?: boolean | null;
   mergeable_state?: string | null;
   commits?: number | null;
+  changed_files?: number | null;
   additions?: number | null;
   deletions?: number | null;
   requested_reviewers?: unknown[];
@@ -683,10 +689,12 @@ export class GitHubService {
 
     const sourceSha = normalizeText(pullRequest.head?.sha, "");
     const targetSha = normalizeText(pullRequest.base?.sha, "");
-    const [checksResponse, comparisonResponse] = await Promise.all([
+    const checksPath = `${prefix}/commits/${encodePath(sourceSha)}/check-runs?per_page=100`;
+    const [checkList, reviewList, comparisonResponse] = await Promise.all([
       sourceSha
-        ? this.client.requestJson<unknown>(repository, `${prefix}/commits/${encodePath(sourceSha)}/check-runs?per_page=100`, readRequest)
-        : Promise.resolve(null),
+        ? this.client.requestJson<unknown>(repository, checksPath, readRequest).then((response) => this.loadRemainingPages(repository, checksPath, response, getCheckRuns, signal))
+        : Promise.resolve({ items: [], total: 0 }),
+      this.loadRemainingPages(repository, `${prefix}/pulls/${number}/reviews?per_page=100`, reviewsResponse, asArray, signal),
       sourceSha && targetSha
         // Only status, ahead_by and behind_by are used. GitHub sends the file patches on page 1 only.
         ? this.client.requestJson<unknown>(repository, `${prefix}/compare/${encodePath(targetSha)}...${encodePath(sourceSha)}?per_page=1&page=2`, readRequest)
@@ -697,10 +705,10 @@ export class GitHubService {
       ...asArray(issueCommentsResponse.payload).map((comment) => mapComment(comment, "issue")),
       ...asArray(reviewCommentsResponse.payload).map((comment) => mapComment(comment, "review"))
     ].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const reviews = asArray(reviewsResponse.payload).map(mapReview).sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+    const reviews = reviewList.items.map(mapReview).sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
     const requestedReviewers = asArray(pullRequest.requested_reviewers).map(mapUser);
     const reviewStatus = getReviewStatus(reviews, requestedReviewers.length);
-    const checks = mapChecks(checksResponse?.payload);
+    const checks = mapChecks(checkList.items);
     const displayState = pullRequest.merged_at
       ? "merged" as const
       : pullRequest.draft === true
@@ -708,7 +716,15 @@ export class GitHubService {
         : pullRequest.state?.toLowerCase() === "closed" ? "closed" as const : "open" as const;
     const mergeable = typeof pullRequest.mergeable === "boolean" ? pullRequest.mergeable : null;
     const mergeableState = normalizeText(pullRequest.mergeable_state, "unknown").toLowerCase();
-    const mergeStatus = getMergeStatus(displayState, mergeable, mergeableState, reviewStatus, checks);
+    const incompleteLists = getIncompleteLists({
+      comments: [getFirstPage(issueCommentsResponse, pullRequest.comments), getFirstPage(reviewCommentsResponse, pullRequest.review_comments)],
+      reviews: [reviewList],
+      files: [getFirstPage(filesResponse, pullRequest.changed_files)],
+      checks: [checkList],
+      commits: [getFirstPage(commitsResponse, pullRequest.commits)]
+    });
+    const readinessKnown = incompleteLists.checks === undefined && incompleteLists.reviews === undefined;
+    const mergeStatus = getMergeStatus(displayState, mergeable, mergeableState, reviewStatus, checks, readinessKnown);
     const comparison = asRecord(comparisonResponse?.payload);
     const files = asArray(filesResponse.payload).map(mapPullRequestFile);
 
@@ -742,8 +758,44 @@ export class GitHubService {
       commitCount: finiteNumber(pullRequest.commits, asArray(commitsResponse.payload).length),
       branchRelationship: normalizeText(stringValue(comparison?.status), "unknown"),
       aheadBy: finiteNumber(comparison?.ahead_by, 0),
-      behindBy: finiteNumber(comparison?.behind_by, 0)
+      behindBy: finiteNumber(comparison?.behind_by, 0),
+      ...(Object.keys(incompleteLists).length ? { incompleteLists } : {})
     };
+  }
+
+  /** Loads the pages after `first`. Pages that fail or exceed the limit leave the list shorter than its total. */
+  private async loadRemainingPages(
+    repository: GitHubRepository,
+    path: string,
+    first: GitHubClientResponse<unknown>,
+    getItems: (payload: unknown) => unknown[],
+    signal?: AbortSignal
+  ): Promise<DetailList> {
+    const firstItems = getItems(first.payload);
+    let reportedTotal = getTotalCount(first.payload);
+    const lastPage = Math.max(getLastPage(first.headers), Math.ceil(reportedTotal / DETAIL_PAGE_SIZE));
+    if (lastPage <= 1) return { items: firstItems, total: Math.max(reportedTotal, firstItems.length) };
+
+    const items = new Map(firstItems.map((item) => [asRecord(item)?.id, item]));
+    let complete = lastPage <= DETAIL_MAX_PAGES;
+    const pages = Array.from({ length: Math.min(lastPage, DETAIL_MAX_PAGES) - 1 }, (_, index) => index + 2);
+    const loaded = await mapWithConcurrency(pages, DETAIL_MAX_CONCURRENT_PAGES, async (page) => {
+      try {
+        const response = await this.client.requestJson<unknown>(repository, `${path}&page=${page}`, { cache: { mode: "conditional" }, ...(signal ? { signal } : {}) });
+        // The list can grow while its pages load.
+        reportedTotal = Math.max(reportedTotal, getTotalCount(response.payload));
+        if (getLastPage(response.headers) > lastPage) complete = false;
+        return getItems(response.payload);
+      } catch {
+        signal?.throwIfAborted();
+        complete = false;
+        return [];
+      }
+    });
+    // Entries can move between pages while they load, so count each one once.
+    for (const item of loaded.flat()) items.set(asRecord(item)?.id, item);
+    const total = reportedTotal > items.size ? reportedTotal : complete ? items.size : null;
+    return { items: [...items.values()], total };
   }
 
   private async getIssueDetailData(request: GitHubIssueDetailRequest, signal?: AbortSignal): Promise<GitHubIssueDetail> {
@@ -1428,9 +1480,44 @@ function mapPullRequestFile(value: unknown): GitHubPullRequestDetail["files"][nu
   };
 }
 
-function mapChecks(value: unknown): GitHubPullRequestDetail["checks"] {
-  const response = asRecord(value);
-  return asArray(response?.check_runs).map((entry) => {
+interface DetailList {
+  items: unknown[];
+  /** The full length on GitHub, or null when the list is cut off and GitHub does not report it. */
+  total: number | null;
+}
+
+function getCheckRuns(payload: unknown): unknown[] {
+  return asArray(asRecord(payload)?.check_runs);
+}
+
+/** Only checks report their total in the list response. */
+function getTotalCount(payload: unknown): number {
+  return finiteNumber(asRecord(payload)?.total_count, 0);
+}
+
+function getFirstPage(response: GitHubClientResponse<unknown>, reportedTotal: unknown): DetailList {
+  const items = asArray(response.payload);
+  const total = finiteNumber(reportedTotal, 0);
+  // A page that is not full is the whole list, even when the separately loaded total differs.
+  if (items.length >= DETAIL_PAGE_SIZE && total > items.length) return { items, total };
+  return { items, total: getLastPage(response.headers) > 1 ? null : items.length };
+}
+
+/** The last page GitHub links to, or the next one if it names no last page. Without links, the list is one page. */
+function getLastPage(headers: Headers): number {
+  const link = headers.get("link") ?? "";
+  const url = (/<([^>]+)>\s*;\s*rel="last"/.exec(link) ?? /<([^>]+)>\s*;\s*rel="next"/.exec(link))?.[1];
+  return url ? Number(new URL(url, "https://api.github.com").searchParams.get("page")) || 1 : 1;
+}
+
+function getIncompleteLists(lists: Record<GitHubPullRequestList, DetailList[]>): NonNullable<GitHubPullRequestDetail["incompleteLists"]> {
+  return Object.fromEntries(Object.entries(lists)
+    .filter(([, parts]) => parts.some(({ items, total }) => total === null || total > items.length))
+    .map(([name, parts]) => [name, parts.some(({ total }) => total === null) ? null : parts.reduce((sum, { total }) => sum + (total ?? 0), 0)]));
+}
+
+function mapChecks(checkRuns: unknown[]): GitHubPullRequestDetail["checks"] {
+  return checkRuns.map((entry) => {
     const check = asRecord(entry);
     return {
       id: String(check?.id ?? ""),
@@ -1516,7 +1603,8 @@ function getMergeStatus(
   mergeable: boolean | null,
   mergeableState: string,
   reviewStatus: GitHubPullRequestDetail["reviewStatus"],
-  checks: GitHubPullRequestDetail["checks"]
+  checks: GitHubPullRequestDetail["checks"],
+  readinessKnown: boolean
 ): GitHubPullRequestDetail["mergeStatus"] {
   if (displayState === "merged") return "merged";
   if (displayState === "closed") return "closed";
@@ -1525,7 +1613,7 @@ function getMergeStatus(
   if (!mergeable || mergeableState === "dirty") return "conflicting";
   const failedCheck = checks.some((check) => check.status === "completed" && check.conclusion !== null && !["success", "neutral", "skipped"].includes(check.conclusion));
   const activeCheck = checks.some((check) => check.status !== "completed");
-  if (failedCheck || activeCheck || reviewStatus === "changesRequested" || ["blocked", "behind", "draft"].includes(mergeableState)) return "blocked";
+  if (!readinessKnown || failedCheck || activeCheck || reviewStatus === "changesRequested" || ["blocked", "behind", "draft"].includes(mergeableState)) return "blocked";
   return "ready";
 }
 
