@@ -29,6 +29,7 @@ import {
 } from "react";
 import { Button, TooltipButton } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { PULL_REQUEST_MOVED_MESSAGE } from "../shared/types";
 import type {
   GitHubCheckDetail,
   GitHubIssue,
@@ -92,6 +93,8 @@ export function ReviewConsole({
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   /** The head commit that was shown when the merge question opened. A later refresh must not change what is merged. */
   const [confirmMergeSha, setConfirmMergeSha] = useState<string | null>(null);
+  /** The head commit the user is reviewing. Automatic refreshes can show a newer one, which needs another look before approval. */
+  const reviewedShaRef = useRef("");
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const commentDraftRef = useRef<{ itemKey: string; value: string }>({ itemKey: "", value: "" });
   const clearCommentDraftRef = useRef<(() => void) | null>(null);
@@ -116,8 +119,14 @@ export function ReviewConsole({
     setActiveTab("overview");
     setMutation(IDLE_MUTATION);
     setConfirmMergeSha(null);
+    reviewedShaRef.current = "";
     return () => { mutationGeneration.current += 1; };
   }, [itemKey]);
+
+  const shownSha = pullRequestDetail?.sourceSha ?? "";
+  useEffect(() => {
+    reviewedShaRef.current ||= shownSha;
+  }, [itemKey, shownSha]);
 
   const runMutation = useCallback(async (
     kind: MutationKind,
@@ -133,7 +142,9 @@ export function ReviewConsole({
       if (!result.ok) {
         setMutation({ kind: null, message: "", error: formatMutationError(result.error.message, result.error.outcomeUnknown) });
         // GitHub refuses a merge when the pull request has changed, so show what changed before the next try.
-        if (kind === "merge") await detailRefreshRef.current().catch(() => undefined);
+        // The same applies to an approval that was not sent because the head has moved.
+        if (result.error.movedHeadSha) reviewedShaRef.current = result.error.movedHeadSha;
+        if (kind === "merge" || result.error.movedHeadSha) await detailRefreshRef.current().catch(() => undefined);
         return;
       }
       setMutation({ kind: null, message: result.data.message, error: "" });
@@ -157,6 +168,15 @@ export function ReviewConsole({
       operationId: createOperationId("comment")
     }), onSuccess);
   }, [repoPath, runMutation, selection.item.number, selection.itemType]);
+
+  const approve = (): void => {
+    if (reviewedShaRef.current !== shownSha) {
+      reviewedShaRef.current = shownSha;
+      setMutation({ kind: null, message: "", error: PULL_REQUEST_MOVED_MESSAGE });
+      return;
+    }
+    void runMutation("approve", () => window.githead.approveGitHubPullRequest({ repoPath, number: selection.item.number, sha: shownSha, operationId: createOperationId("approve") }));
+  };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (event.key !== "Escape" || !event.currentTarget.contains(document.activeElement)) return;
@@ -265,9 +285,7 @@ export function ReviewConsole({
             <>
               <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind)} onClick={() => onCheckout(selection.item)}>Check out</Button>
               <span className="github-detail-footer-spacer" />
-              <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind) || !pullRequestDetail} onClick={() => {
-                void runMutation("approve", () => window.githead.approveGitHubPullRequest({ repoPath, number: selection.item.number, operationId: createOperationId("approve") }));
-              }}>{mutation.kind === "approve" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Approve</Button>
+              <Button type="button" variant="outline" size="sm" disabled={Boolean(mutation.kind) || !pullRequestDetail} onClick={approve}>{mutation.kind === "approve" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}Approve</Button>
               <TooltipButton type="button" size="sm" disabled={Boolean(mutation.kind) || !pullRequestDetail?.canMerge} tooltip="Merge pull request" disabledTooltip={mutation.kind ? "Wait for the current action to finish." : getMergeDisabledReason(pullRequestDetail, detail.status === "error")} onClick={() => setConfirmMergeSha(pullRequestDetail?.sourceSha ?? "")}>
                 {mutation.kind === "merge" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : null}
                 {targetBranch ? `Merge into ${targetBranch}` : "Merge"}

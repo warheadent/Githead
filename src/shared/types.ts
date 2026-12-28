@@ -895,8 +895,13 @@ export interface GitHubImageRequest extends GitHubRepositoryRequest {
   url: string;
 }
 
+/** Shown when an approval is stopped because the pull request has commits the user has not reviewed. */
+export const PULL_REQUEST_MOVED_MESSAGE = "This pull request changed since you started reviewing it, so it was not approved. Review the latest changes, then approve again.";
+
 export interface GitHubPullRequestReviewRequest extends GitHubRepositoryRequest {
   number: number;
+  /** The head commit that was shown to the user. Nothing is approved if the head has moved. */
+  sha: string;
   body?: string;
 }
 
@@ -946,6 +951,8 @@ export interface GitHubFailure {
   kind: GitHubFailureKind;
   message: string;
   missingPermission?: string | null;
+  /** The current head commit, set when an approval was not sent because the pull request has moved. */
+  movedHeadSha?: string;
   retryable: boolean;
   retryAfterAt: string | null;
   outcomeUnknown: boolean;

@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES } from "../shared/types";
+import { GITHUB_BRANCH_PULL_REQUESTS_MAX_BRANCHES, PULL_REQUEST_MOVED_MESSAGE } from "../shared/types";
 import type {
   CreateIssueRequest,
   CreateIssueResult,
@@ -322,6 +322,16 @@ export class GitHubService {
     return this.read(() => this.getImageData(request, signal));
   }
   async approvePullRequest(request: GitHubPullRequestReviewRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubMutationResult>> {
+    // GitHub accepts a review of an older commit, so sending the commit alone does not reveal that the head has moved.
+    // This is a read: when it fails, nothing was approved.
+    const head = await this.read(() => this.getPullRequestHeadSha(request, signal));
+    if (!head.ok) return head;
+    if (head.data.toLowerCase() !== request.sha.toLowerCase()) {
+      return { ok: false, error: {
+        kind: "validation", message: PULL_REQUEST_MOVED_MESSAGE, movedHeadSha: head.data,
+        retryable: false, retryAfterAt: null, outcomeUnknown: false, source: "rest", rateLimit: null
+      } };
+    }
     return this.mutate(() => this.approvePullRequestData(request, signal));
   }
   async commentOnItem(request: GitHubItemCommentRequest, signal?: AbortSignal): Promise<GitHubOperationResult<GitHubMutationResult>> {
@@ -769,6 +779,19 @@ export class GitHubService {
     };
   }
 
+  /** Reads the head from GitHub without the response cache, after checking the commit that was shown. */
+  private async getPullRequestHeadSha(request: GitHubPullRequestReviewRequest, signal?: AbortSignal): Promise<string> {
+    const number = validateItemNumber(request.number);
+    validateHeadSha(request.sha);
+    const repository = await this.getRepository(request.repoPath);
+    const { payload } = await this.client.requestJson<GitHubApiPullRequest>(
+      repository,
+      `/repos/${encodePath(repository.owner)}/${encodePath(repository.name)}/pulls/${number}`,
+      signal ? { signal } : {}
+    );
+    return validateHeadSha(normalizeText(payload.head?.sha, ""));
+  }
+
   private async approvePullRequestData(request: GitHubPullRequestReviewRequest, signal?: AbortSignal): Promise<GitHubMutationResult> {
     const number = validateItemNumber(request.number);
     const repository = await this.getRepository(request.repoPath);
@@ -776,7 +799,7 @@ export class GitHubService {
     const { payload } = await this.client.requestJson<unknown>(
       repository,
       `/repos/${encodePath(repository.owner)}/${encodePath(repository.name)}/pulls/${number}/reviews`,
-      { method: "POST", body: { event: "APPROVE", ...(body ? { body } : {}) }, ...(signal ? { signal } : {}) }
+      { method: "POST", body: { event: "APPROVE", commit_id: request.sha, ...(body ? { body } : {}) }, ...(signal ? { signal } : {}) }
     );
     const response = asRecord(payload);
     if (!response || response.id === undefined) throw new GitHubMutationResponseError("GitHub returned an unexpected response while approving the pull request.");

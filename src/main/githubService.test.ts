@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { GitHubRepository } from "../shared/types";
+import { PULL_REQUEST_MOVED_MESSAGE, type GitHubRepository } from "../shared/types";
 import { DefaultGitHubClient, GitHubHttpError, type GitHubApiClient, type GitHubClientRequest, type GitHubClientResponse } from "./githubClient";
 import { forgetUnpublishedHistoryAfterPush, GitHubService } from "./githubService";
 
@@ -161,6 +161,46 @@ describe("GitHubService", () => {
   it.each(["", "main", "abc123"])("does not merge without a full head commit (%j)", async (sha) => {
     const client = new FakeClient([]);
     const result = await new GitHubService(provider(repository), client).mergePullRequest({ repoPath: "D:\\Repo", number: 24, sha });
+    expect(result).toMatchObject({ ok: false, error: { message: "The pull request's latest commit is unknown. Refresh details, then try again.", outcomeUnknown: false } });
+    expect(client.calls).toHaveLength(0);
+  });
+
+  it("approves the commit that was shown, after reading the current head past the cache", async () => {
+    const sha = "a".repeat(40);
+    const client = new FakeClient([{ number: 24, head: { sha } }, { id: 9, html_url: "review-url" }]);
+    const result = await new GitHubService(provider(repository), client).approvePullRequest({ repoPath: "D:\\Repo", number: 24, sha });
+
+    expect(result).toMatchObject({ ok: true, data: { number: 24, message: "Pull request approved." } });
+    expect(client.calls.map((call) => [call.path, call.request])).toEqual([
+      ["/repos/openai/githead/pulls/24", {}],
+      ["/repos/openai/githead/pulls/24/reviews", { method: "POST", body: { event: "APPROVE", commit_id: sha } }]
+    ]);
+  });
+
+  it("sends no approval when the head moved after the details loaded", async () => {
+    const [shown, pushed] = ["a".repeat(40), "b".repeat(40)];
+    let head = shown;
+    const client = new FakeClient([], async (path) => path.endsWith("/pulls/24") ? { number: 24, head: { sha: head }, base: { sha: "c".repeat(40) } } : []);
+    const service = new GitHubService(provider(repository), client);
+    const detail = await service.getPullRequestDetail({ repoPath: "D:\\Repo", number: 24 });
+    if (!detail.ok) throw new Error(detail.error.message);
+    head = pushed;
+
+    const result = await service.approvePullRequest({ repoPath: "D:\\Repo", number: 24, sha: detail.data.sourceSha });
+    expect(result).toMatchObject({ ok: false, error: { message: PULL_REQUEST_MOVED_MESSAGE, movedHeadSha: pushed, outcomeUnknown: false } });
+    expect(client.calls.filter((call) => call.request?.method === "POST")).toEqual([]);
+  });
+
+  it("reports a failed head check as nothing sent", async () => {
+    const client = new FakeClient([], async () => { throw new GitHubHttpError("Unavailable", 503, new Headers(), {}); });
+    const result = await new GitHubService(provider(repository), client).approvePullRequest({ repoPath: "D:\\Repo", number: 24, sha: "a".repeat(40) });
+    expect(result).toMatchObject({ ok: false, error: { kind: "transient", outcomeUnknown: false } });
+    expect(client.calls).toHaveLength(1);
+  });
+
+  it.each(["", "main", "abc123"])("does not approve without a full head commit (%j)", async (sha) => {
+    const client = new FakeClient([]);
+    const result = await new GitHubService(provider(repository), client).approvePullRequest({ repoPath: "D:\\Repo", number: 24, sha });
     expect(result).toMatchObject({ ok: false, error: { message: "The pull request's latest commit is unknown. Refresh details, then try again.", outcomeUnknown: false } });
     expect(client.calls).toHaveLength(0);
   });
