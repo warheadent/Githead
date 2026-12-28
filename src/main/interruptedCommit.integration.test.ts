@@ -144,7 +144,9 @@ describe("commits that are stopped while Git runs", { timeout: 30_000 }, () => {
     const result = await interrupt(() => service.commitChanges({ repoPath: repo, message: "Second" }));
 
     expect(await git("show", "HEAD:file.txt")).toBe("formatted");
-    expect(result).toMatchObject({ exitCode: -1, interruptedCommit: "unknown" });
+    // A stopped process has exit code 1 on Windows and -1 elsewhere.
+    expect(result.exitCode).not.toBe(0);
+    expect(result).toMatchObject({ interruptedCommit: "unknown" });
   });
 
   describe("when a hook makes its own commit and then rejects the requested one", () => {
@@ -305,7 +307,8 @@ describe("commits that are stopped while Git runs", { timeout: 30_000 }, () => {
       };
       const result = await interrupt(() => service.quickCommitFiles(request));
 
-      expect(result).toMatchObject({ exitCode: -1, interruptedCommit: "unknown", stderr: expect.stringContaining("left staged") });
+      expect(result.exitCode).not.toBe(0);
+      expect(result).toMatchObject({ interruptedCommit: "unknown", stderr: expect.stringContaining("left staged") });
       // The commit does exist here. Reversing the staged hunk would have staged its reversal.
       expect(await git("status", "--porcelain")).toBe("");
     });
