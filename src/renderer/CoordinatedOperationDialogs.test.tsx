@@ -101,7 +101,7 @@ describe("coordinated operation dialog cancellation", () => {
       newBranchName: "",
       error: ""
     };
-    render(<PushToBranchDialog state={state} remotes={["origin"]} remoteBranches={[{ name: "origin/release", remote: "origin", branch: "release" }]} currentUpstream="origin/main" saving onOpenChange={onOpenChange} onStateChange={vi.fn()} onPush={onPush} />, { wrapper: TooltipProvider });
+    render(<PushToBranchDialog repoPath="C:\\repo" state={state} remotes={["origin"]} remoteBranches={[{ name: "origin/release", remote: "origin", branch: "release" }]} currentUpstream="origin/main" saving onOpenChange={onOpenChange} onStateChange={vi.fn()} onPush={onPush} />, { wrapper: TooltipProvider });
 
     const cancel = screen.getByRole("button", { name: "Cancel push" }) as HTMLButtonElement;
     const push = screen.getByRole("button", { name: "Pushing" }) as HTMLButtonElement;

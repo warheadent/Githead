@@ -9511,6 +9511,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         {state.pushToBranchDialog.open ? (
         <OptionalFeatureBoundary name="push to branch">
         <PushToBranchDialog
+          repoPath={state.repoPath}
           state={state.pushToBranchDialog}
           remotes={getPushRemotes(state.summary)}
           remoteBranches={state.summary?.remoteBranches ?? []}

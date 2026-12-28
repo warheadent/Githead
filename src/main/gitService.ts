@@ -87,6 +87,8 @@ import type {
   GitPullRecovery,
   GitPullRecoveryRequest,
   GitPullRecoveryResult,
+  GitPushCommitCount,
+  GitPushCommitCountRequest,
   GitRemoveRemoteRequest,
   GitRemoteConfig,
   GitRenameRemoteRequest,
@@ -627,6 +629,27 @@ export class GitService {
 
     const count = Number.parseInt(result.stdout.trim(), 10);
     return Number.isFinite(count) ? count : null;
+  }
+
+  /** Counts from local refs only, so the result reflects the last fetch. */
+  async getPushCommitCount(request: GitPushCommitCountRequest): Promise<GitPushCommitCount | null> {
+    const { repoPath, destinationBranch } = request;
+    const context = await this.resolveReadContext(repoPath);
+    if ("error" in context) return null;
+    const remote = await this.validateRemoteName(repoPath, request.remoteName);
+    if ("error" in remote) return null;
+
+    if (destinationBranch === null) {
+      const result = await this.runGit(repoPath, ["rev-list", "--count", "HEAD", "--not", `--remotes=${remote.remoteName}`]);
+      const ahead = result.exitCode === 0 ? Number.parseInt(result.stdout.trim(), 10) : Number.NaN;
+      return Number.isSafeInteger(ahead) ? { ahead, behind: 0 } : null;
+    }
+
+    const branch = await this.validateBranchName(repoPath, destinationBranch);
+    if ("error" in branch) return null;
+    const destinationRef = `${REMOTE_REF_PREFIX}${remote.remoteName}/${branch.branchName}`;
+    const result = await this.runGit(repoPath, ["rev-list", "--left-right", "--count", `HEAD...${destinationRef}`, "--"]);
+    return result.exitCode === 0 ? parseLeftRightCounts(result.stdout) : null;
   }
 
   async addSafeDirectory(request: GitSafeDirectoryRequest): Promise<GitOperationResult> {

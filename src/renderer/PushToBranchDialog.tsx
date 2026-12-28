@@ -1,4 +1,4 @@
-import type { FormEvent, ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { GitBranch, Loader2, Plus, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,14 +11,16 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { GitRemoteBranch } from "../shared/types";
+import type { GitPushCommitCount, GitRemoteBranch } from "../shared/types";
 import type { PushToBranchDialogState } from "./pushToBranchState";
 import { ReferencePicker } from "./ReferencePicker";
 export { emptyPushToBranchDialog, type PushToBranchDialogState } from "./pushToBranchState";
 
+const fieldLayout = "grid min-w-0 items-center gap-1 sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:gap-3";
 const PUSH_NEW_BRANCH_VALUE = ":githead:new";
 
 export function PushToBranchDialog({
+  repoPath,
   state,
   remotes,
   remoteBranches,
@@ -28,6 +30,7 @@ export function PushToBranchDialog({
   onStateChange,
   onPush
 }: {
+  repoPath: string;
   state: PushToBranchDialogState;
   remotes: string[];
   remoteBranches: GitRemoteBranch[];
@@ -46,11 +49,24 @@ export function PushToBranchDialog({
   const destinationReady = state.destinationMode === "new"
     ? Boolean(state.newBranchName.trim())
     : Boolean(state.destinationBranch);
+  const destinationName = (state.destinationMode === "new" ? state.newBranchName : state.destinationBranch).trim();
+  // A name typed as new can match a branch that is already on the remote.
+  const destinationExists = remoteBranches.some((remoteBranch) =>
+    remoteBranch.remote === state.remoteName && remoteBranch.branch === destinationName
+  );
+  const commitCount = usePushCommitCount({
+    repoPath,
+    sourceBranch: state.sourceBranch,
+    remoteName: state.remoteName,
+    destinationBranch: destinationExists ? destinationName : null,
+    enabled: state.open && !saving && destinationReady,
+    remoteBranches
+  });
 
   return (
     <Dialog open={state.open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[460px]" aria-busy={saving}>
-        <form className="grid gap-4" onSubmit={(event) => {
+      <DialogContent className="max-w-[min(440px,calc(100%-2rem))] p-5 sm:max-w-[440px]" aria-busy={saving}>
+        <form className="grid min-w-0 gap-3" onSubmit={(event) => {
           if (saving) {
             event.preventDefault();
             return;
@@ -60,16 +76,16 @@ export function PushToBranchDialog({
           <DialogHeader>
             <DialogTitle>Push to another branch</DialogTitle>
             <DialogDescription>
-              Push the current branch to a different remote branch without changing its upstream.
+              This push won’t change your upstream branch.
             </DialogDescription>
           </DialogHeader>
 
-          <div className="grid gap-2">
+          <div className={fieldLayout}>
             <Label>Source branch</Label>
-            <div className="commit-action-value selectable-text">{state.sourceBranch || "No current branch"}</div>
+            <div className="commit-action-value selectable-text" title={state.sourceBranch}>{state.sourceBranch || "No current branch"}</div>
           </div>
 
-          <div className="grid gap-2">
+          <div className={fieldLayout}>
             <Label htmlFor="push-target-remote">Remote</Label>
             <ReferencePicker
               id="push-target-remote"
@@ -78,7 +94,7 @@ export function PushToBranchDialog({
               disabled={saving || remotes.length <= 1}
               ariaLabel="Select push remote"
               placeholder="No push remote configured"
-              searchPlaceholder="Search remotes..."
+              searchPlaceholder="Search remotes…"
               emptyMessage="No push remotes found."
               triggerIcon={<Upload />}
               onValueChange={(remoteName) => {
@@ -94,7 +110,7 @@ export function PushToBranchDialog({
             />
           </div>
 
-          <div className="grid gap-2">
+          <div className={fieldLayout}>
             <Label htmlFor="push-target-branch">Destination branch</Label>
             <ReferencePicker
               id="push-target-branch"
@@ -106,8 +122,8 @@ export function PushToBranchDialog({
               disabled={saving || !state.remoteName}
               ariaLabel="Select destination branch"
               placeholder="Select a branch"
-              searchPlaceholder="Search destination branches..."
-              emptyMessage="No destination branches found."
+              searchPlaceholder="Search branches…"
+              emptyMessage="No matching branches."
               triggerIcon={<GitBranch />}
               onValueChange={(value) => {
                 onStateChange({
@@ -122,7 +138,7 @@ export function PushToBranchDialog({
           </div>
 
           {state.destinationMode === "new" ? (
-            <div className="grid gap-2">
+            <div className={fieldLayout}>
               <Label htmlFor="push-target-new-branch">New branch name</Label>
               <Input
                 id="push-target-new-branch"
@@ -142,11 +158,13 @@ export function PushToBranchDialog({
             </div>
           ) : null}
 
-          <p className="text-sm text-muted-foreground">
-            This is a one-time push. The upstream for {state.sourceBranch || "the current branch"} will not change.
-          </p>
-          <p className="dialog-error min-h-5" role="alert">{state.error}</p>
-          <DialogFooter>
+          {destinationReady ? (
+            <p className="min-h-5 text-sm" role="status">
+              {commitCount ? describePushCommitCount(commitCount, destinationExists) : null}
+            </p>
+          ) : null}
+          <p className="dialog-error empty:hidden" role="alert">{state.error}</p>
+          <DialogFooter className="flex-row justify-end">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {saving ? "Cancel push" : "Cancel"}
             </Button>
@@ -159,4 +177,47 @@ export function PushToBranchDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+function usePushCommitCount({ repoPath, sourceBranch, remoteName, destinationBranch, enabled, remoteBranches }: {
+  repoPath: string;
+  sourceBranch: string;
+  remoteName: string;
+  destinationBranch: string | null;
+  enabled: boolean;
+  /** Changes when the repository refreshes, which can move the compared refs. */
+  remoteBranches: GitRemoteBranch[];
+}): GitPushCommitCount | null {
+  const key = JSON.stringify([repoPath, sourceBranch, remoteName, destinationBranch]);
+  const [loaded, setLoaded] = useState<{ key: string; count: GitPushCommitCount | null } | null>(null);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    void window.githead.getPushCommitCount({ repoPath, remoteName, destinationBranch })
+      // The count is informational, so a failed read leaves it out and never blocks the push.
+      .catch(() => null)
+      .then((count) => {
+        if (!cancelled) setLoaded({ key, count });
+      });
+    return () => { cancelled = true; };
+  }, [destinationBranch, enabled, key, remoteBranches, remoteName, repoPath]);
+
+  return loaded?.key === key ? loaded.count : null;
+}
+
+function describePushCommitCount({ ahead, behind }: GitPushCommitCount, destinationExists: boolean): string {
+  if (!destinationExists) {
+    return ahead === 0
+      ? "No new commits to push. Git will still create the branch."
+      : `Create the branch and push ${formatCommitCount(ahead)}.`;
+  }
+  const summary = ahead === 0 ? "No commits to push." : `${formatCommitCount(ahead)} to push.`;
+  return behind === 0
+    ? summary
+    : `${summary} Your branch is missing ${formatCommitCount(behind)} from the destination. Git may reject the push.`;
+}
+
+function formatCommitCount(count: number): string {
+  return `${count.toLocaleString()} ${count === 1 ? "commit" : "commits"}`;
 }

@@ -720,6 +720,21 @@ export interface GitPushTarget {
   destinationBranch: string;
 }
 
+export interface GitPushCommitCountRequest {
+  repoPath: string;
+  remoteName: string;
+  /** The remote branch to compare with, or null when the push creates a new branch. */
+  destinationBranch: string | null;
+}
+
+/** Compares HEAD with the last fetched state of a push destination. */
+export interface GitPushCommitCount {
+  /** Commits on HEAD that the destination does not have. For a new branch, commits that no branch on the remote has. */
+  ahead: number;
+  /** Commits on the destination that HEAD does not have. Always 0 for a new branch. */
+  behind: number;
+}
+
 interface GitBaseRunRequest {
   repoPath: string;
 }
@@ -2965,6 +2980,8 @@ export interface GitheadApi {
   copyCommitShaToClipboard(request: GitCommitHashRequest): Promise<GitOperationResult>;
   resetBranchToCommit(request: CoordinatedRequest<GitResetCommitRequest>): Promise<GitOperationResult>;
   revertCommit(request: CoordinatedRequest<GitCommitHashRequest>): Promise<GitOperationResult>;
+  /** Resolves to null when the commits cannot be counted. */
+  getPushCommitCount(request: GitPushCommitCountRequest): Promise<GitPushCommitCount | null>;
   getIntegrationPreview(request: GitIntegrationPreviewRequest): Promise<GitIntegrationPreviewResult>;
   runIntegration(request: CoordinatedRequest<GitIntegrationExecuteRequest>): Promise<GitIntegrationResult>;
   pushWithForceLease(request: CoordinatedRequest<GitForceWithLeaseRequest>): Promise<GitOperationResult>;
