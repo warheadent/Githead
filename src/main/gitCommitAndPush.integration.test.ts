@@ -122,6 +122,32 @@ describe("GitService safe commit and push", { timeout: 30_000 }, () => {
       return { ...repo, service, request: { ...request, expectedTargetId: failed.commitTargetId! } };
     };
 
+    it("refuses a file that was staged right after the failure", async () => {
+      const repo = await createRepositories();
+      await stageLocalChange(repo.local);
+      await runGit(repo.local, ["config", "user.name", ""]);
+      await runGit(repo.local, ["config", "user.email", ""]);
+      const service = new GitService({
+        run: async (command, args, options) => {
+          const result = await runner.run(command, args, options);
+          if (args[2] === "commit" && result.exitCode !== 0) {
+            await fs.writeFile(path.join(repo.local, "extra.txt"), "extra\n", "utf8");
+            await runGit(repo.local, ["add", "extra.txt"]);
+          }
+          return result;
+        }
+      });
+      const failed = await service.commitAndPush({ repoPath: repo.local, message: "Local staged change" });
+      await runGit(repo.local, ["config", "user.name", "Ada"]);
+      await runGit(repo.local, ["config", "user.email", "ada@example.test"]);
+      const remoteHead = await readHead(repo.remote);
+
+      const retried = await service.commitAndPush({ repoPath: repo.local, message: "Local staged change", expectedTargetId: failed.commitTargetId! });
+      expect(retried).toMatchObject({ outcome: "preflight-failed", commitCreated: false });
+      expect(await readHead(repo.remote)).toBe(remoteHead);
+      expect(await stagedPaths(repo.local)).toEqual(["extra.txt", "local.txt"]);
+    });
+
     it("commits and pushes what was staged", async () => {
       const { local, remote, service, request } = await attempt();
       expect(await service.commitAndPush(request)).toMatchObject({ exitCode: 0, outcome: "pushed" });

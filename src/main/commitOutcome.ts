@@ -1,5 +1,5 @@
 import { runAfterInterruption } from "./cancellableProcessRunner";
-import type { ProcessRunner } from "./processRunner";
+import type { ProcessResult, ProcessRunner } from "./processRunner";
 
 /** What `git commit` did to HEAD, which its exit code does not say when it was stopped or failed late. */
 export type CommitOutcome =
@@ -19,31 +19,36 @@ export async function readHeadOid(runner: ProcessRunner, repoPath: string): Prom
 /** What `git commit` was asked to do, to recognize its commit afterwards. */
 export interface RequestedCommit {
   previousHeadOid: string | null;
+  /** The staged files when the commit started. Null when Git could not write them as a tree. */
+  tree: string | null;
   message: string;
-  /** Set when the commit used a private index. */
-  env?: NodeJS.ProcessEnv;
 }
 
 /**
- * Compares HEAD with the commit it held before `git commit`. A hook can also move HEAD and then reject the commit, so
- * the commit counts as created only when HEAD is a direct child of `previousHeadOid` and holds the files of the index
- * and the requested message. The check also runs after the operation was cancelled or timed out.
+ * Tells whether a `git commit` that did not succeed created its commit. A hook can also move HEAD, so only a direct
+ * child of `previousHeadOid` with exactly the requested files counts, and callers can update the index from it without
+ * losing staged work. The check also runs after the operation was cancelled or timed out.
  */
-export function readCommitOutcome(runner: ProcessRunner, repoPath: string, requested: RequestedCommit): Promise<CommitOutcome> {
+export function readCommitOutcome(
+  runner: ProcessRunner,
+  repoPath: string,
+  requested: RequestedCommit,
+  result: Pick<ProcessResult, "exitCode" | "terminationReason">
+): Promise<CommitOutcome> {
   return runAfterInterruption(async () => {
     const headOid = await readHeadOid(runner, repoPath);
     if (headOid === requested.previousHeadOid) return { state: "unchanged" };
-    if (!headOid) return { state: "unknown" };
-    // Hooks that format files stage them, so the index holds the committed files even when they differ from the request.
-    const [commit, indexTree] = await Promise.all([
-      runner.run("git", ["-C", repoPath, "show", "--no-patch", "--no-show-signature", "--encoding=UTF-8", "--format=%P%x00%T%x00%B", headOid]),
-      runner.run("git", ["-C", repoPath, "write-tree"], requested.env ? { env: requested.env } : {})
+    // Git itself ends with 1 only before it creates the commit, for example when a hook rejects it.
+    const rejected = result.exitCode === 1 && (result.terminationReason ?? "exited") === "exited";
+    if (!headOid || rejected || requested.tree === null) return { state: "unknown" };
+    const commit = await runner.run("git", [
+      "-C", repoPath, "show", "--no-patch", "--no-show-signature", "--encoding=UTF-8", "--format=%P%x00%T%x00%B", headOid
     ]);
-    if (commit.exitCode !== 0 || indexTree.exitCode !== 0) return { state: "unknown" };
+    if (commit.exitCode !== 0) return { state: "unknown" };
     const [parents = "", tree = "", message = ""] = commit.stdout.split("\0");
     const [parentOid = ""] = parents.split(" ");
     const isRequested = parentOid === (requested.previousHeadOid ?? "")
-      && tree === indexTree.stdout.trim()
+      && tree === requested.tree
       // Hooks can add a prefix or trailers to the message.
       && message.includes(getSubject(requested.message));
     return isRequested ? { state: "created", headOid } : { state: "unknown" };

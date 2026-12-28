@@ -108,27 +108,84 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
     expect(await git("rev-parse", "refs/githead/recovery/main")).toBe(laterOid);
   });
 
-  it.each(["for-each-ref", "update-ref"])("keeps a local commit that appears during the check (%s)", async (command) => {
-    await rewriteUpstream("new.txt");
-    const { newUpstreamOid, originalHeadOid } = (await pull())!;
-    let laterOid = "";
-    const racing = new GitService({
-      run: async (name, args, options) => {
-        const commitNow = async (): Promise<void> => {
-          if (args[2] === command && !laterOid) laterOid = await commit(work, "later.txt", "later\n");
-        };
-        if (command === "update-ref") await commitNow();
-        const result = await node.run(name, args, options);
-        await commitNow();
-        return result;
-      }
+  describe("work that appears while Match runs", () => {
+    /** Runs `change` once, before or after the first `command` of the recovery. */
+    const matchDuring = async (when: "before" | "after", command: string, change: () => Promise<unknown>) => {
+      await rewriteUpstream("new.txt");
+      const { newUpstreamOid, originalHeadOid } = (await pull())!;
+      let pending = true;
+      const run = async (moment: string, args: string[]): Promise<void> => {
+        if (!pending || moment !== when || args[2] !== command) return;
+        pending = false;
+        await change();
+      };
+      const racing = new GitService({
+        run: async (name, args, options) => {
+          await run("before", args);
+          const result = await node.run(name, args, options);
+          await run("after", args);
+          return result;
+        }
+      });
+      const result = await racing.resolvePullRecovery({ repoPath: work, branchName: "main", action: "match", reviewed: { newUpstreamOid, originalHeadOid } });
+      expect(pending).toBe(false);
+      return { result, newUpstreamOid };
+    };
+
+    it.each([["after", "for-each-ref"], ["before", "update-index"], ["before", "update-ref"]] as const)("keeps a commit made %s %s", async (when, command) => {
+      let laterOid = "";
+      const { result } = await matchDuring(when, command, async () => { laterOid = await commit(work, "later.txt", "later\n"); });
+      expect(result).toMatchObject({ outcome: "failed", recovery: { originalHeadOid: laterOid, localCommitCount: 2 } });
+      expect(result.stderr).toContain("changed since you reviewed this");
+      expect(await git("rev-parse", "HEAD")).toBe(laterOid);
+      expect(await git("status", "--porcelain")).toBe("");
+      expect(await git("for-each-ref", "refs/githead/recovery")).toBe("");
     });
 
-    const refused = await racing.resolvePullRecovery({ repoPath: work, branchName: "main", action: "match", reviewed: { newUpstreamOid, originalHeadOid } });
-    expect(refused).toMatchObject({ outcome: "failed", recovery: { originalHeadOid: laterOid, localCommitCount: 2 } });
-    expect(refused.stderr).toContain("changed since you reviewed this");
-    expect(await git("rev-parse", "HEAD")).toBe(laterOid);
-    expect(await git("for-each-ref", "refs/githead/recovery")).toBe("");
+    it.each(["symbolic-ref", "read-tree"])("keeps a commit made before %s", async (command) => {
+      let laterOid = "";
+      await matchDuring("before", command, async () => { laterOid = await commit(work, "later.txt", "later\n"); });
+      expect(await git("rev-parse", "main")).toBe(laterOid);
+      expect(await fs.readFile(path.join(work, "later.txt"), "utf8")).toBe("later\n");
+    });
+
+    it.each([["before", "update-ref"], ["after", "update-ref"], ["before", "read-tree"]] as const)("keeps an edit made %s %s", async (when, command) => {
+      const { result } = await matchDuring(when, command, () => fs.writeFile(path.join(work, "local.txt"), "unsaved edit\n"));
+      expect(result).toMatchObject({ outcome: "failed", recovery: { workingFiles: "changed", originalHeadOid: localHeadOid } });
+      expect(result.stderr).toContain("main was not moved");
+      expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+      expect(await git("status", "--porcelain")).toBe("M local.txt");
+      expect(await fs.readFile(path.join(work, "local.txt"), "utf8")).toBe("unsaved edit\n");
+    });
+
+    it("keeps an edit of a file that the remote did not change", async () => {
+      const { result, newUpstreamOid } = await matchDuring("before", "read-tree", () => fs.writeFile(path.join(work, "base.txt"), "unsaved edit\n"));
+      expect(result).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await git("rev-parse", "main")).toBe(newUpstreamOid);
+      expect(await git("status", "--porcelain")).toBe("M base.txt");
+    });
+
+    it.each([["before", "update-ref"], ["before", "symbolic-ref"]] as const)("does not touch another branch that is checked out %s %s", async (when, command) => {
+      const topicOid = await git("rev-parse", "topic");
+      const { result } = await matchDuring(when, command, () => git("symbolic-ref", "HEAD", "refs/heads/topic"));
+      expect(result).toMatchObject({ outcome: "failed" });
+      expect(result.stderr).toContain("Switch to main");
+      expect(await git("rev-parse", "topic")).toBe(topicOid);
+      expect(await git("rev-parse", "main")).toBe(localHeadOid);
+      expect(await fs.readFile(path.join(work, "local.txt"), "utf8")).toBe("local\n");
+    });
+  });
+
+  it("matches files whose timestamps changed, and saves the local commit", async () => {
+    const newUpstreamOid = await rewriteUpstream("shared.txt", "new remote\n");
+    expect(await pull()).toBeDefined();
+    await fs.utimes(path.join(work, "shared.txt"), 1, 1);
+    expect(await resolve("match")).toMatchObject({ exitCode: 0, outcome: "complete", recoveryRef: "refs/githead/recovery/main" });
+    expect(await git("rev-parse", "HEAD")).toBe(newUpstreamOid);
+    expect(await git("status", "--porcelain")).toBe("");
+    expect(await fs.readFile(path.join(work, "shared.txt"), "utf8")).toBe("new remote\n");
+    expect(await git("rev-parse", "refs/githead/recovery/main")).toBe(localHeadOid);
+    expect(await git("reflog", "-1", "--format=%gs")).toBe(`reset: moving to ${newUpstreamOid}`);
   });
 
   it.each(["match", "reapply"] as const)("does not %s when Git cannot check the working files", async (action) => {

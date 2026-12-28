@@ -90,6 +90,19 @@ describe.skipIf(process.platform === "win32")("writeJsonFile through a link", ()
     expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({ value: 1 });
   });
 
+  it("follows a path through a linked folder the way the system does", async () => {
+    await fs.mkdir(path.join(directory, "real", "sub"), { recursive: true });
+    await fs.symlink(path.join("real", "sub"), path.join(directory, "alias"));
+    await fs.symlink("alias/../target.json", filePath);
+    const unrelated = path.join(directory, "target.json");
+    await fs.writeFile(unrelated, "unrelated", "utf8");
+
+    await writeJsonFile(filePath, { value: 1 });
+    expect(await fs.readFile(unrelated, "utf8")).toBe("unrelated");
+    expect(JSON.parse(await fs.readFile(path.join(directory, "real", "target.json"), "utf8"))).toEqual({ value: 1 });
+    expect(JSON.parse(await fs.readFile(filePath, "utf8"))).toEqual({ value: 1 });
+  });
+
   it("fails instead of replacing a link that leads nowhere", async () => {
     await fs.symlink("settings.json", filePath);
     await expect(writeJsonFile(filePath, { value: 1 })).rejects.toThrow("ELOOP");

@@ -35,9 +35,9 @@ describe("commits that are stopped while Git runs", { timeout: 30_000 }, () => {
   const marker = (): string => path.join(repo, ".git", "hook-started");
   const addHook = (name: string, script: string): Promise<void> => fs.writeFile(path.join(repo, ".git", "hooks", name), `#!/bin/sh\n${script}`, { mode: 0o755 });
   /** The hook waits until it is stopped, or until its marker is removed. */
-  const addSlowHook = (name: string): Promise<void> => addHook(
+  const addSlowHook = (name: string, script = ""): Promise<void> => addHook(
     name,
-    `echo started > "${marker().replaceAll("\\", "/")}"\nwhile [ -e "${marker().replaceAll("\\", "/")}" ]; do sleep 0.05; done\n`
+    `${script}echo started > "${marker().replaceAll("\\", "/")}"\nwhile [ -e "${marker().replaceAll("\\", "/")}" ]; do sleep 0.05; done\n`
   );
   const interrupt = async <T>(operation: (signal: AbortSignal) => Promise<T>, reason = "AbortError"): Promise<T> => {
     const controller = new AbortController();
@@ -127,9 +127,8 @@ describe("commits that are stopped while Git runs", { timeout: 30_000 }, () => {
     expect(result.stderr).toContain("could not tell whether the commit was created");
   });
 
-  it("recognizes its commit after hooks changed the files and the message", async () => {
+  it("recognizes its commit after a hook changed the message", async () => {
     await git("add", ".");
-    await addHook("pre-commit", "echo formatted > file.txt\ngit add file.txt\n");
     await addHook("commit-msg", 'message=$(cat "$1")\nprintf \'ABC-1 %s\\n\\nReviewed-by: Hook\\n\' "$message" > "$1"\n');
     await addSlowHook("post-commit");
     const result = await interrupt(() => service.commitChanges({ repoPath: repo, message: "Second\n\nDetails" }));
@@ -138,8 +137,19 @@ describe("commits that are stopped while Git runs", { timeout: 30_000 }, () => {
     expect(result).toMatchObject({ exitCode: 0, interruptedCommit: "created" });
   });
 
+  it("does not claim a commit whose files a hook changed", async () => {
+    await git("add", ".");
+    await addHook("pre-commit", "echo formatted > file.txt\ngit add file.txt\n");
+    await addSlowHook("post-commit");
+    const result = await interrupt(() => service.commitChanges({ repoPath: repo, message: "Second" }));
+
+    expect(await git("show", "HEAD:file.txt")).toBe("formatted");
+    expect(result).toMatchObject({ exitCode: -1, interruptedCommit: "unknown" });
+  });
+
   describe("when a hook makes its own commit and then rejects the requested one", () => {
-    const commitFromHook = (tree: string): Promise<void> => addHook("pre-commit", `git update-ref HEAD $(git commit-tree -p HEAD -m "Hook commit" ${tree})\nexit 1\n`);
+    const hookCommit = (tree: string, message = "Hook commit"): string => `git update-ref HEAD $(git commit-tree -p HEAD -m "${message}" ${tree})\n`;
+    const commitFromHook = (tree: string): Promise<void> => addHook("pre-commit", `${hookCommit(tree)}exit 1\n`);
 
     it.each([["other files", "HEAD^{tree}"], ["the same files", "$(git write-tree)"]])("does not report a commit of %s as created", async (_name, tree) => {
       await git("add", ".");
@@ -150,11 +160,17 @@ describe("commits that are stopped while Git runs", { timeout: 30_000 }, () => {
       expect(result).toMatchObject({ outcome: "commit-unknown", commitCreated: false, interruptedCommit: "unknown" });
     });
 
-    it("keeps the staged version of a file that Quick Commit could not commit", async () => {
+    it.each([
+      ["a plain commit", hookCommit("HEAD^{tree}"), false],
+      ["a reset index and a similar message", `git read-tree HEAD\n${hookCommit("HEAD^{tree}", "Backup: Quick change rejected")}`, false],
+      ["a reset index and a similar message, and is stopped", `git read-tree HEAD\n${hookCommit("HEAD^{tree}", "Backup: Quick change rejected")}`, true]
+    ])("keeps the staged version of a file that Quick Commit could not commit (%s)", async (_name, script, stopped) => {
       await git("add", ".");
       await write("file.txt", "three\n");
-      await commitFromHook("HEAD^{tree}");
-      const result = await quickCommit.generateAndCommit({ repoPath: repo, side: "staged", paths: ["file.txt"], push: false }, new AbortController().signal);
+      if (stopped) await addSlowHook("pre-commit", script);
+      else await addHook("pre-commit", `${script}exit 1\n`);
+      const run = (signal: AbortSignal) => quickCommit.generateAndCommit({ repoPath: repo, side: "staged", paths: ["file.txt"], push: false }, signal);
+      const result = stopped ? await interrupt(run) : await run(new AbortController().signal);
 
       expect(result).toMatchObject({ interruptedCommit: "unknown" });
       expect(result.exitCode).not.toBe(0);

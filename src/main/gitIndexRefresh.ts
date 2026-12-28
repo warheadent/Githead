@@ -294,6 +294,8 @@ export function workingTreeRewriteRepoPath(command: string, args: readonly strin
 function rewritesWorkingTree(subcommand: string, rest: readonly string[]): boolean {
   if (ALWAYS_REWRITING_SUBCOMMANDS.has(subcommand)) return true;
   switch (subcommand) {
+    case "read-tree":
+      return rest.includes("-u");
     case "reset":
       return rest.some((argument) => RESET_MODES_REWRITING_FILES.has(argument));
     case "restore":

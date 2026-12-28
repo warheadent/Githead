@@ -1296,7 +1296,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
   /** Stores the recovery that an operation returned, which is newer than any read that is still running. */
   const setPullRecovery = useCallback((pullRecovery: PullRecoveryState | null): void => {
-    pullRecoveryRequestRef.current = { id: pullRecoveryRequestRef.current.id + 1, open: false };
+    // Reads that are still running hold this object, so it must change in place.
+    const request = pullRecoveryRequestRef.current;
+    request.id += 1;
+    request.open = false;
     updateState({ pullRecovery });
   }, [updateState]);
 

@@ -486,6 +486,11 @@ interface RealRecoveryFixture {
 }
 
 /** The reads that decide whether the branch `feature/recovery` still needs its pull recovery. */
+/** What a commit reads first: the branch, HEAD and the staged files. */
+function commitTargetReads(): ProcessResult[] {
+  return [ok("refs/heads/main\n"), ok(`${oid}\n`), ok("tree\n")];
+}
+
 function pullRecoveryReads({ oldUpstream, newUpstream, head, headHasNewUpstream = false }: {
   oldUpstream: string;
   newUpstream: string;
@@ -3636,7 +3641,7 @@ describe("GitService", () => {
   it("commits with the commit message supplied on stdin", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
-      ok(`${oid}\n`),
+      ...commitTargetReads(),
       ok("[main abc123] subject\n")
     ]);
     const service = new GitService(runner);
@@ -3671,7 +3676,7 @@ describe("GitService", () => {
       ok(indexEntry("src/a.ts") + indexEntry("src/a.test.ts")),
       ok(),
       ok("true\n"),
-      ok(`${oid}\n`),
+      ...commitTargetReads(),
       ok("[main abc123] focused change\n")
     ]);
     const service = new GitService(runner);
@@ -3717,7 +3722,7 @@ describe("GitService", () => {
       ok(),
       ok(),
       ok("true\n"),
-      ok(`${oid}\n`),
+      ...commitTargetReads(),
       failure("fatal: cannot lock ref"),
       ok(`${oid}\n`),
       ok("true\n"),
@@ -3756,7 +3761,7 @@ describe("GitService", () => {
       ok(),
       ok(),
       ok("true\n"),
-      ok(`${oid}\n`),
+      ...commitTargetReads(),
       ok("[main abc123] update logo\n")
     ]);
     const service = new GitService(runner);
@@ -3856,17 +3861,14 @@ describe("GitService", () => {
   it("marks missing author identity commit failures", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
-      ok(`${oid}\n`),
+      ...commitTargetReads(),
       failure([
         "Author identity unknown",
         "",
         "*** Please tell me who you are.",
         "fatal: unable to auto-detect email address"
       ].join("\n")),
-      ok(`${oid}\n`),
-      ok("refs/heads/main\n"),
-      ok(`${oid}\n`),
-      ok("tree\n")
+      ok(`${oid}\n`)
     ]);
     const service = new GitService(runner);
 
@@ -3885,7 +3887,7 @@ describe("GitService", () => {
   it("leaves normal commit failures unclassified", async () => {
     const runner = new FakeRunner([
       ok("true\n"),
-      ok(`${oid}\n`),
+      ...commitTargetReads(),
       failure("fatal: cannot lock ref"),
       ok(`${oid}\n`)
     ]);

@@ -41,6 +41,22 @@ describe("pull recovery after the repository changed", { timeout: 20_000 }, () =
     }
   });
 
+  it("keeps the recovery that a pull returned when an older read ends later", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branch: "feature/recovery" }));
+    const olderReads = defer<null>();
+    vi.mocked(githead.getPullRecovery).mockReturnValue(olderReads.promise);
+    vi.mocked(githead.runGitAction).mockResolvedValue({ ...createRunResult("pull", { exitCode: 1 }), pullRecovery: createPullRecovery() });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /^Pull$/ }));
+    expect(await screen.findByRole("dialog", { name: "Remote branch history changed" })).toBeTruthy();
+
+    vi.mocked(githead.getPullRecovery).mockReturnValue(new Promise(() => undefined));
+    await act(async () => { olderReads.resolve(null); });
+    await flushRendererAsync();
+    expect(screen.getByRole("dialog", { name: "Remote branch history changed" })).toBeTruthy();
+  });
+
   it("pulls on another branch instead of reopening the recovery of the first one", async () => {
     const user = userEvent.setup();
     const summary = createSummary({ branch: "feature/recovery" });

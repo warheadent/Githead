@@ -47,7 +47,8 @@ async function resolveLinkTarget(filePath: string): Promise<string> {
     if (link === null) return filePath;
     // Replacing a link that cannot be followed would silently detach the settings from it.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return resolveLinkTarget(path.resolve(await fs.realpath(path.dirname(filePath)), link));
+    // Not `path.resolve`: it drops "folder/.." from the text, but if the folder is a link, ".." leads elsewhere.
+    return resolveLinkTarget(path.isAbsolute(link) ? link : `${path.dirname(filePath)}${path.sep}${link}`);
   }
 }
 
