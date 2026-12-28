@@ -288,6 +288,7 @@ export function createGitheadMock(): GitheadApi {
     }),
     getRepositoryOperationState: vi.fn().mockResolvedValue(null),
     resolveRepositoryOperation: vi.fn(),
+    getPushCommitCount: vi.fn().mockResolvedValue(null),
     getIntegrationPreview: vi.fn().mockResolvedValue({ outcome: "failed", preview: null, message: "Not configured in this test." }),
     runIntegration: vi.fn(),
     pushWithForceLease: vi.fn(),

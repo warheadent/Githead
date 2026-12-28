@@ -105,6 +105,7 @@ export const IPC_CHANNELS = {
   copyCommitShaToClipboard: "git:commit-sha-copy",
   resetBranchToCommit: "git:commit-reset",
   revertCommit: "git:commit-revert",
+  getPushCommitCount: "git:push-commit-count",
   getIntegrationPreview: "git:integration-preview",
   runIntegration: "git:integration-run",
   pushWithForceLease: "git:integration-force-with-lease",

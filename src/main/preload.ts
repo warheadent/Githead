@@ -93,6 +93,7 @@ import type {
   GitPathRequest,
   GitPublishBranchRequest,
   GitPullRecoveryRequest,
+  GitPushCommitCountRequest,
   GitRepositoryOperationActionRequest,
   GitRemoveRemoteRequest,
   GitRenameRemoteRequest,
@@ -327,6 +328,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.resetBranchToCommit, request) as ReturnType<GitheadApi["resetBranchToCommit"]>,
   revertCommit: (request: CoordinatedRequest<GitCommitHashRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.revertCommit, request) as ReturnType<GitheadApi["revertCommit"]>,
+  getPushCommitCount: (request: GitPushCommitCountRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getPushCommitCount, request) as ReturnType<GitheadApi["getPushCommitCount"]>,
   getIntegrationPreview: (request: GitIntegrationPreviewRequest) =>
     ipcRenderer.invoke(IPC_CHANNELS.getIntegrationPreview, request) as ReturnType<GitheadApi["getIntegrationPreview"]>,
   runIntegration: (request: CoordinatedRequest<GitIntegrationExecuteRequest>) =>

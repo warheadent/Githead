@@ -116,6 +116,7 @@ import type {
   GitPathRequest,
   GitPublishBranchRequest,
   GitPullRecoveryRequest,
+  GitPushCommitCountRequest,
   GitRemoveRemoteRequest,
   GitRenameRemoteRequest,
   GitRepositoryAccessCheckRequest,
@@ -1210,6 +1211,10 @@ ipcMain.handle(IPC_CHANNELS.revertCommit, async (event, request: CoordinatedRequ
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).revertCommit(request),
     repositoryOperationOptions(event, request.operationId, request.repoPath)
   );
+});
+
+ipcMain.handle(IPC_CHANNELS.getPushCommitCount, async (_event, request: GitPushCommitCountRequest) => {
+  return gitService.getPushCommitCount(request);
 });
 
 ipcMain.handle(IPC_CHANNELS.getIntegrationPreview, async (_event, request: GitIntegrationPreviewRequest) => {

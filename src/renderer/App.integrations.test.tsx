@@ -1461,7 +1461,12 @@ describe("App", () => {
     expect(within(dialog).getByRole("button", { name: "Select push remote" }).textContent).toContain("upstream");
     expect(within(dialog).queryByRole("option", { name: "main" })).toBeNull();
     await user.click(within(dialog).getByRole("button", { name: "Select destination branch" }));
+    vi.mocked(githead.getPushCommitCount).mockResolvedValue({ ahead: 3, behind: 1 });
     await user.click(await screen.findByRole("option", { name: /release.*upstream/ }));
+    expect(await within(dialog).findByText(
+      "3 commits to push. Your branch is missing 1 commit from the destination. Git may reject the push."
+    )).toBeTruthy();
+    expect(githead.getPushCommitCount).toHaveBeenLastCalledWith({ repoPath, remoteName: "upstream", destinationBranch: "release" });
     await user.click(within(dialog).getByRole("button", { name: "Push" }));
 
     await waitFor(() => {
@@ -1504,7 +1509,10 @@ describe("App", () => {
     const dialog = await screen.findByRole("dialog", { name: "Push to another branch" });
     await user.click(within(dialog).getByRole("button", { name: "Select destination branch" }));
     await user.click(await screen.findByRole("option", { name: "New branch…" }));
+    vi.mocked(githead.getPushCommitCount).mockResolvedValue({ ahead: 1, behind: 0 });
     await user.type(within(dialog).getByLabelText("New branch name"), "release/candidate");
+    expect(await within(dialog).findByText("Create the branch and push 1 commit.")).toBeTruthy();
+    expect(githead.getPushCommitCount).toHaveBeenLastCalledWith({ repoPath, remoteName: "origin", destinationBranch: null });
     await user.click(within(dialog).getByRole("button", { name: "Push" }));
 
     await waitFor(() => {
