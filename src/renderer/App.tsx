@@ -8218,7 +8218,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         setWorkspaceView(item.payload.view);
         return;
       case "settings":
-        openSettingsDialog();
+        openSettingsDialog(item.payload ?? undefined);
         return;
       case "open-pull-request":
         openExternalUrl(item.payload.pullRequest.url);

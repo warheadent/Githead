@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { IPC_CHANNELS } from "../shared/ipc";
 import type {
+  AppRelease,
+  AppReleaseHistoryPage,
   AppUpdateActionResult,
   AppUpdateCheckResult,
   AppUpdateErrorContext,
@@ -33,7 +35,7 @@ import {
 
 const STARTUP_CHECK_DELAY_MS = 15_000;
 const UPDATE_POLL_INTERVAL_MS = 4 * 60_000;
-const GITHEAD_RELEASES_API_BASE = "https://api.github.com/repos/warheadent/Githead/releases/tags";
+const GITHEAD_RELEASES_API_BASE = "https://api.github.com/repos/warheadent/Githead/releases";
 const UPDATE_PROVIDER = "generic";
 const UPDATE_FEED_URL = "https://github.com/warheadent/Githead/releases/latest/download";
 const UPDATE_CACHE_DIR_NAME = "githead-updater";
@@ -78,6 +80,7 @@ interface UpdateConfigHealth {
 interface ReleaseNotesResponseLike {
   ok: boolean;
   status: number;
+  headers?: Pick<Headers, "get">;
   json(): Promise<unknown>;
 }
 
@@ -162,6 +165,28 @@ export class AppUpdateService {
 
   getState(): AppUpdateState {
     return this.state;
+  }
+
+  async getReleaseHistory(page: number): Promise<AppReleaseHistoryPage> {
+    if (!Number.isSafeInteger(page) || page < 1) throw new Error("Invalid release history page.");
+
+    const response = await requestGitHubReleases(`?per_page=10&page=${page}`, this.releaseNotesFetch);
+    const payload = await response.json();
+    if (!Array.isArray(payload)) throw new Error("Invalid release history response.");
+
+    const releases: AppRelease[] = [];
+    for (const release of payload) {
+      const tag = readStringProperty(release, "tag_name");
+      const publishedAt = readStringProperty(release, "published_at");
+      if (!tag || !publishedAt || !Number.isFinite(Date.parse(publishedAt)) || release.draft || release.prerelease) continue;
+      releases.push({
+        version: tag.replace(/^v/, ""),
+        publishedAt,
+        body: readStringProperty(release, "body"),
+        url: `https://github.com/warheadent/Githead/releases/tag/${encodeURIComponent(tag)}`
+      });
+    }
+    return { releases, hasMore: response.headers?.get("link")?.includes('rel="next"') ?? false };
   }
 
   async checkForUpdates(): Promise<AppUpdateCheckResult> {
@@ -629,11 +654,11 @@ function getElectronResourcesPath(): string {
   return electronProcess.resourcesPath ?? path.dirname(app.getPath("exe"));
 }
 
-async function fetchGitHubReleaseNotes(
-  version: string,
+async function requestGitHubReleases(
+  path: string,
   releaseNotesFetch: ReleaseNotesFetch
-): Promise<AppUpdateReleaseNotes> {
-  const response = await releaseNotesFetch(`${GITHEAD_RELEASES_API_BASE}/${encodeURIComponent(`v${version}`)}`, {
+): Promise<ReleaseNotesResponseLike> {
+  const response = await releaseNotesFetch(`${GITHEAD_RELEASES_API_BASE}${path}`, {
     headers: {
       Accept: "application/vnd.github+json",
       "User-Agent": "Githead"
@@ -644,6 +669,14 @@ async function fetchGitHubReleaseNotes(
     throw new ReleaseNotesRequestError(response.status);
   }
 
+  return response;
+}
+
+async function fetchGitHubReleaseNotes(
+  version: string,
+  releaseNotesFetch: ReleaseNotesFetch
+): Promise<AppUpdateReleaseNotes> {
+  const response = await requestGitHubReleases(`/tags/${encodeURIComponent(`v${version}`)}`, releaseNotesFetch);
   const payload = await response.json();
 
   return {
@@ -660,7 +693,7 @@ async function fetchReleaseNotesResponse(
   url: string,
   init: { headers: Record<string, string> }
 ): Promise<ReleaseNotesResponseLike> {
-  return fetch(url, init);
+  return fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
 }
 
 class ReleaseNotesRequestError extends Error {

@@ -3614,13 +3614,16 @@ a.branch-pr-state:hover,
   overflow-wrap: anywhere;
 }
 
-.app-update-release-notes-body {
+.app-update-release-notes-popover .app-update-release-notes-body {
   flex: 1 1 auto;
-  padding: 16px;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
   min-height: 0;
   overflow: auto;
+}
+
+.app-update-release-notes-body {
+  padding: 16px;
   color: var(--foreground);
   font-size: 0.8125rem;
   line-height: 1.65;

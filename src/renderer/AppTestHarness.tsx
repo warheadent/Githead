@@ -566,6 +566,7 @@ export function createGitheadMock(): GitheadApi {
     saveConfiguredActions: vi.fn().mockResolvedValue(okOperation),
     inspectConfiguredActionScript: vi.fn().mockResolvedValue({ runner: null, runnerInferred: true, invocation: [], inputs: [], detectedFrom: null, detectedCount: 0, error: "" }),
     getUpdateState: vi.fn().mockResolvedValue(createUpdateState()),
+    getReleaseHistory: vi.fn().mockResolvedValue({ releases: [], hasMore: false }),
     checkForUpdates: vi.fn().mockResolvedValue({
       checked: true,
       state: createUpdateState({

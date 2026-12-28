@@ -139,7 +139,7 @@ export interface QuickSwitcherPayloads {
   "repository-action": { action: GitConfiguredAction };
   notice: null;
   view: { view: GuestView };
-  settings: null;
+  settings: "about" | null;
   "open-pull-request": { pullRequest: GitHubPullRequestAssociation };
   "create-pull-request": null;
   "repository-settings": { path: string };
@@ -947,6 +947,15 @@ export function buildCommandItems({
   }
 
   items.push(
+    {
+      id: "command:release-history",
+      section: "commands",
+      kind: "settings",
+      label: "Release history…",
+      title: "Release history…",
+      keywords: ["changelog", "release notes", "what's new", "version", "about"],
+      payload: "about"
+    },
     {
       id: "command:performance-diagnostics",
       section: "commands",

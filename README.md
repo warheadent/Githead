@@ -36,6 +36,8 @@ Githead is in early development. Use standard backups and repository safeguards 
 
 Download packaged builds from the [Githead releases page](https://github.com/warheadent/Githead/releases).
 
+To read release notes in Githead, open **Settings → About** or press **Ctrl+K** and search for **Release history**. Githead loads published releases from GitHub and marks your installed version.
+
 The Windows package uses an NSIS installer. Linux packages are available as AppImage and `.deb` files for x64 systems.
 
 ## Build from source

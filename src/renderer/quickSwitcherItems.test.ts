@@ -703,6 +703,7 @@ describe("buildCommandItems", () => {
 
     expect(labels(items)).toEqual([
       "Repository settings…",
+      "Release history…",
       "Performance diagnostics…",
       "Go back",
       "Go forward",

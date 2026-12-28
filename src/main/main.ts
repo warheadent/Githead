@@ -1909,6 +1909,10 @@ ipcMain.handle(IPC_CHANNELS.getUpdateState, async () => {
   return getAppUpdateService().getState();
 });
 
+ipcMain.handle(IPC_CHANNELS.getReleaseHistory, (_event, page: number) => {
+  return getAppUpdateService().getReleaseHistory(page);
+});
+
 ipcMain.handle(IPC_CHANNELS.checkForUpdates, async () => {
   return getAppUpdateService().checkForUpdates();
 });

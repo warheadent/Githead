@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { DEFAULT_PR_DESCRIPTION_PROMPT } from "../shared/prDescriptionPrompt";
 import { DEFAULT_SOURCE_CONTROL_WRITING_STYLE } from "../shared/sourceControlWritingStyle";
 import {
+  chooseSwitcherOption,
   createAiSettings,
   createOperationResult,
   createSummary,
@@ -28,6 +29,58 @@ import {
 import { App } from "./App";
 
 describe("App", () => {
+  it("opens release history from the quick switcher without checking for updates", async () => {
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await chooseSwitcherOption("Release history…");
+    expect(await screen.findByRole("heading", { name: "About Githead" })).toBeTruthy();
+    expect(await screen.findByText("No releases have been published yet.")).toBeTruthy();
+    expect(githead.getReleaseHistory).toHaveBeenCalledWith(1);
+    expect(githead.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it("loads release notes only in About and keeps them visible when retrying older pages", async () => {
+    const user = userEvent.setup();
+    const installed = {
+      version: __APP_VERSION__,
+      publishedAt: "2026-06-01T12:00:00Z",
+      body: null,
+      url: `https://github.com/warheadent/Githead/releases/tag/v${__APP_VERSION__}`
+    };
+    const latest = {
+      version: "99.0.0",
+      publishedAt: "2026-06-02T12:00:00Z",
+      body: "## Highlights\n\n- Faster updates",
+      url: "https://github.com/warheadent/Githead/releases/tag/v99.0.0"
+    };
+    vi.mocked(githead.getReleaseHistory)
+      .mockResolvedValueOnce({ releases: [installed, latest], hasMore: true })
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce({ releases: [installed, { ...installed, version: "0.1.0", publishedAt: "2025-01-01T00:00:00Z" }], hasMore: false });
+
+    render(<App />);
+    const settings = within(await openSettings(user));
+    expect(githead.getReleaseHistory).not.toHaveBeenCalled();
+    await user.click(settings.getByRole("tab", { name: "About" }));
+    expect(await settings.findByRole("heading", { name: "Highlights" }, { timeout: 5_000 })).toBeTruthy();
+    expect(settings.getByText("Faster updates")).toBeTruthy();
+    expect(settings.getByRole("button", { name: /v99.0.0/, expanded: true })).toBeTruthy();
+    await user.click(settings.getByRole("button", { name: "Open v99.0.0 on GitHub" }));
+    expect(githead.openExternalUrl).toHaveBeenCalledWith({ url: latest.url });
+    await user.click(settings.getByRole("button", { name: /Installed/, expanded: false }));
+    expect(settings.getByText("No release notes published for this version.")).toBeTruthy();
+
+    await user.click(settings.getByRole("button", { name: "Load older releases" }));
+    expect(await settings.findByRole("alert")).toBeTruthy();
+    expect(settings.getByText("Faster updates")).toBeTruthy();
+    await user.click(settings.getByRole("button", { name: "Retry" }));
+    expect(await settings.findByText("v0.1.0")).toBeTruthy();
+    expect(settings.getByRole("button", { name: /Installed/, expanded: true })).toBeTruthy();
+    expect(settings.queryByRole("button", { name: "Load older releases" })).toBeNull();
+    expect(vi.mocked(githead.getReleaseHistory).mock.calls).toEqual([[1], [2], [2]]);
+    expect(githead.saveAppSettings).not.toHaveBeenCalled();
+  });
+
   it("keeps the clone draft when navigating back and restores keyboard focus", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoRecents).mockResolvedValue([]);
