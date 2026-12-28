@@ -424,8 +424,14 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
     });
   });
 
-  it("blocks an active Git operation and classifies cancellation and timeout without changing HEAD", async () => {
+  it("blocks an active Git operation and classifies cancellation and timeout without changing HEAD", async ({ onTestFailed }) => {
+    let step = "creating the repository";
+    let hookPid = 0;
+    onTestFailed(() => {
+      console.error(`Amend cancellation test failed while ${step}. Last hook process: ${hookPid || "none"}, alive: ${hookPid > 0 && isProcessAlive(hookPid)}.`);
+    });
     await withRepo(async (repo) => {
+      step = "checking the active merge";
       const mergeHeadPath = (await repo.run(["rev-parse", "--git-path", "MERGE_HEAD"])).stdout.trim();
       await fs.writeFile(path.resolve(repo.path, mergeHeadPath), `${await repo.oid("HEAD")}\n`);
       const blocked = await repo.service.getAmendPreview({ repoPath: repo.path, source: "history", mode: "message-only" });
@@ -435,21 +441,24 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       const hooks = (await repo.run(["rev-parse", "--git-path", "hooks"])).stdout.trim();
       const hookPath = path.resolve(repo.path, hooks, "commit-msg");
       const hookStartedPath = path.join(repo.path, ".git", "githead-amend-hook-started");
+      // The marker holds the hook's process ID, which Git for Windows' sh lists separately from its own `$$`.
       // The hook also stops once its marker is gone, so it can never outlive the test and keep the folder in use.
-      await fs.writeFile(hookPath, "#!/bin/sh\n: > .git/githead-amend-hook-started\nwhile [ -e .git/githead-amend-hook-started ]; do :; done\n");
+      await fs.writeFile(hookPath, "#!/bin/sh\n{ cat /proc/$$/winpid 2>/dev/null || echo $$; } > .git/githead-amend-hook-started\nwhile [ -e .git/githead-amend-hook-started ]; do :; done\n");
       await fs.chmod(hookPath, 0o755);
       const oldHead = await repo.oid("HEAD");
-      // On Windows the second value limits how long taskkill may take. If it runs out, only Git is killed
-      // and the hook keeps running, so allow far more than a busy CI runner needs.
-      const cancellableRunner = new CancellableProcessRunner(new NodeProcessRunner(100, 5_000));
+      const cancellableRunner = new CancellableProcessRunner(new NodeProcessRunner(100, 100));
       const cancellableService = new GitService(cancellableRunner);
 
       let preview = (await cancellableService.getAmendPreview({ repoPath: repo.path, source: "history", mode: "message-only" })).preview!;
       const cancelController = new AbortController();
       const cancelledPromise = cancellableRunner.runWithSignal(cancelController.signal, () => cancellableService.amendLastCommit({ repoPath: repo.path, source: "history", mode: "message-only", message: "cancelled amend", expectedSnapshotId: preview.snapshotId }));
-      await waitForFile(hookStartedPath);
+      step = "waiting for the hook of the cancelled amend";
+      hookPid = await waitForHook(hookStartedPath);
+      step = "waiting for the cancelled amend to settle";
       cancelController.abort(new DOMException("Cancelled", "AbortError"));
       await expect(cancelledPromise).resolves.toMatchObject({ outcome: "cancelled", amendErrorKind: "cancelled" });
+      expect(isProcessAlive(hookPid)).toBe(false);
+      step = "cleaning up after the cancelled amend";
       expect(await repo.oid("HEAD")).toBe(oldHead);
 
       await removeFileWhenReleased(path.join(repo.path, ".git", "index.lock"));
@@ -457,12 +466,17 @@ describe("Git amend service with real Git repositories", { timeout: 30_000 }, ()
       preview = await ready({ ...repo, service: cancellableService }, "history", "message-only");
       const timeoutController = new AbortController();
       const timedOutPromise = cancellableRunner.runWithSignal(timeoutController.signal, () => cancellableService.amendLastCommit({ repoPath: repo.path, source: "history", mode: "message-only", message: "timed out amend", expectedSnapshotId: preview.snapshotId }));
-      await waitForFile(hookStartedPath);
+      step = "waiting for the hook of the timed-out amend";
+      hookPid = await waitForHook(hookStartedPath);
+      step = "waiting for the timed-out amend to settle";
       timeoutController.abort(new DOMException("Timed out", "TimeoutError"));
       await expect(timedOutPromise).resolves.toMatchObject({ outcome: "timed-out", amendErrorKind: "timed-out" });
+      expect(isProcessAlive(hookPid)).toBe(false);
+      step = "cleaning up after the timed-out amend";
       expect(await repo.oid("HEAD")).toBe(oldHead);
       await removeFileWhenReleased(path.join(repo.path, ".git", "index.lock"));
       await fs.rm(hookStartedPath);
+      step = "removing the repository";
     });
   });
 });
@@ -508,13 +522,24 @@ async function ready(
   return result.preview!;
 }
 
-async function waitForFile(filePath: string): Promise<void> {
+/** Waits until the hook has written its process ID, and returns it. */
+async function waitForHook(markerPath: string): Promise<number> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
-    if (await fs.stat(filePath).then(() => true, () => false)) return;
+    const pid = Number.parseInt(await fs.readFile(markerPath, "utf8").catch(() => ""), 10);
+    if (pid > 0) return pid;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error(`Timed out waiting for ${filePath}.`);
+  throw new Error(`Timed out waiting for ${markerPath}.`);
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
+  }
 }
 
 async function removeFileWhenReleased(filePath: string): Promise<void> {
