@@ -49,11 +49,12 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
     const remote = path.join(root, "remote.git");
     await node.run("git", ["init", "--bare", "-b", "main", remote]);
     await node.run("git", ["init", "-b", "main", writer]);
+    await gitIn(writer, "config", "core.autocrlf", "false");
     baseOid = await commit(writer, "base.txt", "base\n");
     oldUpstreamOid = await commit(writer, "shared.txt", "old remote\n");
     await gitIn(writer, "remote", "add", "origin", remote);
     await gitIn(writer, "push", "--set-upstream", "origin", "main");
-    await node.run("git", ["clone", remote, work]);
+    await node.run("git", ["clone", "--config", "core.autocrlf=false", remote, work]);
     await git("config", "pull.ff", "only");
     await git("branch", "topic");
     localHeadOid = await commit(work, "local.txt", "local\n");

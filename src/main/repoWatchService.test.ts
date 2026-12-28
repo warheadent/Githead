@@ -175,6 +175,24 @@ describe("RepoWatchService", () => {
       expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
     });
 
+    it("ignores a changed folder that has its own watcher, which Windows reports when Git reads it", async () => {
+      const fixture = await watchGit();
+      fixture.metadata(commonDir).listener("change", "refs");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fixture.send).not.toHaveBeenCalled();
+
+      fixture.metadata(refsDir).listener("rename", path.join("heads", "main"));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+    });
+
+    it("reports a changed folder that has no watcher of its own", async () => {
+      const fixture = await watchGit();
+      fixture.metadata(commonDir).listener("change", "info");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(reasons(fixture)).toEqual(["filesystem-metadata"]);
+    });
+
     it("reports a commit's index and ref together as one metadata change", async () => {
       const fixture = await watchGit();
       fixture.metadata(refsDir).listener("rename", path.join("heads", "main"));

@@ -466,7 +466,7 @@ describe("generated Quick Commit", { timeout: 30_000 }, () => {
         return { repoPath: f.repoPath, exitCode: 0, stdout: "Update selected file", stderr: "" };
       });
       const result = await f.run("unstaged");
-      expect(result.commitAndPush).toMatchObject({ commitCreated: false, stderr: "The current branch changed. No commit was created." });
+      expect(result.commitAndPush, result.stderr).toMatchObject({ commitCreated: false, stderr: "The current branch changed. No commit was created." });
       expect(await git(f.repoPath, ["rev-parse", "other"])).toBe(head);
       expect(await git(f.remote, ["rev-parse", "other"])).toBe(head);
     });

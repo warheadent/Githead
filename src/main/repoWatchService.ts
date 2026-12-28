@@ -178,11 +178,13 @@ export class RepoWatchService {
     this.resolveIgnoredDirectoryCandidates = options.resolveIgnoredDirectoryCandidates ?? null;
 
     const watchTargets = targets?.length ? targets : [{ path: nextRepoPath, recursive: true, kind: "content" as const }];
-    for (const target of dedupeWatchTargets(watchTargets)) {
+    const uniqueTargets = dedupeWatchTargets(watchTargets);
+    const metadataPaths = new Set(uniqueTargets.filter((target) => target.kind === "metadata").map((target) => target.path));
+    for (const target of uniqueTargets) {
       if (target.kind === "content") {
         this.contentTarget ??= target;
       } else {
-        this.startMetadataWatcher(target, generation);
+        this.startMetadataWatcher(target, metadataPaths, generation);
       }
     }
 
@@ -263,12 +265,12 @@ export class RepoWatchService {
     }
   }
 
-  private startMetadataWatcher(target: RepoWatchTarget, generation: number): void {
+  private startMetadataWatcher(target: RepoWatchTarget, metadataPaths: ReadonlySet<string>, generation: number): void {
     if (target.ownGitDir) this.ownGitDir = target.path;
     const isRefsDirectory = path.basename(target.path) === "refs";
     let watcher: RepoWatcherLike | undefined;
     try {
-      watcher = this.watchFactory(target.path, { recursive: target.recursive }, (_eventType, filename) => {
+      watcher = this.watchFactory(target.path, { recursive: target.recursive }, (eventType, filename) => {
         if (generation !== this.watcherGeneration) return;
         if (target.ownGitDir && filename?.toString() === "index") {
           // `git add` and `git reset` can change nothing but the index. Status
@@ -278,6 +280,10 @@ export class RepoWatchService {
           return;
         }
         if (isNoisyGitMetadataEvent(filename)) return;
+        // Windows also reports a folder as changed when Git only reads it, for
+        // example `refs` during a status read. A folder with its own watcher
+        // reports its real changes there.
+        if (eventType === "change" && filename && metadataPaths.has(path.join(target.path, filename.toString()))) return;
         this.scheduleChange("filesystem-metadata", generation, isFinishedRefUpdate(filename, isRefsDirectory));
       });
     } catch {
