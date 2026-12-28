@@ -3905,7 +3905,11 @@ export class GitService {
     ], undefined, undefined, { maxOutputBytes: Number.MAX_SAFE_INTEGER, onStdoutText: onText });
   }
 
-  async getBranchRangeContext(request: GitBranchRangeRequest): Promise<GitBranchRangeContext> {
+  /** With `onText`, the diff and log are delivered only through it, in chunks, and are complete when their exit code is 0. */
+  async getBranchRangeContext(
+    request: GitBranchRangeRequest,
+    onText?: { diff: (text: string) => void; log: (text: string) => void }
+  ): Promise<GitBranchRangeContext> {
     const validation = await this.validateRepo(request.repoPath);
     if (!validation.isValid) {
       const failure = this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
@@ -3940,13 +3944,13 @@ export class GitService {
         "--no-ext-diff",
         "--no-textconv",
         `${baseRef}...${headRef}`
-      ]),
+      ], undefined, undefined, { onStdoutText: onText?.diff }),
       this.runGitOperation(request.repoPath, [
         "log",
         "--no-color",
         "--format=- %s",
         `${baseRef}..${headRef}`
-      ])
+      ], undefined, undefined, { onStdoutText: onText?.log })
     ]);
 
     return { diff, log };

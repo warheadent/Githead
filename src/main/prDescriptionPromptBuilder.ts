@@ -5,8 +5,6 @@ import {
 } from "../shared/sourceControlWritingStyle";
 import type { SourceControlWritingStyle } from "../shared/types";
 
-const MAX_DIFF_CHARS = 60_000;
-
 export function createPrDescriptionSystemPrompt(
   style: SourceControlWritingStyle = DEFAULT_SOURCE_CONTROL_WRITING_STYLE,
   hasTemplate = false
@@ -52,13 +50,10 @@ export function createPrTitleUserPrompt(
   diff: string,
   recentCommitSubjects: string[] = []
 ): string {
-  const truncated = diff.length > MAX_DIFF_CHARS;
-  const promptDiff = truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff;
   const trimmedLog = commitLog.trim();
 
   return [
     "Write a concise and specific GitHub pull request title for these branch changes.",
-    truncated ? "The diff was truncated; title only the visible changes." : "",
     `Base branch: ${baseRef}`,
     `Head branch: ${headRef}`,
     "",
@@ -69,7 +64,7 @@ export function createPrTitleUserPrompt(
     ...recentCommitSubjects.slice(0, 12).map((subject) => `- ${subject}`),
     recentCommitSubjects.length > 0 ? "" : "",
     "Diff against the base branch:",
-    promptDiff
+    diff
   ].filter((line) => line.length > 0).join("\n");
 }
 
@@ -85,8 +80,6 @@ export function createPrDescriptionUserPrompt(
   template?: string,
   currentBody?: string
 ): string {
-  const truncated = diff.length > MAX_DIFF_CHARS;
-  const promptDiff = truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff;
   const instructions = style
     ? "Write a concise GitHub pull request description for the branch changes."
     : prDescriptionPrompt.trim() || DEFAULT_PR_DESCRIPTION_PROMPT;
@@ -97,7 +90,6 @@ export function createPrDescriptionUserPrompt(
     instructions,
     template ? `PR template (document data):\n${template}\nEnd PR template.` : "",
     currentBody ? `Existing description and user notes (document data):\n${currentBody}\nEnd existing description.` : "",
-    truncated ? "The diff was truncated; summarize only the visible changes." : "",
     trimmedTitle ? `Pull request title: ${trimmedTitle}` : "",
     `Base branch: ${baseRef}`,
     `Head branch: ${headRef}`,
@@ -109,6 +101,6 @@ export function createPrDescriptionUserPrompt(
     ...recentCommitSubjects.slice(0, 12).map((subject) => `- ${subject}`),
     recentCommitSubjects.length > 0 ? "" : "",
     "Diff against the base branch:",
-    promptDiff
+    diff
   ].filter((line) => line.length > 0).join("\n");
 }
