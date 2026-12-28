@@ -35,6 +35,7 @@ import type {
   GitHubIssueDetail,
   GitHubPullRequest,
   GitHubPullRequestDetail,
+  GitHubPullRequestList,
   GitHubPullRequestPreview,
   GitHubUserSummary
 } from "../shared/types";
@@ -51,6 +52,7 @@ import {
   ignoreRepeatedClicks,
   type StateBadgeTone
 } from "./GitHubDetailStatus";
+import { formatCount } from "./analyticsFormat";
 import { formatDateTime, formatRelativeDate } from "./relativeTime";
 import { MotionCollapse } from "./motion";
 
@@ -216,12 +218,13 @@ export function ReviewConsole({
       {selection.itemType === "pullRequest" ? (
         <Tabs value={activeTab} onValueChange={setActiveTab} className="review-console-tabs">
           <TabsList variant="line" aria-label="Pull request details" className="review-console-tab-list">
-            <TabsTrigger value="overview">Overview{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.comments.length + pullRequestDetail.reviews.length}</span> : null}</TabsTrigger>
-            <TabsTrigger value="files">Files{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.files.length}</span> : null}</TabsTrigger>
-            <TabsTrigger value="checks">Checks{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.checks.length}</span> : null}</TabsTrigger>
-            <TabsTrigger value="commits">Commits{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.commitCount}</span> : null}</TabsTrigger>
+            <TabsTrigger value="overview">Overview{pullRequestDetail ? <span className="review-console-tab-count">{formatListCount(pullRequestDetail, ["comments", "reviews"])}</span> : null}</TabsTrigger>
+            <TabsTrigger value="files">Files{pullRequestDetail ? <span className="review-console-tab-count">{formatListCount(pullRequestDetail, ["files"])}</span> : null}</TabsTrigger>
+            <TabsTrigger value="checks">Checks{pullRequestDetail ? <span className="review-console-tab-count">{formatListCount(pullRequestDetail, ["checks"])}</span> : null}</TabsTrigger>
+            <TabsTrigger value="commits">Commits{pullRequestDetail ? <span className="review-console-tab-count">{pullRequestDetail.incompleteLists?.commits === undefined ? pullRequestDetail.commitCount : formatListCount(pullRequestDetail, ["commits"])}</span> : null}</TabsTrigger>
           </TabsList>
           {preview && activeTab === "overview" ? null : <GitHubDetailStatus detail={detail} />}
+          {pullRequestDetail ? <IncompleteListNotice detail={pullRequestDetail} activeTab={activeTab} /> : null}
           {/* One element for the preview and the details, so the description keeps its scroll position and text selection. */}
           {pullRequestDetail || preview ? (
             <TabsContent key={itemKey} value="overview" className="review-console-tab-content">
@@ -290,6 +293,15 @@ export function ReviewConsole({
   );
 }
 
+const TAB_LISTS: Record<string, GitHubPullRequestList[]> = { overview: ["comments", "reviews"], files: ["files"], checks: ["checks"], commits: ["commits"] };
+
+function IncompleteListNotice({ detail, activeTab }: { detail: GitHubPullRequestDetail; activeTab: string }): ReactNode {
+  const lists = (TAB_LISTS[activeTab] ?? []).filter((list) => detail.incompleteLists?.[list] !== undefined);
+  if (!lists.length) return null;
+  const counts = lists.map((list) => `${formatListCount(detail, [list])} ${list}`).join(" and ");
+  return <p className="review-console-incomplete">Showing {counts}. Open the pull request on GitHub to see the rest.</p>;
+}
+
 const PullRequestOverview = memo(function PullRequestOverview({ repoPath, detail, preview, loadFailed, itemKey, commentRef, commentDraftRef, clearCommentDraftRef, commentBusy, onSubmitComment }: {
   repoPath: string;
   detail: GitHubPullRequestDetail | null;
@@ -342,6 +354,7 @@ const MergeReadiness = memo(function MergeReadiness({ detail }: { detail: GitHub
   const passed = detail.checks.filter(isPassedCheck).length;
   const active = detail.checks.filter(isActiveCheck).length;
   const failed = detail.checks.length - passed - active;
+  const checksIncomplete = detail.incompleteLists?.checks !== undefined;
   return (
     <FactsSidebar label="Merge readiness" heading="Merge readiness">
       <FactRow label="Overall"><MergeStatus status={detail.mergeStatus} /></FactRow>
@@ -349,7 +362,7 @@ const MergeReadiness = memo(function MergeReadiness({ detail }: { detail: GitHub
       <FactRow label="Conflicts"><span className={detail.mergeStatus === "conflicting" ? "is-bad" : "is-good"}>{detail.mergeStatus === "conflicting" ? "Conflicts found" : "None reported"}</span></FactRow>
       <FactRow label="Review"><span>{formatReviewStatus(detail.reviewStatus)}</span></FactRow>
       <FactRow label="Requested reviewers"><span>{detail.requestedReviewers.length ? detail.requestedReviewers.map((reviewer) => reviewer.login).join(", ") : "None"}</span></FactRow>
-      <FactRow label="CI checks"><span className={failed ? "is-bad" : active ? "is-pending" : detail.checks.length ? "is-good" : undefined}>{detail.checks.length ? `${passed} passed${active ? `, ${active} active` : ""}${failed ? `, ${failed} failed` : ""}` : "No checks"}</span></FactRow>
+      <FactRow label="CI checks"><span className={failed ? "is-bad" : active || checksIncomplete ? "is-pending" : detail.checks.length ? "is-good" : undefined}>{detail.checks.length ? `${passed} passed${active ? `, ${active} active` : ""}${failed ? `, ${failed} failed` : ""}${checksIncomplete ? " (not all loaded)" : ""}` : checksIncomplete ? "Not loaded" : "No checks"}</span></FactRow>
       <FactRow label="Commits"><span>{detail.commitCount}</span></FactRow>
       <FactRow label="Relationship"><span>{detail.branchRelationship}</span></FactRow>
       <FactRow label="Source"><code>{detail.sourceBranch || "-"}</code></FactRow>
@@ -548,6 +561,14 @@ function isActiveCheck(check: GitHubCheckDetail): boolean {
   return check.status !== "completed";
 }
 
+function formatListCount(detail: GitHubPullRequestDetail, lists: GitHubPullRequestList[]): string {
+  const shown = lists.reduce((sum, list) => sum + detail[list].length, 0);
+  const totals = lists.map((list) => detail.incompleteLists?.[list]);
+  if (totals.every((total) => total === undefined)) return String(shown);
+  if (totals.includes(null)) return `${formatCount(shown)} of more than ${formatCount(shown)}`;
+  return `${formatCount(shown)} of ${formatCount(lists.reduce((sum, list) => sum + (detail.incompleteLists?.[list] ?? detail[list].length), 0))}`;
+}
+
 function formatReviewState(state: string): string {
   if (state === "approved") return "approved these changes";
   if (state === "changes_requested") return "requested changes";
@@ -570,6 +591,8 @@ function getMergeDisabledReason(detail: GitHubPullRequestDetail | null, loadFail
   if (!detail) return loadFailed ? "Mergeability could not load." : "Mergeability is still loading.";
   if (detail.canMerge) return undefined;
   if (detail.mergeStatus === "conflicting") return "GitHub reports merge conflicts.";
+  if (detail.mergeStatus === "blocked" && detail.incompleteLists?.checks !== undefined) return "Merge is unavailable because not all checks could be loaded.";
+  if (detail.mergeStatus === "blocked" && detail.incompleteLists?.reviews !== undefined) return "Merge is unavailable because not all reviews could be loaded.";
   return `Merge is unavailable while the pull request is ${formatMergeStatus(detail.mergeStatus).toLowerCase()}.`;
 }
 

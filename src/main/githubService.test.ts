@@ -413,6 +413,80 @@ describe("GitHubService", () => {
     expect(result).toMatchObject({ ok: true, data: { reviewStatus, canMerge } });
   });
 
+  describe("pull request lists longer than one page", () => {
+    const head = "a".repeat(40);
+    const entries = (count: number, map: (index: number) => object = () => ({})) => Array.from({ length: count }, (_, index) => ({ id: index + 1, ...map(index) }));
+    const checkRuns = (count: number, lastConclusion = "success") => entries(count, (index) => ({ name: `build ${index + 1}`, status: "completed", conclusion: index === count - 1 ? lastConclusion : "success" }));
+    const load = async (lists: { comments?: object[]; reviews?: object[]; files?: object[]; commits?: object[]; checks?: object[] }, failPath?: RegExp) => {
+      const pages = (path: string, items: object[]) => {
+        const params = new URL(path, "https://api.github.com").searchParams;
+        const page = Number(params.get("page") ?? 1);
+        const last = Math.ceil(items.length / 100);
+        return { items: items.slice((page - 1) * 100, page * 100), headers: page < last ? { Link: `<https://api.github.com/x?per_page=100&page=${page + 1}>; rel="next", <https://api.github.com/x?per_page=100&page=${last}>; rel="last"` } : {} };
+      };
+      const client = new FakeClient([], async (path) => {
+        if (failPath?.test(path)) throw new Error("GitHub returned 502.");
+        if (path.endsWith("/pulls/24")) return { number: 24, state: "open", mergeable: true, mergeable_state: "clean", head: { sha: head }, comments: lists.comments?.length ?? 0, review_comments: 0, commits: lists.commits?.length ?? 0, changed_files: lists.files?.length ?? 0 };
+        if (path.includes("/check-runs")) {
+          const { items, headers } = pages(path, lists.checks ?? []);
+          return { payload: { total_count: lists.checks?.length ?? 0, check_runs: items }, headers };
+        }
+        const items = path.includes("/issues/24/comments") ? lists.comments : path.includes("/reviews") ? lists.reviews : path.includes("/files") ? lists.files : path.includes("/commits?") ? lists.commits : [];
+        const result = pages(path, items ?? []);
+        return { payload: result.items, headers: result.headers };
+      });
+      const result = await new GitHubService(provider(repository), client).getPullRequestDetail({ repoPath: "/repo", number: 24 });
+      if (!result.ok) throw new Error(result.error.message);
+      return { data: result.data, paths: client.calls.map((call) => call.path) };
+    };
+
+    it("is not ready when the 101st check failed", async () => {
+      const { data, paths } = await load({ checks: checkRuns(101, "failure") });
+      expect(data).toMatchObject({ mergeStatus: "blocked", canMerge: false });
+      expect(data.checks).toHaveLength(101);
+      expect(data.checks[100]).toMatchObject({ name: "build 101", conclusion: "failure" });
+      expect(data.incompleteLists).toBeUndefined();
+      expect(paths.filter((path) => path.includes("/check-runs"))).toHaveLength(2);
+    });
+
+    it("is ready when every check on every page passed", async () => {
+      expect((await load({ checks: checkRuns(250) })).data).toMatchObject({ mergeStatus: "ready", canMerge: true });
+    });
+
+    it("is not ready when a page of checks fails to load", async () => {
+      const { data } = await load({ checks: checkRuns(101) }, /check-runs.*&page=2/);
+      expect(data).toMatchObject({ mergeStatus: "blocked", canMerge: false, incompleteLists: { checks: 101 } });
+      expect(data.checks).toHaveLength(100);
+    });
+
+    it("loads at most ten pages of checks and is not ready beyond them", async () => {
+      const { data, paths } = await load({ checks: checkRuns(1_001) });
+      expect(data).toMatchObject({ mergeStatus: "blocked", canMerge: false, incompleteLists: { checks: 1_001 } });
+      expect(paths.filter((path) => path.includes("/check-runs"))).toHaveLength(10);
+    });
+
+    it("counts requested changes after the first 100 reviews", async () => {
+      const reviews = entries(101, (index) => ({ user: { login: "neon" }, state: index === 100 ? "CHANGES_REQUESTED" : "COMMENTED", submitted_at: new Date(index * 1_000).toISOString() }));
+      expect((await load({ reviews })).data).toMatchObject({ reviewStatus: "changesRequested", canMerge: false });
+      expect((await load({ reviews }, /reviews.*&page=2/)).data).toMatchObject({ canMerge: false, incompleteLists: { reviews: null } });
+    });
+
+    it("reports the full length of lists that are cut off, without more requests", async () => {
+      const { data, paths } = await load({ comments: entries(180), files: entries(3_000), commits: entries(240), checks: checkRuns(1) });
+      expect(data.files).toHaveLength(100);
+      expect(data.incompleteLists).toEqual({ comments: 180, files: 3_000, commits: 240 });
+      expect(data.canMerge).toBe(true);
+      expect(paths).toHaveLength(7);
+    });
+
+    it("sends no extra requests when every list fits on one page", async () => {
+      const { data, paths } = await load({ comments: entries(100), reviews: entries(100), files: entries(100), commits: entries(100), checks: checkRuns(100) });
+      expect(data.incompleteLists).toBeUndefined();
+      expect(data.canMerge).toBe(true);
+      expect(paths).toHaveLength(7);
+    });
+  });
+
   it("maps issue detail metadata and linked pull requests", async () => {
     const client = new FakeClient([
       {

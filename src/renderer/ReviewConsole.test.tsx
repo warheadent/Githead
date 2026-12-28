@@ -185,6 +185,34 @@ describe("ReviewConsole", () => {
     expect(within(drawer).getByLabelText("7 lines removed").textContent).toBe("−7");
   });
 
+  it("says when lists are cut off and why the pull request cannot merge", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({
+      ok: true,
+      data: createPullRequestDetail({ number: 24, title: "Review console", commitCount: 240, canMerge: false, mergeStatus: "blocked", incompleteLists: { reviews: null, files: 3_000, checks: 1_001, commits: 240 } }),
+      rateLimit: null
+    });
+    renderConsole();
+
+    expect(await screen.findByText(/^Showing 0 of more than 0 reviews\./)).toBeTruthy();
+    expect(screen.getByRole("complementary", { name: "Merge readiness" }).textContent).toContain("1 passed (not all loaded)");
+    for (const [tab, count] of [["Files", "1 of 3,000"], ["Checks", "1 of 1,001"], ["Commits", "1 of 240"]] as const) {
+      const trigger = screen.getByRole("tab", { name: new RegExp(`^${tab}`) });
+      expect(trigger.textContent).toBe(`${tab}${count}`);
+      await user.click(trigger);
+      expect(screen.getByText(new RegExp(`^Showing ${count} ${tab.toLowerCase()}\\.`))).toBeTruthy();
+    }
+    expect(screen.getByRole("button", { name: "Merge into main" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("shows no cut-off notice when every list is complete", async () => {
+    vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
+    renderConsole();
+    await screen.findByRole("textbox", { name: "Write a comment" });
+    expect(screen.queryByText(/^Showing /)).toBeNull();
+    expect(screen.getByRole("tab", { name: /^Files/ }).textContent).toBe("Files1");
+  });
+
   it("closes on Escape without trapping focus", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getGitHubPullRequestDetail).mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console" }), rateLimit: null });
