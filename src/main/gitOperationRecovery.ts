@@ -15,6 +15,7 @@ import type {
 } from "../shared/types";
 import type { ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
 import { completeStatusRecords, GIT_STATUS_OUTPUT_OPTIONS } from "./gitStatusOutput";
+import { LOCAL_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 import { containsGitConflictMarkers } from "../shared/conflictMarkers";
 
 const METADATA_FILE_LIMIT = 1024 * 1024;
@@ -156,7 +157,7 @@ export class GitOperationRecoveryService {
 
     const result = request.action === "keep-empty"
       ? await this.keepEmptyCherryPick(request.repoPath)
-      : await this.runGit(request.repoPath, command!);
+      : await this.runGit(request.repoPath, command!, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
     const next = await this.detect(request.repoPath);
     const stderr = result.error ? `${result.stderr}${result.error}` : result.stderr;
     if (result.exitCode === 0 && next === null) {
@@ -172,7 +173,7 @@ export class GitOperationRecoveryService {
   }
 
   private async keepEmptyCherryPick(repoPath: string): Promise<ProcessResult> {
-    const commit = await this.runGit(repoPath, ["-c", "core.editor=true", "commit", "--allow-empty", "--no-edit"]);
+    const commit = await this.runGit(repoPath, ["-c", "core.editor=true", "commit", "--allow-empty", "--no-edit"], { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
     if (commit.exitCode !== 0) return commit;
 
     const next = await this.detect(repoPath);
@@ -185,7 +186,7 @@ export class GitOperationRecoveryService {
       };
     }
 
-    const continued = await this.runGit(repoPath, ["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    const continued = await this.runGit(repoPath, ["-c", "core.editor=true", "cherry-pick", "--continue"], { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
     return {
       ...continued,
       stdout: `${commit.stdout}${continued.stdout}`,

@@ -7,7 +7,7 @@ import fs from "node:fs/promises";
 import { availableParallelism, devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
-import { COMMIT_REMOTE_CHECK_TIMEOUT_MS, CONFIGURED_ACTION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
+import { COMMIT_REMOTE_CHECK_TIMEOUT_MS, CONFIGURED_ACTION_TIMEOUT_MS, LOCAL_OPERATION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 import { stripGitProgress } from "../shared/gitProgress";
 import { classifyGitOperationError } from "./gitOperationFailure";
 import { isGitIndexLockError } from "../shared/gitIndexLock";
@@ -2059,7 +2059,7 @@ export class GitService {
     const result = await this.runGitOperation(request.repoPath, [
       "commit",
       "--file=-"
-    ], undefined, `${request.message.trimEnd()}\n`, env ? { env } : undefined);
+    ], undefined, `${request.message.trimEnd()}\n`, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS, ...(env ? { env } : {}) });
 
     if (isMissingAuthorIdentityError(result)) {
       return {
@@ -2467,7 +2467,7 @@ export class GitService {
       return this.createOperationFailure(request.repoPath, "The new commit no longer has the expected parent. The commit was not undone.");
     }
 
-    const result = await this.runGitOperation(request.repoPath, ["reset", "--soft", previousHead.hash]);
+    const result = await this.runGitOperation(request.repoPath, ["reset", "--soft", previousHead.hash], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
     return result.exitCode === 0
       ? { ...result, stdout: "Commit undone. Its changes remain staged." }
       : result;
@@ -2958,7 +2958,9 @@ export class GitService {
     return this.runGitOperation(
       request.repoPath,
       args,
-      request.scope === "selected" ? selection.paths : undefined
+      request.scope === "selected" ? selection.paths : undefined,
+      undefined,
+      { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS }
     );
   }
 
@@ -3021,7 +3023,7 @@ export class GitService {
     if (!isGitStashRef(stashRef)) return this.createOperationFailure(request.repoPath, "Stash reference is invalid.");
     const branch = await this.validateBranchName(request.repoPath, request.branchName);
     if ("error" in branch) return this.createOperationFailure(request.repoPath, branch.error);
-    return this.runGitOperation(request.repoPath, ["stash", "branch", branch.branchName, stashRef]);
+    return this.runGitOperation(request.repoPath, ["stash", "branch", branch.branchName, stashRef], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
   }
 
   async resetBranchToCommit(request: GitResetCommitRequest): Promise<GitOperationResult> {
@@ -3043,7 +3045,7 @@ export class GitService {
       "reset",
       `--${request.mode}`,
       hashResult.hash
-    ]);
+    ], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
   }
 
   async revertCommit(request: GitCommitHashRequest): Promise<GitOperationResult> {
@@ -3071,7 +3073,7 @@ export class GitService {
       "revert",
       "--no-commit",
       hashResult.hash
-    ]);
+    ], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
     if (revertResult.exitCode !== 0) {
       return revertResult;
     }
@@ -3080,7 +3082,7 @@ export class GitService {
       "commit",
       "--message",
       formatRevertCommitMessage(subjectResult.stdout)
-    ]);
+    ], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
   }
 
   async getIntegrationPreview(request: GitIntegrationPreviewRequest): Promise<GitIntegrationPreviewResult> {
@@ -4259,7 +4261,10 @@ export class GitService {
         request.repoPath,
         request.action === "continue"
           ? ["-c", "core.editor=true", "rebase", "--continue"]
-          : ["rebase", "--abort"]
+          : ["rebase", "--abort"],
+        undefined,
+        undefined,
+        { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS }
       );
       const nextRecovery = await this.readPullRecovery(request.repoPath, recovery.branchName);
       if (request.action === "abort") {
@@ -4321,8 +4326,8 @@ export class GitService {
         recovery.newUpstreamOid,
         recovery.oldUpstreamOid,
         recovery.branchName
-      ])
-      : await this.runGitOperation(request.repoPath, ["reset", "--hard", recovery.newUpstreamOid]);
+      ], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS })
+      : await this.runGitOperation(request.repoPath, ["reset", "--hard", recovery.newUpstreamOid], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
     if (operation.exitCode === 0) {
       return this.completePullRecovery(request.repoPath, recovery, operation);
     }
@@ -5975,7 +5980,7 @@ export class GitService {
     if (!validation.isValid) return this.createOperationFailure(request.repoPath, validation.validationErrors.join(" "));
     const stashRef = request.stashRef.trim();
     if (!isGitStashRef(stashRef)) return this.createOperationFailure(request.repoPath, "Stash reference is invalid.");
-    return this.runGitOperation(request.repoPath, ["stash", action, stashRef]);
+    return this.runGitOperation(request.repoPath, ["stash", action, stashRef], undefined, undefined, { timeoutMs: LOCAL_OPERATION_TIMEOUT_MS });
   }
 
   private validateStashSelection(request: GitStashSelection): { paths: string[] } | { error: string } {

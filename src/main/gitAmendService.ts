@@ -17,6 +17,7 @@ import type {
 } from "../shared/types";
 import { createGitAmendCommandPlan, normalizeCommitMessage } from "./gitAmendPlan";
 import { GitOperationRecoveryService } from "./gitOperationRecovery";
+import { LOCAL_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 import type { ProcessOutput, ProcessResult, ProcessRunner } from "./processRunner";
 
 const RECOVERY_REF_PREFIX = "refs/githead/amend-recovery/";
@@ -203,6 +204,7 @@ export class GitAmendService {
     const result = await this.runGit(request.repoPath, plan.args, {
       ...(plan.stdin === undefined ? {} : { stdin: plan.stdin }),
       env: createNoninteractiveGitEnvironment(),
+      timeoutMs: LOCAL_OPERATION_TIMEOUT_MS,
       ...(onOutput ? { onOutput } : {})
     });
     const verification = await this.verifyAmend(before, request.mode, plan.expectedMessage, workingFingerprint);
@@ -289,6 +291,7 @@ export class GitAmendService {
     onOutput?.({ stream: "stdout", text: "> git reset --soft <amend-recovery>\n" });
     const result = await this.runGit(request.repoPath, ["reset", "--soft", selected.oid], {
       env: createNoninteractiveGitEnvironment(),
+      timeoutMs: LOCAL_OPERATION_TIMEOUT_MS,
       ...(onOutput ? { onOutput } : {})
     });
     const [head, indexFingerprint, afterWorking, operation] = await Promise.all([
