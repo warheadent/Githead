@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { watch } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -55,7 +56,14 @@ beforeEach(async () => {
   events = [];
   appWriting = false;
   const window = { webContents: { send: (_channel: string, event: RepoChangedEvent) => events.push(event.reason) } } as unknown as BrowserWindow;
-  service = new RepoWatchService({ getWindows: () => [window], isAppWriting: () => appWriting, debounceMs: DEBOUNCE_MS, quickDebounceMs: 20 });
+  service = new RepoWatchService({ getWindows: () => [window], isAppWriting: () => appWriting, debounceMs: DEBOUNCE_MS, quickDebounceMs: 20,
+    ...(process.platform === "win32" ? {
+      watchFactory: (target, options, listener) => watch(target, options, (eventType, filename) => {
+        console.log(`WATCHDBG ${performance.now().toFixed(0)} ${path.relative(root, target) || "."} ${eventType} ${String(filename)}`);
+        listener(eventType, filename);
+      })
+    } : {})
+  });
 });
 
 afterEach(async () => {
@@ -73,8 +81,11 @@ describe("RepoWatchService in a real repository", () => {
     await watchRepository();
 
     appWriting = true;
+    console.log(`WATCHDBG ${performance.now().toFixed(0)} -- add`);
     await git("add", "a.txt");
+    console.log(`WATCHDBG ${performance.now().toFixed(0)} -- status`);
     await showStatus();
+    console.log(`WATCHDBG ${performance.now().toFixed(0)} -- done`);
     appWriting = false;
     await expectNoReport();
 
