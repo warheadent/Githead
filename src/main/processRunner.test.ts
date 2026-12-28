@@ -220,6 +220,32 @@ describe("NodeProcessRunner.run", () => {
     });
   });
 
+  it.each([
+    { name: "keeps short output whole", writes: ["abc"], limit: 8, expected: "abc", truncated: false },
+    { name: "keeps output of exactly the limit whole", writes: ["abcd", "efgh"], limit: 8, expected: "abcdefgh", truncated: false },
+    { name: "keeps the end of one large write", writes: ["0123456789abcdefghijklmnop"], limit: 8, expected: "[cut]ijklmnop", truncated: true },
+    { name: "keeps the end of many writes", writes: ["01234", "56789", "abcde", "fghij", "klmno"], limit: 8, expected: "[cut]hijklmno", truncated: true },
+    { name: "does not start inside a UTF-8 character", writes: ["AB🙂CD"], limit: 5, expected: "[cut]CD", truncated: true }
+  ])("tail mode $name and streams all of it", async ({ writes, limit, expected, truncated }) => {
+    const streamed = { stdout: "", stderr: "" };
+    const script = `for (const text of ${JSON.stringify(writes)}) {
+      process.stdout.write(text); process.stderr.write(text);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }`;
+    const result = await new NodeProcessRunner().run(process.execPath, ["--input-type=module", "-e", script], {
+      maxOutputBytes: limit,
+      outputMode: "tail",
+      truncatedMarker: "[cut]",
+      onOutput: ({ stream, text }) => { streamed[stream] += text; }
+    });
+
+    expect(result).toMatchObject({
+      exitCode: 0, stdout: expected, stderr: expected, exceededLimit: false,
+      stdoutTruncated: truncated, stderrTruncated: truncated
+    });
+    expect(streamed).toEqual({ stdout: writes.join(""), stderr: writes.join("") });
+  });
+
   it("bounds stderr independently from stdout", async () => {
     const result = await new NodeProcessRunner().run(
       process.execPath,
