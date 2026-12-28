@@ -214,6 +214,121 @@ describe("pull recovery after a rewritten upstream", { timeout: 30_000 }, () => 
     expect(await fs.readFile(path.join(work, "ignored.txt"), "utf8")).toBe("remote\n");
   });
 
+  describe("files that Git does not track", () => {
+    const ignore = (...patterns: string[]): Promise<void> => fs.appendFile(path.join(work, ".git", "info", "exclude"), `${patterns.join("\n")}\n`);
+
+    it.each(["match", "reapply"] as const)("does not %s over an edit in an ignored nested repository", async (action) => {
+      await ignore("nested");
+      const nested = path.join(work, "nested");
+      await fs.mkdir(nested);
+      await node.run("git", ["init", "-b", "main", nested]);
+      await commit(nested, "file.txt", "committed\n");
+      await fs.writeFile(path.join(nested, "file.txt"), "only copy\n");
+      await gitIn(writer, "reset", "--hard", baseOid);
+      await fs.mkdir(path.join(writer, "nested"));
+      await commit(writer, "nested/file.txt", "remote\n");
+      await gitIn(writer, "push", "--force", "origin", "main");
+      expect(await pull()).toMatchObject({ workingFiles: "clean" });
+
+      expect((await resolve(action)).stderr).toContain("your copies would be lost: nested/file.txt.");
+      expect(await fs.readFile(path.join(nested, "file.txt"), "utf8")).toBe("only copy\n");
+      expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+    });
+
+    it("does not reapply commits that would replace an ignored file on the way", async () => {
+      await commit(work, "temp", "committed\n");
+      await git("rm", "--quiet", "temp");
+      await git("commit", "-m", "Remove temp");
+      await git("commit", "--allow-empty", "-m", "Empty");
+      await commit(work, "last.txt", "last\n");
+      await ignore("temp");
+      await fs.writeFile(path.join(work, "temp"), "only copy\n");
+      await rewriteUpstream("new.txt");
+      expect(await pull()).toMatchObject({ workingFiles: "clean", canReapply: true });
+
+      expect((await resolve("reapply")).stderr).toContain("your copies would be lost: temp.");
+      expect(await fs.readFile(path.join(work, "temp"), "utf8")).toBe("only copy\n");
+      // The remote branch itself does not contain the file.
+      expect(await resolve("match")).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(path.join(work, "temp"), "utf8")).toBe("only copy\n");
+    });
+
+    it.skipIf(process.platform !== "linux").each(["match", "reapply"] as const)("does not %s over a file whose name is not UTF-8", async (action) => {
+      const name = Buffer.from([0x63, 0x61, 0x66, 0xe9]);
+      const inside = (directory: string): Buffer => Buffer.concat([Buffer.from(`${directory}/`), name]);
+      await ignore("caf*");
+      await fs.writeFile(inside(work), "only copy\n");
+      await gitIn(writer, "reset", "--hard", baseOid);
+      await fs.writeFile(inside(writer), "remote\n");
+      await gitIn(writer, "add", ".");
+      await gitIn(writer, "commit", "-m", "Add a file");
+      await gitIn(writer, "push", "--force", "origin", "main");
+      expect(await pull()).toMatchObject({ workingFiles: "clean" });
+
+      expect((await resolve(action)).stderr).toContain("your copies would be lost");
+      expect(await fs.readFile(inside(work), "utf8")).toBe("only copy\n");
+      await fs.rm(inside(work));
+      expect(await resolve(action)).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(inside(work), "utf8")).toBe("remote\n");
+    });
+
+    it("matches a remote that adds a submodule at an ignored folder, and keeps its files", async () => {
+      await ignore("module");
+      await fs.mkdir(path.join(work, "module"));
+      await fs.writeFile(path.join(work, "module", "notes.txt"), "only copy\n");
+      await gitIn(writer, "reset", "--hard", baseOid);
+      await gitIn(writer, "update-index", "--add", "--cacheinfo", `160000,${baseOid},module`);
+      await gitIn(writer, "commit", "-m", "Add module");
+      await gitIn(writer, "push", "--force", "origin", "main");
+      expect(await pull()).toBeDefined();
+
+      expect(await resolve("match")).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(path.join(work, "module", "notes.txt"), "utf8")).toBe("only copy\n");
+    });
+
+    it("matches a remote that replaces a tracked folder with a file, unless it holds an ignored file", async () => {
+      await fs.mkdir(path.join(work, "folder"));
+      await commit(work, "folder/tracked.txt", "local\n");
+      await ignore("*.log");
+      await fs.writeFile(path.join(work, "folder", "own.log"), "only copy\n");
+      await rewriteUpstream("folder", "now a file\n");
+      expect(await pull()).toBeDefined();
+
+      expect((await resolve("match")).stderr).toContain("your copies would be lost: folder/own.log.");
+      await fs.rm(path.join(work, "folder", "own.log"));
+      expect(await resolve("match")).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(path.join(work, "folder"), "utf8")).toBe("now a file\n");
+    });
+
+    it("finds them when a subfolder or a linked worktree is open", async () => {
+      const linked = path.join(root, "linked");
+      await git("switch", "--quiet", "topic");
+      await git("worktree", "add", "--quiet", linked, "main");
+      await ignore("sp ace");
+      await fs.mkdir(path.join(linked, "sub"));
+      await fs.writeFile(path.join(linked, "sp ace"), "only copy\n");
+      await rewriteUpstream("sp ace", "remote\n");
+      const opened = path.join(linked, "sub");
+      await service.runGitAction({ repoPath: opened, action: "pull" });
+
+      const refused = await service.resolvePullRecovery({ repoPath: opened, branchName: "main", action: "match" });
+      expect(refused.stderr).toContain("your copies would be lost: sp ace.");
+      await fs.rm(path.join(linked, "sp ace"));
+      expect(await service.resolvePullRecovery({ repoPath: opened, branchName: "main", action: "match" })).toMatchObject({ exitCode: 0, outcome: "complete" });
+      expect(await fs.readFile(path.join(linked, "sp ace"), "utf8")).toBe("remote\n");
+    });
+  });
+
+  it("names the index lock instead of the working files when another Git command holds it", async () => {
+    await rewriteUpstream("new.txt");
+    expect(await pull()).toBeDefined();
+    await fs.writeFile(path.join(work, ".git", "index.lock"), "");
+    const refused = await resolve("match");
+    expect(refused.stderr).not.toContain("working files changed");
+    expect(refused.stderr).toContain("index.lock");
+    expect(await git("rev-parse", "HEAD")).toBe(localHeadOid);
+  });
+
   describe("Match that ends early", () => {
     it.each(["update-index", "update-ref", "symbolic-ref"])("restores everything when it is cancelled after %s", async (command) => {
       await rewriteUpstream("shared.txt", "new remote\n");

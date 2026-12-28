@@ -140,6 +140,7 @@ import { combineHunkPatches, createCommitPlanChanges, type PreparedCommitPlanCha
 import { mapWithConcurrency } from "./asyncMap";
 import { createUnstageParser } from "./gitUnstagePlan";
 import { createStageIndexParser, createStageWorktreeParser, isPlainStagePath, stageWalkPathspecs } from "./gitStagePlan";
+import { createWrittenPathsParser, findReplacedUntrackedFiles, type WrittenPaths } from "./replacedUntrackedFiles";
 import { canMatchListedPaths, createRecordParser, DISCARD_LISTING_MIN_PATHS, type GitRecordParser } from "./gitDiscardListing";
 import { validateCloneRequest } from "./cloneValidation";
 import type { ProcessOutput, ProcessResult, ProcessRunOptions, ProcessRunner } from "./processRunner";
@@ -4448,11 +4449,11 @@ export class GitService {
       return this.createPullRecoveryFailure(request.repoPath, "These commits cannot be reapplied automatically. Match the remote or review the branch manually.", recovery);
     }
 
-    const replaced = await this.listReplacedUntrackedFiles(request.repoPath, recovery.originalHeadOid, recovery.newUpstreamOid);
+    const replaced = await this.listFilesReplacedByRecovery(request.repoPath, recovery, request.action);
     if (replaced === null || replaced.length > 0) {
       return this.createPullRecoveryFailure(request.repoPath, replaced === null
         ? "Git could not compare your files with the remote branch. Nothing was changed. Try again."
-        : `The remote branch contains files that Git ignores here, and your copies would be lost: ${formatPathList(replaced)}. Nothing was changed. Move your copies out of the repository, then try again.`, recovery);
+        : `Git would replace files that it does not track here, and your copies would be lost: ${formatPathList(replaced)}. Nothing was changed. Move your copies out of the repository, then try again.`, recovery);
     }
     if (request.action === "match") return this.matchRemoteBranch(request.repoPath, recovery);
 
@@ -4484,40 +4485,28 @@ export class GitService {
     };
   }
 
-  /**
-   * Lists files that Git does not track but would replace when it changes the files of one commit to those of another.
-   * Git asks before it replaces an untracked file, but not before it replaces an ignored one. Returns null on failure.
-   */
-  private async listReplacedUntrackedFiles(repoPath: string, fromOid: string, toOid: string): Promise<string[] | null> {
+  /** Lists untracked and ignored files that a pull recovery would replace. Returns null when Git could not tell. */
+  private async listFilesReplacedByRecovery(repoPath: string, recovery: GitPullRecovery, action: "match" | "reapply"): Promise<string[] | null> {
     const rootResult = await this.runGit(repoPath, ["rev-parse", "--show-toplevel"]);
     const root = rootResult.stdout.trim();
     if (rootResult.exitCode !== 0 || !root) return null;
-    // These lists have no size limit, so the output is read as a stream.
-    const listPaths = (args: string[]): Promise<string[] | null> => {
-      const paths: string[] = [];
-      return this.streamGitRecords(root, args, createRecordParser(1, (listed) => { paths.push(listed); }, () => paths));
-    };
-    const added = await listPaths(["diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=A", fromOid, toOid]);
-    if (!added) return null;
-
-    const addedFiles = new Set(added);
-    const candidates = new Set(addedFiles);
-    for (const file of addedFiles) {
-      // A file can also be in the way of a new folder.
-      for (let folder = path.posix.dirname(file); folder !== "." && !candidates.has(folder); folder = path.posix.dirname(folder)) candidates.add(folder);
+    const written: WrittenPaths = new Map();
+    const raw = ["--raw", "-z", "--no-renames"];
+    const { originalHeadOid, newUpstreamOid, oldUpstreamOid } = recovery;
+    const readings = [["diff-tree", "-r", ...raw, "--diff-filter=A", originalHeadOid, newUpstreamOid]];
+    // A rebase writes the files of every commit on the way. Those that are not tracked now were deleted by a later commit.
+    if (action === "reapply") readings.push(["log", ...raw, "--diff-filter=D", "--no-merges", "--no-show-signature", "--format=", `${oldUpstreamOid}..${originalHeadOid}`]);
+    for (const args of readings) {
+      if (!await this.streamGitRecords(root, args, createWrittenPathsParser(written))) return null;
     }
-    const existing = (await Promise.all([...candidates].map(async (candidate) => {
-      const stats = await fs.lstat(path.join(root, candidate)).catch(() => null);
-      return stats && (addedFiles.has(candidate) || !stats.isDirectory()) ? candidate : null;
-    }))).filter((candidate) => candidate !== null);
-
-    const replaced: string[] = [];
-    for (const batch of chunkGitStatusPaths(existing)) {
-      const untracked = await listPaths(["--literal-pathspecs", "ls-files", "--others", "-z", "--", ...batch]);
-      if (!untracked) return null;
-      replaced.push(...untracked);
-    }
-    return replaced;
+    return findReplacedUntrackedFiles(root, written, async (paths) => {
+      const tracked: string[] = [];
+      for (const batch of chunkGitStatusPaths(paths.map((filePath) => `:(literal,icase)${filePath}`))) {
+        const parser = createRecordParser(1, (listed) => { tracked.push(listed); }, () => true);
+        if (!await this.streamGitRecords(root, ["ls-files", "-z", "--", ...batch], parser)) return null;
+      }
+      return tracked;
+    });
   }
 
   /**
@@ -4541,7 +4530,7 @@ export class GitService {
       if (result.exitCode !== 0) {
         return this.createRefusedRecoveryFailure(repoPath, recovery, isOperationInterrupted()
           ? "The operation was stopped. Nothing was changed."
-          : joinMessages("Your working files changed since you reviewed this. Nothing was changed. Review them, then try again.", result.stderr));
+          : joinMessages("Git could not update your files. Nothing was changed.", result.stderr));
       }
     }
 
@@ -4573,13 +4562,13 @@ export class GitService {
   private async createRefusedRecoveryFailure(repoPath: string, recovery: GitPullRecovery, message: string): Promise<GitPullRecoveryResult> {
     const latest = await this.readRecoveryAfterAction(repoPath, recovery.branchName);
     if (!latest) return this.createPullRecoveryFailure(repoPath, `The branches changed, so this pull recovery no longer applies to ${recovery.branchName}. Githead changed nothing. Pull again to check the remote branch.`);
-    return this.createPullRecoveryFailure(
-      repoPath,
-      latest.originalHeadOid === recovery.originalHeadOid
-        ? message
-        : "Your local branch changed since you reviewed this. Nothing was changed. Review the updated details, then try again.",
-      latest
-    );
+    if (latest.originalHeadOid !== recovery.originalHeadOid) {
+      return this.createPullRecoveryFailure(repoPath, "Your local branch changed since you reviewed this. Nothing was changed. Review the updated details, then try again.", latest);
+    }
+    if (latest.workingFiles === "changed") {
+      return this.createPullRecoveryFailure(repoPath, "Your working files changed since you reviewed this. Nothing was changed. Review them, then try again.", latest);
+    }
+    return this.createPullRecoveryFailure(repoPath, message, latest);
   }
 
   async runConfiguredAction(
