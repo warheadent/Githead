@@ -464,6 +464,14 @@ describe("commit history pages with real Git", () => {
     const countedService = new GitService(countingRunner);
     const single = await readSingle("all");
 
+    // Refs changed in the last few seconds are fingerprinted by content. Age
+    // them so a slow run does not cross that window and read the tips again.
+    const refsRoot = path.join(repo, ".git", "refs");
+    const settled = new Date(Date.now() - 60_000);
+    for (const entry of await fs.readdir(refsRoot, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) await fs.utimes(path.join(entry.parentPath, entry.name), settled, settled);
+    }
+
     const first = await countedService.getCommitHistoryPage({ repoPath: repo, scope: "all", limit: 100 });
     expect(first.tipsChanged).toBe(false);
     expect(first.tipsToken).toBeTruthy();
