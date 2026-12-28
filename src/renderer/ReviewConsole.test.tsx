@@ -12,6 +12,7 @@ import {
   githead,
   repoPath
 } from "./AppTestHarness";
+import { PULL_REQUEST_MOVED_MESSAGE } from "../shared/types";
 import { ReviewConsole } from "./ReviewConsole";
 
 const pullRequest = createPullRequest({ number: 24, title: "Review console", url: "https://github.com/openai/githead/pull/24" });
@@ -429,6 +430,49 @@ describe("ReviewConsole", () => {
     await user.click(screen.getByRole("button", { name: "Confirm merge" }));
     await waitFor(() => expect(props.onMerged).toHaveBeenCalledTimes(1));
     expect(githead.mergeGitHubPullRequest).toHaveBeenLastCalledWith(expect.objectContaining({ number: 24, sha: pushed }));
+  });
+
+  it("asks the user to look again when the pull request moved before an approval", async () => {
+    const user = userEvent.setup();
+    const [shown, pushed] = ["a".repeat(40), "b".repeat(40)];
+    vi.mocked(githead.getGitHubPullRequestDetail)
+      .mockResolvedValueOnce({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", sourceSha: shown }), rateLimit: null })
+      .mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", sourceSha: pushed, commitCount: 7 }), rateLimit: null });
+    vi.mocked(githead.approveGitHubPullRequest).mockResolvedValueOnce({
+      ok: false,
+      error: { kind: "validation", message: PULL_REQUEST_MOVED_MESSAGE, movedHeadSha: pushed, retryable: false, retryAfterAt: null, outcomeUnknown: false, source: "rest", rateLimit: null }
+    });
+    renderConsole();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(false));
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(PULL_REQUEST_MOVED_MESSAGE);
+    expect(githead.approveGitHubPullRequest).toHaveBeenLastCalledWith(expect.objectContaining({ number: 24, sha: shown }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Commits\s*7/ })).toBeTruthy());
+    expect(githead.approveGitHubPullRequest).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(githead.approveGitHubPullRequest).toHaveBeenCalledTimes(2));
+    expect(githead.approveGitHubPullRequest).toHaveBeenLastCalledWith(expect.objectContaining({ number: 24, sha: pushed }));
+  });
+
+  it("does not approve a commit that a refresh brought in until the user looks again", async () => {
+    const user = userEvent.setup();
+    const [shown, pushed] = ["a".repeat(40), "b".repeat(40)];
+    vi.mocked(githead.getGitHubPullRequestDetail)
+      .mockResolvedValueOnce({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", sourceSha: shown }), rateLimit: null })
+      .mockResolvedValue({ ok: true, data: createPullRequestDetail({ number: 24, title: "Review console", sourceSha: pushed, commitCount: 7 }), rateLimit: null });
+    renderConsole();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(false));
+    await user.click(screen.getByRole("button", { name: "Refresh details" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Commits\s*7/ })).toBeTruthy());
+
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(PULL_REQUEST_MOVED_MESSAGE);
+    expect(githead.approveGitHubPullRequest).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(githead.approveGitHubPullRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ number: 24, sha: pushed })));
   });
 
   it("does not merge when a double-click opens the confirmation", async () => {
