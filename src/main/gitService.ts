@@ -300,6 +300,8 @@ const DIFF_TEXT_LIMIT = 250_000;
 // UTF-8 needs at most 3 bytes per UTF-16 code unit, so a cut at this byte
 // count still decodes to more than DIFF_TEXT_LIMIT characters.
 const DIFF_OUTPUT_LIMIT_BYTES = DIFF_TEXT_LIMIT * 3 + 4;
+/** How much of the end of each output stream a Repository Action result keeps. */
+const CONFIGURED_ACTION_RESULT_TAIL_BYTES = 256 * 1024;
 /** Working-tree files hashed at once for a discard snapshot. */
 const DISCARD_SNAPSHOT_HASH_CONCURRENCY = 8;
 const DISCARD_CHECK_FAILED = "Unable to check the selected files before discard.";
@@ -4426,6 +4428,10 @@ export class GitService {
       cwd: repoRoot,
       ...createTerminalColorRunOptions(),
       timeoutMs: CONFIGURED_ACTION_TIMEOUT_MS,
+      // The activity log receives all output as it streams and caps what it keeps. The result needs only the end.
+      outputMode: "tail",
+      maxOutputBytes: CONFIGURED_ACTION_RESULT_TAIL_BYTES,
+      truncatedMarker: "... older output trimmed ...\n",
       onOutput: (output) => {
         onOutput?.(this.createOutputEvent(runId, configuredAction.name, output.stream, output.text));
       }

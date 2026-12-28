@@ -2476,6 +2476,63 @@ describe("GitService", () => {
     });
   });
 
+  describe("with a real verbose action", () => {
+    const shell = process.platform === "win32" ? "cmd" : "bash";
+    const action = { name: "Noisy", description: "", command: "node noisy.mjs", shell } as const;
+
+    async function runNoisyAction(script: string, onText: (stream: GitOutputEvent["stream"], text: string) => void, signal = new AbortController().signal) {
+      return withTempDir(async (dir) => {
+        const runner = new CancellableProcessRunner(new NodeProcessRunner());
+        await runner.run("git", ["init", dir]);
+        await fs.mkdir(path.join(dir, ".githead"));
+        await fs.writeFile(path.join(dir, "noisy.mjs"), script, "utf8");
+        await fs.writeFile(path.join(dir, ".githead", "actions.toml"), [
+          "[[actions]]", "name = \"Noisy\"", "command = \"node noisy.mjs\"", `shell = "${shell}"`, ""
+        ].join("\n"), "utf8");
+        return runner.runWithSignal(signal, () => new GitService(runner).runConfiguredAction(
+          { repoPath: dir, name: "Noisy", expectedAction: action },
+          (event) => onText(event.stream, event.text)
+        ));
+      });
+    }
+
+    it.each(["stdout", "stderr"] as const)("streams 1 million %s lines, reports the real exit code, and keeps a bounded tail", async (stream) => {
+      let lineCount = 0;
+      const result = await runNoisyAction(`
+        for (let batch = 0; batch < 1000; batch += 1) {
+          let text = "";
+          for (let line = 1; line <= 1000; line += 1) text += "line " + (batch * 1000 + line) + " of the output\\n";
+          if (!process.${stream}.write(text)) await new Promise((resolve) => process.${stream}.once("drain", resolve));
+        }
+        process.exitCode = 7;
+      `, (source, text) => { if (source === stream) lineCount += text.split("\n").length - 1; });
+
+      expect(result.exitCode).toBe(7);
+      expect(lineCount).toBe(1_000_000);
+      expect(result[stream].startsWith("... older output trimmed ...\n")).toBe(true);
+      expect(result[stream].endsWith("line 1000000 of the output\n")).toBe(true);
+      expect(result[stream].length).toBeLessThan(300_000);
+      expect(result[stream === "stdout" ? "stderr" : "stdout"]).toBe("");
+    }, 30_000);
+
+    it("can still be cancelled after printing more than the default output limit", async () => {
+      const controller = new AbortController();
+      let received = 0;
+      const result = await runNoisyAction(`
+        const text = "endless output\\n".repeat(4096);
+        while (true) if (!process.stdout.write(text)) await new Promise((resolve) => process.stdout.once("drain", resolve));
+      `, (_stream, text) => {
+        received += text.length;
+        if (received > 9 * 1024 * 1024) controller.abort();
+      }, controller.signal);
+
+      // A process that Windows ends exits with 1. Elsewhere the signal leaves no exit code, which is reported as -1.
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toBe("Command was cancelled.");
+      expect(result.stdout.length).toBeLessThan(300_000);
+    }, 30_000);
+  });
+
   it("refuses to run an action whose command changed after it was displayed", async () => {
     await withTempDir(async (dir) => {
       const githeadDir = path.join(dir, ".githead");

@@ -5,7 +5,11 @@ import { StringDecoder } from "node:string_decoder";
 export interface ProcessOutput { stream: "stdout" | "stderr"; text: string }
 export interface ProcessInput { write(data: string | Buffer): boolean; end(data?: string | Buffer): void }
 export type ProcessTerminationReason = "aborted" | "timedOut" | "outputLimit" | "spawnFailed" | "exited";
-export type ProcessOutputMode = "error" | "truncate";
+/**
+ * What happens when a text stream exceeds `maxOutputBytes`. "error" stops the command. "truncate" keeps the
+ * start and stops delivering output. "tail" delivers all output through `onOutput` and keeps only the end.
+ */
+export type ProcessOutputMode = "error" | "truncate" | "tail";
 export interface ProcessResult {
   exitCode: number;
   stdout: string;
@@ -121,6 +125,56 @@ class BoundedTextOutput {
 
   value(): string {
     return this.parts.join("");
+  }
+}
+
+/** Passes all text through and retains only the last `maxBytes`, however much the command prints. */
+class TailTextOutput {
+  private readonly decoder = new StringDecoder("utf8");
+  /** Holds up to twice the limit, so old bytes are discarded in bulk instead of on every write. */
+  private buffer: Buffer | undefined;
+  private length = 0;
+  private observedBytes = 0;
+  private ended = false;
+
+  constructor(private readonly maxBytes: number, private readonly truncatedMarker: string) {}
+
+  get truncated(): boolean {
+    return this.observedBytes > this.maxBytes;
+  }
+
+  write(chunk: Buffer): TextWriteResult {
+    if (this.ended) return { text: "", exceeded: false, observedBytes: this.observedBytes };
+    this.observedBytes += chunk.length;
+    this.retain(chunk);
+    return { text: this.decoder.write(chunk), exceeded: false, observedBytes: this.observedBytes };
+  }
+
+  end(): string {
+    if (this.ended) return "";
+    this.ended = true;
+    return this.decoder.end();
+  }
+
+  value(): string {
+    if (!this.buffer) return "";
+    let start = Math.max(0, this.length - this.maxBytes);
+    if (!this.truncated) return this.buffer.toString("utf8", start, this.length);
+    // Do not start inside a UTF-8 character whose first bytes were discarded.
+    for (let skipped = 0; skipped < 3 && start < this.length && (this.buffer[start]! & 0xc0) === 0x80; skipped += 1) start += 1;
+    return this.truncatedMarker + this.buffer.toString("utf8", start, this.length);
+  }
+
+  private retain(chunk: Buffer): void {
+    this.buffer ??= Buffer.allocUnsafe(this.maxBytes * 2);
+    const tail = chunk.length > this.maxBytes ? chunk.subarray(chunk.length - this.maxBytes) : chunk;
+    if (this.length + tail.length > this.buffer.length) {
+      const kept = Math.min(this.length, this.maxBytes - tail.length);
+      this.buffer.copyWithin(0, this.length - kept, this.length);
+      this.length = kept;
+    }
+    tail.copy(this.buffer, this.length);
+    this.length += tail.length;
   }
 }
 
@@ -324,13 +378,17 @@ export class NodeProcessRunner implements ProcessRunner {
       const retainStdout = options.stdoutFilePath === undefined && !options.streamStdout;
       const stdoutText = binary
         ? undefined
-        : new BoundedTextOutput(
-          retainStdout ? textOutputLimit : undefined,
-          outputMode,
-          truncatedMarker,
-          retainStdout
-        );
-      const stderrText = new BoundedTextOutput(textOutputLimit, outputMode, truncatedMarker);
+        : outputMode === "tail" && retainStdout
+          ? new TailTextOutput(textOutputLimit, truncatedMarker)
+          : new BoundedTextOutput(
+            retainStdout ? textOutputLimit : undefined,
+            outputMode,
+            truncatedMarker,
+            retainStdout
+          );
+      const stderrText = outputMode === "tail"
+        ? new TailTextOutput(textOutputLimit, truncatedMarker)
+        : new BoundedTextOutput(textOutputLimit, outputMode, truncatedMarker);
       let stdoutLength = 0;
       let exceededLimit = false;
       let outputLimitStream: "stdout" | "stderr" | undefined;
