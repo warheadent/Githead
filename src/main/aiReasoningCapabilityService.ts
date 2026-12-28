@@ -436,11 +436,16 @@ async function requestCodexModels(runner: ProcessRunner): Promise<CodexModelList
   const models: NonNullable<CodexModelListResponse["data"]> = [];
   let input: ProcessInput | undefined;
   let pending = "";
-  let nextRequestId = 2;
+  // The one request whose reply is awaited: `initialize`, then a `model/list` for each page.
+  let awaited: { id: number; method: "initialize" | "model/list" } = { id: 0, method: "initialize" };
   let complete: ((value: boolean) => void) | undefined;
   const completion = new Promise<boolean>((resolve) => { complete = resolve; });
 
   const send = (message: object) => input?.write(`${JSON.stringify(message)}\n`);
+  const request = (method: typeof awaited.method, params: object) => {
+    awaited = { id: awaited.id + 1, method };
+    send({ ...awaited, params });
+  };
   const handleLine = (line: string) => {
     let message: JsonRpcResponse;
     try {
@@ -448,19 +453,23 @@ async function requestCodexModels(runner: ProcessRunner): Promise<CodexModelList
     } catch {
       return;
     }
-    if (message.id === 1 && !message.error) {
-      send({ method: "initialized" });
-      send({ id: nextRequestId, method: "model/list", params: {} });
+    if (message.id !== awaited.id) return;
+    if (message.error) {
+      complete?.(false);
       return;
     }
-    if (message.id !== nextRequestId || message.error || !message.result) {
-      if (message.id === nextRequestId) complete?.(false);
+    if (awaited.method === "initialize") {
+      send({ method: "initialized" });
+      request("model/list", {});
+      return;
+    }
+    if (!message.result) {
+      complete?.(false);
       return;
     }
     models.push(...(message.result.data ?? []));
     if (message.result.nextCursor) {
-      nextRequestId += 1;
-      send({ id: nextRequestId, method: "model/list", params: { cursor: message.result.nextCursor } });
+      request("model/list", { cursor: message.result.nextCursor });
       return;
     }
     complete?.(true);
@@ -472,13 +481,9 @@ async function requestCodexModels(runner: ProcessRunner): Promise<CodexModelList
     timeoutMs: CLI_LOOKUP_TIMEOUT_MS,
     onInputReady: (processInput) => {
       input = processInput;
-      send({
-        id: 1,
-        method: "initialize",
-        params: {
-          clientInfo: { name: "githead", title: "Githead", version: "0.39.0" },
-          capabilities: { experimentalApi: true }
-        }
+      request("initialize", {
+        clientInfo: { name: "githead", title: "Githead", version: "0.39.0" },
+        capabilities: { experimentalApi: true }
       });
     },
     onOutput: (output) => {

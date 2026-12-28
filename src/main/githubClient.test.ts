@@ -53,6 +53,55 @@ describe("DefaultGitHubClient", () => {
     for (const [, init] of fetchImpl.mock.calls) expect(new Headers(init?.headers).get("authorization")).toBe("Bearer new-token");
   });
 
+  it("does not give old credentials to a request that joined a discovery before reconnecting", async () => {
+    let resolveOld!: (value: string) => void;
+    const oldToken = new Promise<string>((resolve) => { resolveOld = resolve; });
+    const provider = { getToken: vi.fn().mockReturnValueOnce(oldToken).mockResolvedValue("new-token") };
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const login = new Headers(init?.headers).get("authorization") === "Bearer new-token" ? "new-user" : "old-user";
+      return jsonResponse({ login }, { headers: { ETag: login } });
+    });
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {}, appTokenProvider: provider });
+    const viewer = { cache: { mode: "conditional" as const, maxAgeMs: 60_000 } };
+    const starter = client.requestJson(repository, "/starter");
+    const joiner = client.requestJson(repository, "/user", viewer);
+    client.resetAuthentication();
+    resolveOld("old-token");
+
+    await starter;
+    await expect(joiner).resolves.toMatchObject({ payload: { login: "new-user" } });
+    await expect(client.requestJson(repository, "/user", viewer)).resolves.toMatchObject({ payload: { login: "new-user" } });
+    for (const [, init] of fetchImpl.mock.calls) expect(new Headers(init?.headers).get("authorization")).toBe("Bearer new-token");
+  });
+
+  it("asks for a new token once when the connection check finds the old one expired", async () => {
+    const provider = { getToken: vi.fn().mockResolvedValueOnce("expired").mockResolvedValue("refreshed") };
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) =>
+      new Headers(init?.headers).get("authorization") === "Bearer refreshed"
+        ? jsonResponse({ login: "octocat" })
+        : jsonResponse({ message: "Bad credentials" }, { status: 401 }));
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {}, appTokenProvider: provider });
+    const generation = client.cacheGeneration();
+
+    await expect(client.getConnectionStatus()).resolves.toMatchObject({ state: "authenticated", accountLogin: "octocat", failure: null });
+    expect(client.cacheGeneration()).toBe(generation + 1);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    await client.getConnectionStatus();
+    expect(provider.getToken).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a rejected connection after one retry", async () => {
+    const provider = { getToken: vi.fn(async () => "revoked") };
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ message: "Bad credentials" }, { status: 401 }));
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {}, appTokenProvider: provider });
+
+    await expect(client.getConnectionStatus(repository)).resolves.toMatchObject({
+      state: "unauthorized",
+      failure: { kind: "authentication", message: "Bad credentials" }
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("reports the active GitHub App account and repository access", async () => {
     const fetchImpl = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ login: "octocat" }))
@@ -327,6 +376,32 @@ describe("DefaultGitHubClient", () => {
     await client.requestJson(other, "/three", conditional);
     await client.requestJson(repository, "/one", conditional);
     expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(["a first read", "a revalidation"])("does not cache the response of %s that began before an invalidation", async (kind) => {
+    const gates: Array<(response: Response) => void> = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(() => new Promise((resolve) => { gates.push(resolve); }));
+    const client = new DefaultGitHubClient(fetchImpl, undefined, { env: {} });
+    const read = (maxAgeMs = 0) => client.requestJson<{ total_count: number }>(repository, "/search/issues", { cache: { mode: "conditional", maxAgeMs } });
+    if (kind === "a revalidation") {
+      const first = read();
+      await vi.waitFor(() => expect(gates).toHaveLength(1));
+      gates.shift()?.(jsonResponse({ total_count: 1 }, { headers: { ETag: "old" } }));
+      await first;
+    }
+    const outdated = read();
+    await vi.waitFor(() => expect(gates).toHaveLength(1));
+    client.invalidateRepository(repository);
+    gates.shift()?.(kind === "a revalidation"
+      ? new Response(null, { status: 304 })
+      : jsonResponse({ total_count: 1 }, { headers: { ETag: "old" } }));
+    await expect(outdated).resolves.toMatchObject({ payload: { total_count: 1 } });
+
+    const current = read(60_000);
+    await vi.waitFor(() => expect(gates).toHaveLength(1));
+    gates.shift()?.(jsonResponse({ total_count: 2 }));
+    await expect(current).resolves.toMatchObject({ payload: { total_count: 2 }, source: "network" });
+    expect(requestHeaders(fetchImpl, fetchImpl.mock.calls.length - 1).get("if-none-match")).toBeNull();
   });
 
   it("does not cache malformed responses and never exposes a token in API errors", async () => {

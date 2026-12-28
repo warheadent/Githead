@@ -13,6 +13,11 @@ export interface RepositoryOperationOptions {
    */
   access?: "exclusive" | "remote-sync" | "fetch" | "actions-config" | "index" | "read";
   resolveAccess?: (signal: AbortSignal) => Promise<NonNullable<RepositoryOperationOptions["access"]>>;
+  /**
+   * False for an operation that blocks others but never changes the repository's
+   * files, such as text generation. By default everything except "read" may write.
+   */
+  writesRepository?: boolean;
   ownerId: string;
   repoPath: string;
   /** Zero disables the deadline; cancellation remains active. */
@@ -38,6 +43,7 @@ interface ActiveOperation {
   ownerId: string;
   scopeKey: string;
   access: NonNullable<RepositoryOperationOptions["access"]>;
+  writesRepository: boolean;
   controller: AbortController;
   timeout?: NodeJS.Timeout;
   state: "running" | "cancelling";
@@ -85,6 +91,7 @@ export class RepositoryOperationCoordinator {
       ownerId: options.ownerId,
       scopeKey,
       access,
+      writesRepository: options.writesRepository ?? true,
       controller,
       state: "running"
     };
@@ -239,7 +246,7 @@ export class RepositoryOperationCoordinator {
    */
   wroteWithin(ms: number): boolean {
     return performance.now() - this.lastWriteFinishedAt < ms
-      || [...this.activeById.values()].some((active) => active.access !== "read");
+      || [...this.activeById.values()].some(canWrite);
   }
 
   private hasConflict(scopeKey: string, access: ActiveOperation["access"], self?: ActiveOperation): boolean {
@@ -275,7 +282,7 @@ export class RepositoryOperationCoordinator {
       clearTimeout(active.timeout);
     }
     this.removeFromScope(active);
-    if (active.access !== "read") this.lastWriteFinishedAt = performance.now();
+    if (canWrite(active)) this.lastWriteFinishedAt = performance.now();
     if (this.activeById.get(active.operationId) === active) {
       this.activeById.delete(active.operationId);
     }
@@ -292,6 +299,10 @@ export class DuplicateRepositoryOperationIdError extends Error {
     super(`Repository operation ID is already active: ${operationId}`);
     this.name = "DuplicateRepositoryOperationIdError";
   }
+}
+
+function canWrite(active: ActiveOperation): boolean {
+  return active.writesRepository && active.access !== "read";
 }
 
 function getAbortReason(signal: AbortSignal): unknown {

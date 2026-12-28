@@ -659,6 +659,33 @@ describe("GitHubService", () => {
     expect(client.calls.filter((call) => call.path.startsWith("/search"))).toHaveLength(3);
   });
 
+  it.each(["pull request", "issue"])("does not restore an outdated count from a list read that began before a new %s", async (kind) => {
+    let finishList!: (payload: unknown) => void;
+    const client = new FakeClient([], (path, request) => {
+      if (request?.method === "POST") return { number: 12, title: "New", html_url: "url" };
+      if (path.endsWith("per_page=1")) return { total_count: 5 };
+      return new Promise((resolve) => { finishList = resolve; });
+    });
+    const service = new GitHubService(provider(repository), client);
+    const repoPath = "D:\\Repo";
+    const list = kind === "issue" ? service.getIssues({ repoPath }) : service.getPullRequests({ repoPath });
+    await vi.waitFor(() => expect(client.calls).toHaveLength(1));
+    if (kind === "issue") await service.createIssue({ repoPath, title: "New", body: "" });
+    else await service.createPullRequest({ repoPath, title: "New", body: "", baseBranch: "main", headBranch: "feature", draft: false });
+    finishList(kind === "issue" ? { items: [], total_count: 4 } : []);
+    await list;
+
+    await expect(service.getOpenCounts({ repoPath })).resolves.toMatchObject({ ok: true, data: { issues: 5, pullRequests: 5 } });
+  });
+
+  it("does not show a count that was read with another GitHub account", async () => {
+    const client = new FakeClient([[], { total_count: 7 }, { total_count: 9 }]);
+    const service = new GitHubService(provider(repository), client);
+    await service.getPullRequests({ repoPath: "D:\\Repo" });
+    client.generation += 1;
+    await expect(service.getOpenCounts({ repoPath: "D:\\Repo" })).resolves.toMatchObject({ ok: true, data: { issues: 7, pullRequests: 9 } });
+  });
+
   it("rejects an empty issue title before transport", async () => {
     const client = new FakeClient([]);
     const result = await new GitHubService(provider(repository), client).createIssue({ repoPath: "D:\\Repo", title: "   ", body: "body" });
@@ -1244,10 +1271,10 @@ class GraphQlCommitClient implements GitHubApiClient {
 class FakeClient implements GitHubApiClient {
   readonly calls: Array<{ repository: GitHubRepository; path: string; request?: GitHubClientRequest }> = [];
   readonly invalidated: GitHubRepository[] = [];
-  constructor(private readonly payloads: unknown[], private readonly handler?: (path: string) => Promise<unknown>) {}
+  constructor(private readonly payloads: unknown[], private readonly handler?: (path: string, request?: GitHubClientRequest) => unknown) {}
   async requestJson<T>(repo: GitHubRepository, path: string, request?: GitHubClientRequest): Promise<GitHubClientResponse<T>> {
     this.calls.push({ repository: repo, path, ...(request ? { request } : {}) });
-    const queued = this.handler ? await this.handler(path) : this.payloads.shift();
+    const queued = this.handler ? await this.handler(path, request) : this.payloads.shift();
     if (queued === undefined) throw new Error(`No payload queued for ${path}`);
     const fixture = isFixture(queued) ? queued : { payload: queued, headers: {} };
     return { payload: fixture.payload as T, status: fixture.status ?? 200, headers: new Headers(fixture.headers), source: "network" };

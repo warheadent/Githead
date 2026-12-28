@@ -5,6 +5,7 @@ import type { GitHubDeviceFlow, GitHubDeviceFlowPollResult } from "../shared/typ
 import { GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG } from "../shared/githubApp";
 import type { SecretStorage } from "./aiSettingsService";
 import { GitHubAuthTimeoutError } from "./githubClient";
+import { FileOperationQueue, writeJsonFile } from "./jsonSettingsFile";
 
 export { GITHUB_APP_CLIENT_ID, GITHUB_APP_INSTALL_URL, GITHUB_APP_SLUG };
 
@@ -52,7 +53,12 @@ interface PendingDeviceFlow {
 
 export class GitHubAuthService {
   private readonly credentialPath: string;
+  /** `undefined` until the file has been read, `null` when signed out. */
   private credential: StoredGitHubCredential | null | undefined;
+  /** Advances when the user disconnects, so that work which began before cannot restore a credential. */
+  private generation = 0;
+  /** Writes and deletes of the credential file, so that the last request decides what is on disk. */
+  private readonly fileOperations = new FileOperationQueue();
   private refreshInFlight: Promise<string | null> | undefined;
   private readonly pendingDeviceFlows = new Map<string, PendingDeviceFlow>();
 
@@ -148,8 +154,9 @@ export class GitHubAuthService {
       this.deleteDeviceFlow(flowId);
       return { state: "error", message: "GitHub did not return an access token.", retryable: true };
     }
+    const generation = this.generation;
     try {
-      await this.saveTokenResponse(response);
+      if (!await this.saveTokenResponse(response, () => generation === this.generation)) return invalidDeviceFlowResult();
       return {
         state: "connected",
         connection: {
@@ -174,13 +181,17 @@ export class GitHubAuthService {
 
   async disconnect(): Promise<void> {
     for (const flowId of this.pendingDeviceFlows.keys()) this.deleteDeviceFlow(flowId);
+    this.generation += 1;
     this.credential = null;
     this.refreshInFlight = undefined;
-    try {
-      await fs.unlink(this.credentialPath);
-    } catch (error) {
-      if (!isNodeError(error) || error.code !== "ENOENT") throw error;
-    }
+    // Waits for a write that is already running, which would otherwise create the file again.
+    await this.fileOperations.run(async () => {
+      try {
+        await fs.unlink(this.credentialPath);
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== "ENOENT") throw error;
+      }
+    });
   }
 
   private async refreshCredential(credential: StoredGitHubCredential): Promise<string | null> {
@@ -194,18 +205,18 @@ export class GitHubAuthService {
       grant_type: "refresh_token",
       refresh_token: this.decrypt(encryptedRefreshToken)
     });
-    // The user may have signed out or connected another account while GitHub was answering.
-    if (this.credential?.encryptedRefreshToken !== encryptedRefreshToken) {
-      return this.credential ? this.decrypt(this.credential.encryptedAccessToken) : null;
+    const accessToken = response.access_token?.trim();
+    // The user may have signed out or connected another account while GitHub was answering, or while the answer is saved.
+    const isCurrent = (): boolean => this.credential === credential;
+    if (isCurrent()) {
+      if (!accessToken) return null;
+      if (await this.saveTokenResponse(response, isCurrent)) return accessToken;
     }
-    if (!response.access_token?.trim()) {
-      return null;
-    }
-    await this.saveTokenResponse(response);
-    return response.access_token.trim();
+    return this.credential ? this.decrypt(this.credential.encryptedAccessToken) : null;
   }
 
-  private async saveTokenResponse(response: TokenResponse): Promise<void> {
+  /** Returns false, and stores nothing, when `isCurrent` no longer holds. */
+  private async saveTokenResponse(response: TokenResponse, isCurrent: () => boolean): Promise<boolean> {
     this.requireSecureStorage();
     const accessToken = response.access_token?.trim();
     if (!accessToken) throw new Error("GitHub did not return an access token.");
@@ -219,22 +230,31 @@ export class GitHubAuthService {
         refreshTokenExpiresAt: durationToTimestamp(this.now(), response.refresh_token_expires_in)
       } : {})
     };
-    await fs.mkdir(path.dirname(this.credentialPath), { recursive: true });
-    await fs.writeFile(this.credentialPath, `${JSON.stringify(credential, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    this.credential = credential;
+    return this.fileOperations.run(async () => {
+      if (!isCurrent()) return false;
+      await writeJsonFile(this.credentialPath, credential, { mode: 0o600 });
+      // A disconnect during the write has queued a delete of the file that was just written.
+      if (!isCurrent()) return false;
+      this.credential = credential;
+      return true;
+    });
   }
 
   private async readCredential(): Promise<StoredGitHubCredential | null> {
     if (this.credential !== undefined) return this.credential;
+    let text: string | null;
     try {
-      const parsed = JSON.parse(await fs.readFile(this.credentialPath, "utf8")) as Partial<StoredGitHubCredential>;
-      this.credential = parsed.version === 1 && typeof parsed.encryptedAccessToken === "string"
-        ? parsed as StoredGitHubCredential
-        : null;
+      text = await fs.readFile(this.credentialPath, "utf8");
     } catch (error) {
       if (!isNodeError(error) || error.code !== "ENOENT") throw error;
-      this.credential = null;
+      text = null;
     }
+    // The user may have disconnected or connected an account while the file was read.
+    if (this.credential !== undefined) return this.credential;
+    const parsed = text === null ? null : JSON.parse(text) as Partial<StoredGitHubCredential>;
+    this.credential = parsed?.version === 1 && typeof parsed.encryptedAccessToken === "string"
+      ? parsed as StoredGitHubCredential
+      : null;
     return this.credential;
   }
 

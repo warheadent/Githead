@@ -1,5 +1,17 @@
 import type { AppUpdateReleaseNotes, AppUpdateState, AppUpdateStatus } from "../shared/types";
 
+/**
+ * Transitions of the app update state. Each one checks the state it starts
+ * from and returns the same object when it does not apply, so a late result
+ * cannot undo what happened since. A background check can overlap a download
+ * of the update that an earlier check found.
+ */
+
+/** Whether the result of a check still matters: not when updates are off, or once a download has started. */
+function acceptsCheckResult(state: AppUpdateState): boolean {
+  return state.enabled && state.status !== "downloading" && state.status !== "downloaded";
+}
+
 export function createInitialAppUpdateState(currentVersion: string): AppUpdateState {
   return {
     enabled: false,
@@ -43,6 +55,9 @@ export function reduceAppUpdateStateOnCheckStart(
   state: AppUpdateState,
   checkedAt: string
 ): AppUpdateState {
+  if (!acceptsCheckResult(state)) return state;
+  // A known update stays downloadable while a background check looks for a newer one.
+  if (state.status === "available") return { ...state, checkedAt };
   return {
     ...state,
     status: "checking",
@@ -60,6 +75,8 @@ export function reduceAppUpdateStateOnCheckFailure(
   message: string,
   checkedAt: string
 ): AppUpdateState {
+  if (state.status === "available") return { ...state, checkedAt };
+  if (state.status !== "checking") return state;
   return {
     ...state,
     status: "error",
@@ -71,11 +88,18 @@ export function reduceAppUpdateStateOnCheckFailure(
   };
 }
 
+/** A check that ended without a result, such as one the updater skipped. */
+export function reduceAppUpdateStateOnCheckWithoutResult(state: AppUpdateState): AppUpdateState {
+  return state.status === "checking" ? { ...state, status: "idle" } : state;
+}
+
 export function reduceAppUpdateStateOnUpdateAvailable(
   state: AppUpdateState,
   version: string,
   checkedAt: string
 ): AppUpdateState {
+  if (!acceptsCheckResult(state)) return state;
+  const releaseNotes = getReleaseNotesForVersion(state, version);
   return {
     ...state,
     status: "available",
@@ -84,7 +108,8 @@ export function reduceAppUpdateStateOnUpdateAvailable(
     downloadPercent: null,
     checkedAt,
     message: null,
-    releaseNotes: getReleaseNotesForVersion(state, version) ?? createReleaseNotesForVersion(version),
+    // Notes that failed to load get another try with every check.
+    releaseNotes: releaseNotes && !releaseNotes.error ? releaseNotes : createReleaseNotesForVersion(version),
     errorContext: null,
     canRetry: false
   };
@@ -94,6 +119,7 @@ export function reduceAppUpdateStateOnNoUpdate(
   state: AppUpdateState,
   checkedAt: string
 ): AppUpdateState {
+  if (!acceptsCheckResult(state)) return state;
   return {
     ...state,
     status: "up-to-date",
@@ -109,6 +135,7 @@ export function reduceAppUpdateStateOnNoUpdate(
 }
 
 export function reduceAppUpdateStateOnDownloadStart(state: AppUpdateState): AppUpdateState {
+  if (state.status !== "available") return state;
   return {
     ...state,
     status: "downloading",
@@ -123,6 +150,7 @@ export function reduceAppUpdateStateOnDownloadProgress(
   state: AppUpdateState,
   percent: number
 ): AppUpdateState {
+  if (state.status !== "downloading") return state;
   return {
     ...state,
     status: "downloading",
@@ -137,6 +165,7 @@ export function reduceAppUpdateStateOnDownloadFailure(
   state: AppUpdateState,
   message: string
 ): AppUpdateState {
+  if (state.status !== "downloading") return state;
   return {
     ...state,
     status: getStatusAfterDownloadFailure(state),
@@ -151,6 +180,7 @@ export function reduceAppUpdateStateOnDownloadComplete(
   state: AppUpdateState,
   version: string
 ): AppUpdateState {
+  if (state.status !== "downloading") return state;
   return {
     ...state,
     status: "downloaded",
@@ -204,6 +234,7 @@ export function reduceAppUpdateStateOnInstallFailure(
   state: AppUpdateState,
   message: string
 ): AppUpdateState {
+  if (state.status !== "downloaded") return state;
   return {
     ...state,
     status: "downloaded",

@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { writeJsonFile } from "./jsonSettingsFile";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRepoTrust {
@@ -107,10 +108,7 @@ export class RepoTrustService {
   }
 
   private async writeTrustedRepos(trustedRepos: string[]): Promise<void> {
-    await fs.mkdir(path.dirname(this.trustPath), {
-      recursive: true
-    });
-    await fs.writeFile(this.trustPath, `${JSON.stringify({ trustedRepos }, null, 2)}\n`, "utf8");
+    await writeJsonFile(this.trustPath, { trustedRepos });
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {

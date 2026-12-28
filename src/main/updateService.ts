@@ -17,6 +17,7 @@ import {
   enableAppUpdateState,
   reduceAppUpdateStateOnCheckFailure,
   reduceAppUpdateStateOnCheckStart,
+  reduceAppUpdateStateOnCheckWithoutResult,
   reduceAppUpdateStateOnDownloadComplete,
   reduceAppUpdateStateOnDownloadFailure,
   reduceAppUpdateStateOnDownloadProgress,
@@ -120,8 +121,9 @@ export class AppUpdateService {
   private readonly clock: () => Date;
   private state: AppUpdateState;
   private configured = false;
+  /** A check can run while the state is "available" or "downloading", which it must not disturb. */
   private checkInFlight = false;
-  private downloadInFlight = false;
+  /** The state stays "downloaded" while the updater installs and quits the app. */
   private installInFlight = false;
   private releaseNotesInFlightVersion: string | null = null;
   private releaseNotesRequestId = 0;
@@ -209,6 +211,7 @@ export class AppUpdateService {
 
     try {
       await this.checkForUpdatesWithRepair();
+      this.setState(reduceAppUpdateStateOnCheckWithoutResult(this.state));
       return {
         checked: true,
         state: this.getState()
@@ -230,7 +233,7 @@ export class AppUpdateService {
   }
 
   async downloadUpdate(): Promise<AppUpdateActionResult> {
-    if (!this.configured || this.downloadInFlight || this.state.status !== "available") {
+    if (!this.configured || this.state.status !== "available") {
       return {
         accepted: false,
         completed: false,
@@ -238,12 +241,12 @@ export class AppUpdateService {
       };
     }
 
-    this.downloadInFlight = true;
     this.setState(reduceAppUpdateStateOnDownloadStart(this.state));
 
     try {
       await this.updater.downloadUpdate();
       const state = this.getState();
+      if (state.status === "downloading") throw new Error("The download ended before the update was ready.");
       return {
         accepted: true,
         completed: state.status === "downloaded",
@@ -257,8 +260,6 @@ export class AppUpdateService {
         completed: false,
         state: this.getState()
       };
-    } finally {
-      this.downloadInFlight = false;
     }
   }
 
@@ -281,9 +282,7 @@ export class AppUpdateService {
         state: this.getState()
       };
     } catch (error) {
-      reportUpdateFailure("install", error, "error");
-      this.installInFlight = false;
-      this.setState(reduceAppUpdateStateOnInstallFailure(this.state, getUpdateErrorMessage("install", error)));
+      this.failInstall(error);
       return {
         accepted: true,
         completed: false,
@@ -398,12 +397,6 @@ export class AppUpdateService {
   }
 
   private registerUpdaterEvents(): void {
-    this.updater.on("checking-for-update", () => {
-      if (!this.checkInFlight) {
-        this.setState(reduceAppUpdateStateOnCheckStart(this.state, this.now()));
-      }
-    });
-
     this.updater.on("update-available", (info) => {
       const version = readUpdateVersion(info);
       this.setState(reduceAppUpdateStateOnUpdateAvailable(this.state, version, this.now()));
@@ -424,36 +417,19 @@ export class AppUpdateService {
       void this.loadReleaseNotes(version);
     });
 
-    this.updater.on("error", (error) => {
-      this.handleUpdaterError(error);
-    });
+    // For a failed check or download the updater also rejects its promise, and the caller of that promise
+    // handles the failure. An install has no promise, so only this event reports that it failed.
+    this.updater.on("error", (error) => this.failInstall(error));
   }
 
-  private handleUpdaterError(error: unknown): void {
-    if (this.installInFlight) {
-      reportUpdateFailure("install", error, "error");
-      this.installInFlight = false;
-      this.setState(reduceAppUpdateStateOnInstallFailure(this.state, getUpdateErrorMessage("install", error)));
+  private failInstall(error: unknown): void {
+    if (!this.installInFlight) {
       return;
     }
 
-    if (this.downloadInFlight || this.state.status === "downloading") {
-      reportUpdateFailure("download", error);
-      this.setState(reduceAppUpdateStateOnDownloadFailure(this.state, getUpdateErrorMessage("download", error)));
-      return;
-    }
-
-    const context: AppUpdateErrorContext = "check";
-    reportUpdateFailure("check", error);
-    this.setState({
-      ...this.state,
-      status: "error",
-      message: getUpdateErrorMessage("check", error),
-      checkedAt: this.now(),
-      downloadPercent: null,
-      errorContext: context,
-      canRetry: true
-    });
+    this.installInFlight = false;
+    reportUpdateFailure("install", error, "error");
+    this.setState(reduceAppUpdateStateOnInstallFailure(this.state, getUpdateErrorMessage("install", error)));
   }
 
   private startPollers(): void {
@@ -467,6 +443,7 @@ export class AppUpdateService {
   }
 
   private setState(nextState: AppUpdateState): void {
+    if (nextState === this.state) return;
     this.state = nextState;
     this.emitState();
   }

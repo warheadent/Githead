@@ -525,7 +525,8 @@ ipcMain.handle(IPC_CHANNELS.getRepoSummary, (event, request: RepoSummaryReadRequ
   handleRead(event, request, async (signal) =>
     processRunner.runWithSignal(signal, async () => {
       await assertTrustedRepo(request.repoPath);
-      return (await vcsRouter.serviceForRepo(request.repoPath)).getRepoSummary(request.repoPath);
+      const service = await vcsRouter.serviceForRepo(request.repoPath);
+      return getRepoWatchService().trackStatusRead(request.repoPath, () => service.getRepoSummary(request.repoPath));
     })));
 
 ipcMain.handle(IPC_CHANNELS.getRepoIdentity, (event, request: RepoSectionRequest) =>
@@ -534,7 +535,8 @@ ipcMain.handle(IPC_CHANNELS.getRepoIdentity, (event, request: RepoSectionRequest
 ipcMain.handle(IPC_CHANNELS.getRepoStatus, (event, request: RepoSectionRequest) =>
   handleRead(event, request, (signal) => processRunner.runWithSignal(signal, async () => {
     await assertTrustedRepo(request.repoPath);
-    return (await vcsRouter.serviceForRepo(request.repoPath)).getRepoStatus(request);
+    const service = await vcsRouter.serviceForRepo(request.repoPath);
+    return getRepoWatchService().trackStatusRead(request.repoPath, () => service.getRepoStatus(request));
   })));
 ipcMain.handle(IPC_CHANNELS.getRepoMetadata, (event, request: RepoSectionRequest) =>
   handleRead(event, request, (signal) => processRunner.runWithSignal(signal, async () => {
@@ -724,7 +726,7 @@ function handleGitHubMutation<TRequest extends GitHubRepositoryRequest, TResult>
   operation: (signal: AbortSignal) => Promise<GitHubOperationResult<TResult>>
 ): Promise<GitHubOperationResult<TResult>> {
   return runExclusiveRepositoryOperation(
-    repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS),
+    { ...repositoryOperationOptions(event, request.operationId, request.repoPath, NETWORK_OPERATION_TIMEOUT_MS), writesRepository: false },
     operation,
     () => createGitHubMutationFailure<TResult>(
       "unexpected",
@@ -765,8 +767,12 @@ ipcMain.handle(IPC_CHANNELS.pollGitHubDeviceFlow, async (event, request: GitHubD
   return result;
 });
 ipcMain.handle(IPC_CHANNELS.disconnectGitHub, async () => {
-  await getGitHubAuthService().disconnect();
-  getGitHubClient().resetAuthentication();
+  try {
+    await getGitHubAuthService().disconnect();
+  } finally {
+    // The account is signed out in memory even when its file could not be deleted.
+    getGitHubClient().resetAuthentication();
+  }
   return getGitHubClient().getConnectionStatus();
 });
 ipcMain.handle(IPC_CHANNELS.getGitHubWorkflowRuns, (event, request: GitHubWorkflowRunsRequest) =>
@@ -1038,7 +1044,8 @@ ipcMain.handle(IPC_CHANNELS.unstageHunk, async (event, request: CoordinatedReque
 ipcMain.handle(IPC_CHANNELS.commitChanges, async (event, request: CoordinatedRequest<GitCommitRequest>) => {
   return runTrustedExclusiveGitOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).commitChanges(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    // A commit can exist although it was cancelled in a late hook. The result says so.
+    repositoryOperationOptions(event, request.operationId, request.repoPath, LOCAL_OPERATION_TIMEOUT_MS, true)
   );
 });
 
@@ -1561,7 +1568,7 @@ ipcMain.handle(IPC_CHANNELS.generateCommitMessage, async (event, request: Coordi
   return runTrustedExclusiveGitOperation(
     (signal) => withGenerationWarnings(event, request.repoPath, "Generating commit message", (onWarning) =>
       getCommitMessageService().generateCommitMessage(request, signal, onWarning)),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    { ...repositoryOperationOptions(event, request.operationId, request.repoPath), writesRepository: false }
   );
 });
 
@@ -1600,14 +1607,14 @@ ipcMain.handle(IPC_CHANNELS.removeRemote, async (event, request: CoordinatedRequ
 ipcMain.handle(IPC_CHANNELS.generatePrTitle, async (event, request: CoordinatedRequest<GeneratePrTitleRequest>) => {
   return runTrustedExclusiveGitOperation(
     (signal) => getPrDescriptionService().generatePrTitle(request, signal),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    { ...repositoryOperationOptions(event, request.operationId, request.repoPath), writesRepository: false }
   );
 });
 
 ipcMain.handle(IPC_CHANNELS.generatePrDescription, async (event, request: CoordinatedRequest<GeneratePrDescriptionRequest>) => {
   return runTrustedExclusiveGitOperation(
     (signal) => getPrDescriptionService().generatePrDescription(request, signal),
-    repositoryOperationOptions(event, request.operationId, request.repoPath)
+    { ...repositoryOperationOptions(event, request.operationId, request.repoPath), writesRepository: false }
   );
 });
 
@@ -1789,7 +1796,7 @@ ipcMain.handle(IPC_CHANNELS.generateCommitPlan, async (event, request: Coordinat
       return withGenerationWarnings(event, request.repoPath, "Generating commit plan", (onWarning) =>
         getCommitPlanService().generateCommitPlan(request, signal, onWarning));
     },
-    repositoryOperationOptions(event, request.operationId, request.repoPath),
+    { ...repositoryOperationOptions(event, request.operationId, request.repoPath), writesRepository: false },
     (failure) => createCommitPlanFailure(request.repoPath, failure.stderr),
     () => createCommitPlanFailure(request.repoPath, "Another operation is already running for this repository.")
   );
@@ -1815,7 +1822,7 @@ ipcMain.handle(IPC_CHANNELS.getPullRecovery, async (_event, repoPath: string) =>
 ipcMain.handle(IPC_CHANNELS.resolvePullRecovery, async (event, request: CoordinatedRequest<GitPullRecoveryRequest>) => {
   return runTrustedExclusiveRepositoryOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).resolvePullRecovery(request),
-    repositoryOperationOptions(event, request.operationId, request.repoPath),
+    repositoryOperationOptions(event, request.operationId, request.repoPath, LOCAL_OPERATION_TIMEOUT_MS, true),
     (failure) => ({ ...failure, outcome: "failed" as const, recovery: null, recoveryRef: null }),
     () => ({
       repoPath: request.repoPath,

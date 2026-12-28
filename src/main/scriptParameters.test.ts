@@ -25,6 +25,28 @@ async function createRepo(): Promise<string> {
 }
 
 describe("parsePowerShellParameters", () => {
+  it.each([
+    ["an expandable", '@"\nit is 5" wide)\n  "@ is still text\n"@'],
+    ["a literal", "@'\nit's # not a comment)\n  '@ is still text\n'@"],
+    ["a Windows", '@" \t\r\nit is 5" wide\r\n"@'],
+    ["an empty", '@"\n"@']
+  ])("reads the inputs around %s here-string default", (_name, hereString) => {
+    const inputs = parsePowerShellParameters(`param(
+  [string]$Message = ${hereString}, # shown first
+  [int]$Count = 3
+)
+Write-Host "done"
+`);
+    expect(inputs).toEqual([
+      expect.objectContaining({ id: "Message", type: "string", default: null, description: "shown first" }),
+      expect.objectContaining({ id: "Count", type: "number", default: 3 })
+    ]);
+  });
+
+  it("does not read a param block inside a here-string", () => {
+    expect(parsePowerShellParameters('$template = @"\nsay "hi"\nparam([string]$Fake)\n"@\n')).toBeNull();
+  });
+
   it("reads types, ValidateSet choices, mandatory flags, defaults and help comments", () => {
     const inputs = parsePowerShellParameters(`<#
 .SYNOPSIS

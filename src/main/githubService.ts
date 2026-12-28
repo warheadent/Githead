@@ -56,6 +56,7 @@ import { detectImageMime, IMAGE_PREVIEW_LIMIT } from "./imageDiff";
 import { mapWithConcurrency } from "./asyncMap";
 import { GitHubHistoryInsightsCache, HISTORY_INSIGHTS_VOLATILE_TTL_MS } from "./githubHistoryInsightsCache";
 import { GitHubBranchPullRequestsCache } from "./githubBranchPullRequestsCache";
+import { GitHubOpenCountsCache, OPEN_COUNT_MAX_AGE_MS } from "./githubOpenCountsCache";
 import { buildWorkflowAnalytics, workflowAnalyticsWindow } from "./githubWorkflowAnalytics";
 
 const WORKFLOW_RUN_LIMIT = 30;
@@ -68,7 +69,6 @@ const DETAIL_PAGE_SIZE = 100;
 /** Merge readiness needs every check and review. Caps each list at 1,000 entries; a longer list is not ready. */
 const DETAIL_MAX_PAGES = 10;
 const DETAIL_MAX_CONCURRENT_PAGES = 3;
-const OBSERVED_COUNT_MAX_AGE_MS = 30_000;
 const HISTORY_INSIGHTS_BATCH_SIZE = 20;
 /**
  * GitHub asks integrations to limit concurrent requests to avoid secondary rate limits; a few
@@ -206,7 +206,7 @@ interface GitHubGraphQlResponse {
 const PREVIEW_BODY_MAX_LENGTH = 20_000;
 
 export class GitHubService {
-  private readonly observedOpenCounts = new Map<string, Partial<Record<GitHubOpenKind, ObservedOpenCount>>>();
+  private readonly openCountsCache: GitHubOpenCountsCache;
   private readonly historyInsightsCache: GitHubHistoryInsightsCache;
   private readonly branchPullRequestsCache: GitHubBranchPullRequestsCache;
   /** History insight reads still running; a read started before a push may cache pre-push "unknown" results. */
@@ -217,6 +217,7 @@ export class GitHubService {
     private readonly client: GitHubApiClient,
     private readonly now: () => number = Date.now
   ) {
+    this.openCountsCache = new GitHubOpenCountsCache(() => client.cacheGeneration(), now);
     this.historyInsightsCache = new GitHubHistoryInsightsCache(() => client.cacheGeneration(), now);
     this.branchPullRequestsCache = new GitHubBranchPullRequestsCache(() => client.cacheGeneration(), now);
   }
@@ -491,12 +492,13 @@ export class GitHubService {
 
   private async getOpenCountsData(request: GitHubRepositoryRequest, signal?: AbortSignal): Promise<GitHubOpenCounts> {
     const repository = await this.getRepository(request.repoPath);
-    const observed = this.observedOpenCounts.get(normalizeRepository(repository));
-    const issues = this.isFresh(observed?.issues)
-      ? Effect.succeed(observed.issues.value)
+    const observedIssues = this.openCountsCache.get(normalizeRepository(repository), "issues");
+    const observedPullRequests = this.openCountsCache.get(normalizeRepository(repository), "pullRequests");
+    const issues = observedIssues !== undefined
+      ? Effect.succeed(observedIssues)
       : this.getSearchCountEffect(repository, `repo:${repository.fullName} is:open is:issue`, signal);
-    const pullRequests = this.isFresh(observed?.pullRequests)
-      ? Effect.succeed(observed.pullRequests.value)
+    const pullRequests = observedPullRequests !== undefined
+      ? Effect.succeed(observedPullRequests)
       : this.getSearchCountEffect(repository, `repo:${repository.fullName} is:open is:pr`, signal);
     const [resolvedIssues, resolvedPullRequests] = await runEffect(Effect.all([
       issues,
@@ -537,6 +539,7 @@ export class GitHubService {
     const page = resolvePage(request.page);
     const repository = await this.getRepository(request.repoPath);
     const query = { sort: "updated" as const, direction: "desc" as const, ...request.query };
+    const openCount = this.openCountsCache.begin(normalizeRepository(repository), "issues");
     const { payload: response } = await this.client.requestJson<GitHubApiSearchResponse>(
       repository,
       buildIssueSearchPath(repository, query, page),
@@ -562,7 +565,7 @@ export class GitHubService {
         }
       ];
     });
-    if (page === 1 && !hasIssueSearchFilters(query) && Number.isFinite(response.total_count)) this.observeCount(repository, "issues", Number(response.total_count));
+    if (page === 1 && !hasIssueSearchFilters(query) && Number.isFinite(response.total_count)) this.openCountsCache.set(openCount, Number(response.total_count));
     return { items: issues, page, nextPage: page * ISSUE_LIMIT < Number(response.total_count ?? 0) ? page + 1 : null, totalCount: Number.isFinite(response.total_count) ? Number(response.total_count) : null };
   }
 
@@ -598,6 +601,7 @@ export class GitHubService {
     const repository = await this.getRepository(request.repoPath);
     const query = { sort: "updated" as const, direction: "desc" as const, ...request.query };
     const search = hasPullRequestSearchFilters(query);
+    const openCount = this.openCountsCache.begin(normalizeRepository(repository), "pullRequests");
     const { payload: response, headers } = await this.client.requestJson<GitHubApiPullRequestsResponse | GitHubApiSearchResponse>(
       repository,
       search ? buildPullRequestSearchPath(repository, query, page) : `/repos/${encodePath(repository.owner)}/${encodePath(repository.name)}/pulls?state=open&sort=updated&direction=desc&per_page=${PULL_REQUEST_LIMIT}&page=${page}`,
@@ -630,7 +634,7 @@ export class GitHubService {
         }
       ];
     });
-    if (!search && page === 1 && rawItems.length < PULL_REQUEST_LIMIT) this.observeCount(repository, "pullRequests", pullRequests.length);
+    if (!search && page === 1 && rawItems.length < PULL_REQUEST_LIMIT) this.openCountsCache.set(openCount, pullRequests.length);
     const totalCount = search && Number.isFinite((response as GitHubApiSearchResponse).total_count) ? Number((response as GitHubApiSearchResponse).total_count) : null;
     return { items: pullRequests, page, nextPage: search ? (page * PULL_REQUEST_LIMIT < (totalCount ?? 0) ? page + 1 : null) : getNextPage(headers, page, rawItems.length, PULL_REQUEST_LIMIT), totalCount };
   }
@@ -899,7 +903,7 @@ export class GitHubService {
     if (!response || typeof response.merged !== "boolean") throw new GitHubMutationResponseError("GitHub returned an unexpected response while merging the pull request.");
     if (!response.merged) throw new Error(normalizeText(stringValue(response.message), "GitHub did not merge the pull request."));
     this.invalidateRepository(repository);
-    this.clearObservedCount(repository, "pullRequests");
+    this.openCountsCache.invalidate(normalizeRepository(repository), "pullRequests");
     return {
       number,
       url: `${repository.webUrl}/pull/${number}`,
@@ -1041,7 +1045,7 @@ export class GitHubService {
     }
 
     this.invalidateRepository(repository);
-    this.clearObservedCount(repository, "pullRequests");
+    this.openCountsCache.invalidate(normalizeRepository(repository), "pullRequests");
     return {
       number: Number(response.number),
       url: normalizeText(typeof response.html_url === "string" ? response.html_url : null, repository.webUrl),
@@ -1077,7 +1081,7 @@ export class GitHubService {
     }
 
     this.invalidateRepository(repository);
-    this.clearObservedCount(repository, "issues");
+    this.openCountsCache.invalidate(normalizeRepository(repository), "issues");
     return {
       number: Number(response.number),
       url: normalizeText(typeof response.html_url === "string" ? response.html_url : null, `${repository.webUrl}/issues/${Number(response.number)}`),
@@ -1098,7 +1102,7 @@ export class GitHubService {
     const { payload: response } = await this.client.requestJson<GitHubApiSearchResponse>(
       repository,
       `/search/issues?q=${encodeURIComponent(query)}&per_page=1`,
-      { cache: { mode: "conditional", maxAgeMs: OBSERVED_COUNT_MAX_AGE_MS }, ...(signal ? { signal } : {}) }
+      { cache: { mode: "conditional", maxAgeMs: OPEN_COUNT_MAX_AGE_MS }, ...(signal ? { signal } : {}) }
     );
 
     return Number.isFinite(response.total_count) ? Number(response.total_count) : 0;
@@ -1110,29 +1114,7 @@ export class GitHubService {
     this.historyInsightsCache.invalidateRepository(normalizeRepository(repository));
     this.branchPullRequestsCache.invalidateRepository(normalizeRepository(repository));
   }
-
-  private observeCount(repository: GitHubRepository, kind: GitHubOpenKind, value: number): void {
-    const key = normalizeRepository(repository);
-    const counts = this.observedOpenCounts.get(key) ?? {};
-    counts[kind] = { value, observedAt: this.now() };
-    this.observedOpenCounts.set(key, counts);
-  }
-
-  private clearObservedCount(repository: GitHubRepository, kind: GitHubOpenKind): void {
-    const key = normalizeRepository(repository);
-    const counts = this.observedOpenCounts.get(key);
-    if (!counts) return;
-    delete counts[kind];
-    if (!counts.issues && !counts.pullRequests) this.observedOpenCounts.delete(key);
-  }
-
-  private isFresh(observed: ObservedOpenCount | undefined): observed is ObservedOpenCount {
-    return observed !== undefined && this.now() - observed.observedAt <= OBSERVED_COUNT_MAX_AGE_MS;
-  }
 }
-
-type GitHubOpenKind = "issues" | "pullRequests";
-interface ObservedOpenCount { value: number; observedAt: number }
 
 /**
  * Runs a push and, when it succeeds, drops cached unknown History commits before the result reaches

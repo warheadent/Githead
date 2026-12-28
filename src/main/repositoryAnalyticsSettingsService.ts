@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_ANALYTICS_EXCLUDED_PATHS, normalizeExcludedPaths } from "../shared/analyticsPathFilter";
 import type { RepositoryAnalyticsSettings } from "../shared/types";
+import { writeJsonFile } from "./jsonSettingsFile";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRepositoryAnalyticsSettings {
@@ -52,10 +53,7 @@ export class RepositoryAnalyticsSettingsService {
 
   private async writeSettings(repositories: RepositoryAnalyticsSettings[]): Promise<void> {
     const stored: StoredRepositoryAnalyticsSettings = { version: 1, repositories };
-    await fs.mkdir(path.dirname(this.settingsPath), { recursive: true });
-    const temporary = `${this.settingsPath}.${process.pid}.tmp`;
-    await fs.writeFile(temporary, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
-    await fs.rename(temporary, this.settingsPath);
+    await writeJsonFile(this.settingsPath, stored);
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {

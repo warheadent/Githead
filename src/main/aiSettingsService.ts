@@ -25,6 +25,7 @@ import {
   type SourceControlWritingStyleMode
 } from "../shared/types";
 import { runEffect, tryPromise } from "../shared/effectRuntime";
+import { FileOperationQueue, writeJsonFile } from "./jsonSettingsFile";
 
 const LEGACY_DEFAULT_OPENROUTER_MODEL = "openai/gpt-5.4-nano";
 const LEGACY_DEFAULT_CODEX_CLI_MODEL = "gpt-5.4-mini";
@@ -105,6 +106,7 @@ const unavailableCliStatus: Record<AiCliProvider, AiCliProviderStatus> = {
 
 export class AiSettingsService {
   private readonly settingsPath: string;
+  private readonly saves = new FileOperationQueue();
 
   constructor(
     userDataPath: string,
@@ -201,8 +203,7 @@ export class AiSettingsService {
         : sanitizeWritingStyle(request.sourceControlWritingStyle)
     };
 
-    await fs.mkdir(path.dirname(settingsPath), { recursive: true });
-    await writeJsonFile(settingsPath, stored);
+    await writeJsonFile(settingsPath, stored, { followSymlink: false });
     return this.getRepositorySettings(repoPath);
   }
 
@@ -246,6 +247,12 @@ export class AiSettingsService {
   }
 
   async saveSettings(request: AiSettingsSaveRequest): Promise<AiSettings> {
+    // A save keeps the stored values that the request leaves out, so an overlapping save must wait.
+    await this.saves.run(() => this.writeSettings(request));
+    return this.getSettings();
+  }
+
+  private async writeSettings(request: AiSettingsSaveRequest): Promise<void> {
     const selectedProvider = sanitizeProvider(request.selectedProvider);
     if (!selectedProvider) {
       throw new Error("Choose an AI provider.");
@@ -331,12 +338,7 @@ export class AiSettingsService {
       ...(Object.keys(encryptedApiKeys).length > 0 ? { encryptedApiKeys } : {})
     };
 
-    await fs.mkdir(path.dirname(this.settingsPath), {
-      recursive: true
-    });
-    await fs.writeFile(this.settingsPath, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
-
-    return this.getSettings();
+    await writeJsonFile(this.settingsPath, stored);
   }
 
   async getApiKey(provider: AiApiKeyProvider): Promise<string | null> {
@@ -479,17 +481,6 @@ function resolveStoredWritingStyle(
 
 function getRepositorySettingsPath(repoPath: string): string {
   return path.join(path.resolve(repoPath), REPOSITORY_SETTINGS_PATH);
-}
-
-async function writeJsonFile(filePath: string, value: unknown): Promise<void> {
-  const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await fs.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-    await fs.rename(temporaryPath, filePath);
-  } catch (error) {
-    await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
 }
 
 function createProviderSettings(

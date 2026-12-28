@@ -9,6 +9,7 @@ import {
   isValidAutoFetchInterval,
   normalizeAutoFetchIntervalForSave
 } from "./autoFetchSettings";
+import { writeJsonFile } from "./jsonSettingsFile";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRepositorySyncSettings {
@@ -70,8 +71,7 @@ export class RepositorySyncSettingsService {
 
   private async writeSettings(repositories: RepositorySyncSettings[]): Promise<void> {
     const stored: StoredRepositorySyncSettings = { version: 1, repositories };
-    await fs.mkdir(path.dirname(this.settingsPath), { recursive: true });
-    await fs.writeFile(this.settingsPath, `${JSON.stringify(stored, null, 2)}\n`, "utf8");
+    await writeJsonFile(this.settingsPath, stored);
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {

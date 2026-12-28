@@ -180,6 +180,38 @@ describe("AiReasoningCapabilityService", () => {
     expect(runner.run).toHaveBeenCalledTimes(1);
   });
 
+  it("stops waiting for Codex as soon as it rejects the connection", async () => {
+    vi.useFakeTimers();
+    try {
+      const runner: ProcessRunner = {
+        run: vi.fn(async (_command, _args, options) => {
+          options?.onInputReady?.({
+            write: (data: string | Buffer) => {
+              const request = JSON.parse(data.toString()) as { id?: number };
+              options.onOutput?.({ stream: "stdout", text: `${JSON.stringify({ id: request.id, error: { code: -32600, message: "Unsupported client" } })}\n` });
+              return true;
+            },
+            end: () => undefined
+          });
+          // Like the real process: it keeps running until it is stopped or times out.
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, options?.timeoutMs);
+            options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { exitCode: -1, stdout: "", stderr: "" };
+        })
+      };
+      const service = new AiReasoningCapabilityService(createSettingsService(), vi.fn<typeof fetch>(), runner);
+      const settled = vi.fn();
+      void service.getCapabilities({ provider: "codex-cli", model: "gpt-live" }).then(settled);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledWith({ status: "unknown", supportedEfforts: expect.any(Array) });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not probe Claude CLI for a model with exact static capabilities", async () => {
     const runner: ProcessRunner = {
       run: vi.fn(async () => ({

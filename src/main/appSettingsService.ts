@@ -6,6 +6,7 @@ import {
   normalizeAutoFetchIntervalForSave,
   parseStoredAutoFetchInterval
 } from "./autoFetchSettings";
+import { writeJsonFile } from "./jsonSettingsFile";
 
 export { DEFAULT_AUTO_FETCH_INTERVAL_MINUTES } from "./autoFetchSettings";
 
@@ -139,10 +140,7 @@ export class AppSettingsService {
       ? existing.privacy
       : normalizePrivacySettingsForSave(request.privacy);
 
-    await fs.mkdir(path.dirname(this.settingsPath), {
-      recursive: true
-    });
-    await fs.writeFile(this.settingsPath, `${JSON.stringify({
+    await writeJsonFile(this.settingsPath, {
       settingsVersion: APP_SETTINGS_VERSION,
       autoFetchIntervalMinutes,
       visualEffects,
@@ -157,7 +155,7 @@ export class AppSettingsService {
       gitBehaviors,
       privacy,
       ...((cloneParentPath ?? existing.cloneParentPath) ? { cloneParentPath: cloneParentPath ?? existing.cloneParentPath } : {})
-    } satisfies AppSettingsFile, null, 2)}\n`, "utf8");
+    } satisfies AppSettingsFile);
 
     return this.getSettings();
   }
