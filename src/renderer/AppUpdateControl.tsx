@@ -150,16 +150,22 @@ function AppUpdateReleaseNotes({ state }: { state: AppUpdateState }): ReactNode 
         <LoadingState label="Loading release notes" className="min-h-10 p-2" />
       ) : releaseNotes.error ? (
         <p className="app-update-release-notes-error" role="status" aria-live="polite">{releaseNotes.error}</p>
-      ) : releaseNotes.body ? (
-        <div className="app-update-release-notes-body selectable-text">
-          <OptionalFeatureBoundary name="release notes">
-            <BasicMarkdown externalLinks>{releaseNotes.body}</BasicMarkdown>
-          </OptionalFeatureBoundary>
-        </div>
       ) : (
-        <p className="app-update-release-notes-status">No release notes published for this version.</p>
+        <ReleaseNotesBody body={releaseNotes.body} />
       )}
     </>
+  );
+}
+
+export function ReleaseNotesBody({ body }: { body: string | null }): ReactNode {
+  return body ? (
+    <div className="app-update-release-notes-body selectable-text">
+      <OptionalFeatureBoundary name="release notes">
+        <BasicMarkdown externalLinks>{body}</BasicMarkdown>
+      </OptionalFeatureBoundary>
+    </div>
+  ) : (
+    <p className="app-update-release-notes-status">No release notes published for this version.</p>
   );
 }
 

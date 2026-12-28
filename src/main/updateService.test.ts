@@ -435,6 +435,55 @@ describe("AppUpdateService", () => {
     });
   });
 
+  it("pages through published Githead releases independently of automatic updates", async () => {
+    const published_at = "2026-05-31T10:00:00Z";
+    const releaseNotesFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ link: '<https://api.github.com/repositories/1/releases?page=3>; rel="next"' }),
+      json: async () => [
+        { tag_name: "v0.1.1", published_at, body: "## Highlights" },
+        { tag_name: "v0.1.0", published_at, body: "" },
+        { tag_name: "v0.2.0", published_at, draft: true },
+        { tag_name: "v0.2.0-beta", published_at, prerelease: true },
+        { tag_name: "v0.0.1", published_at: "invalid" },
+        null
+      ]
+    }));
+    const service = new AppUpdateService({
+      runtime: { getVersion: () => "0.1.0", isPackaged: false },
+      getWindows: () => [],
+      resourcesPath: os.tmpdir(),
+      releaseNotesFetch
+    });
+    const before = await service.configure();
+    await expect(service.getReleaseHistory(0)).rejects.toThrow("Invalid release history page");
+    expect(releaseNotesFetch).not.toHaveBeenCalled();
+    await expect(service.getReleaseHistory(2)).resolves.toEqual({
+      releases: [
+        { version: "0.1.1", publishedAt: published_at, body: "## Highlights", url: "https://github.com/warheadent/Githead/releases/tag/v0.1.1" },
+        { version: "0.1.0", publishedAt: published_at, body: null, url: "https://github.com/warheadent/Githead/releases/tag/v0.1.0" }
+      ],
+      hasMore: true
+    });
+    expect(releaseNotesFetch).toHaveBeenCalledWith("https://api.github.com/repos/warheadent/Githead/releases?per_page=10&page=2", expect.anything());
+    expect(service.getState()).toEqual(before);
+  });
+
+  it("distinguishes empty release history from a failed request", async () => {
+    const releaseNotesFetch = vi.fn<NonNullable<AppUpdateServiceOptions["releaseNotesFetch"]>>()
+      .mockImplementationOnce(createReleaseNotesFetch({}, 403))
+      .mockImplementationOnce(createReleaseNotesFetch({}))
+      .mockImplementationOnce(createReleaseNotesFetch([]));
+    await withTempDir(async (dir) => {
+      const { service } = await createServiceFixture(dir, { releaseNotesFetch });
+      await expect(service.getReleaseHistory(1)).rejects.toThrow("403");
+      await expect(service.getReleaseHistory(1)).rejects.toThrow("Invalid release history response");
+      await expect(service.getReleaseHistory(1)).resolves.toEqual({ releases: [], hasMore: false });
+      service.stop();
+    });
+  });
+
   it("loads GitHub release notes when an update is found", async () => {
     await withTempDir(async (dir) => {
       const releaseNotesFetch = createReleaseNotesFetch({

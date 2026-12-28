@@ -60,6 +60,7 @@ import { CODE_FONT_OPTIONS, UI_FONT_OPTIONS, type FontOption } from "./fonts";
 import { getAiProviderLabel, getCliStatusMessage, isCliProvider } from "../shared/aiProvider";
 import { GitIdentityFields } from "./GitIdentityFields";
 import { AiGenerationSettingsFields } from "./AiGenerationSettingsFields";
+import { ReleaseHistory } from "./ReleaseHistory";
 import { SettingsCard, SettingsCategoryLayout, SettingsDialogFrame, SettingsPanel } from "./SettingsCategoryLayout";
 import { MotionCollapse } from "./motion";
 export { GitIdentityFields } from "./GitIdentityFields";
@@ -465,6 +466,7 @@ export function SettingsDialog({
                       <dd className="selectable-text tabular-nums"><time dateTime={__APP_BUILD_DATE__}>{formatSettingsTimestamp(__APP_BUILD_DATE__)}</time></dd>
                     </div>
                   </dl>
+                  <ReleaseHistory />
                 </SettingsPanel>
             </SettingsCategoryLayout>
       </SettingsDialogFrame>

@@ -464,6 +464,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.inspectConfiguredActionScript, request) as ReturnType<GitheadApi["inspectConfiguredActionScript"]>,
   getUpdateState: () =>
     ipcRenderer.invoke(IPC_CHANNELS.getUpdateState) as ReturnType<GitheadApi["getUpdateState"]>,
+  getReleaseHistory: (page: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getReleaseHistory, page) as ReturnType<GitheadApi["getReleaseHistory"]>,
   checkForUpdates: () =>
     ipcRenderer.invoke(IPC_CHANNELS.checkForUpdates) as ReturnType<GitheadApi["checkForUpdates"]>,
   downloadUpdate: () =>

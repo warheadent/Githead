@@ -2744,6 +2744,18 @@ export type AppUpdateStatus =
 
 export type AppUpdateErrorContext = "check" | "download" | "install" | null;
 
+export interface AppRelease {
+  version: string;
+  publishedAt: string;
+  body: string | null;
+  url: string;
+}
+
+export interface AppReleaseHistoryPage {
+  releases: AppRelease[];
+  hasMore: boolean;
+}
+
 export interface AppUpdateReleaseNotes {
   version: string;
   url: string | null;
@@ -3052,6 +3064,7 @@ export interface GitheadApi {
   saveConfiguredActions(request: CoordinatedRequest<GitConfiguredActionSaveRequest>): Promise<GitOperationResult>;
   inspectConfiguredActionScript(request: GitConfiguredActionScriptInspectRequest): Promise<GitScriptActionResolution>;
   getUpdateState(): Promise<AppUpdateState>;
+  getReleaseHistory(page: number): Promise<AppReleaseHistoryPage>;
   checkForUpdates(): Promise<AppUpdateCheckResult>;
   downloadUpdate(): Promise<AppUpdateActionResult>;
   installUpdate(): Promise<AppUpdateActionResult>;
