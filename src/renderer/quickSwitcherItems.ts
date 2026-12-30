@@ -10,6 +10,7 @@ import type {
   VcsKind
 } from "../shared/types";
 import { getRepositoryWebUrl } from "../shared/remoteWebUrl";
+import { isWorktreeMissing } from "../shared/worktree";
 import type { ActivityLogAttention } from "./activityLogStore";
 import { getAppUpdateButtonLabel, resolveAppUpdateAction, type AppUpdateAction } from "./AppUpdateControl";
 import {
@@ -216,6 +217,8 @@ export interface RepositoryItemsInput {
 
 export interface BranchSectionInput {
   repoPath: string;
+  /** Tells which worktrees lost their folder. */
+  repositoryGroups?: readonly RepositoryGroup[];
   summary: RepoSummary | null;
   /** True while an operation runs. An unfinished merge or rebase comes from summary.operationState. */
   running: boolean;
@@ -337,7 +340,7 @@ export function buildRepositoryItems({
       });
     } else {
       const navigationWorktree = group?.worktrees.find((worktree) => isSamePath(worktree.path, group.lastUsedPath));
-      const navigationUnavailable = Boolean(navigationWorktree?.isBare || navigationWorktree?.prunable);
+      const navigationUnavailable = Boolean(navigationWorktree && (navigationWorktree.isBare || isWorktreeMissing(navigationWorktree)));
       const current = Boolean(repoPath) && isSamePath(base.path, repoPath);
       const syncDescription = formatRepoSyncStatusDescription(syncStatus);
       items.push({
@@ -544,7 +547,7 @@ function buildWorktreeItem(
   const syncStatus = repoSyncStatuses[getRepoPathKey(worktree.path)] ?? null;
   const syncDescription = formatRepoSyncStatusDescription(syncStatus);
   const title = worktree.branch ?? (worktree.isDetached ? "Detached HEAD" : repositoryName(worktree.path));
-  const unavailableReason = worktree.prunable
+  const unavailableReason = isWorktreeMissing(worktree)
     ? worktree.prunableReason || "The worktree folder is missing."
     : worktree.isBare
       ? "A bare worktree cannot be opened."
@@ -554,7 +557,7 @@ function buildWorktreeItem(
     current ? "current" : "",
     worktree.isMain ? "main" : "",
     worktree.locked ? "locked" : "",
-    worktree.prunable ? "missing" : ""
+    isWorktreeMissing(worktree) ? "missing" : ""
   ].filter(Boolean);
   const label = `Switch to worktree ${title} at ${worktree.path}`;
   return {
@@ -582,7 +585,7 @@ export interface BranchSectionItems {
 }
 
 /** Builds the branch rows, the branch actions and the remote rows of the Branches content. */
-export function buildBranchSectionItems({ repoPath, summary, running }: BranchSectionInput): BranchSectionItems {
+export function buildBranchSectionItems({ repoPath, repositoryGroups = [], summary, running }: BranchSectionInput): BranchSectionItems {
   const result: BranchSectionItems = { "branches-local": [], "branches-remote": [], "branch-actions": [], remotes: [] };
   if (!summary) {
     return result;
@@ -601,7 +604,10 @@ export function buildBranchSectionItems({ repoPath, summary, running }: BranchSe
     repoPath,
     currentBranch: summary.branch,
     branches: summary.branches,
-    remoteBranches: summary.remoteBranches
+    remoteBranches: summary.remoteBranches,
+    missingWorktreeKeys: new Set(repositoryGroups.flatMap((group) => group.worktrees)
+      .filter(isWorktreeMissing)
+      .map((worktree) => getRepoPathKey(worktree.path)))
   })) {
     const detail = item.kind === "local" && !item.current && !item.worktreePath
       ? compactUpstreamDetail(item.branch.name, item.branch.upstream, knownRemotes)

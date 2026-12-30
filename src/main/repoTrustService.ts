@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { writeJsonFile } from "./jsonSettingsFile";
+import { findMainWorktreePath } from "./mainWorktree";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRepoTrust {
@@ -27,13 +28,20 @@ export class RepoTrustService {
     this.trustPath = path.join(userDataPath, "repo-trust.json");
   }
 
+  /**
+   * A linked worktree is also trusted when its main checkout is: both run the same hooks and local Git configuration,
+   * and the main checkout can switch to any branch the worktree has. Trusting a worktree covers only that worktree.
+   */
   async isTrusted(repoPath: string): Promise<boolean> {
     const normalizedPath = normalizeRepoPath(repoPath);
     if (!normalizedPath) {
       return false;
     }
 
-    return (await this.readTrustList()).keys.has(getRepoPathKey(normalizedPath));
+    const { keys } = await this.readTrustList();
+    if (keys.has(getRepoPathKey(normalizedPath))) return true;
+    const mainPath = await findMainWorktreePath(normalizedPath);
+    return mainPath !== null && keys.has(getRepoPathKey(mainPath));
   }
 
   async trustRepo(repoPath: string): Promise<boolean> {

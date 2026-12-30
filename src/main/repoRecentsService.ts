@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { GitWorktree, RepositoryGroup, RepositoryRecent } from "../shared/types";
+import { isWorktreeMissing } from "../shared/worktree";
 import { writeJsonFile } from "./jsonSettingsFile";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
@@ -197,7 +198,7 @@ function getFallbackPath(group: RepositoryGroup): string {
 }
 
 function isUsable(worktree: GitWorktree): boolean {
-  return !worktree.isBare && !worktree.prunable;
+  return !worktree.isBare && !isWorktreeMissing(worktree);
 }
 
 function areRecentsEqual(left: RepositoryRecent[], right: RepositoryRecent[]): boolean {

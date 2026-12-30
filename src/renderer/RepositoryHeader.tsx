@@ -10,6 +10,7 @@ import {
   CloudUpload,
   Ellipsis,
   FileCode2,
+  FolderGit2,
   GitBranch,
   List,
   Loader2,
@@ -41,7 +42,7 @@ import {
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 import { TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTarget, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type {
   AppUpdateState,
@@ -96,6 +97,8 @@ export interface RepositoryHeaderProps {
   repoPath: string;
   /** The repository alias, or its folder name when it has none. */
   displayName: string;
+  /** The open folder when it is a linked worktree of the named repository, or null. */
+  worktreePath?: string | null;
   /** The open repository's group. Null leaves the group out of the header. */
   repositoryGroup?: OpenRepositoryGroup | null;
   /** Runs when the repository switcher's group menu opens, for example to refresh sync counts. */
@@ -159,6 +162,7 @@ export interface RepositoryHeaderProps {
 export const RepositoryHeader = memo(function RepositoryHeader({
   repoPath,
   displayName,
+  worktreePath = null,
   repositoryGroup = null,
   onOpenRepositoryGroup,
   onSelectGroupRepository,
@@ -211,6 +215,7 @@ export const RepositoryHeader = memo(function RepositoryHeader({
       <RepoSwitcher
         repoPath={repoPath}
         displayName={displayName}
+        worktreePath={worktreePath}
         group={repositoryGroup}
         buttonRef={repoSwitcherRef}
         renderMenuItems={renderRepositoryMenuItems}
@@ -383,6 +388,7 @@ function RepositoryGroupButton({ name, onOpen }: { name: string; onOpen: () => v
 function RepoSwitcher({
   repoPath,
   displayName,
+  worktreePath,
   group,
   buttonRef,
   renderMenuItems,
@@ -393,6 +399,7 @@ function RepoSwitcher({
 }: {
   repoPath: string;
   displayName: string;
+  worktreePath: string | null;
   group: OpenRepositoryGroup | null;
   buttonRef: Ref<HTMLButtonElement> | undefined;
   renderMenuItems: (() => ReactNode) | undefined;
@@ -407,11 +414,16 @@ function RepoSwitcher({
       type="button"
       variant="ghost"
       className="repo-switcher"
-      aria-label={`Switch repository: ${displayName}${group?.hasIncoming ? `, other repositories in ${group.name} have commits to pull` : ""}`}
+      aria-label={`Switch repository: ${displayName}${worktreePath ? `, worktree at ${worktreePath}` : ""}${group?.hasIncoming ? `, other repositories in ${group.name} have commits to pull` : ""}`}
       {...(group ? {} : { "aria-haspopup": "dialog" as const, onClick: onShowAll })}
     >
       <RepositoryTile />
       <span className="repo-switcher-name">{displayName}</span>
+      {worktreePath ? (
+        <TooltipTarget content={`Worktree at ${worktreePath}`}>
+          <span className="repo-switcher-worktree"><FolderGit2 aria-hidden="true" /><span className="repo-switcher-worktree-label">worktree</span></span>
+        </TooltipTarget>
+      ) : null}
       {group?.hasIncoming ? <span className="repo-group-dot" aria-hidden="true" /> : null}
       <ChevronDown className="repo-switcher-chevron" />
     </Button>

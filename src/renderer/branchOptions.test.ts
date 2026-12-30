@@ -12,6 +12,7 @@ import {
   getUpstreamDisabledReason,
   resolveBranchChoice
 } from "./branchOptions";
+import { getRepoPathKey } from "./repositorySnapshotCache";
 
 const repoPath = "D:\\Githead";
 const linkedWorktree = "D:\\Githead-feature";
@@ -71,13 +72,28 @@ describe("buildBranchItems", () => {
     });
     const occupied = items.find((item) => item.label === "feature/worktrees")!;
 
-    expect(occupied.detail).toBe("Githead-feature");
+    expect(occupied.detail).toBe("Opens worktree Githead-feature");
     expect(occupied.icon).toBe("worktree");
     expect(resolveBranchChoice(occupied)).toEqual({
       kind: "open-worktree",
       branchName: "feature/worktrees",
       worktreePath: linkedWorktree
     });
+  });
+
+  it("offers to clear a deleted worktree that still reserves a branch", () => {
+    const [, occupied] = buildBranchItems({
+      repoPath,
+      currentBranch: "main",
+      branches: [
+        { name: "main", current: true, upstream: null, worktreePath: repoPath },
+        { name: "feature", current: false, upstream: null, worktreePath: linkedWorktree }
+      ],
+      remoteBranches: [],
+      missingWorktreeKeys: new Set([getRepoPathKey(linkedWorktree)])
+    });
+    expect(occupied?.detail).toBe("Missing worktree Githead-feature");
+    expect(resolveBranchChoice(occupied!)).toEqual({ kind: "remove-missing-worktree", branchName: "feature", worktreePath: linkedWorktree });
   });
 
   it("switches to a branch whose worktree path is the open repository", () => {

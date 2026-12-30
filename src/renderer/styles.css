@@ -860,6 +860,26 @@ textarea,
   white-space: nowrap;
 }
 
+/* Marks a linked worktree, in the style of the branch pill's "local" flag. */
+.repo-switcher-worktree {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+
+.repo-switcher-worktree svg {
+  width: 12px;
+  height: 12px;
+}
+
 .repo-switcher-chevron,
 .branch-pill-chevron,
 .repo-actions-button-chevron {
@@ -1450,6 +1470,11 @@ textarea,
 @container repository-header (max-width: 960px) {
   .repo-switcher-name {
     max-width: 120px;
+  }
+
+  /* The icon still marks a worktree. */
+  .repo-switcher-worktree-label {
+    display: none;
   }
 
   .branch-pill-name {

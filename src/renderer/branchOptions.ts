@@ -17,7 +17,7 @@ interface BranchItemFields {
   value: string;
   label: string;
   /**
-   * Secondary text. "current" for the checked-out branch, the upstream or the occupying worktree name for other local
+   * Secondary text. "current" for the checked-out branch, the upstream or what happens to the occupying worktree for other local
    * branches, and the remote name for remote branches. Local branches without an upstream have none.
    */
   detail?: string;
@@ -32,6 +32,8 @@ export interface LocalBranchItem extends BranchItemFields {
   branch: GitBranch;
   /** The worktree that has this branch checked out, when it is not the open repository. */
   worktreePath: string | null;
+  /** That worktree's folder was deleted, but Git still reserves the branch for it. */
+  worktreeMissing: boolean;
 }
 
 export interface RemoteBranchItem extends BranchItemFields {
@@ -47,19 +49,22 @@ export interface BranchItemsInput {
   currentBranch: string | null;
   branches: readonly GitBranch[];
   remoteBranches: readonly GitRemoteBranch[];
+  /** Keys (getRepoPathKey) of worktrees whose folder was deleted. */
+  missingWorktreeKeys?: ReadonlySet<string>;
 }
 
 /** What choosing a branch option does. */
 export type BranchChoice =
   | { kind: "switch"; branchName: string }
   | { kind: "open-worktree"; branchName: string; worktreePath: string }
+  | { kind: "remove-missing-worktree"; branchName: string; worktreePath: string }
   | { kind: "checkout-remote"; remoteBranch: GitRemoteBranch };
 
 /**
  * Builds the branch options: the checked-out branch first, then the other local branches, then the remote branches
  * that no local branch tracks yet.
  */
-export function buildBranchItems({ repoPath, currentBranch, branches, remoteBranches }: BranchItemsInput): BranchItem[] {
+export function buildBranchItems({ repoPath, currentBranch, branches, remoteBranches, missingWorktreeKeys }: BranchItemsInput): BranchItem[] {
   const activeBranch = branches.find((branch) => branch.current || branch.name === currentBranch) ?? null;
   const switchableBranches = branches.filter((branch) => !branch.current && branch.name !== currentBranch);
   const localUpstreams = new Set(branches.flatMap((branch) => branch.upstream ? [branch.upstream] : []));
@@ -76,13 +81,17 @@ export function buildBranchItems({ repoPath, currentBranch, branches, remoteBran
       icon: "branch",
       current: true,
       branch: activeBranch,
-      worktreePath: null
+      worktreePath: null,
+      worktreeMissing: false
     });
   }
 
   for (const branch of switchableBranches) {
     const worktreePath = getOccupyingWorktreePath(branch, repoPath);
-    const detail = worktreePath ? repositoryName(worktreePath) : branch.upstream;
+    const worktreeMissing = worktreePath !== null && Boolean(missingWorktreeKeys?.has(getRepoPathKey(worktreePath)));
+    const detail = worktreePath
+      ? `${worktreeMissing ? "Missing worktree" : "Opens worktree"} ${repositoryName(worktreePath)}`
+      : branch.upstream;
     items.push({
       kind: "local",
       value: `local:${branch.name}`,
@@ -92,7 +101,8 @@ export function buildBranchItems({ repoPath, currentBranch, branches, remoteBran
       icon: worktreePath ? "worktree" : "branch",
       current: false,
       branch,
-      worktreePath
+      worktreePath,
+      worktreeMissing
     });
   }
 
@@ -114,7 +124,7 @@ export function buildBranchItems({ repoPath, currentBranch, branches, remoteBran
 
 /**
  * Resolves a chosen branch option. A local branch checked out in another worktree opens that worktree instead of
- * switching. Returns null for the checked-out branch.
+ * switching, or offers to clear that worktree when its folder was deleted. Returns null for the checked-out branch.
  */
 export function resolveBranchChoice(item: BranchItem): BranchChoice | null {
   if (item.kind === "remote") {
@@ -126,7 +136,7 @@ export function resolveBranchChoice(item: BranchItem): BranchChoice | null {
   }
 
   return item.worktreePath
-    ? { kind: "open-worktree", branchName: item.branch.name, worktreePath: item.worktreePath }
+    ? { kind: item.worktreeMissing ? "remove-missing-worktree" : "open-worktree", branchName: item.branch.name, worktreePath: item.worktreePath }
     : { kind: "switch", branchName: item.branch.name };
 }
 

@@ -276,7 +276,7 @@ export function createGitheadMock(): GitheadApi {
     getRepoSummary: vi.fn().mockResolvedValue(createSummary()),
     getRepoIdentity: vi.fn(async (request) => {
       const summary = await progressiveSummary(request);
-      return { repoPath: summary.repoPath, generation: request.generation, kind: summary.kind, capabilities: summary.capabilities, isValid: summary.isValid, branch: summary.branch, currentTag: summary.currentTag ?? null, hasHead: summary.hasHead, safeDirectory: summary.safeDirectory, validationErrors: summary.validationErrors };
+      return { repoPath: summary.repoPath, ...(summary.mainWorktreePath ? { mainWorktreePath: summary.mainWorktreePath } : {}), generation: request.generation, kind: summary.kind, capabilities: summary.capabilities, isValid: summary.isValid, branch: summary.branch, currentTag: summary.currentTag ?? null, hasHead: summary.hasHead, safeDirectory: summary.safeDirectory, validationErrors: summary.validationErrors };
     }),
     getRepoStatus: vi.fn(async (request) => {
       const summary = await progressiveSummary(request);

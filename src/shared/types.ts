@@ -408,6 +408,8 @@ export interface GitWorktree {
   lockReason: string | null;
   prunable: boolean;
   prunableReason: string | null;
+  /** Set for a locked worktree whose folder does not exist. Git reports only unlocked ones as prunable. */
+  folderMissing?: boolean;
 }
 
 export interface GitWorktreeList {
@@ -669,6 +671,8 @@ export function capabilitiesForKind(kind: VcsKind): RepoCapabilities {
 
 export interface RepoSummary {
   repoPath: string;
+  /** The main checkout, set only when `repoPath` is a linked worktree of a repository that has one. */
+  mainWorktreePath?: string;
   kind: VcsKind;
   capabilities: RepoCapabilities;
   isValid: boolean;
@@ -1061,6 +1065,10 @@ export interface RepoSectionRequest extends RepositoryReadRequest {
 
 export interface RepoIdentitySection {
   repoPath: string;
+  /** The main checkout, set only when `repoPath` is a linked worktree of a repository that has one. */
+  mainWorktreePath?: string;
+  /** Set when the repository is invalid because its folder does not exist. */
+  folderMissing?: boolean;
   generation: number;
   kind: VcsKind;
   capabilities: RepoCapabilities;
@@ -1839,6 +1847,8 @@ export interface GitFileBlameRequest extends RepositoryReadRequest {
 
 export interface GitWorktreeRemoveRequest extends GitWorktreeRequest {
   force?: boolean;
+  /** The user confirmed clearing the record of a missing folder, so refuse when the folder exists. */
+  recordOnly?: boolean;
 }
 
 export interface GitWorktreeRemovalCheck {
@@ -1848,6 +1858,8 @@ export interface GitWorktreeRemovalCheck {
   canForceRemove: boolean;
   isClean: boolean;
   reason: string;
+  /** The folder does not exist, so removal only deletes Git's record of the worktree. */
+  folderMissing?: boolean;
 }
 
 export interface GitAddRemoteRequest {

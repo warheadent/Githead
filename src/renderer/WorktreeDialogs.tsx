@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Segmented } from "@/components/ui/segmented";
+import { isWorktreeMissing } from "../shared/worktree";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 import { ReferencePicker } from "./ReferencePicker";
 import { MotionCollapse } from "./motion";
@@ -248,6 +249,7 @@ export function WorktreeRemoveDialog({ removal, removing, blocked, onClose, onRe
   const target = removal?.target ?? null;
   const checking = removal?.status === "checking";
   const check = removal?.status === "decided" ? removal.check : null;
+  const missing = Boolean(check ? check.folderMissing : target && isWorktreeMissing(target));
   const [forceRemovalCountdown, setForceRemovalCountdown] = useState({ worktreePath: "", secondsRemaining: 3 });
 
   useEffect(() => {
@@ -271,7 +273,7 @@ export function WorktreeRemoveDialog({ removal, removing, blocked, onClose, onRe
   const forceRemovalArmed = secondsRemaining === 0;
   const canRemove = Boolean(check?.canRemove || (check?.canForceRemove && forceRemovalArmed));
   const removeLabel = check?.canForceRemove && !forceRemovalArmed ? `Remove worktree (${secondsRemaining})` : "Remove worktree";
-  return <Dialog open={Boolean(target)} onOpenChange={(open) => { if (!open) onClose(); }}><DialogContent aria-busy={removing}><DialogHeader><DialogTitle>Remove worktree?</DialogTitle><DialogDescription>This deletes the worktree folder from your computer. Its branch and committed changes remain in the repository.</DialogDescription></DialogHeader><div className="grid gap-1 rounded-lg border bg-surface p-3"><p className="font-medium">{target?.branch ?? "Detached worktree"}</p><p className="selectable-text break-all text-xs text-muted-foreground">{target?.path}</p></div>{checking ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Checking worktree…</p> : check?.reason ? <div className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><div className="grid gap-1"><p>{check.reason}</p>{check.canForceRemove && forceRemovalArmed ? <p>Removing it will permanently discard those files.</p> : null}</div></div> : check?.canRemove ? <p className="text-sm text-muted-foreground">This worktree is clean and can be removed safely.</p> : null}<DialogFooter><Button type="button" variant="outline" onClick={onClose}>{removing ? "Cancel operation" : "Cancel"}</Button><Button type="button" variant="destructive" onClick={onRemove} disabled={blocked || checking || !canRemove}>{removing ? <Loader2 className="animate-spin" /> : <Trash2 />}{removeLabel}</Button></DialogFooter></DialogContent></Dialog>;
+  return <Dialog open={Boolean(target)} onOpenChange={(open) => { if (!open) onClose(); }}><DialogContent aria-busy={removing}><DialogHeader><DialogTitle>{missing ? "Remove missing worktree?" : "Remove worktree?"}</DialogTitle><DialogDescription>{missing ? "The folder of this worktree no longer exists. This removes Git's record of it, so its branch can be used again. The branch and committed changes remain in the repository." : "This deletes the worktree folder from your computer. Its branch and committed changes remain in the repository."}</DialogDescription></DialogHeader><div className="grid gap-1 rounded-lg border bg-surface p-3"><p className="font-medium">{target?.branch ?? "Detached worktree"}</p><p className="selectable-text break-all text-xs text-muted-foreground">{target?.path}</p></div>{checking ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Checking worktree…</p> : check?.reason ? <div className="dialog-notice" data-tone="danger" role="alert"><CircleAlert aria-hidden="true" /><div className="grid gap-1"><p>{check.reason}</p>{check.canForceRemove && forceRemovalArmed ? <p>Removing it will permanently discard those files.</p> : null}</div></div> : check?.canRemove ? <p className="text-sm text-muted-foreground">{missing ? "If the folder is on a drive that is not connected, connect the drive instead." : "This worktree is clean and can be removed safely."}</p> : null}<DialogFooter><Button type="button" variant="outline" onClick={onClose}>{removing ? "Cancel operation" : "Cancel"}</Button><Button type="button" variant="destructive" onClick={onRemove} disabled={blocked || checking || !canRemove}>{removing ? <Loader2 className="animate-spin" /> : <Trash2 />}{removeLabel}</Button></DialogFooter></DialogContent></Dialog>;
 }
 
 function suggestWorktreePath(mainPath: string, branchName: string): string {

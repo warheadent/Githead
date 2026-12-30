@@ -497,7 +497,7 @@ describe("buildBranchSectionItems", () => {
     expect(labels(sections["branches-local"])).toEqual([
       "main, current, 2 commits ahead",
       "feature/nav",
-      "feature/worktrees, Githead-feature"
+      "feature/worktrees, Opens worktree Githead-feature"
     ]);
     expect(sections["branches-local"][0]?.meta).toBe("↑2");
     expect(sections["branches-local"][0]?.current).toBe(true);
