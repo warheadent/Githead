@@ -64,6 +64,7 @@ import {
 import { inferCloneDirectoryName, isLoreSource, parseRepositorySource, resolveRepositorySourceBranch } from "../shared/repositorySource";
 import { preferredCommitFile } from "../shared/commitFileSelection";
 import { isRepositoryMetadataPath } from "../shared/repositoryMetadataPaths";
+import { isWorktreeMissing } from "../shared/worktree";
 import { loadPullRequestDraft, savePullRequestDraft, removePullRequestDraft } from "./pullRequestDraft";
 import type { GitTagCheckoutRequest, OperationCancelStatus } from "../shared/types";
 import {
@@ -600,6 +601,10 @@ interface AppState {
   gitExecutableStatus: GitExecutableStatus | null;
   gitExecutableChecking: boolean;
   repoPath: string;
+  /** The saved repository that `repoPath` belongs to: the main checkout when a linked worktree is open. */
+  repoAnchorPath: string;
+  /** The deleted worktree that the open main checkout replaced, until the notice is dismissed. */
+  missingWorktreePath: string | null;
   repoRecents: string[];
   repositoryGroups: RepositoryGroup[];
   repoSyncStatuses: Record<string, RepoSyncStatus>;
@@ -707,6 +712,9 @@ interface CommitMessageSuggestion {
 
 type AppStateUpdater = Partial<AppState> | ((state: AppState) => AppState);
 type RepositoryRefreshReason = "filesystem" | "focus" | "repository-change" | "operation" | "user";
+
+/** Delays between looks at an invalid linked worktree that may still be being deleted. */
+const MISSING_WORKTREE_RECHECK_DELAYS_MS = [0, 500, 1_500, 4_000, 10_000];
 
 interface AppRepositoryRefreshRequest extends RepositoryRefreshRequest<RepositoryRefreshReason> {
   addToRecents?: boolean;
@@ -953,6 +961,8 @@ const initialState: AppState = {
   gitExecutableStatus: null,
   gitExecutableChecking: true,
   repoPath: "",
+  repoAnchorPath: "",
+  missingWorktreePath: null,
   repoRecents: [],
   repositoryGroups: [],
   repoSyncStatuses: {},
@@ -1150,6 +1160,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   });
   const repositorySnapshots = useRef(new RepositorySnapshotCache());
   const lastRepositoryRefreshRef = useRef<{ repoPath: string; succeeded: boolean } | null>(null);
+  const replaceMissingWorktreeRef = useRef<(worktreePath: string, mainPath: string, showSetupOnFailure: boolean) => Promise<void>>(async () => undefined);
+  /** The linked worktree that recheckLinkedWorktree is watching. */
+  const recheckedWorktreeRef = useRef<string | null>(null);
   const runRepoRefreshRef = useRef<(
     repoPath: string,
     request: AppRepositoryRefreshRequest,
@@ -2195,6 +2208,50 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [updateState]);
 
+  /**
+   * Opens the main checkout once the folder of the open linked worktree is gone. Deleting a large folder leaves an
+   * invalid repository for a while, so this looks again a few times. It reads only the identity and never asks for
+   * trust: a refresh that asked would open the dialog again each time the user declined it.
+   */
+  const recheckLinkedWorktree = useCallback(async (): Promise<void> => {
+    const { repoPath } = stateRef.current;
+    if (recheckedWorktreeRef.current === repoPath) return;
+    const isCurrent = (): boolean => isSameRepoPath(repoPath, stateRef.current.repoPath)
+      && !isSameRepoPath(repoPath, stateRef.current.repoAnchorPath);
+    if (!isCurrent()) return;
+    recheckedWorktreeRef.current = repoPath;
+    try {
+      for (const delay of MISSING_WORKTREE_RECHECK_DELAYS_MS) {
+        if (delay) await new Promise((resolve) => window.setTimeout(resolve, delay));
+        if (!isCurrent()) return;
+        const generation = requestIds.current.repo;
+        const identity = await window.githead.getRepoIdentity({ repoPath, generation });
+        if (!isCurrent()) return;
+        // A refresh that started meanwhile has a newer result.
+        if (generation !== requestIds.current.repo) continue;
+        if (identity.isValid) {
+          // The worktree was invalid only for a moment, for example while it was created again.
+          if (stateRef.current.summary?.isValid === false) {
+            void repositoryRefreshCoordinator.enqueue(repoPath, { reason: "filesystem", silent: true });
+          }
+          return;
+        }
+        if (identity.folderMissing) {
+          void replaceMissingWorktreeRef.current(repoPath, stateRef.current.repoAnchorPath, stateRef.current.showSetup);
+          return;
+        }
+        // The folder can stay behind without its repository, so do not keep showing its last known files.
+        updateState((current) => current.summary?.isValid
+          ? { ...current, summary: { ...current.summary, ...identity }, setupError: identity.validationErrors.join(" "), selection: null }
+          : current);
+      }
+    } catch {
+      // The next refresh or window focus looks again.
+    } finally {
+      if (recheckedWorktreeRef.current === repoPath) recheckedWorktreeRef.current = null;
+    }
+  }, [repositoryRefreshCoordinator, updateState]);
+
   const runRepoRefresh = useCallback(async (
     repoPath: string,
     options: AppRepositoryRefreshRequest,
@@ -2245,6 +2302,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     try {
       if (options.statusOnly) {
         const trust = await window.githead.getRepoTrust({ repoPath });
+        // Deleting a linked worktree also ends the trust it inherits.
+        if (!trust.trusted) void recheckLinkedWorktree();
         if (
           !trust.trusted ||
           requestId !== requestIds.current.repo ||
@@ -2265,11 +2324,16 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       }
 
       if (!identity.isValid) repositorySnapshots.current.delete(repoPath);
+      if (identity.folderMissing && !isSameRepoPath(stateRef.current.repoAnchorPath, repoPath)) {
+        void replaceMissingWorktreeRef.current(repoPath, stateRef.current.repoAnchorPath, showSetupOnFailure);
+        return;
+      }
       const identitySummary = stateRef.current.summary?.isValid
         ? { ...stateRef.current.summary, ...identity }
         : createSummaryFromIdentity(identity);
       updateState((current) => ({
         ...current,
+        repoAnchorPath: identity.mainWorktreePath ?? current.repoAnchorPath,
         summary: identitySummary,
         showSetup: !identity.isValid && showSetupOnFailure,
         setupError: identity.validationErrors.join(" "),
@@ -2278,7 +2342,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           [getRepoPathKey(identity.repoPath)]: createRepoSyncStatusFromSummary(identitySummary)
         }
       }));
-      if (!identity.isValid) return;
+      if (!identity.isValid) {
+        void recheckLinkedWorktree();
+        return;
+      }
       if (!(await ensureTrustedRepo(identity.repoPath, () => (
         requestId === requestIds.current.repo && isSameRepoPath(repoPath, stateRef.current.repoPath)
       ), false))) {
@@ -2394,6 +2461,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           return;
         }
         if (options.statusOnly && stateRef.current.summary?.isValid) {
+          void recheckLinkedWorktree();
           updateState((current) => ({ ...current, lastOperationResult: { repoPath, exitCode: -1, stdout: "", stderr: error instanceof Error ? error.message : "Unable to refresh changes." } }));
           return;
         }
@@ -2428,7 +2496,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         }
       }
     }
-  }, [dropHistoryPreload, ensureTrustedRepo, loadCommitHistory, loadRepoSyncStatuses, loadRestoredDiff, updateState]);
+  }, [dropHistoryPreload, ensureTrustedRepo, loadCommitHistory, loadRepoSyncStatuses, loadRestoredDiff, recheckLinkedWorktree, updateState]);
 
   runRepoRefreshRef.current = runRepoRefresh;
 
@@ -2545,6 +2613,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         force: true,
         reason: "focus"
       });
+      // An invalid repository is not refreshed on focus or watched.
+      if (stateRef.current.summary?.isValid === false) void recheckLinkedWorktree();
       const now = Date.now();
       const listDue = isRefreshDue(allRepositoriesRefreshAtRef.current, now, ALL_REPOSITORIES_FOCUS_REFRESH_INTERVAL_MS)
         && isRefreshDue(allRepositoriesFailedAtRef.current, now, ALL_REPOSITORIES_FAILURE_RETRY_INTERVAL_MS);
@@ -2570,9 +2640,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
     };
-  }, [loadRepositoryGroups, loadScopedRepoSyncStatuses, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
+  }, [loadRepositoryGroups, loadScopedRepoSyncStatuses, recheckLinkedWorktree, refreshActiveRepositoryGroup, refreshDirtyFileStatus]);
 
-  const switchRepo = useCallback(async (repoPath: string, options: { addToRecents?: boolean; recentAnchorPath?: string; location?: WorkspaceLocation } = {}): Promise<void> => {
+  const switchRepo = useCallback(async (repoPath: string, options: { addToRecents?: boolean; recentAnchorPath?: string; location?: WorkspaceLocation; showSetupOnFailure?: boolean } = {}): Promise<void> => {
     const nextRepoPath = repoPath.trim();
     if (!nextRepoPath) {
       return;
@@ -2662,6 +2732,10 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       const reset = resetGitHubUiState(resetHistoryState({
       ...base,
       repoPath: nextRepoPath,
+      repoAnchorPath: options.recentAnchorPath
+        ?? findRepositoryGroup(current.repositoryGroups, nextRepoPath)?.anchorPath
+        ?? nextRepoPath,
+      missingWorktreePath: null,
       repoLoading: true,
       showSetup: false,
       setupError: "",
@@ -2721,11 +2795,23 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
 
     await refreshRepo({
       reason: "repository-change",
-      showSetupOnFailure: leaving.showSetup,
+      showSetupOnFailure: options.showSetupOnFailure ?? leaving.showSetup,
       addToRecents: options.addToRecents ?? false,
       ...(options.recentAnchorPath ? { recentAnchorPath: options.recentAnchorPath } : {})
     });
   }, [refreshRepo, repositoryRefreshCoordinator, updateState]);
+
+  /** Opens the main checkout in place of a linked worktree whose folder was deleted, and says so. */
+  const replaceMissingWorktree = useCallback(async (worktreePath: string, mainPath: string, showSetupOnFailure: boolean): Promise<void> => {
+    const switched = switchRepo(mainPath, { addToRecents: true, recentAnchorPath: mainPath, showSetupOnFailure });
+    // The switch keeps a snapshot of the repository it leaves.
+    repositorySnapshots.current.delete(worktreePath);
+    updateState({ missingWorktreePath: worktreePath });
+    await switched;
+    // The last scan still lists the worktree as usable, so its branch would offer to open it again.
+    await refreshActiveRepositoryGroup();
+  }, [refreshActiveRepositoryGroup, switchRepo, updateState]);
+  replaceMissingWorktreeRef.current = replaceMissingWorktree;
 
   const initializeRepository = useCallback(async (startupAttempt: number): Promise<void> => {
     let repoRecents: Awaited<ReturnType<typeof window.githead.getRepoRecents>> = [];
@@ -2752,6 +2838,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     updateState((current) => ({
       ...current,
       repoPath: repoRecents[0]?.lastUsedPath ?? "",
+      repoAnchorPath: repoRecents[0]?.anchorPath ?? "",
       repoRecents: repoRecents.map((recent) => recent.anchorPath),
       repoSyncStatuses: pruneRepoSyncStatusMap(repoRecents.map((recent) => recent.anchorPath), current.repoSyncStatuses),
       showSetup: repoRecents.length === 0,
@@ -2889,8 +2976,9 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     }
   }, [updateState]);
 
-  const handleRepositorySettingsSaved = useCallback((repoPath: string): void => {
-    if (!isSameRepoPath(repoPath, stateRef.current.repoPath)) return;
+  const handleRepositorySettingsSaved = useCallback((): void => {
+    // The saved repository can be another worktree of the open one, which shares these settings.
+    const { repoPath } = stateRef.current;
     void loadGitIdentity(repoPath);
     void loadRepositorySyncSettings(repoPath);
   }, [loadGitIdentity, loadRepositorySyncSettings]);
@@ -4513,7 +4601,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     if (removal?.status !== "decided" || (!removal.check.canRemove && !removal.check.canForceRemove) || !(await ensureTrustedRepo(current.repoPath))) return;
     if (!isInvocationCurrent(current.repoPath, (latest) => latest.worktreeRemoval === removal)) return;
     const { target, check } = removal;
-    const result = await runRepoOperation("Removing worktree", undefined, (operationId) => window.githead.removeWorktree({ repoPath: current.repoPath, worktreePath: target.path, force: !check.canRemove, operationId }), { purpose: "worktree-remove" });
+    const result = await runRepoOperation("Removing worktree", undefined, (operationId) => window.githead.removeWorktree({ repoPath: current.repoPath, worktreePath: target.path, force: !check.canRemove, ...(check.folderMissing ? { recordOnly: true } : {}), operationId }), { purpose: "worktree-remove" });
     if (result?.exitCode === 0) {
       repositorySnapshots.current.delete(target.path);
       updateState({ worktreeRemoval: null });
@@ -7773,17 +7861,19 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
   const [lastFetchedAtByRepo, setLastFetchedAtByRepo] = useState<Record<string, number>>({});
   const pendingSwitcherNavigationRef = useRef<"back" | "forward" | null>(null);
 
+  // Linked worktrees share the recent branches and remembered action values of their main checkout.
+  const sharedRepoPath = state.summary?.mainWorktreePath ?? state.repoPath;
   useEffect(() => {
-    if (!state.repoPath) {
+    if (!sharedRepoPath) {
       setRecentBranches([]);
       return;
     }
     if (state.summary?.branch) {
-      setRecentBranches(recordRecentBranch(state.repoPath, state.summary.branch));
+      setRecentBranches(recordRecentBranch(sharedRepoPath, state.summary.branch));
     } else {
-      setRecentBranches(readRecentBranches(state.repoPath));
+      setRecentBranches(readRecentBranches(sharedRepoPath));
     }
-  }, [state.repoPath, state.summary?.branch]);
+  }, [sharedRepoPath, state.summary?.branch]);
   // Set when the chosen switcher item changes the view, so focus lands on the active tab instead of the opener.
   const switcherFocusesViewRef = useRef(false);
   const navigationRef = useRef(navigation);
@@ -8012,6 +8102,11 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         const choice = item.payload.choice;
         if (choice?.kind === "switch") void switchBranch(choice.branchName);
         else if (choice?.kind === "open-worktree") void selectRecentRepo(choice.worktreePath);
+        else if (choice?.kind === "remove-missing-worktree") {
+          const worktree = findRepositoryGroup(stateRef.current.repositoryGroups, choice.worktreePath)?.worktrees
+            .find((candidate) => isSameRepoPath(candidate.path, choice.worktreePath));
+          if (worktree) void openWorktreeRemoval(worktree);
+        }
         else if (choice?.kind === "checkout-remote") checkoutRemoteBranch(choice.remoteBranch);
         return;
       }
@@ -8171,8 +8266,8 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     setWorkspaceView(value as WorkspaceView);
   }, [setWorkspaceView]);
   const headerRepository = useMemo(
-    () => getHeaderRepository(state.repoPath, state.repoRecents, state.repositoryGroups, repositoryOrganization.organization),
-    [repositoryOrganization.organization, state.repoPath, state.repoRecents, state.repositoryGroups]
+    () => getHeaderRepository(state.repoPath, state.repoAnchorPath, state.summary?.mainWorktreePath, state.repoRecents, state.repositoryGroups, repositoryOrganization.organization),
+    [repositoryOrganization.organization, state.repoAnchorPath, state.repoPath, state.repoRecents, state.repositoryGroups, state.summary?.mainWorktreePath]
   );
   const headerRepositoryGroup = useMemo(() => buildOpenRepositoryGroup({
     repoPath: state.repoPath,
@@ -8288,7 +8383,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         onToggleMaximize={toggleMaximizeWindow}
         onClose={closeWindow}
       >
-        <StartupScreen repositoryName={getRepoDisplayName(state.repoPath)} />
+        <StartupScreen repositoryName={getRepoDisplayName(state.repoAnchorPath)} />
       </AppChrome>
     );
   }
@@ -8430,6 +8525,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         <RepositoryHeader
           repoPath={state.repoPath}
           displayName={headerRepository.displayName}
+          worktreePath={headerRepository.worktreePath}
           repositoryGroup={headerRepositoryGroup}
           onOpenRepositoryGroup={refreshRepositoryListIfDue}
           onSelectGroupRepository={runQuickSwitcherItem}
@@ -8475,6 +8571,14 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
         />
         </WorkspacePanelStateProvider>
         <div className="operation-banner-slot">
+          <MotionCollapse present={state.missingWorktreePath !== null}>
+            <OperationBanner
+              ariaLabel="Worktree folder missing"
+              title="The worktree folder no longer exists."
+              description={`Githead opened ${state.repoPath} instead of ${state.missingWorktreePath ?? "it"}.`}
+              actions={<Button type="button" variant="ghost" size="xs" onClick={() => updateState({ missingWorktreePath: null })}>Dismiss</Button>}
+            />
+          </MotionCollapse>
           {/* A dialog that started the checkout stays open and shows the progress itself. */}
           {renderProgress(undefined, !state.branchDialogOpen && !state.tagCheckoutOpen)}
           <MotionCollapse present={state.summary?.isValid !== false && Boolean(cancellationTarget?.cancelError)}>
@@ -9245,7 +9349,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
       />
 
       <ScriptActionPromptDialog
-        repoPath={scriptActionPrompt?.repoPath ?? state.repoPath}
+        repoPath={sharedRepoPath}
         action={scriptActionPrompt && isSameRepoPath(scriptActionPrompt.repoPath, state.repoPath) ? scriptActionPrompt.action : null}
         onOpenChange={(open) => {
           if (!open) setScriptActionPrompt(null);
@@ -10211,7 +10315,7 @@ function RepositoryGroupRow({ searchExpanded, label, renderMenuItems, hidden, gr
   const worktrees = group.worktrees.length ? group.worktrees : [{ path: group.anchorPath, head: null, branch: null, isMain: true, isBare: false, isDetached: false, locked: false, lockReason: null, prunable: false, prunableReason: null } satisfies GitWorktree];
   const displayName = label?.name ?? getRepoDisplayName(group.anchorPath);
   const navigationWorktree = worktrees.find((worktree) => isSameRepoPath(worktree.path, group.lastUsedPath));
-  const navigationUnavailable = Boolean(navigationWorktree?.isBare || navigationWorktree?.prunable);
+  const navigationUnavailable = Boolean(navigationWorktree && (navigationWorktree.isBare || isWorktreeMissing(navigationWorktree)));
   const syncStatus = syncStatuses[getRepoPathKey(group.anchorPath)] ?? null;
   const unavailableReason = (syncStatus?.isValid === false ? syncStatus.error : "") || group.error;
   const navigationActive = isSameRepoPath(group.lastUsedPath, activeRepoPath);
@@ -10231,9 +10335,9 @@ function RepositoryGroupRow({ searchExpanded, label, renderMenuItems, hidden, gr
     </div></ContextMenuTrigger><ContextMenuContent className="w-72"><ContextMenuLabel className="repo-recent-menu-path">{group.anchorPath}</ContextMenuLabel><ContextMenuSeparator />{renderMenuItems(group.anchorPath, { group })}</ContextMenuContent></ContextMenu>
     <MotionPresence present={expanded} id={worktreeListId} className="repo-worktree-list" initialY={-2}>{worktrees.map((worktree) => {
       const workspaceActive = isSameRepoPath(worktree.path, activeRepoPath);
-      const unavailable = worktree.isBare || worktree.prunable;
+      const unavailable = worktree.isBare || isWorktreeMissing(worktree);
       const status = syncStatuses[getRepoPathKey(worktree.path)] ?? null;
-      return <ContextMenu key={getRepoPathKey(worktree.path)}><ContextMenuTrigger asChild><div className={`repo-worktree-row ${workspaceActive ? "is-active" : ""}`}><button type="button" className="repo-worktree-main" disabled={disabled || workspaceActive || unavailable} onClick={() => onSelect(worktree.path)} aria-current={workspaceActive ? "true" : undefined}><GitBranchIcon /><span className="min-w-0 flex-1"><span className="repo-worktree-branch">{worktree.branch ?? (worktree.isDetached ? "Detached HEAD" : getRepoDisplayName(worktree.path))}</span>{!isSameRepoPath(worktree.path, group.anchorPath) ? <span className="repo-worktree-path">{getRepoDisplayName(worktree.path)}</span> : null}</span>{worktree.isMain ? <Badge variant="outline" className="repo-worktree-main-badge">Main</Badge> : null}{worktree.locked ? <Badge variant="outline">Locked</Badge> : null}{worktree.prunable ? <Badge variant="destructive">Missing</Badge> : null}<RepoSyncStatusChips status={status} /></button></div></ContextMenuTrigger><ContextMenuContent className="w-72"><ContextMenuLabel className="repo-recent-menu-path">{worktree.path}</ContextMenuLabel><ContextMenuSeparator />{renderMenuItems(worktree.path, { group, worktree })}</ContextMenuContent></ContextMenu>;
+      return <ContextMenu key={getRepoPathKey(worktree.path)}><ContextMenuTrigger asChild><div className={`repo-worktree-row ${workspaceActive ? "is-active" : ""}`}><button type="button" className="repo-worktree-main" disabled={disabled || workspaceActive || unavailable} onClick={() => onSelect(worktree.path)} aria-current={workspaceActive ? "true" : undefined}><GitBranchIcon /><span className="min-w-0 flex-1"><span className="repo-worktree-branch">{worktree.branch ?? (worktree.isDetached ? "Detached HEAD" : getRepoDisplayName(worktree.path))}</span>{!isSameRepoPath(worktree.path, group.anchorPath) ? <span className="repo-worktree-path">{getRepoDisplayName(worktree.path)}</span> : null}</span>{worktree.isMain ? <Badge variant="outline" className="repo-worktree-main-badge">Main</Badge> : null}{worktree.locked ? <Badge variant="outline">Locked</Badge> : null}{isWorktreeMissing(worktree) ? <Badge variant="destructive">Missing</Badge> : null}<RepoSyncStatusChips status={status} /></button></div></ContextMenuTrigger><ContextMenuContent className="w-72"><ContextMenuLabel className="repo-recent-menu-path">{worktree.path}</ContextMenuLabel><ContextMenuSeparator />{renderMenuItems(worktree.path, { group, worktree })}</ContextMenuContent></ContextMenu>;
     })}{group.error ? <p className="px-3 py-2 text-xs text-destructive">{group.error}</p> : null}</MotionPresence>
   </motion.div>;
 }
@@ -16413,14 +16517,21 @@ function areRepoPathListsEqual(left: string[], right: string[]): boolean {
 
 interface HeaderRepository {
   displayName: string;
+  /** The open folder when it is a linked worktree of the named repository. */
+  worktreePath: string | null;
   /** The path the repository context menu acts on, with the row it belongs to. */
   menuPath: string;
   menuTarget: RepositoryMenuTarget;
 }
 
-/** Names the open repository like its quick switcher row: a saved repository by its alias, a worktree by its folder. */
+/**
+ * Names the open repository like its quick switcher row, by its alias or folder. A linked worktree shows the name of
+ * the repository it belongs to, also before the first group scan, and reports its own path separately.
+ */
 function getHeaderRepository(
   repoPath: string,
+  repoAnchorPath: string,
+  mainWorktreePath: string | undefined,
   repoRecents: string[],
   groups: RepositoryGroup[],
   organization: RepositoryOrganization
@@ -16429,15 +16540,20 @@ function getHeaderRepository(
   const worktree = group && !isSameRepoPath(group.anchorPath, repoPath)
     ? group.worktrees.find((candidate) => isSameRepoPath(candidate.path, repoPath)) ?? null
     : null;
+  const savedPath = group?.anchorPath ?? repoRecents.find((path) => isSameRepoPath(path, repoAnchorPath)) ?? null;
+  const labelPath = savedPath ?? repoAnchorPath;
+  // Without a main checkout the group is anchored at one of its worktrees, whose folder does not name the others.
+  const namePath = worktree && !group?.worktrees.some((candidate) => candidate.isMain) ? repoPath : labelPath;
+  const displayName = repositoryPreference(organization, labelPath).alias || getRepoDisplayName(namePath);
   if (group && worktree) {
-    return { displayName: getRepoDisplayName(repoPath), menuPath: worktree.path, menuTarget: { group, worktree } };
+    return { displayName, worktreePath: worktree.path, menuPath: worktree.path, menuTarget: { group, worktree } };
   }
-  const savedPath = group?.anchorPath ?? repoRecents.find((path) => isSameRepoPath(path, repoPath)) ?? null;
-  const labelPath = savedPath ?? repoPath;
   return {
-    displayName: repositoryPreference(organization, labelPath).alias || getRepoDisplayName(labelPath),
-    menuPath: labelPath,
-    menuTarget: { ...(group ? { group } : {}), ...(savedPath ? { reorder: true } : {}) }
+    displayName,
+    worktreePath: mainWorktreePath ? repoPath : null,
+    // Until the group is known, the menu acts on the open folder.
+    menuPath: group?.anchorPath ?? repoPath,
+    menuTarget: { ...(group ? { group } : {}), ...(savedPath && (group || isSameRepoPath(savedPath, repoPath)) ? { reorder: true } : {}) }
   };
 }
 

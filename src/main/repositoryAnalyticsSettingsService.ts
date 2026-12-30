@@ -3,6 +3,7 @@ import path from "node:path";
 import { DEFAULT_ANALYTICS_EXCLUDED_PATHS, normalizeExcludedPaths } from "../shared/analyticsPathFilter";
 import type { RepositoryAnalyticsSettings } from "../shared/types";
 import { writeJsonFile } from "./jsonSettingsFile";
+import { findMainWorktreePath } from "./mainWorktree";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRepositoryAnalyticsSettings {
@@ -10,7 +11,10 @@ interface StoredRepositoryAnalyticsSettings {
   repositories: RepositoryAnalyticsSettings[];
 }
 
-/** Per-repository analytics preferences stored in the app's user data folder. */
+/**
+ * Per-repository analytics preferences stored in the app's user data folder. Linked worktrees share the entry of their
+ * main checkout.
+ */
 export class RepositoryAnalyticsSettingsService {
   private readonly settingsPath: string;
   private mutationQueue: Promise<unknown> = Promise.resolve();
@@ -21,8 +25,12 @@ export class RepositoryAnalyticsSettingsService {
 
   async getSettings(repoPath: string): Promise<RepositoryAnalyticsSettings> {
     const normalizedPath = requireRepoPath(repoPath);
-    const stored = (await this.readSettings()).find((item) => getRepoPathKey(item.repoPath) === getRepoPathKey(normalizedPath));
-    return stored ?? { repoPath: normalizedPath, excludedPaths: [...DEFAULT_ANALYTICS_EXCLUDED_PATHS] };
+    const sharedPath = await findMainWorktreePath(normalizedPath) ?? normalizedPath;
+    const settings = await this.readSettings();
+    const find = (key: string): RepositoryAnalyticsSettings | undefined => settings.find((item) => getRepoPathKey(item.repoPath) === key);
+    // Settings saved for a worktree before worktrees shared them still apply to it.
+    const stored = find(getRepoPathKey(sharedPath)) ?? find(getRepoPathKey(normalizedPath));
+    return { repoPath: normalizedPath, excludedPaths: stored?.excludedPaths ?? [...DEFAULT_ANALYTICS_EXCLUDED_PATHS] };
   }
 
   async saveSettings(request: RepositoryAnalyticsSettings): Promise<RepositoryAnalyticsSettings> {
@@ -31,10 +39,11 @@ export class RepositoryAnalyticsSettingsService {
       throw new Error("Excluded paths must be a list of patterns.");
     }
     const next: RepositoryAnalyticsSettings = { repoPath, excludedPaths: normalizeExcludedPaths(request.excludedPaths) };
+    const sharedPath = await findMainWorktreePath(repoPath) ?? repoPath;
     return this.enqueueMutation(async () => {
-      const repoKey = getRepoPathKey(repoPath);
-      const settings = (await this.readSettings()).filter((item) => getRepoPathKey(item.repoPath) !== repoKey);
-      await this.writeSettings([...settings, next]);
+      const replacedKeys = new Set([getRepoPathKey(sharedPath), getRepoPathKey(repoPath)]);
+      const others = (await this.readSettings()).filter((item) => !replacedKeys.has(getRepoPathKey(item.repoPath)));
+      await this.writeSettings([...others, { ...next, repoPath: sharedPath }]);
       return next;
     });
   }

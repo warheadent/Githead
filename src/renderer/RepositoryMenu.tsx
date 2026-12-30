@@ -12,6 +12,7 @@ import {
   DialogTitle
 } from "@/components/ui/dialog";
 import type { GitWorktree, RepositoryGroup } from "../shared/types";
+import { isWorktreeMissing } from "../shared/worktree";
 import { RepositoryAliasDialog, RepositoryOrganizationDialog, RepositoryOrganizationMenu } from "./RepositoryOrganizationDialog";
 import { repositoryPreference, type RepositoryOrganization, type RepositoryPreference } from "./repositoryOrganization";
 import { getRepoPathKey } from "./repositorySnapshotCache";
@@ -121,20 +122,20 @@ export function useRepositoryRowActions({
       action();
     };
     if (worktree) {
-      const unavailable = worktree.isBare || worktree.prunable;
+      const unavailable = worktree.isBare || isWorktreeMissing(worktree);
       const workspaceActive = isSamePath(worktree.path, activeRepoPath);
       return (
         <>
           <ContextMenuItem disabled={unavailable} onSelect={open(() => onOpenRepositorySettings(worktree.path))}><Settings />Repository settings…</ContextMenuItem>
           <ContextMenuItem disabled={unavailable} onSelect={open(() => onShowInExplorer(worktree.path))}><MapPinned />Show in Explorer</ContextMenuItem>
           <ContextMenuItem disabled={unavailable} onSelect={open(() => onOpenRemote(worktree.path))}><ExternalLink />Open remote repository</ContextMenuItem>
-          {!worktree.isMain && !workspaceActive && onRemoveWorktree ? <ContextMenuItem disabled={disabled || unavailable || worktree.locked} onSelect={open(() => onRemoveWorktree(worktree))}><Trash2 />Remove worktree…</ContextMenuItem> : null}
+          {!worktree.isMain && !workspaceActive && onRemoveWorktree ? <ContextMenuItem disabled={disabled || worktree.isBare || worktree.locked} onSelect={open(() => onRemoveWorktree(worktree))}><Trash2 />{isWorktreeMissing(worktree) ? "Remove missing worktree…" : "Remove worktree…"}</ContextMenuItem> : null}
         </>
       );
     }
 
     const navigationWorktree = group?.worktrees.find((candidate) => isSamePath(candidate.path, group.lastUsedPath));
-    const navigationUnavailable = Boolean(navigationWorktree?.isBare || navigationWorktree?.prunable);
+    const navigationUnavailable = Boolean(navigationWorktree && (navigationWorktree.isBare || isWorktreeMissing(navigationWorktree)));
     const settingsPath = group?.lastUsedPath ?? path;
     const moveTargets = reorder && onReorder
       ? {

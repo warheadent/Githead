@@ -10,6 +10,7 @@ import { Effect } from "effect";
 import { COMMIT_REMOTE_CHECK_TIMEOUT_MS, CONFIGURED_ACTION_TIMEOUT_MS, LOCAL_OPERATION_TIMEOUT_MS, NETWORK_OPERATION_TIMEOUT_MS } from "./operationTimeouts";
 import { stripGitProgress } from "../shared/gitProgress";
 import { classifyGitOperationError } from "./gitOperationFailure";
+import { findMainWorktreePath } from "./mainWorktree";
 import { isGitIndexLockError } from "../shared/gitIndexLock";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 import type {
@@ -418,7 +419,11 @@ export class GitService {
 
   async getRepoIdentity(request: RepoSectionRequest): Promise<RepoIdentitySection> {
     const validation = await this.validateRepo(request.repoPath);
-    if (!validation.isValid) return { repoPath: request.repoPath, generation: request.generation, kind: "git", capabilities: gitCapabilities(), isValid: false, branch: null, hasHead: false, safeDirectory: validation.safeDirectory, validationErrors: validation.validationErrors };
+    if (!validation.isValid) {
+      const folderMissing = await isMissingPath(request.repoPath);
+      return { repoPath: request.repoPath, ...(folderMissing ? { folderMissing } : {}), generation: request.generation, kind: "git", capabilities: gitCapabilities(), isValid: false, branch: null, hasHead: false, safeDirectory: validation.safeDirectory, validationErrors: validation.validationErrors };
+    }
+    const mainWorktreePath = await findMainWorktreePath(request.repoPath);
     const [branch, head] = await runEffect(Effect.all([
       this.runGitEffect(request.repoPath, ["branch", "--show-current"]),
       this.runGitEffect(request.repoPath, ["rev-parse", "--verify", "HEAD"])
@@ -426,7 +431,7 @@ export class GitService {
     const currentTag = !branch.stdout.trim() && head.exitCode === 0
       ? await this.runGit(request.repoPath, ["describe", "--tags", "--exact-match", "HEAD"])
       : null;
-    return { repoPath: request.repoPath, generation: request.generation, kind: "git", capabilities: gitCapabilities(), isValid: true, branch: branch.stdout.trim() || null, currentTag: currentTag?.exitCode === 0 ? currentTag.stdout.trim() : null, hasHead: head.exitCode === 0, safeDirectory: null, validationErrors: [] };
+    return { repoPath: request.repoPath, ...(mainWorktreePath ? { mainWorktreePath } : {}), generation: request.generation, kind: "git", capabilities: gitCapabilities(), isValid: true, branch: branch.stdout.trim() || null, currentTag: currentTag?.exitCode === 0 ? currentTag.stdout.trim() : null, hasHead: head.exitCode === 0, safeDirectory: null, validationErrors: [] };
   }
 
   async getRepoStatus(request: RepoSectionRequest): Promise<RepoStatusSection> {
@@ -5276,7 +5281,9 @@ export class GitService {
 
     return {
       commonDir: path.resolve(repoPath, commonDirResult ? commonDirResult.stdout.trim() : knownCommonDir!),
-      worktrees: parseWorktrees(listResult.stdout)
+      worktrees: await Promise.all(parseWorktrees(listResult.stdout).map(async (worktree) => (
+        worktree.locked && !worktree.prunable && await isMissingPath(worktree.path) ? { ...worktree, folderMissing: true } : worktree
+      )))
     };
   }
 
@@ -5498,8 +5505,18 @@ export class GitService {
       if (!target) return result(false, false, "This path is not a worktree in the active repository.");
       if (target.isMain || target.isBare) return result(false, false, "The main worktree cannot be removed.");
       if (isSameFileSystemPath(target.path, request.repoPath)) return result(false, false, "Switch to another worktree before removing this one.");
-      if (target.locked) return result(false, false, target.lockReason ? `Worktree is locked: ${target.lockReason}` : "Worktree is locked.");
-      if (target.prunable) return result(false, false, target.prunableReason || "Worktree path is missing and requires pruning.");
+      if (target.locked) {
+        return {
+          ...result(false, false, target.lockReason ? `Worktree is locked: ${target.lockReason}` : "Worktree is locked."),
+          ...(target.folderMissing ? { folderMissing: true } : {})
+        };
+      }
+      if (target.prunable) {
+        // Removal then only deletes Git's record. Git refuses when the folder is left without its .git file.
+        return await isMissingPath(target.path)
+          ? { ...result(true, true, ""), folderMissing: true }
+          : result(false, false, "The folder still exists, but Git can no longer use it as a worktree. Move or delete the folder, then remove the worktree.");
+      }
       const status = await this.runGitStatusWithRetry(target.path, ["--porcelain=v2", "-z", "--untracked-files=all"]);
       if (status.exitCode !== 0) return result(false, false, status.stderr.trim() || status.error || "Unable to check worktree status.");
       const isClean = status.stdout.length === 0;
@@ -5511,6 +5528,9 @@ export class GitService {
 
   async removeWorktree(request: GitWorktreeRemoveRequest): Promise<GitOperationResult> {
     const check = await this.checkWorktreeRemoval(request);
+    if (request.recordOnly && !check.folderMissing && (check.canRemove || check.canForceRemove)) {
+      return this.createOperationFailure(request.repoPath, "The worktree folder exists again, so it was not removed.");
+    }
     if (!check.canRemove && !(request.force && check.canForceRemove)) return this.createOperationFailure(request.repoPath, check.reason);
     return this.runGitOperation(request.repoPath, ["worktree", "remove", ...(request.force ? ["--force"] : []), "--", path.normalize(request.worktreePath)]);
   }
@@ -6947,6 +6967,16 @@ async function readTextIfExists(filePath: string): Promise<string> {
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
+}
+
+async function isMissingPath(filePath: string): Promise<boolean> {
+  if (!path.isAbsolute(filePath)) return false;
+  try {
+    await fs.stat(filePath);
+    return false;
+  } catch (error) {
+    return isNodeError(error) && error.code === "ENOENT";
+  }
 }
 
 function isSameFileSystemPath(left: string, right: string): boolean {

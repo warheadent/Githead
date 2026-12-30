@@ -1,4 +1,5 @@
 import type { RepoSyncStatus, RepositoryGroup } from "../shared/types";
+import { isWorktreeMissing } from "../shared/worktree";
 import { getRepoPathKey } from "./repositorySnapshotCache";
 
 /**
@@ -24,7 +25,7 @@ export function isRefreshDue(lastRefreshAt: number | null, now: number, interval
 export function getRepositoryWorkspacePaths(groups: RepositoryGroup[], fallback: string[]): string[] {
   if (!groups.length) return fallback;
   const paths = groups.flatMap((group) => group.worktrees.length
-    ? group.worktrees.filter((worktree) => !worktree.isBare && !worktree.prunable).map((worktree) => worktree.path)
+    ? group.worktrees.filter((worktree) => !worktree.isBare && !isWorktreeMissing(worktree)).map((worktree) => worktree.path)
     : [group.anchorPath]);
   return [...new Map(paths.map((repoPath) => [getRepoPathKey(repoPath), repoPath])).values()];
 }

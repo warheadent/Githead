@@ -10,6 +10,7 @@ import {
   normalizeAutoFetchIntervalForSave
 } from "./autoFetchSettings";
 import { writeJsonFile } from "./jsonSettingsFile";
+import { findMainWorktreePath } from "./mainWorktree";
 import { getRepoPathKey, normalizeRepoPath } from "./repoPath";
 
 interface StoredRepositorySyncSettings {
@@ -17,6 +18,7 @@ interface StoredRepositorySyncSettings {
   repositories: RepositorySyncSettings[];
 }
 
+/** Auto-fetch settings. Linked worktrees share the entry of their main checkout. */
 export class RepositorySyncSettingsService {
   private readonly settingsPath: string;
   private mutationQueue: Promise<unknown> = Promise.resolve();
@@ -27,13 +29,16 @@ export class RepositorySyncSettingsService {
 
   async getSettings(repoPath: string): Promise<RepositorySyncSettings> {
     const normalizedPath = requireRepoPath(repoPath);
-    const stored = (await this.readSettings()).find((item) => (
-      getRepoPathKey(item.repoPath) === getRepoPathKey(normalizedPath)
-    ));
-    return stored ?? {
-      repoPath: normalizedPath,
+    const sharedPath = await findMainWorktreePath(normalizedPath) ?? normalizedPath;
+    const settings = await this.readSettings();
+    const find = (key: string): RepositorySyncSettings | undefined => settings.find((item) => getRepoPathKey(item.repoPath) === key);
+    // Settings saved for a worktree before worktrees shared them still apply to it.
+    const stored = find(getRepoPathKey(sharedPath)) ?? find(getRepoPathKey(normalizedPath));
+    return {
       enabled: false,
-      autoFetchIntervalMinutes: DEFAULT_AUTO_FETCH_INTERVAL_MINUTES
+      autoFetchIntervalMinutes: DEFAULT_AUTO_FETCH_INTERVAL_MINUTES,
+      ...(stored?.enabled ? stored : {}),
+      repoPath: normalizedPath
     };
   }
 
@@ -46,13 +51,13 @@ export class RepositorySyncSettingsService {
       autoFetchIntervalMinutes
     };
 
+    const sharedPath = await findMainWorktreePath(repoPath) ?? repoPath;
+
     return this.enqueueMutation(async () => {
-      const settings = await this.readSettings();
-      const repoKey = getRepoPathKey(repoPath);
-      const next = request.enabled
-        ? [...settings.filter((item) => getRepoPathKey(item.repoPath) !== repoKey), nextSetting]
-        : settings.filter((item) => getRepoPathKey(item.repoPath) !== repoKey);
-      await this.writeSettings(next);
+      const replacedKeys = new Set([getRepoPathKey(sharedPath), getRepoPathKey(repoPath)]);
+      const others = (await this.readSettings()).filter((item) => !replacedKeys.has(getRepoPathKey(item.repoPath)));
+      // A disabled entry is kept, so an older entry of another worktree cannot turn auto-fetch on again.
+      await this.writeSettings([...others, { ...nextSetting, repoPath: sharedPath }]);
       return nextSetting;
     });
   }
@@ -87,11 +92,11 @@ function sanitizeSettings(values: unknown[]): RepositorySyncSettings[] {
   for (const value of values) {
     if (!isRecord(value)) continue;
     const repoPath = typeof value.repoPath === "string" ? normalizeRepoPath(value.repoPath) : null;
-    if (!repoPath || value.enabled !== true || !isValidAutoFetchInterval(value.autoFetchIntervalMinutes)) continue;
+    if (!repoPath || typeof value.enabled !== "boolean" || !isValidAutoFetchInterval(value.autoFetchIntervalMinutes)) continue;
     const key = getRepoPathKey(repoPath);
     if (seen.has(key)) continue;
     seen.add(key);
-    settings.push({ repoPath, enabled: true, autoFetchIntervalMinutes: value.autoFetchIntervalMinutes });
+    settings.push({ repoPath, enabled: value.enabled, autoFetchIntervalMinutes: value.autoFetchIntervalMinutes });
   }
   return settings;
 }
