@@ -119,6 +119,7 @@ export const IPC_CHANNELS = {
   createBranch: "git:branch-create",
   renameBranch: "git:branch-rename",
   deleteBranch: "git:branch-delete",
+  deleteRemoteBranches: "git:remote-branches-delete",
   createWorktree: "git:worktree-create",
   checkWorktreeRemoval: "git:worktree-remove-check",
   removeWorktree: "git:worktree-remove",

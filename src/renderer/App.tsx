@@ -4778,7 +4778,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
     updateState({ branchManagerOpen: false });
   }, [updateState]);
 
-  const runBranchOperation = useCallback(async (action: "rename" | "remove", label: string, branchNames: string[], operation: (repoPath: string, operationId: string) => Promise<GitOperationResult>): Promise<string | null> => {
+  const runBranchOperation = useCallback(async (action: "rename" | "remove" | "remove-remote", label: string, branchNames: string[], operation: (repoPath: string, operationId: string) => Promise<GitOperationResult>): Promise<string | null> => {
     const snapshot = stateRef.current;
     const repoPath = snapshot.repoPath;
     if (!(await ensureTrustedRepo(repoPath))) return "Trust this workspace before changing branches.";
@@ -9231,6 +9231,7 @@ export function App({ initialAppSettings = null }: { initialAppSettings?: AppSet
           if (!open) requestModalClose("branch-manager", closeBranchManager);
         }}
         onRename={(branchName, newBranchName) => runBranchOperation("rename", `Renaming branch ${branchName}`, [branchName], (repoPath, operationId) => window.githead.renameBranch({ repoPath, branchName, newBranchName, operationId }))}
+        onRemoveRemote={(remoteName, branchNames) => runBranchOperation("remove-remote", `Deleting ${branchNames.length === 1 ? branchNames[0] : `${branchNames.length} branches`} from ${remoteName}`, branchNames, (repoPath, operationId) => window.githead.deleteRemoteBranches({ repoPath, remoteName, branchNames, operationId }))}
         onRemove={(branchNames, force) => runBranchOperation("remove", `${force ? "Force deleting" : "Removing"} ${branchNames.length === 1 ? `branch ${branchNames[0]}` : `${branchNames.length} branches`}`, branchNames, (repoPath, operationId) => window.githead.deleteBranch({ repoPath, branchNames, force, operationId }))}
       />
 

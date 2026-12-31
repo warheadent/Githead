@@ -730,6 +730,27 @@ describe("App", () => {
     await waitFor(() => expect(githead.deleteBranch).toHaveBeenLastCalledWith({ repoPath, branchNames: ["feature/old"], force: true, operationId: expect.any(String) }));
   });
 
+  it("confirms deletion of a tracked remote branch and shows a server refusal", async () => {
+    const user = userEvent.setup();
+    vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({
+      branches: [{ name: "topic", current: true, upstream: "origin/topic" }],
+      branch: "topic",
+      remoteBranches: [{ name: "origin/topic", remote: "origin", branch: "topic" }]
+    }));
+    vi.mocked(githead.deleteRemoteBranches).mockResolvedValue({ repoPath, exitCode: 1, stdout: "", stderr: "Protected branch." });
+    render(<App />);
+    await waitForRepositoryWorkspace();
+    await user.click(within(await openBranchSwitcher(user)).getByRole("option", { name: "Manage branches…" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Branch location" }), "origin");
+    await user.click(screen.getByRole("button", { name: "Delete topic" }));
+    expect(screen.getByText("Delete 1 branch from origin?")).toBeTruthy();
+    expect(githead.deleteRemoteBranches).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Delete 1 branch on remote" }));
+    expect(githead.deleteRemoteBranches).toHaveBeenCalledWith({ repoPath, remoteName: "origin", branchNames: ["topic"], operationId: expect.any(String) });
+    expect(await screen.findByText("Protected branch.")).toBeTruthy();
+    expect(githead.deleteBranch).not.toHaveBeenCalled();
+  });
+
   it("bulk deletes branches in one operation and names the unmerged ones git kept", async () => {
     const user = userEvent.setup();
     vi.mocked(githead.getRepoSummary).mockResolvedValue(createSummary({ branches: [

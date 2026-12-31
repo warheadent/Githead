@@ -50,7 +50,7 @@ interface FixedSizeVirtualListProps<T> {
   style?: CSSProperties | undefined;
   listRef?: Ref<HTMLDivElement> | undefined;
   multiSelectable?: boolean;
-  role?: "listbox" | "tree";
+  role?: "list" | "listbox" | "tree";
   /**
    * Embeds the list in an outer scroller that it shares with other content, such as sticky group
    * headers or a second list. The list then has no scroll of its own and gets the is-embedded class,
@@ -512,7 +512,7 @@ export function FixedSizeVirtualList<T>({
       style={style}
       role={role}
       aria-label={ariaLabel}
-      aria-multiselectable={multiSelectable}
+      aria-multiselectable={role === "list" ? undefined : multiSelectable}
       tabIndex={!focusable || (onNavigate && items.length > 0) ? -1 : 0}
       onKeyDown={handleKeyDown}
       onFocusCapture={onNavigate ? (event) => {
