@@ -97,6 +97,17 @@ describe("BranchManagementDialog", () => {
     expect(props.onRemove).not.toHaveBeenCalled();
   });
 
+  it("limits mounted rows while selecting all fetched branches", () => {
+    const remoteBranches = Array.from({ length: 1000 }, (_, index) => ({ name: `origin/topic-${index}`, remote: "origin", branch: `topic-${index}` }));
+    renderDialog({ summary: { remotes: [{ name: "origin" }], remoteBranches } as RepoSummary });
+    fireEvent.change(screen.getByRole("combobox", { name: "Branch location" }), { target: { value: "origin" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Select all shown branches/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete 1000 branches…" }));
+    expect(screen.getByText("Delete 1000 branches from origin?")).toBeTruthy();
+    expect(screen.getAllByRole("listitem").length).toBeLessThan(100);
+    expect(screen.getByRole("list", { name: "Branches to delete" }).querySelector('[aria-setsize="1000"]')).toBeTruthy();
+  });
+
   it("renames inline while keeping the rest of the list in place", async () => {
     const { props } = renderDialog();
 

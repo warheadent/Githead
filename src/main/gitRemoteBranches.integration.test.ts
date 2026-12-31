@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { planRemoteBranchDeletion } from "./gitPushPlan";
 import { GitService } from "./gitService";
 import { NodeProcessRunner } from "./processRunner";
 
@@ -86,6 +87,20 @@ describe("remote branch listing with real Git", () => {
     expect(git("rev-parse", "refs/heads/topic")).toBe(git("rev-parse", "HEAD"));
     expect(git("branch", "-r")).toContain("origin/feature/plain");
     expect(git("branch", "-r")).not.toContain("team/fork/topic");
+  });
+
+  it("does not treat a nested remote's branches as fetched on its parent", async () => {
+    const { git, remote, request } = await createPushFixture();
+    git("config", "remote.team.url", remote);
+    const result = await service.deleteRemoteBranches({ ...request, remoteName: "team", branchNames: ["fork/topic"] });
+    expect(result.stderr).toContain("only fetched branches");
+  });
+
+  it("refuses oversized Windows commands instead of splitting an atomic deletion", () => {
+    const names = Array.from({ length: 300 }, (_, index) => `feature/issue-${index}`);
+    const tips = new Map(names.map((name) => [name, "a".repeat(40)]));
+    expect(planRemoteBranchDeletion("C:/repo", "origin", names, tips, "win32")).toMatchObject({ error: expect.stringContaining("Select fewer branches") });
+    expect(planRemoteBranchDeletion("C:/repo", "origin", names.slice(0, 10), tips, "win32")).toHaveProperty("args");
   });
 
   it("keeps the whole selection if a remote tip moved since fetch", async () => {

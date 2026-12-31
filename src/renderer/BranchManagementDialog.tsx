@@ -8,6 +8,7 @@ import { TooltipTarget } from "@/components/ui/tooltip";
 import type { GitBranch, GitHubPullRequestAssociation, GitRemoteBranch, RepoCapabilities, RepoSummary, VcsKind } from "../shared/types";
 import { BranchPullRequestButton } from "./BranchPullRequestChip";
 import { buildBranchItems } from "./branchOptions";
+import { FixedSizeVirtualList, type VirtualRowProps } from "./FixedSizeVirtualList";
 import { EmptyState } from "./EmptyState";
 import { MotionCollapse, MotionPresence } from "./motion";
 import { useBranchPullRequests } from "./useBranchPullRequests";
@@ -166,9 +167,29 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
     }
   };
 
-  const rowProps = { capabilities, busy: busy || Boolean(remoteName && bulkConfirm), mutationBlocked, archive, error, onOpenExternalUrl, onCancel: cancel, onSubmit: submit };
+  const confirmingRemote = Boolean(remoteName && bulkConfirm);
+  const rowProps = { capabilities, busy, mutationBlocked, archive, error, onOpenExternalUrl, onCancel: cancel, onSubmit: submit };
   const selectionCount = selected.size;
   const branchCountLabel = (count: number): string => `${count} ${count === 1 ? "branch" : "branches"}`;
+
+  const listClass = "min-h-0 overflow-y-auto rounded-lg border bg-surface";
+  const listLabel = remoteName ? `Branches on ${remoteName}` : "Local branches";
+  const renderBranch = (branch: ManagedBranch, virtualRow?: VirtualRowProps) => <BranchRow
+    virtualRow={virtualRow}
+    key={branch.name}
+    {...rowProps}
+    branch={branch}
+    pullRequests={pullRequests.get(branch.remoteBranch ? `remote:${branch.remoteBranch.name}` : `local:${branch.name}`)}
+    selected={selected.has(branch.name)}
+    onSelectedChange={(checked) => toggleSelected(branch.name, checked)}
+    action={action?.branchName === branch.name ? action.kind : null}
+    name={name}
+    forceDelete={forceDelete}
+    onNameChange={(value) => { setName(value); setError(""); }}
+    onForceDeleteChange={setForceDelete}
+    onBeginRename={() => beginRename(branch)}
+    onBeginRemove={() => beginRemove(branch)}
+  />;
 
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent
@@ -181,7 +202,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
     >
       <DialogHeader className="border-b px-6 py-5 pr-14">
         <DialogTitle>Manage branches</DialogTitle>
-        <DialogDescription className="text-pretty">{remoteName ? "Select the branches to delete from this remote." : capabilities.renameBranches ? `Rename or ${removeVerb.toLocaleLowerCase()} local branches.` : `${removeVerb} local branches you no longer need.`}</DialogDescription>
+        <DialogDescription className="text-pretty">{confirmingRemote ? "Review the remote and branch names before you delete them." : remoteName ? "Select the branches to delete from this remote." : capabilities.renameBranches ? `Rename or ${removeVerb.toLocaleLowerCase()} local branches.` : `${removeVerb} local branches you no longer need.`}</DialogDescription>
         {remotes.length ? <select
           aria-label="Branch location"
           className="form-select mt-2"
@@ -200,14 +221,14 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
         </TooltipTarget>
       </DialogHeader>
 
-      <div className="grid min-h-0 grid-rows-[auto_minmax(0,1fr)] gap-3 px-6 py-5">
+      <div className={confirmingRemote ? "hidden" : "grid min-h-0 grid-rows-[auto_minmax(0,1fr)] gap-3 px-6 py-5"}>
         {branches.length ? <div className="flex items-center gap-3">
           {capabilities.removeBranches ? <label className="flex size-8 shrink-0 cursor-pointer items-center justify-center has-disabled:cursor-default">
             <input
               type="checkbox"
               className="size-[15px] cursor-pointer accent-primary disabled:cursor-default"
               aria-label={`Select all shown branches to ${removeVerb.toLocaleLowerCase()}`}
-              disabled={rowProps.busy || !selectableVisible.length}
+              disabled={busy || !selectableVisible.length}
               checked={selectableVisible.length > 0 && selectedVisibleCount === selectableVisible.length}
               ref={(input) => { if (input) input.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < selectableVisible.length; }}
               onChange={(event) => toggleAllVisible(event.target.checked)}
@@ -219,39 +240,40 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
           </div>
           <Badge variant="secondary" className="tabular-nums">{query.trim() ? `${visibleBranches.length} of ${branches.length}` : `${branches.length} ${branches.length === 1 ? "branch" : "branches"}`}</Badge>
         </div> : <span />}
-        <div key={remoteName} className="min-h-0 overflow-y-auto rounded-lg border bg-surface" role="list" aria-label={remoteName ? `Branches on ${remoteName}` : "Local branches"}>
+        {remoteName && visibleBranches.length ? <FixedSizeVirtualList
+          key={remoteName}
+          role="list"
+          className={listClass}
+          ariaLabel={listLabel}
+          items={visibleBranches}
+          itemKey={(branch) => branch.name}
+          rowHeight={49}
+          renderItem={(branch, _index, virtualRow) => renderBranch(branch, virtualRow)}
+        /> : <div className={listClass} role="list" aria-label={listLabel}>
           {!visibleBranches.length ? <EmptyState
             icon={<GitBranchIcon />}
             title={branches.length ? "No matching branches" : remoteName ? "No fetched branches" : "No local branches"}
             description={branches.length ? "Try a different search." : remoteName ? "Fetch to update the branch list for this remote." : "Create a branch from the branch picker to see it here."}
-          /> : visibleBranches.map((branch) => <BranchRow
-            key={branch.name}
-            {...rowProps}
-            branch={branch}
-            pullRequests={pullRequests.get(branch.remoteBranch ? `remote:${branch.remoteBranch.name}` : `local:${branch.name}`)}
-            selected={selected.has(branch.name)}
-            onSelectedChange={(checked) => toggleSelected(branch.name, checked)}
-            action={action?.branchName === branch.name ? action.kind : null}
-            name={name}
-            forceDelete={forceDelete}
-            onNameChange={(value) => { setName(value); setError(""); }}
-            onForceDeleteChange={setForceDelete}
-            onBeginRename={() => beginRename(branch)}
-            onBeginRemove={() => beginRemove(branch)}
-          />)}
-        </div>
+          /> : visibleBranches.map((branch) => renderBranch(branch))}
+        </div>}
       </div>
 
-      <div key={remoteName} className="min-w-0">
+      <div key={remoteName} className={confirmingRemote ? "row-start-2 min-h-0 min-w-0 overflow-y-auto" : "min-w-0"}>
         <MotionCollapse present={bulkConfirm}>
-          <form className="grid gap-3 border-t px-6 py-4" onSubmit={submitBulk} aria-label={`${removeVerb} selected branches`}>
+          <form className={`grid gap-3 px-6 py-4 ${remoteName ? "" : "border-t"}`} onSubmit={submitBulk} aria-label={`${removeVerb} selected branches`}>
             <div className="dialog-notice" data-tone="danger">
               <TriangleAlert aria-hidden="true" />
               <div className="min-w-0">
                 <p className="dialog-notice-title break-all">{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}{remoteName ? ` from ${remoteName}` : ""}?</p>
-                {remoteName ? <ul className="mt-1 max-h-24 overflow-y-auto break-all text-xs font-medium leading-5">
-                  {selectedNames.map((branchName) => <li key={branchName}>{branchName}</li>)}
-                </ul> : <p className="mt-1 truncate text-xs leading-5 font-medium" title={selectedNames.join(", ")}>
+                {remoteName ? <FixedSizeVirtualList
+                  role="list"
+                  className="mt-1 max-h-24 overflow-auto text-xs font-medium leading-5"
+                  ariaLabel="Branches to delete"
+                  items={selectedNames}
+                  itemKey={(branchName) => branchName}
+                  rowHeight={20}
+                  renderItem={(branchName, _index, virtualRow) => <div {...virtualRow} role="listitem" className="whitespace-nowrap">{branchName}</div>}
+                /> : <p className="mt-1 truncate text-xs leading-5 font-medium" title={selectedNames.join(", ")}>
                   {selectedNames.slice(0, BULK_PREVIEW_LIMIT).join(", ")}{selectedNames.length > BULK_PREVIEW_LIMIT ? ` and ${selectedNames.length - BULK_PREVIEW_LIMIT} more` : ""}
                 </p>}
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">{remoteName ? "This deletes the selected branches for everyone, even if they have unmerged commits. Local branches are kept." : archive ? "The branches will be archived and hidden from normal Lore branch lists." : forceDelete ? "The local branches will be deleted even if they contain unmerged commits. This cannot be undone." : "Only the local branches are deleted. Git keeps any branch with unmerged commits, so nothing is lost."}</p>
@@ -263,7 +285,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
             </label> : null}
             <div className="min-w-0">
               <MotionCollapse present={Boolean(error)} className="pb-3">
-                <p className="dialog-error" role="alert">{error}</p>
+                <p className="dialog-error max-h-20 overflow-y-auto" role="alert">{error}</p>
               </MotionCollapse>
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="outline" autoFocus onClick={cancel}>{busy ? "Cancel operation" : "Cancel"}</Button>
@@ -294,6 +316,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
 
 interface BranchRowProps {
   branch: ManagedBranch;
+  virtualRow: VirtualRowProps | undefined;
   pullRequests: readonly GitHubPullRequestAssociation[] | undefined;
   onOpenExternalUrl: (url: string) => void;
   action: Action["kind"] | null;
@@ -314,7 +337,7 @@ interface BranchRowProps {
   onSubmit: (event: FormEvent) => void;
 }
 
-function BranchRow({ branch, pullRequests, onOpenExternalUrl, action, selected, onSelectedChange, capabilities, busy, mutationBlocked, archive, name, error, forceDelete, onNameChange, onForceDeleteChange, onBeginRename, onBeginRemove, onCancel, onSubmit }: BranchRowProps): ReactNode {
+function BranchRow({ branch, virtualRow, pullRequests, onOpenExternalUrl, action, selected, onSelectedChange, capabilities, busy, mutationBlocked, archive, name, error, forceDelete, onNameChange, onForceDeleteChange, onBeginRename, onBeginRemove, onCancel, onSubmit }: BranchRowProps): ReactNode {
   const otherWorktree = Boolean(branch.worktreePath && !branch.current);
   const removeVerb = archive ? "Archive" : forceDelete ? "Force delete" : "Delete";
   const cancelLabel = busy ? "Cancel operation" : "Cancel";
@@ -353,7 +376,7 @@ function BranchRow({ branch, pullRequests, onOpenExternalUrl, action, selected, 
   }
 
   const selectable = canRemove(branch, capabilities);
-  return <div ref={rowRef} role="listitem" aria-label={branch.name} className={`border-b last:border-b-0 ${action === "remove" || selected ? "bg-selected" : ""}`}>
+  return <div {...virtualRow} ref={rowRef} role="listitem" aria-label={branch.name} className={`border-b last:border-b-0 ${action === "remove" || selected ? "bg-selected" : ""}`}>
     <div className="group flex min-h-12 items-center gap-3 px-4 py-2">
       {capabilities.removeBranches ? <label className="-my-2 -ml-2 flex size-8 shrink-0 cursor-pointer items-center justify-center has-disabled:cursor-default">
         <input
@@ -396,7 +419,7 @@ function BranchRow({ branch, pullRequests, onOpenExternalUrl, action, selected, 
         </label> : null}
         <div className="min-w-0">
           <MotionCollapse present={Boolean(error)} className="pb-3">
-            <p className="dialog-error" role="alert">{error}</p>
+            <p className="dialog-error max-h-20 overflow-y-auto" role="alert">{error}</p>
           </MotionCollapse>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" size="sm" autoFocus onClick={onCancel}>{cancelLabel}</Button>

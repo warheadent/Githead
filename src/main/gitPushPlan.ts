@@ -62,3 +62,26 @@ export function planGitPush(
     phases
   };
 }
+
+/** Pin every deletion to its fetched tip. A stale or protected branch must stop the entire batch. */
+export function planRemoteBranchDeletion(
+  repoPath: string,
+  remoteName: string,
+  names: readonly string[],
+  tips: ReadonlyMap<string, string>,
+  platform: NodeJS.Platform = process.platform
+): { args: string[] } | { error: string } {
+  if (!names.length || names.some((name) => name === "HEAD" || !tips.has(name))) {
+    return { error: "Select only fetched branches on this remote." };
+  }
+  const args = [
+    "push", "--no-follow-tags", ...(names.length > 1 ? ["--atomic"] : []),
+    ...names.map((name) => `--force-with-lease=refs/heads/${name}:${tips.get(name)}`),
+    "--", remoteName, ...names.map((name) => `:refs/heads/${name}`)
+  ];
+  // Leave space for the executable and quoting under Windows' 32,767 character limit.
+  if (platform === "win32" && repoPath.length + args.join(" ").length > 30_000) {
+    return { error: "This selection is too large for one Git command on Windows. Select fewer branches and try again." };
+  }
+  return { args };
+}
