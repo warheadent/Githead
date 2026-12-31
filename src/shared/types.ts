@@ -154,6 +154,8 @@ export interface GitRemoteConfig {
 }
 
 export interface GitRemoteBranch {
+  /** This remote's fetched HEAD points to the branch. */
+  isDefault?: boolean;
   name: string;
   remote: string;
   branch: string;
@@ -1805,6 +1807,13 @@ export interface GitRenameBranchRequest {
   newBranchName: string;
 }
 
+export interface GitDeleteRemoteBranchesRequest {
+  repoPath: string;
+  remoteName: string;
+  /** Unqualified branch names on one configured remote. */
+  branchNames: string[];
+}
+
 export interface GitDeleteBranchRequest {
   repoPath: string;
   /** Local branches removed in one operation; services report every branch they could not remove. */
@@ -3033,6 +3042,7 @@ export interface GitheadApi {
   checkoutGitHubPullRequest(request: CoordinatedRequest<GitHubPullRequestCheckoutRequest>): Promise<GitOperationResult>;
   createBranch(request: CoordinatedRequest<GitBranchRequest>): Promise<GitOperationResult>;
   renameBranch(request: CoordinatedRequest<GitRenameBranchRequest>): Promise<GitOperationResult>;
+  deleteRemoteBranches(request: CoordinatedRequest<GitDeleteRemoteBranchesRequest>): Promise<GitOperationResult>;
   deleteBranch(request: CoordinatedRequest<GitDeleteBranchRequest>): Promise<GitOperationResult>;
   createWorktree(request: CoordinatedRequest<GitWorktreeCreateRequest>): Promise<GitOperationResult>;
   checkWorktreeRemoval(request: GitWorktreeRequest): Promise<GitWorktreeRemovalCheck>;

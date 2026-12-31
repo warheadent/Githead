@@ -28,6 +28,7 @@ function renderDialog(overrides: Partial<BranchManagementDialogProps> = {}) {
     busy: false,
     onOpenChange: vi.fn(),
     onRename: vi.fn().mockResolvedValue(null),
+    onRemoveRemote: vi.fn().mockResolvedValue(null),
     onRemove: vi.fn().mockResolvedValue(null),
     ...overrides
   };
@@ -64,6 +65,36 @@ describe("BranchManagementDialog", () => {
     expect(props.onOpenExternalUrl).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/8");
     expect(props.onOpenChange).not.toHaveBeenCalled();
     expect(screen.getByRole("listitem", { name: "main" }).textContent).not.toContain("#");
+  });
+
+  it("resets confirmation when changing remotes and lists only the selected remote's branches", async () => {
+    const { props } = renderDialog({ summary: {
+      remotes: [{ name: "origin" }, { name: "team/fork" }],
+      remoteBranches: [
+        { name: "origin/release", remote: "origin", branch: "release" },
+        { name: "team/fork/main", remote: "team/fork", branch: "main", isDefault: true },
+        { name: "team/fork/release", remote: "team/fork", branch: "release" },
+        { name: "team/fork/topic", remote: "team/fork", branch: "topic" }
+      ]
+    } as RepoSummary });
+    const location = screen.getByRole("combobox", { name: "Branch location" });
+    fireEvent.change(location, { target: { value: "origin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete release" }));
+    expect(screen.getByText("Delete 1 branch from origin?")).toBeTruthy();
+    expect(screen.queryByRole("listitem", { name: "topic" })).toBeNull();
+    fireEvent.change(location, { target: { value: "team/fork" } });
+    expect(screen.queryByText("Delete 1 branch from origin?")).toBeNull();
+    expect((screen.getByRole("checkbox", { name: "Select release" }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByRole("button", { name: /Rename/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete main" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Select all shown branches/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete 2 branches…" }));
+    expect(screen.getByText("Delete 2 branches from team/fork?")).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: /Force delete/ })).toBeNull();
+    expect(props.onRemoveRemote).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Delete 2 branches on remote" }));
+    await waitFor(() => expect(props.onRemoveRemote).toHaveBeenCalledWith("team/fork", ["release", "topic"]));
+    expect(props.onRemove).not.toHaveBeenCalled();
   });
 
   it("renames inline while keeping the rest of the list in place", async () => {

@@ -5,7 +5,7 @@ import { Button, TooltipButton } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { TooltipTarget } from "@/components/ui/tooltip";
-import type { GitBranch, GitHubPullRequestAssociation, RepoCapabilities, RepoSummary, VcsKind } from "../shared/types";
+import type { GitBranch, GitHubPullRequestAssociation, GitRemoteBranch, RepoCapabilities, RepoSummary, VcsKind } from "../shared/types";
 import { BranchPullRequestButton } from "./BranchPullRequestChip";
 import { buildBranchItems } from "./branchOptions";
 import { EmptyState } from "./EmptyState";
@@ -27,18 +27,28 @@ export interface BranchManagementDialogProps {
   mutationBlocked?: boolean;
   onOpenChange: (open: boolean) => void;
   onRename: (branchName: string, newBranchName: string) => Promise<string | null>;
+  onRemoveRemote: (remoteName: string, branchNames: string[]) => Promise<string | null>;
   onRemove: (branchNames: string[], force: boolean) => Promise<string | null>;
 }
 
 const BULK_PREVIEW_LIMIT = 5;
 
-/** Current and worktree branches cannot be removed, so they never join a selection. */
-function canRemove(branch: GitBranch, capabilities: RepoCapabilities): boolean {
-  return capabilities.removeBranches && !branch.current && !branch.worktreePath;
+type ManagedBranch = GitBranch & { remoteBranch?: GitRemoteBranch };
+
+function canRemove(branch: ManagedBranch, capabilities: RepoCapabilities): boolean {
+  return capabilities.removeBranches && !branch.current && !branch.worktreePath && !branch.remoteBranch?.isDefault;
 }
 
 export function BranchManagementDialog(props: BranchManagementDialogProps): ReactNode {
-  const { open, repoPath, kind, capabilities, branches, summary, onOpenExternalUrl, busy, mutationBlocked = false, onOpenChange, onRename, onRemove } = props;
+  const { open, repoPath, kind, capabilities, branches: localBranches, summary, onOpenExternalUrl, busy, mutationBlocked = false, onOpenChange, onRename, onRemove, onRemoveRemote } = props;
+  const [remoteName, setRemoteName] = useState("");
+  const remotes = useMemo(() => open && kind === "git" && capabilities.removeBranches
+    ? [...new Set(summary?.remotes.map((remote) => remote.name))].sort()
+    : [], [open, kind, capabilities.removeBranches, summary?.remotes]);
+  const remoteBranches = useMemo(() => remoteName ? summary?.remoteBranches.filter((branch) => branch.remote === remoteName) ?? [] : [], [remoteName, summary?.remoteBranches]);
+  const branches = useMemo<ManagedBranch[]>(() => remoteName
+    ? remoteBranches.map((remoteBranch) => ({ name: remoteBranch.branch, current: false, upstream: null, remoteBranch }))
+    : localBranches, [localBranches, remoteBranches, remoteName]);
   const [action, setAction] = useState<Action | null>(null);
   const [query, setQuery] = useState("");
   const [name, setName] = useState("");
@@ -52,13 +62,17 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
   const reset = (): void => { setAction(null); setName(""); setError(""); setForceDelete(false); setBulkConfirm(false); };
   const clearSelection = (): void => { setSelected(new Set()); setBulkConfirm(false); setError(""); setForceDelete(false); };
 
-  useEffect(() => {
-    if (!open) {
-      reset();
-      setQuery("");
-    }
+  const changeScope = (remote: string): void => {
+    reset();
+    setQuery("");
     setSelected(new Set());
-  }, [open, repoPath]);
+    setRemoteName(remote);
+  };
+
+  useEffect(() => { changeScope(""); }, [open, repoPath]);
+  useEffect(() => {
+    if (remoteName && !remotes.includes(remoteName)) changeScope("");
+  }, [remoteName, remotes]);
 
   // Deleted, renamed, or newly checked-out branches leave the selection after a refresh so a retry only targets what is still removable.
   useEffect(() => {
@@ -82,8 +96,8 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
 
   // Loads every branch, not only the search matches, so filtering never waits for GitHub.
   const branchItems = useMemo(
-    () => open ? buildBranchItems({ repoPath, currentBranch: null, branches, remoteBranches: [] }) : [],
-    [branches, open, repoPath]
+    () => open ? buildBranchItems({ repoPath, currentBranch: null, branches: remoteName ? [] : localBranches, remoteBranches }) : [],
+    [localBranches, open, remoteBranches, remoteName, repoPath]
   );
   const pullRequests = useBranchPullRequests({ repoPath, summary, items: branchItems, enabled: open });
 
@@ -96,7 +110,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
 
   const selectableVisible = useMemo(() => visibleBranches.filter((branch) => canRemove(branch, capabilities)).map((branch) => branch.name), [capabilities, visibleBranches]);
   const selectedVisibleCount = selectableVisible.filter((branchName) => selected.has(branchName)).length;
-  const selectedNames = useMemo(() => branches.filter((branch) => selected.has(branch.name)).map((branch) => branch.name).sort((left, right) => left.localeCompare(right)), [branches, selected]);
+  const selectedNames = useMemo(() => branches.filter((branch) => selected.has(branch.name) && canRemove(branch, capabilities)).map((branch) => branch.name).sort((left, right) => left.localeCompare(right)), [branches, capabilities, selected]);
 
   const toggleSelected = (branchName: string, checked: boolean): void => {
     setSelected((current) => {
@@ -117,7 +131,15 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
 
   const beginBulkRemove = (): void => { reset(); setBulkConfirm(true); };
   const beginRename = (branch: GitBranch): void => { reset(); setName(branch.name); setAction({ kind: "rename", branchName: branch.name }); };
-  const beginRemove = (branch: GitBranch): void => { reset(); setAction({ kind: "remove", branchName: branch.name }); };
+  const beginRemove = (branch: GitBranch): void => {
+    if (remoteName) {
+      setSelected(new Set([branch.name]));
+      beginBulkRemove();
+    } else {
+      reset();
+      setAction({ kind: "remove", branchName: branch.name });
+    }
+  };
   const cancel = (): void => { if (busy) onOpenChange(false); else reset(); };
 
   const run = async (operation: () => Promise<string | null>, onSuccess: () => void = reset): Promise<void> => {
@@ -128,7 +150,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
   const submitBulk = (event: FormEvent): void => {
     event.preventDefault();
     if (busy || mutationBlocked || !bulkConfirm || !selectedNames.length) return;
-    void run(() => onRemove(selectedNames, forceDelete), () => { reset(); setSelected(new Set()); });
+    void run(() => remoteName ? onRemoveRemote(remoteName, selectedNames) : onRemove(selectedNames, forceDelete), () => { reset(); setSelected(new Set()); });
   };
   const submit = (event: FormEvent): void => {
     event.preventDefault();
@@ -144,7 +166,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
     }
   };
 
-  const rowProps = { capabilities, busy, mutationBlocked, archive, error, onOpenExternalUrl, onCancel: cancel, onSubmit: submit };
+  const rowProps = { capabilities, busy: busy || Boolean(remoteName && bulkConfirm), mutationBlocked, archive, error, onOpenExternalUrl, onCancel: cancel, onSubmit: submit };
   const selectionCount = selected.size;
   const branchCountLabel = (count: number): string => `${count} ${count === 1 ? "branch" : "branches"}`;
 
@@ -159,7 +181,17 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
     >
       <DialogHeader className="border-b px-6 py-5 pr-14">
         <DialogTitle>Manage branches</DialogTitle>
-        <DialogDescription className="text-pretty">{capabilities.renameBranches ? `Rename or ${removeVerb.toLocaleLowerCase()} local branches.` : `${removeVerb} local branches you no longer need.`}</DialogDescription>
+        <DialogDescription className="text-pretty">{remoteName ? "Select the branches to delete from this remote." : capabilities.renameBranches ? `Rename or ${removeVerb.toLocaleLowerCase()} local branches.` : `${removeVerb} local branches you no longer need.`}</DialogDescription>
+        {remotes.length ? <select
+          aria-label="Branch location"
+          className="form-select mt-2"
+          value={remoteName}
+          disabled={busy}
+          onChange={(event) => changeScope(event.currentTarget.value)}
+        >
+          <option value="">Local branches</option>
+          {remotes.map((remote) => <option key={remote} value={remote}>Remote · {remote}</option>)}
+        </select> : null}
         <TooltipTarget content={repoPath}>
           <p className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
             <FolderGit2 className="size-3.5 shrink-0" aria-hidden="true" />
@@ -175,7 +207,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
               type="checkbox"
               className="size-[15px] cursor-pointer accent-primary disabled:cursor-default"
               aria-label={`Select all shown branches to ${removeVerb.toLocaleLowerCase()}`}
-              disabled={busy || !selectableVisible.length}
+              disabled={rowProps.busy || !selectableVisible.length}
               checked={selectableVisible.length > 0 && selectedVisibleCount === selectableVisible.length}
               ref={(input) => { if (input) input.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < selectableVisible.length; }}
               onChange={(event) => toggleAllVisible(event.target.checked)}
@@ -187,16 +219,16 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
           </div>
           <Badge variant="secondary" className="tabular-nums">{query.trim() ? `${visibleBranches.length} of ${branches.length}` : `${branches.length} ${branches.length === 1 ? "branch" : "branches"}`}</Badge>
         </div> : <span />}
-        <div className="min-h-0 overflow-y-auto rounded-lg border bg-surface" role="list" aria-label="Local branches">
+        <div key={remoteName} className="min-h-0 overflow-y-auto rounded-lg border bg-surface" role="list" aria-label={remoteName ? `Branches on ${remoteName}` : "Local branches"}>
           {!visibleBranches.length ? <EmptyState
             icon={<GitBranchIcon />}
-            title={branches.length ? "No matching branches" : "No local branches"}
-            description={branches.length ? "Try a different search." : "Create a branch from the branch picker to see it here."}
+            title={branches.length ? "No matching branches" : remoteName ? "No fetched branches" : "No local branches"}
+            description={branches.length ? "Try a different search." : remoteName ? "Fetch to update the branch list for this remote." : "Create a branch from the branch picker to see it here."}
           /> : visibleBranches.map((branch) => <BranchRow
             key={branch.name}
             {...rowProps}
             branch={branch}
-            pullRequests={pullRequests.get(`local:${branch.name}`)}
+            pullRequests={pullRequests.get(branch.remoteBranch ? `remote:${branch.remoteBranch.name}` : `local:${branch.name}`)}
             selected={selected.has(branch.name)}
             onSelectedChange={(checked) => toggleSelected(branch.name, checked)}
             action={action?.branchName === branch.name ? action.kind : null}
@@ -210,20 +242,22 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
         </div>
       </div>
 
-      <div className="min-w-0">
+      <div key={remoteName} className="min-w-0">
         <MotionCollapse present={bulkConfirm}>
           <form className="grid gap-3 border-t px-6 py-4" onSubmit={submitBulk} aria-label={`${removeVerb} selected branches`}>
             <div className="dialog-notice" data-tone="danger">
               <TriangleAlert aria-hidden="true" />
               <div className="min-w-0">
-                <p className="dialog-notice-title">{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}?</p>
-                <p className="mt-1 truncate text-xs leading-5 font-medium" title={selectedNames.join(", ")}>
+                <p className="dialog-notice-title break-all">{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}{remoteName ? ` from ${remoteName}` : ""}?</p>
+                {remoteName ? <ul className="mt-1 max-h-24 overflow-y-auto break-all text-xs font-medium leading-5">
+                  {selectedNames.map((branchName) => <li key={branchName}>{branchName}</li>)}
+                </ul> : <p className="mt-1 truncate text-xs leading-5 font-medium" title={selectedNames.join(", ")}>
                   {selectedNames.slice(0, BULK_PREVIEW_LIMIT).join(", ")}{selectedNames.length > BULK_PREVIEW_LIMIT ? ` and ${selectedNames.length - BULK_PREVIEW_LIMIT} more` : ""}
-                </p>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">{archive ? "The branches will be archived and hidden from normal Lore branch lists." : forceDelete ? "The local branches will be deleted even if they contain unmerged commits. This cannot be undone." : "Only the local branches are deleted. Git keeps any branch with unmerged commits, so nothing is lost."}</p>
+                </p>}
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">{remoteName ? "This deletes the selected branches for everyone, even if they have unmerged commits. Local branches are kept." : archive ? "The branches will be archived and hidden from normal Lore branch lists." : forceDelete ? "The local branches will be deleted even if they contain unmerged commits. This cannot be undone." : "Only the local branches are deleted. Git keeps any branch with unmerged commits, so nothing is lost."}</p>
               </div>
             </div>
-            {!archive ? <label className="choice-card" data-tone="danger">
+            {!archive && !remoteName ? <label className="choice-card" data-tone="danger">
               <input type="checkbox" checked={forceDelete} onChange={(event) => setForceDelete(event.target.checked)} disabled={busy} />
               <span><strong>Force delete</strong><small>Delete even when a branch has commits that haven’t been merged.</small></span>
             </label> : null}
@@ -233,7 +267,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
               </MotionCollapse>
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="outline" autoFocus onClick={cancel}>{busy ? "Cancel operation" : "Cancel"}</Button>
-                <Button type="submit" variant="destructive" disabled={busy || mutationBlocked || !selectedNames.length}>{busy ? <Loader2 className="animate-spin" /> : null}{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}</Button>
+                <Button type="submit" variant="destructive" disabled={busy || mutationBlocked || !selectedNames.length}>{busy ? <Loader2 className="animate-spin" /> : null}{archive ? "Archive" : forceDelete ? "Force delete" : "Delete"} {branchCountLabel(selectedNames.length)}{remoteName ? " on remote" : ""}</Button>
               </div>
             </div>
           </form>
@@ -245,7 +279,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
               <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={clearSelection}>Clear</Button>
             </div> : <p className="flex items-start gap-2 text-xs leading-5 text-muted-foreground">
               <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-              <span>{archive ? "Archived branches are hidden from normal Lore branch lists." : "Only local branches change. Remote branches are kept."}</span>
+              <span>{remoteName ? "This list shows the branches from your last fetch. Local branches are kept." : archive ? "Archived branches are hidden from normal Lore branch lists." : "Only local branches change. Remote branches are kept."}</span>
             </p>}
             <div className="flex shrink-0 items-center gap-2">
               {selectionCount ? <Button type="button" variant="destructive" disabled={busy || mutationBlocked} onClick={beginBulkRemove}>{archive ? <Archive /> : <Trash2 />}{removeVerb} {branchCountLabel(selectionCount)}…</Button> : null}
@@ -259,7 +293,7 @@ export function BranchManagementDialog(props: BranchManagementDialogProps): Reac
 }
 
 interface BranchRowProps {
-  branch: GitBranch;
+  branch: ManagedBranch;
   pullRequests: readonly GitHubPullRequestAssociation[] | undefined;
   onOpenExternalUrl: (url: string) => void;
   action: Action["kind"] | null;
@@ -335,15 +369,16 @@ function BranchRow({ branch, pullRequests, onOpenExternalUrl, action, selected, 
       <div className="grid min-w-0 flex-1 gap-0.5">
         <div className="flex min-w-0 items-center gap-2">
           <TooltipTarget content={branch.name}><span className="selectable-text truncate text-sm font-medium">{branch.name}</span></TooltipTarget>
+          {branch.remoteBranch?.isDefault ? <Badge variant="outline">Default</Badge> : null}
           {branch.current ? <Badge>Current</Badge> : null}
           {otherWorktree ? <Badge variant="outline">Worktree</Badge> : null}
         </div>
-        <BranchDetail branch={branch} otherWorktree={otherWorktree} archive={archive} />
+        {!branch.remoteBranch ? <BranchDetail branch={branch} otherWorktree={otherWorktree} archive={archive} /> : null}
       </div>
       {pullRequests ? <BranchPullRequestButton branchName={branch.name} pullRequests={pullRequests} onOpenExternalUrl={onOpenExternalUrl} /> : null}
       {action === null ? <div className="flex shrink-0 items-center gap-0.5">
-        {capabilities.renameBranches ? <TooltipButton type="button" variant="ghost" size="icon-sm" disabled={busy || otherWorktree} aria-label={`Rename ${branch.name}`} tooltip={`Rename ${branch.name}`} disabledTooltip={otherWorktree ? "Open this worktree before renaming its branch" : undefined} onClick={onBeginRename}><Pencil /></TooltipButton> : null}
-        {capabilities.removeBranches ? <TooltipButton type="button" variant="ghost" size="icon-sm" className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive" disabled={busy || branch.current || Boolean(branch.worktreePath)} aria-label={`${archive ? "Archive" : "Delete"} ${branch.name}`} tooltip={`${archive ? "Archive" : "Delete"} ${branch.name}`} disabledTooltip={branch.worktreePath ? "Remove or switch the worktree using this branch first" : branch.current ? `Switch to another branch before ${archive ? "archiving" : "deleting"} this branch` : undefined} onClick={onBeginRemove}>{archive ? <Archive /> : <Trash2 />}</TooltipButton> : null}
+        {capabilities.renameBranches && !branch.remoteBranch ? <TooltipButton type="button" variant="ghost" size="icon-sm" disabled={busy || otherWorktree} aria-label={`Rename ${branch.name}`} tooltip={`Rename ${branch.name}`} disabledTooltip={otherWorktree ? "Open this worktree before renaming its branch" : undefined} onClick={onBeginRename}><Pencil /></TooltipButton> : null}
+        {capabilities.removeBranches ? <TooltipButton type="button" variant="ghost" size="icon-sm" className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive" disabled={busy || !selectable} aria-label={`${archive ? "Archive" : "Delete"} ${branch.name}`} tooltip={`${archive ? "Archive" : "Delete"} ${branch.name}`} disabledTooltip={branch.remoteBranch?.isDefault ? "Cannot delete the default branch" : branch.worktreePath ? "Remove or switch the worktree using this branch first" : branch.current ? `Switch to another branch before ${archive ? "archiving" : "deleting"} this branch` : undefined} onClick={onBeginRemove}>{archive ? <Archive /> : <Trash2 />}</TooltipButton> : null}
       </div> : null}
     </div>
     <MotionPresence present={action === "remove"} className="overflow-hidden" initialY={-2}>

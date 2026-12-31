@@ -34,6 +34,7 @@ import type {
   GitHubPullRequestCheckoutRequest,
   GitRenameBranchRequest,
   GitDeleteBranchRequest,
+  GitDeleteRemoteBranchesRequest,
   GitAddRemoteRequest,
   GitAmendExecuteRequest,
   GitAmendPreviewRequest,
@@ -354,6 +355,8 @@ const api: GitheadApi = {
     ipcRenderer.invoke(IPC_CHANNELS.createBranch, request) as ReturnType<GitheadApi["createBranch"]>,
   renameBranch: (request: CoordinatedRequest<GitRenameBranchRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.renameBranch, request) as ReturnType<GitheadApi["renameBranch"]>,
+  deleteRemoteBranches: (request: CoordinatedRequest<GitDeleteRemoteBranchesRequest>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.deleteRemoteBranches, request) as ReturnType<GitheadApi["deleteRemoteBranches"]>,
   deleteBranch: (request: CoordinatedRequest<GitDeleteBranchRequest>) =>
     ipcRenderer.invoke(IPC_CHANNELS.deleteBranch, request) as ReturnType<GitheadApi["deleteBranch"]>,
   createWorktree: (request: CoordinatedRequest<GitWorktreeCreateRequest>) =>

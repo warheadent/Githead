@@ -1997,7 +1997,8 @@ describe("GitService", () => {
       {
         name: "origin/main",
         remote: "origin",
-        branch: "main"
+        branch: "main",
+        isDefault: true
       }
     ]);
     expect(summary.remotes).toHaveLength(2);
@@ -2067,7 +2068,7 @@ describe("GitService", () => {
     ]);
     expect(metadata.remoteBranches).toEqual([
       { name: "origin/feature/remote", remote: "origin", branch: "feature/remote", lastCommitAt: 1700000400 },
-      { name: "origin/main", remote: "origin", branch: "main", lastCommitAt: 1700000500 }
+      { name: "origin/main", remote: "origin", branch: "main", isDefault: true, lastCommitAt: 1700000500 }
     ]);
   });
 

@@ -473,6 +473,7 @@ export function createGitheadMock(): GitheadApi {
     checkoutGitHubPullRequest: vi.fn().mockResolvedValue(okOperation),
     createBranch: vi.fn().mockResolvedValue(okOperation),
     renameBranch: vi.fn().mockResolvedValue(okOperation),
+    deleteRemoteBranches: vi.fn().mockResolvedValue(okOperation),
     deleteBranch: vi.fn().mockResolvedValue(okOperation),
     createWorktree: vi.fn().mockResolvedValue(okOperation),
     checkWorktreeRemoval: vi.fn().mockResolvedValue({ repoPath, worktreePath: "", canRemove: true, isClean: true, reason: "" }),

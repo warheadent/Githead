@@ -65,6 +65,50 @@ describe("remote branch listing with real Git", () => {
     return { repo, base, git };
   }
 
+  async function createPushFixture() {
+    const fixture = await createFixture();
+    const { git, repo } = fixture;
+    const remote = path.join(path.dirname(repo), "fork.git");
+    git("init", "-q", "--bare", "-b", "main", remote);
+    git("remote", "set-url", "team/fork", remote);
+    git("branch", "topic");
+    git("tag", "topic");
+    git("push", "-q", "team/fork", "main", "refs/heads/topic", "refs/tags/topic", "HEAD:refs/heads/feature/plain");
+    git("remote", "set-head", "team/fork", "main");
+    return { ...fixture, remote, request: { repoPath: repo, remoteName: "team/fork", branchNames: ["feature/plain", "topic"] } };
+  }
+
+  it("deletes only the selected remote heads and preserves local branches, tags and other remotes", async () => {
+    const { git, remote, request } = await createPushFixture();
+    const result = await service.deleteRemoteBranches(request);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(git("-C", remote, "for-each-ref", "--format=%(refname)")).toBe("refs/heads/main\nrefs/tags/topic");
+    expect(git("rev-parse", "refs/heads/topic")).toBe(git("rev-parse", "HEAD"));
+    expect(git("branch", "-r")).toContain("origin/feature/plain");
+    expect(git("branch", "-r")).not.toContain("team/fork/topic");
+  });
+
+  it("keeps the whole selection if a remote tip moved since fetch", async () => {
+    const { git, remote, request, base } = await createPushFixture();
+    git("-C", remote, "update-ref", "refs/heads/topic", base);
+    const result = await service.deleteRemoteBranches(request);
+    expect(result.exitCode).not.toBe(0);
+    expect(git("-C", remote, "rev-parse", "refs/heads/topic")).toBe(base);
+    expect(git("-C", remote, "rev-parse", "refs/heads/feature/plain")).toBe(git("rev-parse", "HEAD"));
+  });
+
+  it("refuses unknown remotes, unfetched names, symbolic refs, default branches and multiple push targets", async () => {
+    const { git, remote, request } = await createPushFixture();
+    expect((await service.deleteRemoteBranches({ ...request, remoteName: remote })).exitCode).not.toBe(0);
+    for (const branch of ["missing", "HEAD", "main", "topic:refs/tags/topic", ""]) {
+      expect((await service.deleteRemoteBranches({ ...request, branchNames: ["topic", branch] })).exitCode).not.toBe(0);
+    }
+    git("remote", "set-url", "--add", "--push", "team/fork", remote);
+    git("remote", "set-url", "--add", "--push", "team/fork", remote + ".other");
+    expect((await service.deleteRemoteBranches(request)).exitCode).not.toBe(0);
+    expect(git("-C", remote, "rev-parse", "refs/heads/topic")).toBe(git("rev-parse", "HEAD"));
+  });
+
   function gitShortNames({ git }: Fixture): string[] {
     return git("for-each-ref", "--format=%(refname:short)%09%(symref)", "refs/remotes")
       .split("\n")

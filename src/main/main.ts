@@ -45,6 +45,7 @@ import type {
   GitHubPullRequestCheckoutRequest,
   GitRenameBranchRequest,
   GitDeleteBranchRequest,
+  GitDeleteRemoteBranchesRequest,
   GitAddRemoteRequest,
   GitAmendExecuteRequest,
   GitAmendPreviewRequest,
@@ -1506,6 +1507,13 @@ ipcMain.handle(IPC_CHANNELS.renameBranch, async (event, request: CoordinatedRequ
   return runTrustedExclusiveGitOperation(
     async () => (await vcsRouter.serviceForRepo(request.repoPath)).renameBranch(request),
     repositoryOperationOptions(event, request.operationId, request.repoPath)
+  );
+});
+
+ipcMain.handle(IPC_CHANNELS.deleteRemoteBranches, async (event, request: CoordinatedRequest<GitDeleteRemoteBranchesRequest>) => {
+  return runTrustedExclusiveGitOperation(
+    () => withOperationProgress(event, request, (onOutput) => gitService.deleteRemoteBranches(request, onOutput)),
+    repositoryOperationOptions(event, request.operationId, request.repoPath, 0)
   );
 });
 

@@ -23,6 +23,7 @@ import type {
   GitHubPullRequestCheckoutRequest,
   GitRenameBranchRequest,
   GitDeleteBranchRequest,
+  GitDeleteRemoteBranchesRequest,
   GitAddRemoteRequest,
   GitAmendExecuteRequest,
   GitAmendPreviewRequest,
@@ -3709,6 +3710,53 @@ export class GitService {
     const destinationExists = await this.runGit(request.repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${destination.branchName}`]);
     if (destinationExists.exitCode === 0) return this.createOperationFailure(request.repoPath, "Branch already exists.");
     return this.runGitOperation(request.repoPath, ["branch", "-m", source.branchName, destination.branchName]);
+  }
+
+  async deleteRemoteBranches(request: GitDeleteRemoteBranchesRequest, onOutput?: GitOutputHandler): Promise<GitOperationResult> {
+    const { repoPath, remoteName } = request;
+    const fail = (message: string) => this.createOperationFailure(repoPath, message);
+    const validation = await this.validateRepo(repoPath);
+    if (!validation.isValid) return fail(validation.validationErrors.join(" "));
+    const remote = await this.validateRemoteName(repoPath, remoteName);
+    if ("error" in remote) return fail(remote.error);
+    if (remote.remoteName !== remoteName) return fail("Remote is invalid.");
+    const names = [...new Set(request.branchNames)];
+    if (!names.length) return fail("Select a remote branch.");
+
+    // A push can fan out to several URLs or go to a different repository from the one we fetched.
+    const [fetchUrl, pushUrls, refs] = await Promise.all([
+      this.runGit(repoPath, ["remote", "get-url", remoteName]),
+      this.runGit(repoPath, ["remote", "get-url", "--push", "--all", remoteName]),
+      this.runGit(repoPath, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", "refs/remotes"])
+    ]);
+    if (fetchUrl.exitCode !== 0 || pushUrls.exitCode !== 0 || pushUrls.stdout.trim() !== fetchUrl.stdout.trim()) {
+      return fail("Remote branch deletion requires one push URL that matches the fetch URL.");
+    }
+    if (refs.exitCode !== 0) return fail(refs.stderr || "Unable to list fetched branches.");
+    const prefix = `refs/remotes/${remoteName}/`;
+    const tips = new Map<string, string>();
+    for (const line of splitLines(refs.stdout)) {
+      const [ref, oid, symref] = line.split("\t");
+      if (ref?.startsWith(prefix) && oid && !symref) tips.set(ref.slice(prefix.length), oid);
+    }
+    if (names.some((name) => name === "HEAD" || !tips.has(name))) return fail("Select only fetched branches on this remote.");
+
+    // The server's default branch may have changed since the last fetch.
+    const head = await this.runGit(repoPath, ["ls-remote", "--symref", "--", remoteName, "HEAD"], undefined, undefined, undefined, NETWORK_OPERATION_TIMEOUT_MS);
+    if (head.exitCode !== 0) return fail(head.stderr || head.error || "Unable to check the remote default branch.");
+    const { defaultBranch } = parseRepositoryAccessRefs(head.stdout);
+    if (defaultBranch && names.includes(defaultBranch)) return fail(`Cannot delete the default branch ${defaultBranch} on ${remoteName}.`);
+
+    // Pin every deletion to its fetched tip. A stale or protected branch must stop the entire batch.
+    const result = await this.runGitOperation(repoPath, [
+      "push", "--no-follow-tags", ...(names.length > 1 ? ["--atomic"] : []),
+      ...names.map((name) => `--force-with-lease=refs/heads/${name}:${tips.get(name)}`),
+      "--", remoteName, ...names.map((name) => `:refs/heads/${name}`)
+    ], undefined, undefined, { timeoutMs: NETWORK_OPERATION_TIMEOUT_MS, onOutput });
+    if (result.exitCode !== 0 && /stale info|remote ref does not exist/i.test(result.stderr)) {
+      return fail("A remote branch changed or was deleted. Fetch and review the branches before trying again.");
+    }
+    return result;
   }
 
   async deleteBranch(request: GitDeleteBranchRequest): Promise<GitOperationResult> {
@@ -7487,6 +7535,7 @@ interface RemoteRefRecord {
 
 /** A listed remote branch: a non-symbolic `refs/remotes/<remote>/<branch>` ref. */
 interface RemoteBranchRef {
+  isDefault?: boolean;
   refName: string;
   remote: string;
   branch: string;
@@ -7526,9 +7575,10 @@ function sortedRemoteNames(remotes: readonly GitRemote[]): string[] {
 
 function listRemoteBranchRefs(remoteRefs: readonly RemoteRefRecord[], remotes: readonly GitRemote[]): RemoteBranchRef[] {
   const remoteNames = sortedRemoteNames(remotes);
+  const defaults = new Set(remoteRefs.filter((ref) => ref.refName.endsWith("/HEAD")).map((ref) => ref.symref));
   return remoteRefs.flatMap((ref) => {
     const parts = ref.symref ? null : splitRemoteRefName(ref.refName, remoteNames);
-    return parts ? [{ refName: ref.refName, ...parts, ...(ref.lastCommitAt !== undefined ? { lastCommitAt: ref.lastCommitAt } : {}) }] : [];
+    return parts ? [{ refName: ref.refName, ...parts, ...(defaults.has(ref.refName) ? { isDefault: true } : {}), ...(ref.lastCommitAt !== undefined ? { lastCommitAt: ref.lastCommitAt } : {}) }] : [];
   });
 }
 
@@ -7616,6 +7666,7 @@ function createRemoteBranches(branchRefs: readonly RemoteBranchRef[], shortNames
       name,
       remote: ref.remote,
       branch: ref.branch,
+      ...(ref.isDefault ? { isDefault: true } : {}),
       ...(ref.lastCommitAt !== undefined ? { lastCommitAt: ref.lastCommitAt } : {})
     });
   }
