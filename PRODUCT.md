@@ -51,7 +51,6 @@ Githead keeps the version-control tasks a game team performs every day in one fa
 
 - Feature list and known limitations: `README.md`.
 - Domain glossary: `CONTEXT.md`.
-- Showcase fixtures for feature demos: `.agents/skills/showcase-feature/references/fixtures.md`.
 - Performance benchmarks: `npm run bench:perf` (`src/renderer/performance.bench.ts`).
 - No testimonials, customer names, user counts, or published benchmark claims exist. Do not fabricate them.
 
